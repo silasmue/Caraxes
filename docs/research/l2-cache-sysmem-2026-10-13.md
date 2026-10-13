@@ -40,7 +40,7 @@ Lead: Fire Strike in the Windows guest runs at a quarter of native, and the host
 
 `D1` = one Windows session with the diagnostic of `ptcache.rs` `Census` (binary l2diag-fb964c74, trace on, 1556 s; `/mnt/vmstore/caraxes/alpha-2026-09-27/windows-plain/D1-diag-fb964c74/`, analysis `/mnt/vmstore/caraxes/runs-2026-10-13/l2/D1-diag-fb964c74/census.txt`, made by `census.py` beside it). No host Xid named the device.
 
-- Fire Strike did not start: 3DMark stayed at "Systemdaten werden abgerufen" for 18 minutes after the run click, until the session's hold ended. Its own address space is not in the census.
+- Fire Strike did not start in D1: 3DMark stayed at "Systemdaten werden abgerufen" for 18 minutes after the run click, until the session's hold ended. Its census comes from run A1b, below.
 - 60 address spaces (shadow roots; a root page is reused, so one is a root from its first note to its teardown). Bytes at each one's peak:
 
 | Address spaces | video, cacheable | system, cacheable | system, volatile |
@@ -71,6 +71,18 @@ Lead: Fire Strike in the Windows guest runs at a quarter of native, and the host
 
 - The same pairing holds in run K1 (46507 and 46507). The write-back belongs to the KMD's page-table update, not to a resource, and the guest never invalidates system-memory lines.
 
+### Fire Strike's own address spaces (run A1b)
+
+`A1b` = the switch-off arm of the A/B (binary l2cache-340bbb9b, scored settings, no trace; `/mnt/vmstore/caraxes/alpha-2026-09-27/windows-plain/A1b-off-340bbb9b/gpu.log`, the teardown census lines). Fire Strike's address spaces are the only ones with 700 MiB or more of video memory; three were torn down (graphics test 1 of an aborted run, tests 1 and 2 of the next). Bytes at the peak:
+
+| Address space | video, cacheable | system, cacheable | system, volatile |
+|---|---|---|---|
+| graphics test 1 (two runs) | 723 and 729 MiB | 57.8 and 66.9 MiB | 4.8 and 6.8 MiB |
+| graphics test 2 | 902 MiB | 35.3 MiB | 5.1 MiB |
+
+- Test 1 at its peak, leaves as cacheable / volatile: video 2 MiB 282 / 0, 64 KiB 2347 / 0 (8 read-only), 4 KiB 4769 / 0; system coherent 4 KiB 11535 / 215 and one volatile 64 KiB leaf; system non-coherent 4 KiB 5600 / 1505. The cacheable system memory lies in 133 units of 2 MiB from VA 0x4000000 up to 0x256800000.
+- So the benchmark leaves the volatile bit clear on nine tenths of its system memory, and the test that is slower than on a real card has the most of it.
+
 ### The per-draw probe
 
 `tools/windows/d3d11-draw-timing.ps1`: N indexed draws per frame (0, 250, 500, 1000), each with a constant-buffer update before it and its own vertices and indices (or, with `-Shared`, all draws fetch the first draw's); the buffers are immutable (`static`) or mapped with WRITE_DISCARD and rewritten every frame (`dynamic`). It checks the whole image every frame and the pipeline statistics once, and reports the least-squares slope of the GPU timestamp delta over N. In D1, with the trace on and the host mapping guest RAM volatile, all gates passed (`draw-*-status.txt` in the analysis directory):
@@ -85,22 +97,41 @@ Lead: Fire Strike in the Windows guest runs at a quarter of native, and the host
 - Fetching the same 3.84 KiB again for every draw costs three times more than fetching new bytes, and 29 times the static arm: nothing of it is held between two draws.
 - One run per row, 8 frames per N. The wall-clock slopes of these runs are not usable (trace on; the first run also timed the probe's own data generation).
 
-## Judgement after the census
+## Judgement after the census of D1
 
 - The premise holds: the guest leaves the volatile bit clear on part of its system memory, the host maps all of it volatile. It is a guest policy per resource, not a default: most address spaces hold a few pages of it, a D3D11 application that uses dynamic buffers and a staging texture 11 to 17 MiB, three times its volatile system memory.
-- The conclusion is not shown. Fire Strike's own address space is missing, so how much cacheable system memory the benchmark maps, and whether its geometry is in it, is open.
+- The conclusion is not shown. Written before A1b: Fire Strike's own address space was missing then. A1b closes that part: 58 to 67 MiB cacheable in test 1, 35 MiB in test 2. Whether the geometry is in it stays open.
 - The probe shows the cost in kind: geometry fetched from guest RAM is 10 to 29 times slower per draw than from video memory, and a repeated fetch is not served from a cache.
 - In size the probe is far from Fire Strike: 0.5 to 1.6 us per draw against the 38 us per draw that Fire Strike loses. At the probe's 7.7 GiB/s a Fire Strike frame would fetch about 290 MiB of guest RAM. A few MiB of cacheable system memory explain that only if the same bytes are fetched many times per frame, which is what a cache would end.
 - Against a large gain: the guest never invalidates the L2 for system memory, although it rewrites the dynamic buffers every frame. Either the card does not keep such lines across a rewrite, or the volatile bit changes less on Turing than the lead assumes (the open RM does not say).
 - Verdict: neither proven nor refuted. A small cacheable part can matter (the shared-data row), but nothing measured so far says that it does in Fire Strike.
 
-## Proposal (nothing of it was run)
+## The A/B (2026-10-13 afternoon): only the switch-off arm ran, no Fire Strike result
 
-- The switch is written and unit-tested, not on this branch and never run on the card: `/mnt/vmstore/caraxes/runs-2026-10-13/l2/sysmem-gpu-cache-switch-b07becfc.patch` (`CARAXES_SYSMEM_GPU_CACHE=1`, off by default):
+Binary l2cache-340bbb9b, the ZCULL lane's scored settings, `CARAXES_SYSMEM_GPU_CACHE=0`; scripts and evidence under `/mnt/vmstore/caraxes/runs-2026-10-13/l2/` (`A1-off-340bbb9b`, `A1b-off-340bbb9b`). Both device logs show `CARAXES_SYSMEM_GPU_CACHE=0` in the open switches and "0 guest-RAM leaves mapped GPU cacheable"; no host kernel line names either device pid.
+
+| | A1 | A1b |
+|---|---|---|
+| readback gate | PASS | PASS |
+| depth probe, 64 layers nearest first, median (min, max) | 35.5 us (34.8, 77.8) | 77.2 us (34.8, 77.8) |
+| per-draw, own data: static / dynamic | 0.056 / 0.549 us | 0.057 / 0.549 us |
+| per-draw, shared data: static / dynamic | 0.057 / 2.106 us | 0.056 / 2.034 us |
+| Fire Strike | not started | no result |
+
+- A1: 3DMark's window was not ready after 120 s, the three clicks that were not checked ended on the storage benchmark's page, and 3DMark's window was gone after the fourth.
+- A1b, first run: aborted after three minutes ("Testlauf wurde vom Nutzer abgebrochen"). The screenshot step did it: `3dmark-ui-step.ps1` activates the 3DMark window for every action, the snapshot too, and the workload loses the focus. No screenshot can be taken with it during a test.
+- A1b, second run: tests 1 and 2 ran (their address spaces were torn down), then the guest stopped answering ssh for more than two minutes and the VM was stopped. The host ran other work at a load of 19 to 40 on 16 CPUs through the session; the device log has a 13.8 s interrupt-acknowledge gap and three "the CPU is not draining the status queue" errors.
+- The switch-on arm did not run: the rule was to stop when the first arm fails twice.
+- The depth probe is bimodal on this binary (35 or 78 us per sample); today's reference of 77.3 us is the upper mode.
+- The per-draw probe repeats: the dynamic own-data slope is 0.549 to 0.550 us in D1, A1 and A1b; the shared-data slope is 2.03 and 2.11 us in the two scored sessions (1.64 us in D1, trace on). It is a usable measure for the switch, also under host load.
+
+## Proposal (not run)
+
+- The switch is on this branch (c35cf13d, 340bbb9b), unit-tested, and ran twice switched off; it has never run switched on (`CARAXES_SYSMEM_GPU_CACHE=1`, off by default):
   - a guest-RAM leaf whose guest PTE is not volatile is mapped with `NVOS46_FLAGS_GPU_CACHEABLE_YES`; the bit is part of the leaf's identity; such a leaf never goes through a gather descriptor, which would give the page a second IOVA and the L2 a second tag for it;
   - the guest's L2_FLUSH_DIRTY and L2_SYSMEM_INVALIDATE on software channels become `FB_FLUSH_GPU_CACHE` on the device's subdevice, before the TLB invalidates of the same run reach the shadow;
   - before a guest-RAM or gather descriptor is freed the device writes the L2 back and invalidates it.
-- One VM session, same binary, scored settings, two starts (`ab-session.sh` beside the patch): switch off, then on; in each the three-frame readback gate, the depth probe, and the per-draw probe with static, dynamic and shared data. Then Fire Strike once with the switch on, unless a gate failed: its frame rates against today's 19.1 and 31.0 fps, and its census, which goes to the device log in that binary.
+- Next: the switch-on arm with `arm-session.sh` (the readback gate, the depth probe, the per-draw probe with own and shared data; nine minutes of VM time), on a host that is otherwise idle; Fire Strike in both arms only after that, with the clicks checked one by one and no screenshot step during the tests (pictures from the device's scanout dump or a capture that touches no window).
 - What to expect of the probe: the shared-data row should fall from 1.6 us per draw towards the static 0.06 if the volatile bit is the cause; the own-data rows should not move, because every byte is fetched once. If the shared row does not move, the lead is refuted for this chip without a Fire Strike run. A pass of the image gate with the switch on also answers whether the guest's own maintenance is enough.
 - What it costs other users of the card: each forwarded write-back is a sysmembar and a polled `NV_UFLUSH_L2_FLUSH_DIRTY` under the device's GPU lock, for the whole cache; 18 per second on average in D1, 400 per second in K1's bursts. The time per call is not measured yet; the patch counts it.
 - What stays open after the switch:
@@ -110,6 +141,7 @@ Lead: Fire Strike in the Windows guest runs at a quarter of native, and the host
 
 ## Open
 
-- Fire Strike's census (one run with the diagnostic; the trace is not needed if the teardown line goes to the device log).
+- The switch-on arm, and a Fire Strike result in either arm.
+- A1b's second Fire Strike result, if 3DMark wrote one before the guest stopped answering (it is on the guest disk).
 - Which resources the guest maps cacheable: the probe's arms in separate processes would split it.
 - Why 3DMark stalled before the workload in D1, and for 9 minutes in the ZCULL lane's W5.
