@@ -60,6 +60,8 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
   - `paths:` shadow VA spaces, GPA DMA and host boost, the BAR1 windows, the interrupt page, doorbell
     and guest tokens, the MSI re-arm and GSP queue-head ioeventfds, the display, kick, usermode and
     invalidate pages, the BAR2 memfd, a zero-based FB;
+  - `chip data:` the chip's recorded answers (their count, or `none for <chip>`: its
+    unmodelled controls are refused) and its GSP-RM control table;
   - `open switches:` and `diagnostics:` the set members, or `none`;
   - `inputs:`, and `not read by the device (launcher settings or misspelled):`, only when non-empty.
 
@@ -78,7 +80,8 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
 | knob `COMPRESSION` | `slice` | `slice` | `off` | Windows (D16) |
 
 - `EMU_GR` and `PREFER_RECORDED` act only in pure emulation (Windows bring-up); `EMU_GR` breaks
-  the Linux emu-boot.
+  the Linux emu-boot. Both, `WIN_ACKS` and `LPWR_2806_OK` answer from the chip's recorded
+  data, so they act only on TU106 and the ladder chips on top of it.
 - Built, off, set by no wrapper: `USERMODE_PAGE`, `INVALIDATE_PAGE`, `BAR2_FLUSH_PAGE=memory`,
   `INTR_DIRECT`, `INTR_GATE_MS`, `RPC_IOEVENTFD`, `LEGACY_CACHEABLE`, `EXT_CONFIG`.
 - Interrupt tree mode is a launcher choice: Windows maps the tree page read-only in Cloud

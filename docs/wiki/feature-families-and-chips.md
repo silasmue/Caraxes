@@ -77,6 +77,11 @@ GB206 needs beyond Turing.
 - The GB206 tables live in `chips/gb206/` (`boot.toml`, `chip.toml`, `controls.toml`,
   `device-info.toml`, `interrupts.toml`, `regmap.toml`); four physical-RM answers come from the
   capture (device-info table, CE physical caps, PCE masks, GR info).
+- From open sources, without a card: the class database (128 classes, `[classes]`) and the
+  control table of its GSP-RM image (`gsp-controls-615.71.09.tsv`, 1996 controls).
+- GB206 has no recorded control answers. It refuses a control the device has no model for
+  and never gets the RTX 2070's answer ([vfio/versatility.md](../vfio/versatility.md),
+  "Recorded answers").
 - The N gate in pure emulation passes N0 to N4 (device, PCI identity, driver load,
   `nvidia-smi` with Architecture Blackwell, the first `BLACKWELL_CHANNEL_GPFIFO_B` channel)
   on the 610 guest; past N4 the first push never completes, because no Blackwell method

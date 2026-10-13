@@ -36,6 +36,8 @@ crates/vfio-user-nvgpu/
   chips/tu106/device-info.toml  FIFO device-info table (fifo-device-info.md)
   chips/tu106/interrupts.toml   kernel interrupt table and subtree map
   chips/tu106/boot.toml      Turing firmware-boot registers and constants
+  chips/tu106/recorded-controls.tsv  the card's recorded control answers (recorded.rs)
+  chips/gb206/gsp-controls-615.71.09.tsv  the controls of the chip's GSP-RM image (chipctl.rs)
   src/chip/mod.rs            trait Chip, trait FirmwareBoot, BootEvent, ChipData and its loader
   src/chip/turing.rs         the Turing firmware-boot model (was boot.rs), reusable by GA10x/AD10x
   src/chip/tu106.rs          TU106: the files above, include_str!, parsed once (OnceLock)
@@ -70,6 +72,8 @@ crates/vfio-user-nvgpu/
   chosen at run time, docs/research/one-abi-binary-2026-09-28.md).
 - The channel `Registry` takes the chip's `ChannelClasses`; the usermode doorbell
   offset comes from the chip.
+- `recorded.rs` takes the chip: the recorded answers and the card facts beside them are
+  `ChipData::recorded` (below, "Recorded answers").
 
 ### The chip data files
 
@@ -88,6 +92,115 @@ compares the resolved tables with the literal tables of the E4/E5a device (devic
 info, interrupt table, engine-caps words `0x81bfe02 0xc4 0x0`, classes), and
 `unknown_names_refuse_the_chip` checks the refusal. `serde(deny_unknown_fields)` makes
 a misspelt key an error rather than a default.
+
+### Recorded answers
+
+`recorded.rs` fills controls the dispatcher has no model for: in pure emulation, and where
+the host RM refuses the device's unprivileged client. Until 2026-10-13 it embedded the
+RTX 2070's answers and gave them to every identity, the class list included.
+
+- The data are chip tables: `chips/<chip>/recorded-controls.tsv` (the card's answers) and
+  `[recorded]` of `chip.toml` (the labels and the card facts no capture has: GfxP slot, GR
+  context sizes, FB topology, PES and zcull). The two come together or the chip is refused.
+- TU106 has both. Its answers did not change: `recorded::golden` compares status, bytes,
+  label and note of every recorded control with a pin written by the code before the move
+  (`chips/tu106/recorded-golden.tsv`).
+- A chip without a recording (GB206, GH100) gets none of it. An unmodelled control stays
+  `NV_ERR_NOT_SUPPORTED`, and the note says `no recorded answers for <chip>`. The class list
+  (`GPU_GET_CLASSLIST_V2`) comes from the chip's own `[classes]`.
+- A costume-ladder chip has its base's recording, as it has the base's other tables. The
+  answers keep the label of the RTX 2070. When the overlay brings its own `[classes]`, the
+  base's recorded class list is dropped and the chip's own list answers.
+- `CARAXES_EMU_GR`, `CARAXES_PREFER_RECORDED`, `CARAXES_WIN_ACKS` and `CARAXES_LPWR_2806_OK`
+  act only on a chip with a recording.
+- The configuration block names what the chip has (`chip data:`).
+
+### The class database
+
+`[classes]` of `chip.toml` is the list of classes the device accepts in `GSP_RM_ALLOC`
+(`classes.rs`). It is derived from the open kernel modules alone:
+
+```sh
+python3 caraxes/tools/gsp-classlist.py --ogkm <tree> --chip GB206            # print the table
+python3 caraxes/tools/gsp-classlist.py --ogkm <tree> --chip TU106 --check crates/vfio-user-nvgpu/chips/tu106/chip.toml
+python3 caraxes/tools/gsp-classlist.py --ogkm <tree> --chip GB206 --capture caraxes/reference/gb206/rm-tools/lab-rm-query.txt
+```
+
+- The table is the union of the generic list and the chip's no-engine and engine lists of
+  `src/nvidia/generated/g_gpu_class_list.c`; numbers come from `g_allclasses.h`.
+- The tool reproduces the checked-in `ids` blocks byte for byte: TU106 (101 classes,
+  615.71.09) and GA106, AD106, GA100 and GH100 (610 lists). `tools/check.sh` runs the
+  check for TU106 and GB206 where it finds the 615.71.09 tree.
+- GB206 has 128 classes. Before 2026-10-13 it had no table and accepted every class.
+- A card's own class list is a subset of the union:
+
+| Card | Card lists | Union | Only in the union |
+|---|---|---|---|
+| RTX 2070 (TU106) | 96 | 101 | 0x00F2, 0x506F, 0x90EC, 0xA083, 0xB0CC |
+| RTX 5060 Ti (GB206) | 122 | 128 | the same five and 0x00FC |
+
+- Why the cards lack them (615.71.09, `src/nvidia/src/kernel/gpu`):
+  - `IO_VASPACE_A` 0x00F2, `FABRIC_VASPACE_A` 0x00FC, `NV50_CHANNEL_GPFIFO` 0x506F and
+    `MAXWELL_PROFILER` 0xB0CC carry `ENG_INVALID` in the engine list. `gpuBuildClassDB_IMPL`
+    never loads such an entry (`gpu_resource_desc.c:57-62`).
+  - `GF100_HDACODEC` 0x90EC: the kernel RM has no HDA codec engine and drops the classes
+    of a missing engine (`gpuRemoveMissingEngines`, `gpu.c:1771-1811`).
+  - `NVA083_GRID_DISPLAYLESS` 0xA083: dropped unless a GRID board has no display
+    (`gpu.c:2283-2291`).
+- Decision: the table carries the union, also where a capture exists.
+  - One derivation for every chip, checked by the tool. A table that means the union for
+    one chip and a capture for another cannot be regenerated or compared.
+  - TU106's table is the union, and its gates ran with it.
+  - The card's list is the host kernel RM's view of one board at run time: the kernel
+    build's engines, the board's HDA codec, a GRID licence. The device stands in for
+    GSP-RM, whose own list is not in the open tree.
+  - A stock guest kernel applies its own list before an allocation reaches the device, so
+    the extra classes are never asked for. `MAXWELL_PROFILER` is refused by the profiler
+    rule anyway.
+  - The capture stays the evidence: `classes::tests::the_cards_own_lists_are_subsets_of_the_tables`
+    holds both cards' lists against the tables.
+
+### The GSP-RM control table
+
+`chips/<chip>/gsp-controls-<driver>.tsv` lists the RM controls the chip's GSP-RM image
+exports: id, parameter size, flags and access right. Interface facts only.
+
+- GB206: 1996 controls of `gsp_ga10x.bin` 615.71.09, 1259 with a name from the open
+  headers. The image serves GA10x to GB20x, so GH100 has the same table.
+- Source: a scan of the image's NVOC tables, made outside the repository.
+  `caraxes/tools/gsp-controls.py` keeps the four columns and drops every address. A row
+  is kept when the TU10x image or the open tree confirms it.
+- The control surface is the driver's, not the chip's: the 1996 controls have the same
+  size and flags in `gsp_tu10x.bin`, which has 42 more (vGPU host and `NV_CE_UTILS`).
+- The table answers nothing. A refusal of `ctrl.rs` names what the firmware has for the
+  control, for a guest of the table's driver:
+  `the GB206 GSP-RM of 615.71.09 has this control: 136 bytes, flags 0x44`.
+- Test: 798 controls of the open tree's 615 surface are in the image at the open tree's
+  sizes; five are not exported (`chipctl::gsp_controls_tests`).
+
+### Open sources and captures
+
+What a chip needs, and where it comes from (study of 2026-10-13):
+
+| Fact | Open tree, firmware image, driver package | Capture of a card |
+|---|---|---|
+| PCI ids and names | yes | the config-space layout of the architecture |
+| `NV_PMC_BOOT_0/1/42` | yes, composed from the architecture headers | no |
+| BAR0 register map (offsets) | yes, `dev_*.h` | no |
+| Class database | yes, `gsp-classlist.py` | no |
+| Control ids, sizes, flags | yes, `gsp-controls.py` | no |
+| Static GSP answers, FB and BAR sizes, boot model | yes | no |
+| Raw BAR0 register contents | no | yes (`bar0.rs` `CapturedRegisters`) |
+| FIFO device-info table | the engine of each class | engines and fault ids (a host control); runlists and PBDMA ids (a capture or a host query) |
+| VBIOS and ROM | the image format | yes, the image itself |
+| Display: caps page, EDIDs, DP tables | partly | yes |
+| Recorded control answers, category A values | no | yes |
+
+- TU106 has a capture for each row. Its runlists and PBDMA ids are still synthesized; the
+  captured `NV_PTOP` table is not used yet.
+- GB206 has a config space, a ROM without FWSEC and the engines with their fault ids. It
+  lacks raw registers, runlists, PBDMA ids, display data and recorded answers
+  ([captured-cards](../wiki/captured-cards.md)).
 
 ### The version module
 
@@ -146,6 +259,7 @@ the right version produces no extra event.
 | `rpc.rs` | the naming rule `Leandro <board>-<size>` and the synthetic GID | Profile policy (D6), shared with Leandro v1 |
 | `main.rs` | defaults: board data `rtx2070`, `LEA_VRAM_PROFILE_MIB` or 4096 | CLI defaults |
 | `selftest.rs` | nothing chip- or board-specific; expectations come from the chip, the board and the config capture | |
+| `recorded.rs` | the control ids and layouts it answers, the Windows acknowledgement lists, the rule that GPC ROP masks are refused | Driver-version and device policy; the card's numbers are in `[recorded]` |
 | comments | TU106/Turing appear in comments and doc text as the example | Documentation |
 
 ## Adding a chip
@@ -155,6 +269,10 @@ the right version produces no extra event.
    selectors in `src/nvidia/generated/g_*_nvoc.c` for which implementation the driver
    uses, and a capture of a real card where one exists (fifo-device-info.md explains
    which device-info columns the host can supply through unprivileged controls).
+   Generate `[classes]` with `caraxes/tools/gsp-classlist.py` and, when the firmware
+   image is at hand, `gsp-controls-<driver>.tsv` with `caraxes/tools/gsp-controls.py`.
+   Leave out `recorded-controls.tsv` and `[recorded]` until the card's answers exist:
+   the chip then refuses what it cannot answer.
 2. Implement `Chip` in `src/chip/<chip>.rs` (as `tu106.rs`) and add it to
    `chip::by_name` and `CHIPS`. If the chip boots like Turing, `firmware_boot` returns
    a `TuringBoot` over its own `boot.toml`; otherwise write a new `FirmwareBoot`.
