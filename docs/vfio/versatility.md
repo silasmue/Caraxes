@@ -128,10 +128,14 @@ python3 caraxes/tools/gsp-classlist.py --ogkm <tree> --chip GB206 --capture cara
 
 - The table is the union of the generic list and the chip's no-engine and engine lists of
   `src/nvidia/generated/g_gpu_class_list.c`; numbers come from `g_allclasses.h`.
-- The tool reproduces the checked-in `ids` blocks byte for byte: TU106 (101 classes,
-  615.71.09) and GA106, AD106, GA100 and GH100 (610 lists). `tools/check.sh` runs the
-  check for TU106 and GB206 where it finds the 615.71.09 tree.
-- GB206 has 128 classes. Before 2026-10-13 it had no table and accepted every class.
+- Every chip has its own table from the 615.71.09 lists: TU106, TU104 and TU106VF 101
+  classes, GA100 103, GA106 116, AD106 117, GH100 110, GB206 128. `tools/check.sh` compares
+  all eight with the tree where it finds it.
+- The tool reproduced the hand-made tables byte for byte before it replaced them: TU106
+  from the 615.71.09 tree, GA106, AD106, GA100 and GH100 from the 610 lists. The 615 lists
+  add `NV_OPERATIONAL_EVENT_BUFFER_BIND` 0x90D0, which a 615 guest allocates.
+- GB206 had no table before 2026-10-13 and accepted every class. TU104 and TU106VF used
+  the TU106 table and the RTX 2070's recorded class list.
 - A card's own class list is a subset of the union:
 
 | Card | Card lists | Union | Only in the union |

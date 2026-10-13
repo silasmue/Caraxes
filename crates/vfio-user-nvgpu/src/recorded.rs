@@ -1512,18 +1512,22 @@ mod other_chips {
         assert!(describe(chip("tu106")).contains("recorded requests"));
     }
 
-    /// A ladder chip over the TU106 has the TU106's recording, labelled as the RTX 2070's;
-    /// with a class database of its own (GA106) the class list is its own, without (TU104)
-    /// the card's.
+    /// A ladder chip over the TU106 has the TU106's recording, labelled as the RTX 2070's,
+    /// and answers the class list from its own class database (every ladder chip has one,
+    /// caraxes/tools/gsp-classlist.py).
     #[test]
     fn a_ladder_chip_has_its_bases_recording_and_its_own_class_list() {
         let f = &golden::FACTS[0];
         let tu = chip("tu106");
         let card = answer(tu, GPU_GET_CLASSLIST_V2, &[0u8; 804], f).unwrap();
         assert_eq!(classes(&card).len(), 96);
-        let a = answer(chip("tu104"), GPU_GET_CLASSLIST_V2, &[0u8; 804], f).unwrap();
-        assert_eq!((a.label, &a.params), (card.label, &card.params));
-        for name in ["ga106", "ad106", "ga100"] {
+        for (name, count) in [
+            ("tu104", 101),
+            ("tu106vf", 101),
+            ("ga106", 116),
+            ("ad106", 117),
+            ("ga100", 103),
+        ] {
             let c = chip(name);
             let t = c.recorded.as_ref().unwrap();
             assert!(
@@ -1533,9 +1537,11 @@ mod other_chips {
             // The class list's two rows carry one request.
             assert_eq!(t.len() + 1, tu.recorded.as_ref().unwrap().len(), "{name}");
             let a = answer(c, GPU_GET_CLASSLIST_V2, &[0u8; 804], f).unwrap();
-            assert_eq!(a.label, LABEL_CLASSES, "{name}");
+            assert_eq!((a.label, classes(&a).len()), (LABEL_CLASSES, count), "{name}");
+            // Its own channel class, and the Turing 3D class only on a Turing chip.
+            let turing = name.starts_with("tu");
             assert!(
-                classes(&a).contains(&c.channel.gpfifo) && !classes(&a).contains(&0xC597),
+                classes(&a).contains(&c.channel.gpfifo) && classes(&a).contains(&0xC597) == turing,
                 "{name}"
             );
             // Everything else is the base's: the card's RAM type through the index list.
