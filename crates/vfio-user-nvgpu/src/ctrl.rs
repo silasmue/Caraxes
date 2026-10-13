@@ -236,6 +236,9 @@ pub struct Dispatcher {
     fb_layout: Option<crate::fb::FbLayout>,
     /// What the guest set on its channels and TSGs (public.rs, gsp-plan/c-guest-state.md).
     pub guest_attrs: crate::public::GuestAttrs,
+    /// The guest GR context owner whose ZCULL BIND was just recorded and is not applied to
+    /// its host context yet ([`Self::zcull_apply`]).
+    zcull_pending: Option<(u32, u32)>,
     /// The category D models of this VM (dmodel.rs, rc.rs, zbc.rs; gsp-plan/d-device-model.md).
     pub dstate: crate::dmodel::DState,
     /// The feature-family models of this VM: ECC, MIG (families/, gsp-plan/e-families.md §4).
@@ -381,6 +384,7 @@ impl Dispatcher {
             reservation: None,
             fb_layout: None,
             guest_attrs: Default::default(),
+            zcull_pending: None,
             dstate: crate::dmodel::DState::new(chip),
             families: crate::families::Families::new(chip, id.fb_bytes),
             link_control: 0,
@@ -2555,6 +2559,16 @@ impl Dispatcher {
         answer
     }
 
+    /// Apply the ZCULL BIND the last control recorded to its host GR context, before the
+    /// control's reply (zcull.rs): the card has applied a BIND when the control returns, and
+    /// the guest frees an unbound buffer at once. Needs the guest's memory (its page tables
+    /// are planned first), so the boot model calls it after the control. `None`: nothing was
+    /// recorded, or no host context stands for it yet (its build applies the record).
+    pub fn zcull_apply(&mut self, gm: &mut crate::channel::GpuMem) -> Option<String> {
+        let guest = self.zcull_pending.take()?;
+        self.mirror.as_mut()?.guest_zcull_bind(&self.channels, gm, guest)
+    }
+
     /// `GR_CTXSW_PREEMPTION_BIND` (0x20801211, the Windows KMD's: it sends BINDs, no SET;
     /// ctrl2080gr.h:917-929) on a mirrored device. Its compute part takes the SET's path
     /// (cuda.rs `set_ctxsw_preemption_mode`, preempt.rs): recorded for the guest TSG, bound on
@@ -3341,12 +3355,11 @@ impl Dispatcher {
                             rec.seq,
                             if new { "" } else { " (repeated)" }
                         ));
-                        if let Some(m) = self.mirror.as_mut() {
+                        if self.mirror.is_some() {
+                            // Applied before the reply, with the guest's page tables at hand
+                            // ([`Self::zcull_apply`], called by the boot model).
                             label = "guest (NV_OK echo; recorded per guest TSG, applied to its host GR context while the shadow maps the buffer: zcull.rs)";
-                            match m.guest_zcull_bind(&self.channels, guest) {
-                                Some(n) => note.push_str(&format!("; {n}")),
-                                None => note.push_str("; nothing to change on the host now"),
-                            }
+                            self.zcull_pending = Some(guest);
                         }
                     }
                 }

@@ -4612,9 +4612,12 @@ impl Mirror {
         }
         // The ring: after the root's jobs up to its newest doorbell (plans submitted during
         // the build) and while no hold names the root, as for a built channel.
+        // Also after the jobs this commit submitted for the root: a ZCULL binding recorded
+        // before the build is on the host context before its first work (zcull.rs).
+        let ring_seq = pb.ring_seq.max(self.worker.seqs.last_of(pb.root));
         let ring = crate::ringgate::HeldRing {
             root: Some(pb.root),
-            target: crate::invgate::Target::Roots(vec![(pb.root, pb.ring_seq)]),
+            target: crate::invgate::Target::Roots(vec![(pb.root, ring_seq)]),
             since: Instant::now(),
             doorbells: pb.doorbells,
         };
@@ -5474,11 +5477,13 @@ impl Mirror {
     }
 
     /// Bring the ZCULL lease of host TSG `key` in line with the guest's record (zcull.rs
-    /// [`crate::zcull::sync_step`]): at the guest's BIND and at every build commit of the
-    /// TSG. The job goes to the shadow worker in order with the root's plans. A new binding
-    /// is not waited for. A take-back is (the guest's unbind, or another buffer in place of
-    /// a lease): when the guest's control returns, the host context no longer saves into the
-    /// old buffer, as on the card; the guest may free and reuse its memory at once.
+    /// [`crate::zcull::sync_step`]): at the guest's BIND ([`Self::guest_zcull_bind`], which
+    /// waits for the worker) and at every build commit of the TSG (the channel's first ring
+    /// waits for the job, [`Self::commit_build`]). The job goes to the shadow worker in order
+    /// with the root's plans. A take-back is waited for here (the guest's unbind, or another
+    /// buffer in place of a lease): when the guest's control returns, the host context no
+    /// longer saves into the old buffer, as on the card; the guest may free and reuse its
+    /// memory at once.
     fn zcull_sync(&mut self, reg: &Registry, key: TsgKey) -> Option<String> {
         use crate::zcull::{Op, Sent, Step};
         let gr = v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1);
@@ -5555,9 +5560,23 @@ impl Mirror {
     /// The guest's `GR_CTXSW_ZCULL_BIND` was recorded for guest TSG (or bare channel)
     /// `guest` (ctrl.rs): apply it to its host GR context. `None` when no host TSG stands
     /// for it yet: its first build commit applies the record.
-    pub fn guest_zcull_bind(&mut self, reg: &Registry, guest: (u32, u32)) -> Option<String> {
+    ///
+    /// Synchronous, as on the card: the guest mapped its buffer before the BIND, so the
+    /// root is planned first, and the worker has applied the plan and the lease when this
+    /// returns. The guest's next work then runs with the binding (or the take-back) in place.
+    pub fn guest_zcull_bind(&mut self, reg: &Registry, gm: &mut GpuMem, guest: (u32, u32)) -> Option<String> {
         let key = self.tsg_standing_for(guest)?;
-        self.zcull_sync(reg, key)
+        let root = self.zcull_members(reg, key).1;
+        let t0 = Instant::now();
+        let mut notes = Vec::new();
+        if let Some(r) = root.filter(|_| reg.zcull(guest).is_some_and(|z| z.bind.separate().is_some())) {
+            notes.extend(self.shadow_resync(reg, gm, Some(r)));
+        }
+        let line = self.zcull_sync(reg, key);
+        if let Some(r) = root {
+            self.worker.wait_root(r);
+        }
+        line.map(|l| format!("{l}; applied in {} us before the reply", t0.elapsed().as_micros()))
     }
 
     /// Before host channel `chid` is freed: the ZCULL lease of its TSG moves to another

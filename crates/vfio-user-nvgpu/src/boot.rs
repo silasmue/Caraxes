@@ -2898,6 +2898,12 @@ impl BootModel {
                             self.host_fault = Some(error);
                             break;
                         }
+                        // A recorded ZCULL BIND is on the host context (or taken back from
+                        // it) before the reply, as on the card (zcull.rs).
+                        if cmd == v::CMD_GR_CTXSW_ZCULL_BIND {
+                            let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+                            notes.extend(self.ctrl.zcull_apply(&mut gm));
+                        }
                         if self.rusd.enabled() && a.status == rpc::NV_OK {
                             if cmd == v::CMD_INTERNAL_INIT_USER_SHARED_DATA {
                                 let abi = crate::ver::guest();
