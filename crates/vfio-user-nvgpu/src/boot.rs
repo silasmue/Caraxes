@@ -1851,6 +1851,7 @@ impl BootModel {
     fn l2_op(&mut self, op: L2Op) -> String {
         use crate::hostabi::L2Flush;
         self.l2_op_counts.0 += 1;
+        crate::channel::note_l2_register_op();
         let flush = match op {
             L2Op::FlushDirty => L2Flush::WriteBack,
             // The host RM promotes a sysmem invalidate to an evict (kmemsysCacheOp_GM200).

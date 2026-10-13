@@ -2442,6 +2442,7 @@ impl Dispatcher {
         params: &[u8],
         service: Option<&crate::host_control::Service>,
     ) -> Result<Answer, ControlFlow> {
+        crate::channel::note_l2_control(cmd);
         let answer = self.control_inner(h_client, h_object, cmd, params, service)?;
         Ok(self.finish_control(h_client, h_object, cmd, params, answer))
     }

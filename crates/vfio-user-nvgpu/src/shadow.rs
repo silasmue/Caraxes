@@ -804,6 +804,21 @@ impl Plan {
     }
 }
 
+/// Diagnostic: where a walk's system-memory leaves lie, cached and volatile (ptcache.rs
+/// `census_sys_span`); empty without one.
+fn sys_spans(c: &crate::ptcache::WalkCache) -> String {
+    [(false, "cached"), (true, "volatile")]
+        .iter()
+        .filter_map(|(vol, name)| {
+            let (n, first, last) = c.census_sys_span(*vol)?;
+            Some(format!(
+                "; sys {name} in {n} unit(s) of VA [{first:#x}, {:#x})",
+                last + crate::ptcache::UNIT
+            ))
+        })
+        .collect()
+}
+
 /// The server-thread side of a shadow VA space: the walk, the filter and the refusal log.
 pub struct ShadowFront {
     pub root: u64,
@@ -822,6 +837,12 @@ pub struct ShadowFront {
     /// the raw entries along VA 0 at the last plan (ptcache.rs `Sparse`, `describe_va`).
     sparse_noted: crate::ptcache::Sparse,
     va0: String,
+    /// Diagnostic (the L2 cache lead): the leaf census when last noted, and the census with
+    /// the most leaf bytes any plan saw (ptcache.rs `Census`).
+    census_noted: crate::ptcache::Census,
+    census_peak: crate::ptcache::Census,
+    /// Where the peak's system-memory leaves lay ([`sys_spans`]).
+    census_peak_span: String,
     /// The compression policy (D16b, compslice.rs); `None` keeps D16.
     pub comp: Option<Arc<Policy>>,
     /// The policy generation the last plan used: a change re-plans every unit.
@@ -844,6 +865,9 @@ impl ShadowFront {
             malformed: 0,
             sparse_noted: crate::ptcache::Sparse::default(),
             va0: String::new(),
+            census_noted: crate::ptcache::Census::default(),
+            census_peak: crate::ptcache::Census::default(),
+            census_peak_span: String::new(),
             comp: None,
             comp_gen: 0,
             downgraded: BTreeMap::new(),
@@ -866,6 +890,22 @@ impl ShadowFront {
         self.comp
             .as_ref()
             .is_some_and(|p| p.generation() != self.comp_gen)
+    }
+
+    /// Diagnostic: the root's leaf census now (the last noted one without `fb`), the census
+    /// at its most leaf bytes, and the guest's L2 cache maintenance so far; for the teardown.
+    pub fn census_line(&self, fb: Option<&FakeFb>) -> String {
+        let now = fb
+            .and_then(|fb| fb.with_walk(Target::Fb(self.root), |c| c.census()))
+            .unwrap_or(self.census_noted);
+        format!(
+            "shadow: root {:#x}: census at teardown: {}; at its peak: {}{}; {} [diagnostic]",
+            self.root,
+            now.describe(),
+            self.census_peak.describe(),
+            self.census_peak_span,
+            crate::channel::l2_maintenance_line(),
+        )
     }
 
     /// Walk what changed (ptcache.rs) and filter it (D16/D17): the plan for [`ShadowVas::apply`].
@@ -936,6 +976,29 @@ impl ShadowFront {
             self.va0 = va0.clone();
             format!("shadow: root {:#x}: VA 0 is now {va0} [diagnostic]", self.root)
         });
+        // Diagnostic: the leaves by page size, aperture and the guest's volatile and
+        // read-only bits, noted when a class of bytes appears, vanishes, doubles or halves.
+        let census = fb.with_walk(root, |c| c.census()).unwrap_or_default();
+        let moved = census.moved(&self.census_noted);
+        let peak = census.total_bytes() > self.census_peak.total_bytes();
+        let spans = if moved || peak {
+            fb.with_walk(root, |c| sys_spans(c)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if peak {
+            self.census_peak = census;
+            self.census_peak_span = spans.clone();
+        }
+        let census_note = moved.then(|| {
+            self.census_noted = census;
+            format!(
+                "shadow: root {:#x}: census: {}{spans}; {} [diagnostic]",
+                self.root,
+                census.describe(),
+                crate::channel::l2_maintenance_line(),
+            )
+        });
         if exclude_changed || upd.full || pool_moved || verdict_changed || comp_changed {
             if let Some(all) = fb.with_walk(root, |c| c.units_with_leaves()) {
                 units.extend(all);
@@ -956,6 +1019,7 @@ impl ShadowFront {
         plan.notes.extend(malformed_note);
         plan.notes.extend(sparse_note);
         plan.notes.extend(va0_note);
+        plan.notes.extend(census_note);
         let mut logged = 0usize;
         for &u in &units {
             // P21 design H: leaves on pool pages point there (fb.rs `remap`).
@@ -2949,6 +3013,40 @@ mod tests {
         );
         assert!(maps.iter().all(|m| !(m.va..m.va + m.len).contains(&0x4000)));
         assert!(lines.iter().any(|l| l.contains("REFUSED leaf va 0x4000") && l.contains("D16")));
+    }
+
+    /// Diagnostic: the plan notes the leaf census when a class of bytes appears or doubles,
+    /// not while it stands, and the teardown line has the last census and the peak.
+    #[test]
+    fn the_plan_notes_the_leaf_census_when_it_moves() {
+        let mut fb = FakeFb::new(END + (64 << 20));
+        let vid = |a: u64| ((a >> 12) << 8) | 0b010;
+        let pte = |a: u64| ((a >> 12) << 8) | 1 | (0x06 << 56);
+        let (root, pd2, pd1, pd0, pt) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000, BASE + 0x4000);
+        fb.write_u64(root, vid(pd2));
+        fb.write_u64(pd2, vid(pd1));
+        fb.write_u64(pd1, vid(pd0));
+        fb.write_u64(pd0 + 8, vid(pt));
+        let x = BASE + 0x10_0000;
+        // Three video leaves, one of them volatile and read-only, and a cached guest-RAM leaf.
+        fb.write_u64(pt + 8, pte(x));
+        fb.write_u64(pt + 40, pte(x + 0x3000));
+        fb.write_u64(pt + 16, pte(x + 0x1000) | 0x48);
+        fb.write_u64(pt + 24, pte(0x5000) | 0b100);
+        let mem = GuestMemory::new();
+        let mut front = ShadowFront::new(root);
+        let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        let note = plan.notes.iter().find(|l| l.contains("census:")).expect("noted");
+        assert!(note.contains("vid 4K c/rw 2 c/ro 0 v/rw 0 v/ro 1; sys-coh 4K c/rw 1 c/ro 0 v/rw 0 v/ro 0"), "{note}");
+        assert!(note.contains("sys cached 0x1000 volatile 0x0; sys cached in 1 unit(s) of VA [0x0, 0x200000)"), "{note}");
+        assert!(note.contains("guest cache maintenance:") && note.ends_with("[diagnostic]"), "{note}");
+        // One more cached video leaf: no class doubled, nothing noted.
+        fb.write_u64(pt + 32, pte(x + 0x2000));
+        let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        assert!(!plan.notes.iter().any(|l| l.contains("census")), "{:?}", plan.notes);
+        let line = front.census_line(Some(&fb));
+        assert!(line.contains("census at teardown: leaves [vid 4K c/rw 3 c/ro 0 v/rw 0 v/ro 1;"), "{line}");
+        assert!(line.contains("at its peak: leaves [vid 4K c/rw 3"), "{line}");
     }
 
     /// P17: a root whose tree holds many malformed entries (a lower-level table walked as

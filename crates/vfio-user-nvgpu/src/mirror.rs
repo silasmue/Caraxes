@@ -3440,6 +3440,7 @@ impl Mirror {
                     "shadow: VAS {:#x} of guest root {r:#x} handed to the worker for an incremental teardown ({} resync(s) skipped clean on this thread) [host]",
                     sp.vas, sp.front.skipped
                 ));
+                notes.push(sp.front.census_line(fb));
                 match fb {
                     Some(fb) => fb.unwatch_tables(Target::Fb(r)),
                     None => self.reaped_roots.push(r),
