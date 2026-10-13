@@ -824,6 +824,16 @@ pub fn sys_cache_enabled() -> bool {
     std::env::var("CARAXES_SYSMEM_GPU_CACHE").as_deref() == Ok("1")
 }
 
+/// Device-wide, since the start: the RM map calls asked GPU cacheable that the host accepted,
+/// the leaves they mapped and their bytes ([`Leaf::cached`]; for the device log).
+static CACHEABLE_MAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`CACHEABLE_MAPS`]: `(calls, leaves, bytes)`.
+pub fn cacheable_maps() -> (u64, u64, u64) {
+    let n = |i: usize| CACHEABLE_MAPS[i].load(std::sync::atomic::Ordering::Relaxed);
+    (n(0), n(1), n(2))
+}
+
 /// Diagnostic: where a walk's system-memory leaves lie, cached and volatile (ptcache.rs
 /// `census_sys_span`); empty without one.
 fn sys_spans(c: &crate::ptcache::WalkCache) -> String {
@@ -2275,9 +2285,12 @@ impl ShadowVas {
             self.defer_tlb,
             m.leaf.cached && m.snoop,
         );
-        if m.leaf.cached && m.snoop {
+        if m.leaf.cached && m.snoop && st == sys::NV_OK {
             self.stats.cached_maps += 1;
             self.stats.cached_bytes += len;
+            for (total, n) in CACHEABLE_MAPS.iter().zip([1, len / m.leaf.size, len]) {
+                total.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         self.calls.add(Call::Map, t0);
         self.tlb_owed |= self.defer_tlb;
@@ -2837,6 +2850,8 @@ mod tests {
         s.apply(&host, &p, &descs);
         assert_eq!(*host.lock().unwrap().cached.borrow(), vec![(0x1000, 0x2000)]);
         assert_eq!((s.stats.cached_maps, s.stats.cached_bytes), (1, 0x2000));
+        let (calls, leaves, bytes) = cacheable_maps();
+        assert!(calls >= 1 && leaves >= 2 && bytes >= 0x2000, "the device-wide count for the log");
         assert!(s.stats.extents().ends_with("1 GPU cacheable sysmem map(s) of 0x2000 bytes"));
         // The guest sets the volatile bit of VA 0x2000: that leaf is mapped again, not cacheable.
         fb.write_u64(pt + 16, sys(0x7fff_0000_2000) | 0x8);

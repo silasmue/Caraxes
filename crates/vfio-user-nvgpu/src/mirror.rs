@@ -6559,12 +6559,16 @@ impl Mirror {
 
     /// What [`Self::forward_guest_l2`] did so far, for the teardown census line.
     fn l2_forward_line(&self) -> String {
+        let (calls, leaves, bytes) = crate::shadow::cacheable_maps();
+        let mapped = format!(
+            "{leaves} guest-RAM leaves ({bytes:#x} bytes) mapped GPU cacheable in {calls} RM call(s) since the start"
+        );
         if !self.sys_cache {
-            return "guest RAM mapped volatile (CARAXES_SYSMEM_GPU_CACHE off)".into();
+            return format!("CARAXES_SYSMEM_GPU_CACHE off, guest RAM mapped volatile: {mapped}");
         }
         let s = &self.l2_stats;
         format!(
-            "CARAXES_SYSMEM_GPU_CACHE on: {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map",
+            "CARAXES_SYSMEM_GPU_CACHE on: {mapped}; {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map",
             s.guest_ops, s.host_flushes, s.us, s.max_us, s.failed, s.skipped
         )
     }
