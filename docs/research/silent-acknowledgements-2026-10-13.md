@@ -36,7 +36,7 @@ Scope: every guest request (RM control, allocation parameter, channel or TSG set
 | method 0x34 MEM_OP_D other than a TLB invalidate (L2_FLUSH_DIRTY 0x10) on software channels | channel.rs:3056-3080 "no cache to act on" | 16623 / 0 | B (inference) |
 | 0x20800a70 BUS_FLUSH_WITH_SYSMEMBAR, 0x20800a6c L2_INVALIDATE_EVICT | ctrl.rs:3196, 3195 | 3, 4 / 113, 3 | B: NVIDIA's own virtual-function path does nothing either [615 tree: src/nvidia/src/kernel/gpu/bus/kern_bus.c:406-410; src/nvidia/src/kernel/gpu/mem_sys/arch/maxwell/kern_mem_sys_gm200.c:116-118] |
 | 0xa06c0101, 0xa06f0103 GPFIFO_SCHEDULE and 0xa06c0103 SET_TIMESLICE before the host TSG exists | uvm.rs:304; ctrl.rs:2781 | 144, 141 / 94, 0 | B: applied at the first schedule (mirror.rs:1022-1038) |
-| 0x20801111, no public name, Windows only | recorded.rs:410 | 443 / 0 | unknown |
+| 0x20801111, no public name, Windows only: the KMD's runlist update for one engine | recorded.rs:410 "chip (pure emulation: TU106 facts)" | 443 / 0 | A for which of the guest's TSGs run and their timeslice; C for the engine's scheduler mode |
 | 0x20801110 FIFO_CONFIG_CTXSW_TIMEOUT, 0x2080220d SET_RC_RECOVERY | recorded.rs:403 "acknowledged for the Windows KMD (nothing applied)" | 1, 1 / 0 | C: host-wide timeout and RC policy |
 | 0x906f0102 RESET_CHANNEL | public.rs:342 | 3 [W trace 1171030] / 0 | C: resets the engine for every tenant |
 | 0xa06c0110 MAKE_REALTIME, 0xa06f0111 RESTART_RUNLIST | public.rs:458 | 0 / 0 | C: shared runlist |
@@ -84,7 +84,7 @@ Scope: every guest request (RM control, allocation parameter, channel or TSG set
   - Loss: any GPU access to such a VA faults on the host. None was seen in W: its three Xid 31 are at VA 0.
   - Applicable: map the leaf with the uncompressed kind of the same format, as the slice mode's downgrade does (kind override, hostmem.rs:1706-1711).
   - Guard (inference): only while the guest PTE's comptag line is 0, which `ptcache.rs` does not read today.
-- 0x20801111: 443 acknowledgements, kernel only (0x40) [T]. See "Open".
+- 0x20801111: see "Control 0x20801111".
 
 ### Graphics preemption
 
@@ -100,6 +100,28 @@ Scope: every guest request (RM control, allocation parameter, channel or TSG set
 - Everything else exists behind the switch: the carve-out (main.rs:1263-1285, fb.rs:172), the slots (gfxpslot.rs:124-186), the reservation at the build (mirror.rs:4077-4089), map, BIND and GET (mirror.rs:784-862, called at 1930-1945), the teardown (mirror.rs:6834).
 - Linux asks for no GFXP: 0 TSGs in both runs [W gpu.log:703; L gpu.log:393]. There GFXP is a host-isolation feature, not a guest request.
 - The Windows KMD's GFXP_POOL bind names its own pool: vMemPtrs[5] (CONTEXT_POOL) 0x120800000 and vMemPtrs[6] (CONTEXT_POOL_CONTROL) 0x12011d000 in the capture of run C50-pool [`/mnt/vmstore/caraxes/alpha-2026-09-27/windows-plain/C50-pool/gpu-trace.log`; 615 tree: src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gr.h:860-870]. W logged no payloads.
+
+### Control 0x20801111
+
+- Identity: a FIFO control on NV20_SUBDEVICE_0, between CONFIG_CTXSW_TIMEOUT (0x20801110) and GET_DEVICE_INFO_TABLE (0x20801112). It has no name in the 595, 610 and 615 open trees. 40 bytes, flags 0x40 (ROUTE_TO_PHYSICAL, kernel only) [T]. Only the Windows driver sends it.
+- Parameters, 40 bytes:
+  - u32 @0: handle of a class 0xB297 object of the caller;
+  - u32 @4: a number handed to the submit step. In W it is 0 for one of an engine's two objects and 0 to 108 for the other; its meaning is open;
+  - u32 @8: handle of a memory object of the caller;
+  - u32 @12: number of 12-byte entries at the start of that memory;
+  - u16 @16: byte offset, in the same memory, of a list of u16 entry indices;
+  - u32 @20: length of that list;
+  - u8 @24: non-zero means the runlist is built from the list;
+  - u8 @25, u8 @26: flags, meaning open;
+  - u64 @32: a value handed to the submit step, meaning open.
+- Entry, 12 bytes: u32 @0 handle of a TSG or a channel; u32 @4 its client; u8 @9 the TSG timeslice in units of 100 us, applied when u8 @11 is set; u8 @8 a value in units of 100 that is written into each channel's graphics context when u8 @10 is set (inference: the GFXP wait-for-idle timeout in us).
+- Class 0xB297: 12 bytes of allocation parameters (an engine type and two u32), no controls of its own. Allocating one puts that engine's runlist under a scheduler the KMD drives.
+- What the card does with the control: it begins an update of that engine's runlist, sets the timeslice of each listed TSG where asked, puts the listed TSGs or channels on the runlist in list order, submits it, and on a graphics runlist writes the per-context value.
+- It returns a status only. No parameter field and nothing in the memory is written, so the driver gets no value back.
+- In W: six 0xB297 objects (two each for three engines) and three sysmem buffers of 32 KiB at start [W trace 16717-16765]; 443 calls, about three per TSG (145 TSG allocations). 142 calls fall into the benchmark's first 30 s and 39 into the next 179 s. None falls into the 83 s before the first host fault: the last call is at 396.3 s [W trace 977073], the first host RC event at 479.2 s [W trace 1165102].
+- What the acknowledgement costs: the KMD's runlist (which TSGs run, in which order) is not applied; every enabled mirror TSG stays on the host runlist. The driver's later behaviour can differ only through that. The lists themselves were not read: the trace keeps the first three words of a request.
+- Applicable: the scheduler mode of an engine is host-wide, so the allocation of class 0xB297 must stay recorded only. For the guest's own TSGs the device could read the list from guest memory and apply it to the mirror TSGs: membership as GPFIFO_SCHEDULE (NON_PRIVILEGED, 0x10008) and the timeslice as SET_TIMESLICE [T]. Order is not reachable for an unprivileged client.
+- Source of the layout and the semantics: reverse engineering of the 615.71.09 GSP firmware, kept outside the repository (`/mnt/vmstore/caraxes/re/ctrl-20801111/NOTES.md`).
 
 ### Adjacent findings, outside the class
 
@@ -126,7 +148,7 @@ Scope: every guest request (RM control, allocation parameter, channel or TSG set
   - leaves of a compressible kind never mapped with compression off;
   - no replayable faults, so no UVM;
   - PTE read-only and privilege dropped;
-  - the unknown 0x20801111 and the exception mask.
+  - the runlist updates of 0x20801111 and the exception mask.
 - The smallest design that makes guest 3D contexts preemptible again (inference; only run P17's Windows runs back it): drop the structural VA requirement and place the five buffers where the host context's own buffers already are.
   - Allocate the five virtual ranges without a fixed offset. The host RM then places them first fit beside its own buffers: at or above 4 GiB, below 2^47, outside its server-RM range.
   - Map the slot's pages there, add the ranges to the root's set-B exclusions (mirror.rs:379-449), BIND, and require GET = 1.
@@ -136,7 +158,7 @@ Scope: every guest request (RM control, allocation parameter, channel or TSG set
 
 ## Open
 
-- What 0x20801111 does and whether an acknowledgement without effect changes the Windows driver's later behaviour.
+- 0x20801111: the meaning of u32 @4, the two flag bytes and the u64; whether a list ever leaves out a TSG that has pending work. A diagnostic that logs the 40 bytes and the named entries answers both.
 - Whether a user client may set KERNEL_MAPPING on a map.
 - Whether the guest uses GF100_DISP_SW methods on mirrored channels, and what the host does with them.
 - The frame-rate effect of the dropped runqueue flag and of compression off on Windows: not measured.
