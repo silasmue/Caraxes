@@ -161,6 +161,8 @@ struct Dir {
     entries: Vec<u64>,
     /// Its malformed entries.
     bad: usize,
+    /// Its sparse entries ([`sparse_entries`]).
+    sparse: usize,
 }
 
 struct Unit {
@@ -174,6 +176,9 @@ struct Unit {
     spans: [(u64, u64); 2],
     /// Its malformed PTEs.
     bad: usize,
+    /// Its sparse PTEs of 2 MiB, 64 KiB and 4 KiB, and the lowest VA of one (`u64::MAX`: none).
+    sparse: [u32; 3],
+    sparse_low: u64,
 }
 
 /// Qwords of a directory table of `level`.
@@ -234,6 +239,44 @@ fn leaf(pte: u64, va: u64, size: u64) -> Option<Leaf> {
         _ => return None,
     };
     Some((va, t, size, kind))
+}
+
+/// A sparse PTE: invalid with the volatile bit (NV_MMU_VER2_PTE_VALID 0:0, _VOL 3:3). The
+/// card reads it as zero without a fault (kern_gmmu.c, SW_MMU_PTE_PCF_SPARSE); the shadow
+/// mirrors nothing for it, so the same read faults on the host. Diagnostic census only.
+fn sparse_pte(pte: u64) -> bool {
+    pte & 0x9 == 0x8
+}
+
+/// A sparse directory entry or dual-PDE half: no aperture (2:1) and the volatile bit (3:3).
+fn sparse_pde(entry: u64) -> bool {
+    entry & 0xF == 0x8
+}
+
+/// The sparse entries of a directory table of `level` (PD0: both halves of each dual entry).
+fn sparse_entries(level: u8, entries: &[u64]) -> usize {
+    if level > 0 {
+        return entries.iter().filter(|e| sparse_pde(**e)).count();
+    }
+    entries
+        .chunks_exact(2)
+        .filter(|d| d[0] & 1 == 0)
+        .map(|d| sparse_pde(d[0]) as usize + (d[1] & 0xE == 0x8) as usize)
+        .sum()
+}
+
+/// The sparse entries of a cached tree: directory entries (dual-PDE halves counted each)
+/// and PTEs of 2 MiB (none in v2), 64 KiB and 4 KiB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sparse {
+    pub dirs: usize,
+    pub ptes: [usize; 3],
+}
+
+impl Sparse {
+    pub fn total(&self) -> usize {
+        self.dirs + self.ptes.iter().sum::<usize>()
+    }
 }
 
 /// Whether a directory entry of `level` is malformed: bit 0 set above PD0.
@@ -315,6 +358,8 @@ pub struct WalkCache {
     leaves: usize,
     /// Malformed entries in the cached tree (the module docs).
     malformed: usize,
+    /// Sparse entries in the cached tree ([`Sparse`]).
+    sparse: Sparse,
     /// Leaves cached at most (a guest cannot make the device hold unbounded state);
     /// units past the cap are not cached and `truncated` is set.
     pub max_leaves: usize,
@@ -385,6 +430,7 @@ impl WalkCache {
             sys_uses: BTreeSet::new(),
             leaves: 0,
             malformed: 0,
+            sparse: Sparse::default(),
             max_leaves,
             truncated: false,
             reads: 0,
@@ -456,6 +502,64 @@ impl WalkCache {
     /// Malformed entries met in the cached tree (not followed, not leaves).
     pub fn malformed(&self) -> usize {
         self.malformed
+    }
+
+    /// Sparse entries in the cached tree (diagnostic: the shadow mirrors none of them).
+    pub fn sparse(&self) -> Sparse {
+        self.sparse
+    }
+
+    /// The lowest VA a sparse entry covers, `None` without one.
+    pub fn sparse_lowest(&self) -> Option<u64> {
+        let dir = self.dirs.iter().filter(|(_, d)| d.sparse > 0).filter_map(|((level, va), d)| {
+            let i = if *level > 0 {
+                d.entries.iter().position(|e| sparse_pde(*e))?
+            } else {
+                d.entries
+                    .chunks_exact(2)
+                    .position(|e| e[0] & 1 == 0 && (sparse_pde(e[0]) || e[1] & 0xE == 0x8))?
+            };
+            Some(va + i as u64 * entry_span(*level))
+        });
+        let unit = self.units.values().map(|u| u.sparse_low).filter(|va| *va != u64::MAX);
+        dir.chain(unit).min()
+    }
+
+    /// The raw cached entries along `va`, root first (diagnostic): `PD3[i]=..` down to the
+    /// dual PD0 entry and the 64 KiB and 4 KiB PTEs; `?` where the cache holds no copy.
+    pub fn describe_va(&self, va: u64) -> String {
+        let mut out = Vec::new();
+        let mut unit = None;
+        for level in (0..=3u8).rev() {
+            let base = if level == 3 { 0 } else { va & !(table_span(level) - 1) };
+            let Some(d) = self.dirs.get(&(level, base)) else {
+                out.push(format!("PD{level}: no table"));
+                break;
+            };
+            let i = ((va - base) / entry_span(level)) as usize;
+            if level > 0 {
+                out.push(format!("PD{level}[{i}]={:#x}", d.entries[i]));
+            } else {
+                let (lo, hi) = (d.entries[2 * i], d.entries[2 * i + 1]);
+                out.push(format!("PD0[{i}]={lo:#x}/{hi:#x}"));
+                unit = Some((lo, hi));
+            }
+        }
+        let word = |t: Option<Target>, i: u64| match t {
+            Some(Target::Fb(pa)) => match self.raw.get(&(pa >> 12)) {
+                Some(page) => page
+                    .get(((pa & 0xFFF) / 8 + i) as usize)
+                    .map_or("?".into(), |w| format!("{w:#x}")),
+                None => "?".into(),
+            },
+            Some(_) => "? (sysmem table)".into(),
+            None => "no table".into(),
+        };
+        if let Some((lo, hi)) = unit.filter(|(lo, _)| lo & 1 == 0) {
+            out.push(format!("PTE64K={}", word(big_table(lo), (va >> 16) & 31)));
+            out.push(format!("PTE4K={}", word(next_table(hi), (va >> 12) & 511)));
+        }
+        out.join(" ")
     }
 
     pub fn table_pages(&self) -> usize {
@@ -566,6 +670,7 @@ impl WalkCache {
             self.raw.clear();
             self.leaves = 0;
             self.malformed = 0;
+            self.sparse = Sparse::default();
             self.truncated = false;
             self.sys_tables = false;
             self.sys_uses.clear();
@@ -663,12 +768,15 @@ impl WalkCache {
         self.add_use(at, Use::Dir(level, va));
         let bad = entries.iter().filter(|e| malformed_pde(level, **e)).count();
         self.malformed += bad;
+        let sparse = sparse_entries(level, &entries);
+        self.sparse.dirs += sparse;
         self.dirs.insert(
             (level, va),
             Dir {
                 at,
                 entries: entries.clone(),
                 bad,
+                sparse,
             },
         );
         self.walk_children(r, level, va, &entries, None, changed);
@@ -718,6 +826,8 @@ impl WalkCache {
         let mut leaves = Vec::new();
         let mut pages = Vec::new();
         let mut bad = 0;
+        let mut sparse = [0u32; 3];
+        let mut sparse_low = u64::MAX;
         if lo & 1 == 1 {
             // A 2 MiB page: the low qword is a PTE.
             take_leaf(lo, va, UNIT, &mut leaves, &mut bad);
@@ -740,6 +850,10 @@ impl WalkCache {
             if let Some(b) = &big {
                 for (i, pte) in b.iter().enumerate() {
                     take_leaf(*pte, va | ((i as u64) << 16), 0x1_0000, &mut leaves, &mut bad);
+                    if sparse_pte(*pte) {
+                        sparse[1] += 1;
+                        sparse_low = sparse_low.min(va | ((i as u64) << 16));
+                    }
                 }
             }
             if let Some(t) = st {
@@ -757,6 +871,10 @@ impl WalkCache {
                             continue;
                         }
                         take_leaf(*pte, va | ((i as u64) << 12), 0x1000, &mut leaves, &mut bad);
+                        if sparse_pte(*pte) {
+                            sparse[2] += 1;
+                            sparse_low = sparse_low.min(va | ((i as u64) << 12));
+                        }
                     }
                 }
             }
@@ -780,6 +898,9 @@ impl WalkCache {
         }
         self.leaves += leaves.len();
         self.malformed += bad;
+        for (total, n) in self.sparse.ptes.iter_mut().zip(sparse) {
+            *total += n as usize;
+        }
         let replaced = self.units.insert(
             va,
             Unit {
@@ -789,11 +910,16 @@ impl WalkCache {
                 spans: leaf_spans(&leaves),
                 leaves,
                 bad,
+                sparse,
+                sparse_low,
             },
         );
         // Every caller drops the unit first; a replaced one still counts as removed.
         if let Some(u) = replaced {
             self.removed.extend(u.leaves.iter().filter_map(fb_range));
+            for (total, n) in self.sparse.ptes.iter_mut().zip(u.sparse) {
+                *total -= n as usize;
+            }
         }
     }
 
@@ -809,6 +935,9 @@ impl WalkCache {
             }
             self.leaves -= u.leaves.len();
             self.malformed -= u.bad;
+            for (total, n) in self.sparse.ptes.iter_mut().zip(u.sparse) {
+                *total -= n as usize;
+            }
         }
     }
 
@@ -841,6 +970,7 @@ impl WalkCache {
             for k in keys {
                 if let Some(d) = self.dirs.remove(&k) {
                     self.malformed -= d.bad;
+                    self.sparse.dirs -= d.sparse;
                     match d.at {
                         Target::Fb(pa) => self.drop_use(pa >> 12, Use::Dir(k.0, k.1)),
                         Target::Sys(_) => {
@@ -878,10 +1008,13 @@ impl WalkCache {
             return;
         }
         let bad = new.iter().filter(|e| malformed_pde(level, **e)).count();
+        let sparse = sparse_entries(level, &new);
         if let Some(d) = self.dirs.get_mut(&(level, va)) {
             self.malformed = self.malformed - d.bad + bad;
+            self.sparse.dirs = self.sparse.dirs - d.sparse + sparse;
             d.entries = new.clone();
             d.bad = bad;
+            d.sparse = sparse;
         }
         if level == 0 {
             for i in 0..256usize {
@@ -1341,6 +1474,41 @@ mod tests {
         full.update(&m, true);
         assert_eq!(c.all_leaves(), full.all_leaves());
         assert_eq!(c.malformed(), full.malformed());
+    }
+
+    /// Diagnostic census: sparse entries (invalid, volatile) are counted per level and the
+    /// count follows updates like the malformed one; they are never leaves.
+    #[test]
+    fn sparse_entries_are_counted_and_follow_updates() {
+        let m = tree();
+        // Unit 0: a sparse 4 KiB PTE at VA 0 and a sparse 64 KiB PTE at VA 0x20000.
+        m.w(0x14000, 0x8);
+        m.w(0x15000 + 16, 0x8);
+        // Unit 1: both halves of the dual PDE sparse (no tables); PD2[2]: a sparse directory entry.
+        m.w(0x13000 + 16, 0x8);
+        m.w(0x13000 + 24, 0x8);
+        m.w(0x11000 + 16, 0x8);
+        let mut c = WalkCache::new(Target::Fb(0x10000), 1 << 20);
+        c.update(&m, false);
+        assert_eq!(c.sparse(), Sparse { dirs: 3, ptes: [0, 1, 1] });
+        assert_eq!(c.sparse_lowest(), Some(0));
+        assert_eq!(c.leaf_count(), 2);
+        assert!(c.describe_va(0).ends_with("PTE64K=0x0 PTE4K=0x8"), "{}", c.describe_va(0));
+        // The guest maps VA 0 and clears the other sparse entries.
+        m.w(0x14000, pte(0x30000));
+        m.w(0x15000 + 16, 0);
+        m.w(0x13000 + 16, 0);
+        m.w(0x13000 + 24, 0);
+        for p in [0x13, 0x14, 0x15] {
+            c.mark_dirty(p);
+        }
+        c.update(&m, false);
+        assert_eq!(c.sparse(), Sparse { dirs: 1, ptes: [0, 0, 0] });
+        assert_eq!(c.sparse_lowest(), Some(2 << 38));
+        let mut full = WalkCache::new(Target::Fb(0x10000), 1 << 20);
+        full.update(&m, true);
+        assert_eq!(c.sparse(), full.sparse());
+        assert_eq!(c.all_leaves(), full.all_leaves());
     }
 
     #[test]

@@ -818,6 +818,10 @@ pub struct ShadowFront {
     pub skipped: u64,
     /// Malformed entries of the root's tree at the last plan.
     malformed: usize,
+    /// Diagnostic (the D3D12 fault at VA 0): the tree's sparse entries when last noted, and
+    /// the raw entries along VA 0 at the last plan (ptcache.rs `Sparse`, `describe_va`).
+    sparse_noted: crate::ptcache::Sparse,
+    va0: String,
     /// The compression policy (D16b, compslice.rs); `None` keeps D16.
     pub comp: Option<Arc<Policy>>,
     /// The policy generation the last plan used: a change re-plans every unit.
@@ -838,6 +842,8 @@ impl ShadowFront {
             layout: Layout::default(),
             skipped: 0,
             malformed: 0,
+            sparse_noted: crate::ptcache::Sparse::default(),
+            va0: String::new(),
             comp: None,
             comp_gen: 0,
             downgraded: BTreeMap::new(),
@@ -906,6 +912,30 @@ impl ShadowFront {
             ),
         });
         self.malformed = malformed;
+        // Diagnostic: sparse entries read as zero on the card, and the shadow maps nothing
+        // for them. Noted when they first appear, when their number doubles or halves, and
+        // whenever the raw entries along VA 0 change.
+        let (sparse, lowest, va0) = fb
+            .with_walk(root, |c| (c.sparse(), c.sparse_lowest(), c.describe_va(0)))
+            .unwrap_or_default();
+        let (now, before) = (sparse.total(), self.sparse_noted.total());
+        let sparse_note = ((now == 0) != (before == 0) || now >= 2 * before.max(1) || 2 * now <= before)
+            .then(|| {
+                self.sparse_noted = sparse;
+                format!(
+                    "shadow: root {:#x}: {} sparse table entries ({} directory, {} of 64 KiB, {} of 4 KiB), lowest VA {}; the shadow maps nothing for them [diagnostic]",
+                    self.root,
+                    now,
+                    sparse.dirs,
+                    sparse.ptes[1],
+                    sparse.ptes[2],
+                    lowest.map_or("none".into(), |va| format!("{va:#x}")),
+                )
+            });
+        let va0_note = (va0 != self.va0).then(|| {
+            self.va0 = va0.clone();
+            format!("shadow: root {:#x}: VA 0 is now {va0} [diagnostic]", self.root)
+        });
         if exclude_changed || upd.full || pool_moved || verdict_changed || comp_changed {
             if let Some(all) = fb.with_walk(root, |c| c.units_with_leaves()) {
                 units.extend(all);
@@ -924,6 +954,8 @@ impl ShadowFront {
             ..Default::default()
         };
         plan.notes.extend(malformed_note);
+        plan.notes.extend(sparse_note);
+        plan.notes.extend(va0_note);
         let mut logged = 0usize;
         for &u in &units {
             // P21 design H: leaves on pool pages point there (fb.rs `remap`).
