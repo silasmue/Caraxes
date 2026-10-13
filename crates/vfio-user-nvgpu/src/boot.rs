@@ -137,6 +137,9 @@ pub struct BootModel {
     /// Memory registered with `ALLOC_MEMORY` and the GSP-side event buffers on it
     /// (gspmem.rs, docs/caraxes/gsp-plan/rpc-functions.md §4.1).
     pub gspmem: crate::gspmem::GspMemory,
+    /// Allocation parameters of the Windows KMD's class 0xB297 objects, by (hClient, handle):
+    /// engine type and two more words. Kept for the runlist diagnostic only (kmdrunlist.rs).
+    kmd_queues: BTreeMap<(u32, u32), [u32; 3]>,
     /// Phase-5 answers (docs/caraxes/phase5-rpcs.md).
     pub ctrl: Dispatcher,
     /// The fake framebuffer (docs/caraxes/fb-model.md).
@@ -294,6 +297,7 @@ impl BootModel {
             async_status_pending: false,
             queue_table: None,
             gspmem: crate::gspmem::GspMemory::new(),
+            kmd_queues: BTreeMap::new(),
             fb: {
                 let mut fb = FakeFb::for_layout(&layout).with_mmu_format(&d.gmmu.mmu_format);
                 fb.set_fast(fast.clone());
@@ -1319,6 +1323,154 @@ impl BootModel {
     /// submitted so far (display-e.md §9). With `CARAXES_ALLOC_LAZY=1` the invalidates
     /// before the store may not even be planned yet, so the store plans them first
     /// (docs/caraxes/bar1-pool.md §9). Returns the trace's note, empty when it did not wait.
+    /// One `[diagnostic]` line for a KMD runlist update (control 0x20801111, kmdrunlist.rs):
+    /// what the request names and lists, and which enabled mirror TSGs of the queue's engine
+    /// the list leaves out, with their unfetched work as the guest's USERD shows it. Read
+    /// only: the control stays an acknowledgement and nothing reaches the host.
+    fn kmd_runlist_note(&mut self, mem: &GuestMemory, h_client: u32, params: &[u8]) -> String {
+        use crate::kmdrunlist::{self as k, Listed};
+        /// TSGs named per line beyond the list itself.
+        const MAX_ABSENT: usize = 16;
+        let Some(r) = k::Request::decode(params) else {
+            return format!(
+                "kmd runlist: {} parameter bytes, expected {} [diagnostic]",
+                params.len(),
+                k::PARAMS_SIZE
+            );
+        };
+        let queue = self.kmd_queues.get(&(h_client, r.h_queue)).copied();
+        let engine = queue.map(|q| q[0]);
+        let mut s = format!(
+            "kmd runlist: queue {:#x} ({}) number {} flags {:?} value {:#x}; memory {:#x}, {} entries, list of {} at {:#x}",
+            r.h_queue,
+            queue.map_or("allocation not seen".to_string(), |q| format!(
+                "engine {:#x}, alloc words {:#x} {:#x}",
+                q[0], q[1], q[2]
+            )),
+            r.number,
+            r.flags,
+            r.value,
+            r.h_memory,
+            r.entry_count,
+            r.list_len,
+            r.list_offset
+        );
+        let Some(m) = self.gspmem.memories.get(&(h_client, r.h_memory)) else {
+            s.push_str(": the memory is not registered [diagnostic]");
+            return s;
+        };
+        let d = k::decode_list(&r, m.length, |off, buf| {
+            crate::gspmem::read_registered(mem, m, off, buf)
+        });
+        if let Some(e) = d.error {
+            s.push_str(&format!(": {e} ({:#x} bytes) [diagnostic]", m.length));
+            return s;
+        }
+        if d.capped {
+            s.push_str(&format!(" (capped at {})", k::MAX_LIST));
+        }
+        if d.truncated {
+            s.push_str(&format!(" (truncated: the list leaves the {:#x}-byte memory)", m.length));
+        }
+        let reg = &self.ctrl.channels;
+        let mirror = self.ctrl.mirror.as_ref();
+        let chids_of = |key: (u32, u32)| -> Vec<u32> {
+            reg.channels()
+                .filter(|c| (c.h_client, c.h_parent) == key)
+                .map(|c| c.chid)
+                .collect()
+        };
+        let mut listed_tsgs: BTreeSet<(u32, u32)> = BTreeSet::new();
+        s.push_str(": [");
+        for (i, l) in d.listed.iter().enumerate() {
+            if i > 0 {
+                s.push_str("; ");
+            }
+            let e = match l {
+                Listed::Entry(e) => e,
+                Listed::OutOfTable(index) => {
+                    s.push_str(&format!("#{index} outside the table"));
+                    continue;
+                }
+            };
+            let key = (e.h_client, e.handle);
+            let (what, tsg) = if let Some((_, eng)) = reg.tsg(key) {
+                (format!("tsg engine {eng:#x} chids {:?}", chids_of(key)), Some(key))
+            } else if let Some(c) = reg.channels().find(|c| (c.h_client, c.h_object) == key) {
+                (format!("channel chid {} of tsg {:#x}", c.chid, c.h_parent), Some((c.h_client, c.h_parent)))
+            } else {
+                ("unknown handle".to_string(), None)
+            };
+            let host = tsg
+                .and_then(|t| mirror.and_then(|m| m.host_tsg_of(reg, t)))
+                .map_or("no host TSG".to_string(), |h| format!("host TSG {h:#x}"));
+            if let Some(t) = tsg {
+                listed_tsgs.insert(t);
+            }
+            s.push_str(&format!(
+                "#{} {:#x}/{:#x} {what}, {host}{}{} raw {:02x?}",
+                e.index,
+                e.h_client,
+                e.handle,
+                e.timeslice_us.map_or(String::new(), |t| format!(", timeslice {t} us")),
+                e.ctx_value.map_or(String::new(), |v| format!(", ctx value {v}")),
+                e.raw
+            ));
+        }
+        s.push(']');
+        // Enabled mirror TSGs of the queue's engine the list leaves out.
+        let rc = &self.ctrl.dstate.rc;
+        let mut absent: BTreeMap<(u32, u32), Vec<(u32, Option<Target>)>> = BTreeMap::new();
+        for c in reg.channels().filter(|c| c.mirrored && !c.stopped) {
+            let key = (c.h_client, c.h_parent);
+            let Some((_, eng)) = reg.tsg(key) else { continue };
+            if engine.is_some_and(|e| e != eng) || listed_tsgs.contains(&key) || !rc.channel_enabled(reg, c) {
+                continue;
+            }
+            absent.entry(key).or_default().push((c.chid, c.userd));
+        }
+        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+        let (mut pending, mut named) = (0usize, 0usize);
+        s.push_str(&format!(
+            "; enabled mirror TSGs of {} not in the list: {}",
+            engine.map_or("any engine (queue engine unknown)".to_string(), |e| format!("engine {e:#x}")),
+            absent.len()
+        ));
+        for (key, chans) in &absent {
+            let mut work = Vec::new();
+            for (chid, userd) in chans {
+                let word = |o: u64| match userd {
+                    Some(Target::Fb(pa)) => gm.read_u32(Target::Fb(pa + o)),
+                    Some(Target::Sys(pa)) => gm.read_u32(Target::Sys(pa + o)),
+                    _ => None,
+                };
+                // USERD GPGet 0x88 and GPPut 0x8C (clc46f.h:61-62), the guest's page.
+                if let (Some(g), Some(p)) = (word(0x88), word(0x8C)) {
+                    if g != p {
+                        work.push(format!("chid {chid} GPGet {g} GPPut {p}"));
+                    }
+                }
+            }
+            if !work.is_empty() {
+                pending += 1;
+            }
+            if named < MAX_ABSENT {
+                named += 1;
+                s.push_str(&format!(
+                    " {:#x}/{:#x}{}",
+                    key.0,
+                    key.1,
+                    if work.is_empty() { " (idle)".to_string() } else { format!(" (PENDING: {})", work.join(", ")) }
+                ));
+            }
+        }
+        if absent.len() > named {
+            s.push_str(&format!(" and {} more", absent.len() - named));
+        }
+        s.push_str(&format!("; {pending} of them with unfetched work [diagnostic]"));
+        s
+    }
+
     fn gp_put_barrier(&mut self, mem: &GuestMemory, root: u64, va: u64, len: usize) -> String {
         let Some(m) = self.ctrl.mirror.as_ref() else {
             return String::new();
@@ -2894,6 +3046,10 @@ impl BootModel {
                             self.host_fault = Some(error);
                             break;
                         }
+                        if cmd == crate::recorded::FIFO_WINDOWS_1111 {
+                            let line = self.kmd_runlist_note(mem, w(v::RM_CONTROL_H_CLIENT), params);
+                            notes.push(line);
+                        }
                         if self.rusd.enabled() && a.status == rpc::NV_OK {
                             if cmd == v::CMD_INTERNAL_INIT_USER_SHARED_DATA {
                                 let abi = crate::ver::guest();
@@ -3031,6 +3187,12 @@ impl BootModel {
                             None => self.ctrl.alloc(h_client, h_object, h_parent, h_class, params),
                         },
                         };
+                        // The KMD's runlist queues (class 0xB297): engine type and two words,
+                        // for the diagnostic of control 0x20801111 only; at most 64 kept.
+                        if h_class == 0xB297 && a.status == rpc::NV_OK && params.len() >= 12 && self.kmd_queues.len() < 64 {
+                            let word = |o: usize| u32::from_le_bytes(params[o..o + 4].try_into().unwrap());
+                            self.kmd_queues.insert((h_client, h_object), [word(0), word(4), word(8)]);
+                        }
                         if let Some(t) = t_alloc {
                             crate::profile::record(
                                 crate::profile::Key::Alloc(h_class),
@@ -3117,6 +3279,8 @@ impl BootModel {
                             notes.extend(self.ctrl.settle_builds_for_free(&mut gm, h_client, h_object));
                         }
                         let a = self.ctrl.free(h_client, h_object);
+                        self.kmd_queues
+                            .retain(|(c, h), _| !(*c == h_client && (h_object == h_client || *h == h_object)));
                         // Shadow VA spaces the free handed to the teardown: drop their
                         // cached walks (docs/caraxes/host-resources.md).
                         if let Some(m) = self.ctrl.mirror.as_mut() {

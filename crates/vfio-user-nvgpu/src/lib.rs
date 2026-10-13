@@ -60,6 +60,7 @@ pub mod um_page;
 pub mod invalidate;
 pub mod invgate;
 pub mod kgr;
+pub mod kmdrunlist;
 pub mod launch;
 pub mod lazy;
 pub mod mbuild;

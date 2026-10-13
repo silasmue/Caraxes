@@ -426,6 +426,36 @@ pub fn write_registered(mem: &GuestMemory, r: &Registered, off: u64, data: &[u8]
     true
 }
 
+/// Read `buf.len()` bytes at byte `off` of a registered system-memory buffer; `false` when
+/// the range leaves the registration or a page is not guest RAM. Nothing is read then.
+pub fn read_registered(mem: &GuestMemory, r: &Registered, off: u64, buf: &mut [u8]) -> bool {
+    if r.class != NV01_MEMORY_LIST_SYSTEM
+        || off.checked_add(buf.len() as u64).is_none_or(|end| end > r.length)
+    {
+        return false;
+    }
+    let page = 1u64 << RM_PAGE_SHIFT;
+    let mut at = r.pte_adjust as u64 + off;
+    let mut done = 0;
+    while done < buf.len() {
+        let rest = buf.len() - done;
+        let (pa, n) = if r.pages.len() == 1 {
+            (r.pages[0] + at, rest)
+        } else {
+            match r.pages.get((at / page) as usize) {
+                Some(p) => (p + at % page, rest.min((page - at % page) as usize)),
+                None => return false,
+            }
+        };
+        if !mem.read(pa, &mut buf[done..done + n]) {
+            return false;
+        }
+        done += n;
+        at += n as u64;
+    }
+    true
+}
+
 /// What an alloc or control answered.
 #[derive(Debug)]
 pub struct Reply {

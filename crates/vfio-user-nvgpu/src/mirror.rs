@@ -6577,6 +6577,12 @@ impl Mirror {
         ))
     }
 
+    /// The host TSG handle of guest TSG `(hClient, hTsg)`, `None` when it has no mirror
+    /// (read only; the KMD runlist diagnostic, boot.rs).
+    pub fn host_tsg_of(&self, reg: &Registry, guest: (u32, u32)) -> Option<u32> {
+        tsg_key_of_guest(reg, guest).and_then(|k| self.tsgs.get(&k)).map(|t| t.handle)
+    }
+
     /// The host channel handle of guest channel `(hClient, hChannel)`: the mirror's own
     /// host object, found through the registry by the guest's handle; `None` when the
     /// channel has no mirror.
