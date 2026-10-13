@@ -3,8 +3,12 @@
 /*
  * vk-sparse: GPU reads and writes of sparse VA (docs/vfio/memory-model.md §8). A sparse
  * buffer's unbound regions are sparse GMMU entries in the guest's page tables: the card
- * reads zero through them and drops a write, without a fault. Before the shadow mirrored
- * them (shadow.rs "Sparse ranges", 2026-10-13) the same access raised a host Xid 31.
+ * reads zero through them and drops a write, without a fault. The shadow mirrors them as
+ * sparse host VA (shadow.rs "Sparse ranges", 2026-10-13).
+ *
+ * RUN IT ONLY AGAINST A DEVICE WITH THAT MIRROR. Without it the first case does not fault: it
+ * stalls the host's GR until the context-switch timeout (host Xid 109 after 4.29 s, run L1 of
+ * 2026-10-13), and the host desktop freezes for that long.
  *
  * The buffer is 64 MiB with SPARSE_BINDING and SPARSE_RESIDENCY. Each step runs on the GPU
  * and is checked on the CPU through a host-visible buffer:

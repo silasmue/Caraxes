@@ -49,6 +49,21 @@ guests are untested in both; every isolation run used the stock driver.
   20 s without any Xid. With graphics WFI a guest context can hold GR up to the host's
   4.29 s switch timeout, freezing the host desktop until Xid 109
   ([research: gr-preemption](../research/gr-preemption-2026-09-29.md)).
+- A read of VA the shadow left unmapped can stall the host instead of faulting. A sparse
+  range (an invalid, volatile entry in the guest's tables: the card reads zero) had no
+  mirror until 2026-10-13. On Linux B with that shadow (e3560c64) the first case of
+  `caraxes/tools/vk-sparse`, a GPU copy from an unbound region of a sparse buffer on guest
+  chid 7, timed out in the guest, and the host logged no Xid 31 but Xid 109 (`CTX SWITCH
+  TIMEOUT`, device pid 1708143, channel 0x32, Info 0x5c036: the switch from TSG 54 to host
+  TSG 5 not acknowledged within the 4.29 s default); the host desktop froze for about 4 s
+  (run L1, 11:04:02). With the mirror (8dbc9777) the same program passes 14 of 14 without
+  a host line (run L2). The gap stays for the sparse VA the mirror leaves out, which is
+  still unmapped on the host: a piece the host refuses (VA its own buffers hold), set B, VA
+  outside the layout or above 2^47, past 4096 sparse objects per VA space, and the objects
+  a sync replaces, until that sync ends ([vfio/memory-model.md](../vfio/memory-model.md)
+  §8.3; L2 had none: 0 refused, 0 bytes left out). Why the copy stalled GR where a GR read
+  of VA 0 on Windows takes a clean Xid 31 is open. Do not run `vk-sparse` against a device
+  without the mirror. Records: `/mnt/vmstore/caraxes/runs-2026-10-13/sparse/`.
 - Host VRAM outside the slice: the shadow VA spaces' page tables and the host GR contexts
   (about 450 MiB beside a 4 GiB Windows slice, P34). Under host VRAM pressure a shadow map
   got `NO_MEMORY` and the guest's own context took Xid 31, a failure a real card never has
