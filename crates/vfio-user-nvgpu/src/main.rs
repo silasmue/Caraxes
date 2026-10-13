@@ -645,8 +645,12 @@ fn config_block(c: &ConfigView) -> Vec<String> {
     }
     lines.push(format!("paths: {}", paths.join("; ")));
     lines.push(format!(
-        "chip data: recorded answers: {}",
-        vfio_user_nvgpu::recorded::describe(a.chip.data())
+        "chip data: recorded answers: {}; GSP-RM control table: {}",
+        vfio_user_nvgpu::recorded::describe(a.chip.data()),
+        match &a.chip.data().gsp_controls {
+            Some(t) => format!("{} controls of driver {}", t.controls.len(), t.driver),
+            None => "none".to_string(),
+        }
     ));
     let or_none = |v: Vec<String>| if v.is_empty() { "none".to_string() } else { v.join(" ") };
     lines.push(format!("open switches: {}", or_none(settings::set_of(c.env, Class::Open))));

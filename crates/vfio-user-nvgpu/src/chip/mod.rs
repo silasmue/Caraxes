@@ -163,6 +163,9 @@ pub struct ChipData {
     /// (`recorded-controls.tsv` and `[recorded]`, recorded.rs); `None` for a chip without a
     /// recording: recorded.rs then answers nothing but the class list of `classes`.
     pub recorded: Option<crate::recorded::Recorded>,
+    /// The RM controls of the chip's GSP-RM image (`gsp-controls-<driver>.tsv`,
+    /// chipctl.rs); `None` for a chip without the table.
+    pub gsp_controls: Option<crate::chipctl::GspControls>,
 }
 
 impl ChipData {
@@ -447,6 +450,8 @@ pub struct ChipFiles<'a> {
     pub controls: &'a str,
     /// `recorded-controls.tsv`, for a chip whose card's answers were recorded.
     pub recorded: Option<&'a str>,
+    /// (driver version, `gsp-controls-<driver>.tsv`), for a chip with the table.
+    pub gsp_controls: Option<(&'static str, &'a str)>,
 }
 
 // The file formats. Driver enums are strings here and numbers in [`ChipData`].
@@ -687,8 +692,13 @@ impl ChipData {
                 ))
             }
         };
+        let gsp_controls = match f.gsp_controls {
+            Some((driver, text)) => Some(crate::chipctl::GspControls::parse(driver, text)?),
+            None => None,
+        };
         Ok(ChipData {
             recorded,
+            gsp_controls,
             ecc: c.ecc,
             mig: c.mig,
             compression: c.compression,

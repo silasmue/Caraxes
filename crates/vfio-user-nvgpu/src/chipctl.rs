@@ -19,6 +19,10 @@
 //! nvml handlers and before the match of ctrl.rs; the tables are checked at load against
 //! the generated surface, so neither rule takes a control another handler answers.
 //!
+//! A third table answers nothing: `chips/<chip>/gsp-controls-<driver>.tsv` ([`GspControls`])
+//! lists the controls the chip's GSP-RM image exports with their parameter sizes and flags,
+//! and a refusal of ctrl.rs names what the firmware has for the control.
+//!
 //! The category D controls that belong to E or A (docs/caraxes/gsp-plan/d-device-model.md
 //! §7) join both rules: their families (`Abi::d_families`, generated from d-controls.tsv
 //! into `src/ver/v<major>/dmodel.rs`) are named in `[features]` like the others, and
@@ -387,6 +391,79 @@ impl ControlTable {
         b.truncate(n);
         let label = case.and_then(|k| k.label.as_deref()).unwrap_or(&e.label);
         Some((v::NV_OK, b, label))
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// The chip's GSP-RM control table.
+
+/// One control the chip's GSP-RM image exports: the interface facts of its
+/// `NVOC_EXPORTED_METHOD_DEF` (src/nvidia/inc/libraries/nvoc/runtime.h of the open tree).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspControl {
+    /// `paramSize`.
+    pub size: usize,
+    /// `flags`: RMCTRL_FLAGS_* (src/nvidia/inc/kernel/rmapi/control.h).
+    pub flags: u32,
+    /// `accessRight`.
+    pub access: u32,
+}
+
+/// `chips/<chip>/gsp-controls-<driver>.tsv` (caraxes/tools/gsp-controls.py): every RM
+/// control of the chip's GSP-RM image of one driver version. It answers nothing; it says
+/// of a control the device refuses whether the chip's firmware has it and with which
+/// parameter size ([`GspControls::note`]).
+#[derive(Clone, Debug)]
+pub struct GspControls {
+    /// The driver version of the image.
+    pub driver: &'static str,
+    pub controls: BTreeMap<u32, GspControl>,
+}
+
+impl GspControls {
+    /// Parse the table: `id size flags access name` rows, `#` comments.
+    pub fn parse(driver: &'static str, text: &str) -> Result<Self, String> {
+        let mut controls = BTreeMap::new();
+        for (n, line) in text.lines().enumerate() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let bad = || format!("gsp-controls-{driver}.tsv:{}: malformed", n + 1);
+            let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() != 5 {
+                return Err(bad());
+            }
+            let c = GspControl {
+                size: f[1].parse().map_err(|_| bad())?,
+                flags: hex(f[2]).ok_or_else(bad)?,
+                access: hex(f[3]).ok_or_else(bad)?,
+            };
+            if controls.insert(hex(f[0]).ok_or_else(bad)?, c).is_some() {
+                return Err(format!("gsp-controls-{driver}.tsv:{}: listed twice", n + 1));
+            }
+        }
+        Ok(GspControls { driver, controls })
+    }
+
+    /// What the chip's firmware says of `cmd`, for the note of a refusal: its parameter
+    /// size and flags, a size the request does not have, or that it has no such control.
+    /// `None` when the guest's driver is not the table's: its ids may name other controls.
+    pub fn note(&self, chip: &str, cmd: u32, len: usize) -> Option<String> {
+        if crate::ver::layouts().driver != self.driver {
+            return None;
+        }
+        Some(match self.controls.get(&cmd) {
+            Some(c) => format!(
+                "; the {chip} GSP-RM of {} has this control: {} bytes{}, flags {:#x}, access right {:#x}",
+                self.driver,
+                c.size,
+                if c.size == len { String::new() } else { format!(" (the request has {len})") },
+                c.flags,
+                c.access
+            ),
+            None => format!("; the {chip} GSP-RM of {} has no control {cmd:#x}", self.driver),
+        })
     }
 }
 
@@ -1044,5 +1121,116 @@ mod tests {
                 "{name}"
             );
         }
+    }
+}
+
+/// GB206's GSP-RM control table (chips/gb206/gsp-controls-615.71.09.tsv) against the open
+/// tree's controls and the device's own 615 tables, and what it adds to a refusal.
+#[cfg(test)]
+mod gsp_controls_tests {
+    use super::*;
+    use crate::ctrl::{Dispatcher, INTERNAL_CLIENT, INTERNAL_SUBDEVICE};
+    use crate::ver::{Abi, GuestAbi, TestGuest};
+
+    /// The open tree's controls of 615.71.09 (caraxes/tools/gsp-abi.py snapshot).
+    const OPEN_615: &str = include_str!("../../../caraxes/abi/gsp-615.71.09/controls.tsv");
+
+    fn chip(name: &str) -> &'static crate::chip::ChipData {
+        crate::chip::by_name(name).unwrap().data()
+    }
+
+    fn gb206() -> &'static GspControls {
+        chip("gb206").gsp_controls.as_ref().unwrap()
+    }
+
+    #[test]
+    fn gb206_has_the_table_of_its_image_and_tu106_none() {
+        let t = gb206();
+        assert_eq!((t.driver, t.controls.len()), ("615.71.09", 1996));
+        // The subdevice's controls: the same 1182 ids the TU10x image exports.
+        assert_eq!(t.controls.keys().filter(|id| *id >> 16 == 0x2080).count(), 1182);
+        assert_eq!(
+            t.controls[&0x2080_2A0E],
+            GspControl { size: 136, flags: 0x44, access: 0 },
+            "CE_GET_HUB_PCE_MASK_V2"
+        );
+        // gsp_ga10x.bin is GH100's image too; the TU106 keeps its tables as they are.
+        assert_eq!(chip("gh100").gsp_controls.as_ref().unwrap().controls.len(), 1996);
+        assert!(chip("tu106").gsp_controls.is_none() && chip("ga106").gsp_controls.is_none());
+        assert!(GspControls::parse("x", "0x1\t4\t0x0\t0x0").is_err());
+        assert!(GspControls::parse("x", "0x1\t4\t0x0\t0x0\t-\n0x1\t4\t0x0\t0x0\t-").is_err());
+    }
+
+    /// Every control of the open tree that reaches GSP and has a parameter struct is in
+    /// the image with the open tree's size, but five the image does not export.
+    #[test]
+    fn the_image_has_the_open_trees_controls_at_their_sizes() {
+        let t = gb206();
+        let rows: Vec<Vec<&str>> = OPEN_615
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split('\t').collect())
+            .collect();
+        let col = |name: &str| rows[0].iter().position(|c| *c == name).unwrap();
+        let (id, name, params, size, route) =
+            (col("id"), col("name"), col("params"), col("size"), col("route"));
+        let (mut same, mut absent) = (0, Vec::new());
+        for r in rows[1..].iter().filter(|r| r[route] == "gsp") {
+            let cmd = u32::from_str_radix(r[id].trim_start_matches("0x"), 16).unwrap();
+            match t.controls.get(&cmd) {
+                None => absent.push(r[name]),
+                Some(c) if r[params] != "-" => {
+                    assert_eq!(c.size, r[size].parse::<usize>().unwrap(), "{}", r[name]);
+                    same += 1;
+                }
+                Some(_) => {}
+            }
+        }
+        assert_eq!(same, 798);
+        assert_eq!(
+            absent,
+            [
+                "NV0073_CTRL_CMD_SPECIFIC_GET_REGIONAL_CRCS",
+                "NV00F8_CTRL_CMD_DESCRIBE",
+                "NV2080_CTRL_CMD_GPU_VALIDATE_MEM_MAP_REQUEST",
+                "NV9072_CTRL_CMD_NOTIFY_ON_VBLANK",
+                "NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP",
+            ]
+        );
+        // The device's own 615 rule table (category D) agrees wherever the image has the id.
+        let abi = Abi::of(GuestAbi::V615);
+        let known: Vec<_> = abi.d_rules.iter().filter_map(|r| t.controls.get(&r.id).map(|c| (r, c))).collect();
+        for (r, c) in &known {
+            assert_eq!(c.size, r.size, "{}", r.name);
+        }
+        assert_eq!((known.len(), abi.d_rules.len()), (292, 296));
+    }
+
+    /// A refusal on GB206 says what its firmware has, for a guest of the table's driver.
+    #[test]
+    fn a_refusal_names_the_firmwares_control() {
+        let t = gb206();
+        {
+            let _g = TestGuest::set(GuestAbi::V615);
+            let n = t.note("GB206", 0x2080_2A0E, 136).unwrap();
+            assert!(n.contains("has this control: 136 bytes, flags 0x44") && !n.contains("request has"), "{n}");
+            assert!(t.note("GB206", 0x2080_2A0E, 8).unwrap().contains("136 bytes (the request has 8)"));
+            assert!(t.note("GB206", 0x2080_FFFF, 4).unwrap().contains("has no control 0x2080ffff"));
+            // Through the dispatcher: an unanswered control of GB206 carries both notes.
+            let fx = crate::fixture::rtx5060ti();
+            let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
+            let a = d.control(INTERNAL_CLIENT, INTERNAL_SUBDEVICE, 0x2080_FFFF, &[0u8; 4]);
+            assert_eq!(a.status, v::NV_ERR_NOT_SUPPORTED);
+            assert!(a.note.contains("no recorded answers for GB206"), "{}", a.note);
+            assert!(a.note.contains("the GB206 GSP-RM of 615.71.09 has no control 0x2080ffff"), "{}", a.note);
+            // The TU106 has no table: its notes are as they were.
+            let fx = crate::fixture::rtx2070();
+            let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
+            let a = d.control(INTERNAL_CLIENT, INTERNAL_SUBDEVICE, 0x2080_FFFF, &[0u8; 4]);
+            assert!(!a.note.contains("GSP-RM of"), "{}", a.note);
+        }
+        // Another driver's ids may name other controls: nothing is said.
+        let _g = TestGuest::set(GuestAbi::V610);
+        assert_eq!(t.note("GB206", 0x2080_2A0E, 136), None);
     }
 }

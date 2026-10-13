@@ -2696,6 +2696,11 @@ impl Dispatcher {
                 if let Some(why) = crate::recorded::no_recording(self.chip) {
                     a.note.push_str(&why);
                 }
+                // What the chip's own firmware has for the control (chipctl.rs).
+                let fw = self.chip.gsp_controls.as_ref();
+                if let Some(n) = fw.and_then(|t| t.note(&self.chip.short_name, cmd, params.len())) {
+                    a.note.push_str(&n);
+                }
                 a
             }
         })

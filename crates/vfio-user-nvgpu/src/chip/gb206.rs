@@ -19,6 +19,11 @@ pub(crate) const FILES: ChipFiles<'static> = ChipFiles {
     // No control trace of a GB206 exists (docs/wiki/captured-cards.md): recorded.rs
     // refuses what it would answer from one.
     recorded: None,
+    // gsp_ga10x.bin serves GA10x to GB20x: the table is also GH100's (chip/derived.rs).
+    gsp_controls: Some((
+        "615.71.09",
+        include_str!("../../chips/gb206/gsp-controls-615.71.09.tsv"),
+    )),
 };
 pub(crate) const BOOT: &str = include_str!("../../chips/gb206/boot.toml");
 
