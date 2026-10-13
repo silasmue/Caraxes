@@ -26,6 +26,11 @@
 //! - **Never onto a stale image.** A restore loads what the last save wrote. A lease taken
 //!   back before an unmap is not bound again, and the mirror hands one guest request to one
 //!   host context only (mirror.rs `zcull_sync`); a changed guest BIND is a new request.
+//! - **Unbind is synchronous.** The guest frees its buffer right after its unbind (or its
+//!   rebind to another buffer) returns, and may reuse the memory. So the mirror waits for
+//!   the worker's take-back before it answers that control (mirror.rs `zcull_sync`), and
+//!   before it frees the lease's host channel (`zcull_before_free`). A new binding is not
+//!   waited for.
 //! - **Refusal.** A BIND the host refuses, or that `GR_GET_CTXSW_MODES` does not confirm,
 //!   leaves the context in NO_CTXSW as before, with one WARN line; the guest's control was
 //!   answered NV_OK already.
@@ -37,6 +42,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 const NV_OK: u32 = 0;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
@@ -398,8 +404,9 @@ pub fn free_step(lease: &Sent, dying: u32, others: &[Member]) -> FreeStep {
     }
 }
 
-/// Whether the shadow mirrors every byte of `[lo, hi)`: `Err(va)` names the first gap.
-pub type Covered<'a> = &'a dyn Fn(u64, u64) -> Result<(), u64>;
+/// Whether the shadow mirrors every byte of `[lo, hi)`: `Ok` describes the backing for the
+/// log, `Err(va)` names the first gap.
+pub type Covered<'a> = &'a dyn Fn(u64, u64) -> Result<String, u64>;
 
 /// The leases of one shadow VA space, by host TSG.
 #[derive(Debug, Default)]
@@ -436,11 +443,13 @@ impl Leases {
     /// range. Before its channel's free it is a warning: the free ends the context (a
     /// channel the host stopped after an RC may refuse the control).
     fn take_back<H: Host + ?Sized>(&self, host: &H, req: &Request, why: &str, unmap: bool, out: &mut Vec<String>) -> bool {
+        let t0 = Instant::now();
         let st = host.zcull_bind(req.channel, 0, MODE_NO_CTXSW);
         if st == NV_OK {
             out.push(log(format!(
-                "zcull: {}: taken back to NO_CTXSW {why} [host]",
-                req.who()
+                "zcull: {}: taken back to NO_CTXSW {why}, in {} us [host]",
+                req.who(),
+                t0.elapsed().as_micros()
             )));
             true
         } else {
@@ -472,24 +481,29 @@ impl Leases {
             )));
             return;
         }
-        if let Err(gap) = covered(req.va, req.end()) {
-            if !l.gap_noted {
-                l.gap_noted = true;
-                self.stats.waited.fetch_add(1, Ordering::Relaxed);
-                out.push(log(format!(
-                    "zcull: {}: not bound yet: the shadow does not mirror {gap:#x}; bound when the whole range is mapped [guest]",
-                    req.who()
-                )));
+        let backing = match covered(req.va, req.end()) {
+            Ok(b) => b,
+            Err(gap) => {
+                if !l.gap_noted {
+                    l.gap_noted = true;
+                    self.stats.waited.fetch_add(1, Ordering::Relaxed);
+                    out.push(log(format!(
+                        "zcull: {}: not bound yet: the shadow does not mirror {gap:#x}; bound when the whole range is mapped [guest]",
+                        req.who()
+                    )));
+                }
+                return;
             }
-            return;
-        }
+        };
+        let t0 = Instant::now();
         let st = host.zcull_bind(req.channel, req.va, MODE_SEPARATE_BUFFER);
+        let us = t0.elapsed().as_micros();
         let (get, mode) = if st == NV_OK { host.zcull_mode(req.channel) } else { (st, 0) };
         if st == NV_OK && get == NV_OK && mode == MODE_SEPARATE_BUFFER {
             l.state = State::Bound;
             self.stats.bound.fetch_add(1, Ordering::Relaxed);
             out.push(log(format!(
-                "zcull: {}: SEPARATE_BUFFER bound on the guest's buffer, host GET zcull {mode:#x} [host]",
+                "zcull: {}: SEPARATE_BUFFER bound on the guest's buffer ({backing}) in {us} us, host GET zcull {mode:#x} [host]",
                 req.who()
             )));
             return;
@@ -634,8 +648,8 @@ pub(crate) mod tests {
         Bind::decode(&bind_params(client, channel, va, mode)).unwrap()
     }
 
-    fn all(_: u64, _: u64) -> Result<(), u64> {
-        Ok(())
+    fn all(_: u64, _: u64) -> Result<String, u64> {
+        Ok("121 leaves, first Fb(0x1000)".into())
     }
 
     /// The payload of the Windows trace (C151): client c1d000c4, channel ff040029, VA
@@ -698,7 +712,8 @@ pub(crate) mod tests {
         let n = l.request(&host, Op::Want(req(VA)), &all);
         assert_eq!(l.get(TSG).unwrap().state, State::Bound);
         assert_eq!(host.binds.borrow().as_slice(), &[(CH, VA, MODE_SEPARATE_BUFFER)]);
-        assert!(n[0].contains("SEPARATE_BUFFER bound on the guest's buffer, host GET zcull 0x2"), "{n:?}");
+        assert!(n[0].contains("SEPARATE_BUFFER bound on the guest's buffer (121 leaves, first Fb(0x1000)) in "), "{n:?}");
+        assert!(n[0].ends_with("us, host GET zcull 0x2 [host]"), "{n:?}");
         assert!(n[0].contains("[0xbf000, 0x137600)"), "{n:?}");
         // The guest repeats its BIND: nothing more reaches the host.
         assert!(l.request(&host, Op::Want(req(VA)), &all).is_empty());
@@ -747,7 +762,7 @@ pub(crate) mod tests {
         assert_eq!(host.binds.borrow().last(), Some(&(CH, 0, MODE_NO_CTXSW)));
         assert_eq!(host.modes.borrow()[&CH], (MODE_NO_CTXSW, 0));
         assert_eq!(l.get(TSG).unwrap().state, State::TakenBack);
-        assert!(n[0].contains("taken back to NO_CTXSW before the shadow unmaps [0x137000, 0x138000)"), "{n:?}");
+        assert!(n[0].contains("taken back to NO_CTXSW before the shadow unmaps [0x137000, 0x138000); not bound again for this request, in "), "{n:?}");
         // Mapped again, the guest repeats its BIND: still NO_CTXSW.
         assert!(l.settle(&host, &all).is_empty());
         assert!(l.request(&host, Op::Want(req(VA)), &all).is_empty());
@@ -789,7 +804,7 @@ pub(crate) mod tests {
         let n = l.request(&host, Op::Drop { tsg: TSG, why: "at the guest's unbind" }, &all);
         assert!(l.is_empty());
         assert_eq!(host.binds.borrow().last(), Some(&(CH, 0, MODE_NO_CTXSW)));
-        assert!(n[0].contains("taken back to NO_CTXSW at the guest's unbind"), "{n:?}");
+        assert!(n[0].contains("taken back to NO_CTXSW at the guest's unbind, in "), "{n:?}");
         // Nothing bound: nothing sent (a waiting lease, an unknown TSG).
         l.request(&host, Op::Want(req(VA)), &|_, _| Err(VA));
         assert!(l.request(&host, Op::Drop { tsg: TSG, why: "x" }, &all).is_empty());
@@ -929,7 +944,7 @@ pub(crate) mod tests {
 
         fn run(&mut self, op: Op) {
             let mapped = self.mapped.get();
-            self.leases.request(&self.host, op, &|lo, _| if mapped { Ok(()) } else { Err(lo) });
+            self.leases.request(&self.host, op, &|lo, _| if mapped { Ok(String::new()) } else { Err(lo) });
         }
 
         /// mirror.rs `zcull_sync`.

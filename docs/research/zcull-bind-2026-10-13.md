@@ -27,7 +27,7 @@ Scope: the guest's `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` applied to the mirrored
 - **Lifetime** (mirror):
   - host context not built yet: the record waits and the first build commit applies it;
   - guest rebind: the new VA replaces the lease (the old range is taken back first);
-  - guest unbind (mode 0 or 1): taken back. GLOBAL is never sent to the host;
+  - guest unbind (mode 0 or 1): taken back before the control is answered (the worker is waited for): the guest frees the buffer next and may reuse its memory. The same for a rebind's old buffer. GLOBAL is never sent to the host;
   - several channels in one TSG: one lease; it names any live host channel of the TSG and moves to another member before its channel is freed;
   - host channel free: taken back before the TSG's last host channel is freed, the worker waited for;
   - ring migration (`FIFO_UPDATE_CHANNEL_INFO`): the host channel and its context stay, so does the lease.

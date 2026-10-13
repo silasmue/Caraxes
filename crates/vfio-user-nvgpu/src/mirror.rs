@@ -5475,8 +5475,10 @@ impl Mirror {
 
     /// Bring the ZCULL lease of host TSG `key` in line with the guest's record (zcull.rs
     /// [`crate::zcull::sync_step`]): at the guest's BIND and at every build commit of the
-    /// TSG. The job goes to the shadow worker in order with the root's plans; it is not
-    /// waited for.
+    /// TSG. The job goes to the shadow worker in order with the root's plans. A new binding
+    /// is not waited for. A take-back is (the guest's unbind, or another buffer in place of
+    /// a lease): when the guest's control returns, the host context no longer saves into the
+    /// old buffer, as on the card; the guest may free and reuse its memory at once.
     fn zcull_sync(&mut self, reg: &Registry, key: TsgKey) -> Option<String> {
         use crate::zcull::{Op, Sent, Step};
         let gr = v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1);
@@ -5500,8 +5502,13 @@ impl Mirror {
                 // A lease on another root (the TSG's channels moved): taken back there.
                 if let Some(old) = lease.filter(|s| s.root != root) {
                     self.worker.submit(Job::Zcull(old.root, Op::Drop { tsg, why: "for another shadow root" }));
+                    self.worker.wait_root(old.root);
                 }
                 self.worker.submit(Job::Zcull(root, Op::Want(req)));
+                // In place of a lease: the old buffer is released before the guest goes on.
+                if lease.is_some() {
+                    self.worker.wait_root(root);
+                }
                 self.zcull_applied.insert(guest, seq);
                 if let Some(t) = self.tsgs.get_mut(&key) {
                     t.zcull = Some(Sent { seq, req, root });
@@ -5518,10 +5525,15 @@ impl Mirror {
             }
             Step::Drop(why) => {
                 let old = self.tsgs.get_mut(&key).and_then(|t| t.zcull.take())?;
+                let t0 = Instant::now();
                 self.worker.submit(Job::Zcull(old.root, Op::Drop { tsg, why }));
+                self.worker.wait_root(old.root);
                 Some(format!(
-                    "zcull: tsg {key} (guest {:#x}/{:#x}, host TSG {tsg:#x}): taken back {why} (the shadow worker of root {:#x}) [host]",
-                    guest.0, guest.1, old.root
+                    "zcull: tsg {key} (guest {:#x}/{:#x}, host TSG {tsg:#x}): taken back {why}, applied by the shadow worker of root {:#x} in {} us before the guest's control returns [host]",
+                    guest.0,
+                    guest.1,
+                    old.root,
+                    t0.elapsed().as_micros()
                 ))
             }
             Step::Stale(seq) => {

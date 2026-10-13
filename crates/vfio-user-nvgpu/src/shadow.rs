@@ -1120,17 +1120,30 @@ pub struct ShadowVas {
     zcull_notes: Vec<String>,
 }
 
-/// Whether the mirrored leaves `mapped` cover every byte of `[lo, hi)`; `Err(va)`: the first
-/// VA no host mapping of the shadow backs.
-fn covered_in(mapped: &BTreeMap<u64, MappedLeaf>, lo: u64, hi: u64) -> Result<(), u64> {
+/// Whether the mirrored leaves `mapped` cover every byte of `[lo, hi)`: `Ok` describes them
+/// (count, the first leaf, how many are guest RAM); `Err(va)`: the first VA no host mapping
+/// of the shadow backs.
+fn covered_in(mapped: &BTreeMap<u64, MappedLeaf>, lo: u64, hi: u64) -> Result<String, u64> {
     let mut at = lo;
+    let (mut leaves, mut sys, mut first) = (0usize, 0usize, None);
     while at < hi {
         match mapped.range(..=at).next_back() {
-            Some((va, m)) if at < va.saturating_add(m.leaf.size) => at = va.saturating_add(m.leaf.size),
+            Some((va, m)) if at < va.saturating_add(m.leaf.size) => {
+                at = va.saturating_add(m.leaf.size);
+                leaves += 1;
+                sys += usize::from(matches!(m.leaf.target, Target::Sys(_)));
+                first.get_or_insert(m.leaf);
+            }
             _ => return Err(at),
         }
     }
-    Ok(())
+    Ok(match first {
+        Some(l) => format!(
+            "{leaves} leaf/leaves, {sys} in guest RAM, first {:x?} size {:#x} kind {:#x}",
+            l.target, l.size, l.kind
+        ),
+        None => "empty".into(),
+    })
 }
 
 impl ShadowVas {
@@ -1519,7 +1532,7 @@ impl ShadowVas {
     /// Whether every byte of `[lo, hi)` is a mirrored guest leaf (set A, mapped on the host);
     /// `Err(va)`: the first gap.
     pub fn covered(&self, lo: u64, hi: u64) -> Result<(), u64> {
-        covered_in(&self.mapped, lo, hi)
+        covered_in(&self.mapped, lo, hi).map(|_| ())
     }
 
     /// Before host mappings in `[lo, hi)` go: the ZCULL bindings into the range are taken
@@ -3575,7 +3588,13 @@ mod tests {
         // One BIND, with the guest's VA, after every RM call of the plan.
         assert_eq!(h.zcull.borrow().as_slice(), &[(h.seen.borrow().len(), Z_CH, Z_VA, MODE_SEPARATE_BUFFER)]);
         assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::Bound);
-        assert!(changed && lines.iter().any(|l| l.contains("SEPARATE_BUFFER bound on the guest's buffer")), "{lines:?}");
+        assert!(
+            changed
+                && lines.iter().any(|l| l.contains(
+                    "SEPARATE_BUFFER bound on the guest's buffer (121 leaf/leaves, 0 in guest RAM, first Fb(1000bf000) size 0x1000 kind 0x6)"
+                )),
+            "{lines:?}"
+        );
     }
 
     /// A lease whose range is mirrored already is bound at the request, and an unmap outside
