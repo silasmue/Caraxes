@@ -731,8 +731,12 @@ replaced, no object cut. Never run `vk-sparse` on a device without the mirror (L
   into a region with up to 432 mapped leaves. 8dbc9777 replaced the region object by per-leaf
   objects each time: 9 leaves unmapped for 0.8 to 0.9 ms, then 432 leaves for 23 and 33 ms. No
   fault came of it in S6, but work in flight on those leaves would have faulted. b4e92960 keeps
-  such a region's runs in run objects and remembers the region, so the second replacement does
-  not happen and the first takes one object and one map per run.
+  such a region's runs in run objects and remembers the region.
+- Run S7 (b4e92960): the same census and mirror (17 objects made, 15 freed, 0 refused, 0 bytes
+  left out, no object cut), the same end in the Xid 31 at VA 0 after about 4 min, no other host
+  line. The 64 KiB PTE that comes and goes lies inside a run of the 432 leaves, so its run object
+  is still replaced when the page turns sparse, but as runs: 432 leaves unmapped for 0.8 and
+  1.2 ms (9 leaves: 1.0 ms). That window remains.
 
 **The cost.** With 8dbc9777 a leaf that shared a 2 MiB region with sparse VA got an object and a
 mapping of its own: 257 per-leaf objects in L2's VA space, 529 in each Vulkan process of the

@@ -56,8 +56,8 @@ guests are untested in both; every isolation run used the stock driver.
   chid 7, timed out in the guest, and the host logged no Xid 31 but Xid 109 (`CTX SWITCH
   TIMEOUT`, device pid 1708143, channel 0x32, Info 0x5c036: the switch from TSG 54 to host
   TSG 5 not acknowledged within the 4.29 s default); the host desktop froze for about 4 s
-  (run L1, 11:04:02). With the mirror (8dbc9777) the same program passes 14 of 14 without
-  a host line (run L2). The gap stays for the sparse VA the mirror leaves out, which is
+  (run L1, 11:04:02). With the mirror (8dbc9777, and b4e92960 in run L4) the same program
+  passes 14 of 14 without a host line (run L2). The gap stays for the sparse VA the mirror leaves out, which is
   still unmapped on the host: a piece the host refuses (VA its own buffers hold), set B, VA
   outside the layout or above 2^47, past 4096 sparse objects per VA space, and the objects
   a sync replaces, until that sync ends ([vfio/memory-model.md](../vfio/memory-model.md)
