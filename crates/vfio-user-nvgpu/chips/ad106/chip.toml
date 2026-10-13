@@ -8,6 +8,9 @@
 base = "tu106"
 name = "ad106"
 short_name = "AD106"
+# Ada is chip family AD10X, which loads gsp_ga10x.bin (nv-firmware-chip-family-select.h:52-53
+# and nv-firmware.h:93-109 of 615.71.09): another image than the base chip's.
+gsp_image = "ga10x"
 
 # NV_PMC_BOOT_0/BOOT_42 of AD106 revision A1: architecture 0x19 (AD100 family,
 # NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_AD100 0x190, ctrl2080mc.h:79) and implementation 6

@@ -5,6 +5,6 @@
 # capture of the GB206 supplies values; the TU106 values do not carry over.
 #
 # What needs no card is the interface of the controls: the ids, parameter sizes, flags and
-# access rights of the chip's GSP-RM image are in gsp-controls-615.71.09.tsv
-# (caraxes/tools/gsp-controls.py, src/chipctl.rs `GspControls`). They answer nothing; a
-# refusal names them.
+# access rights of the chip's GSP-RM image are in ../../gsp/ga10x-controls-615.71.09.tsv
+# (chip.toml `gsp_image`, caraxes/tools/gsp-controls.py, src/chipctl.rs `GspControls`).
+# They answer nothing; a refusal names them.

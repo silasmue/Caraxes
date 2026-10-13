@@ -12,6 +12,9 @@
 base = "gb206"
 name = "gh100"
 short_name = "GH100"
+# Hopper is chip family GH100, which loads gsp_ga10x.bin (nv-firmware-chip-family-select.h:55-56
+# and nv-firmware.h:93-109 of 615.71.09), as the base chip does.
+gsp_image = "ga10x"
 
 # NV_PMC_BOOT_0/BOOT_42 of GH100 revision A1: architecture 0x18 (GH100,
 # NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GH100 0x180, ctrl2080mc.h:78) and implementation 0

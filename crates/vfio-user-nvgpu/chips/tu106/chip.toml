@@ -11,6 +11,14 @@
 name = "tu106"
 short_name = "TU106"
 
+# The GSP-RM image the driver loads for this chip: gsp_tu10x.bin. Turing up to TU106 is the
+# chip family TU10X (nv_firmware_get_chip_family, src/nvidia/arch/nvalloc/common/inc/
+# nv-firmware-chip-family-select.h:33-75 of 615.71.09), and TU10X, TU11X and GA100 load
+# gsp_tu10x (nv_firmware_for_chip_family, nv-firmware.h:86-130 beside it). The controls the
+# image exports are gsp/tu10x-controls-615.71.09.tsv, one table for every chip the image
+# serves (src/chipctl.rs `GspControls`).
+gsp_image = "tu10x"
+
 # TU106 revision A1 as predicted from `nv_ref.h` (docs/caraxes/environment.md):
 # BOOT_0 = architecture 0x16 in 28:24, implementation 6 in 23:20, major revision A
 # in 7:4, minor 1 in 3:0; BOOT_1 = 0 (VGPU field 17:16 = REAL); BOOT_42 =

@@ -163,9 +163,12 @@ pub struct ChipData {
     /// (`recorded-controls.tsv` and `[recorded]`, recorded.rs); `None` for a chip without a
     /// recording: recorded.rs then answers nothing but the class list of `classes`.
     pub recorded: Option<crate::recorded::Recorded>,
-    /// The RM controls of the chip's GSP-RM image (`gsp-controls-<driver>.tsv`,
-    /// chipctl.rs); `None` for a chip without the table.
-    pub gsp_controls: Option<crate::chipctl::GspControls>,
+    /// `gsp_image` of chip.toml: the GSP-RM image the driver loads for the chip (`tu10x`,
+    /// `ga10x`), by the open tree's chip-family table.
+    pub gsp_image: Option<String>,
+    /// The RM controls that image exports (`gsp/<image>-controls-<driver>.tsv`, chipctl.rs):
+    /// one table per image, shared by the chips it serves. `None` without `gsp_image`.
+    pub gsp_controls: Option<&'static crate::chipctl::GspControls>,
 }
 
 impl ChipData {
@@ -450,8 +453,6 @@ pub struct ChipFiles<'a> {
     pub controls: &'a str,
     /// `recorded-controls.tsv`, for a chip whose card's answers were recorded.
     pub recorded: Option<&'a str>,
-    /// (driver version, `gsp-controls-<driver>.tsv`), for a chip with the table.
-    pub gsp_controls: Option<(&'static str, &'a str)>,
 }
 
 // The file formats. Driver enums are strings here and numbers in [`ChipData`].
@@ -461,6 +462,8 @@ pub struct ChipFiles<'a> {
 struct ChipFile {
     name: String,
     short_name: String,
+    #[serde(default)]
+    gsp_image: Option<String>,
     identity: BootIdentity,
     bar0: Bar0Windows,
     registers: Registers,
@@ -692,12 +695,13 @@ impl ChipData {
                 ))
             }
         };
-        let gsp_controls = match f.gsp_controls {
-            Some((driver, text)) => Some(crate::chipctl::GspControls::parse(driver, text)?),
+        let gsp_controls = match &c.gsp_image {
+            Some(image) => Some(crate::chipctl::GspControls::of_image(image)?),
             None => None,
         };
         Ok(ChipData {
             recorded,
+            gsp_image: c.gsp_image,
             gsp_controls,
             ecc: c.ecc,
             mig: c.mig,

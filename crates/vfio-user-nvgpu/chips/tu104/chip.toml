@@ -9,6 +9,9 @@
 base = "tu106"
 name = "tu104"
 short_name = "TU104"
+# TU104 is implementation 4 of Turing, at most TU106: chip family TU10X, gsp_tu10x.bin
+# (nv-firmware-chip-family-select.h:40-44 and nv-firmware.h:111-122 of 615.71.09).
+gsp_image = "tu10x"
 
 # PMC_BOOT_0/BOOT_42 of TU104 revision A1, encoded as chips/tu106/chip.toml encodes TU106:
 # architecture 0x16 (TU100), implementation 4 (NV_PMC_BOOT_42_CHIP_ID_TU104 = 0x164,

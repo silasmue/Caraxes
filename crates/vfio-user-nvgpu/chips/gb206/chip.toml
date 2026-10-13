@@ -20,6 +20,14 @@ name = "gb206"
 # answer); the device uses the bare chip name as for TU106.
 short_name = "GB206"
 
+# The GSP-RM image the driver loads for this chip: gsp_ga10x.bin. GB20x below GB20B is the
+# chip family GB20X (nv_firmware_get_chip_family, nvidia/arch/nvalloc/common/inc/
+# nv-firmware-chip-family-select.h:33-75 of 615.71.09), and GA10X, AD10X, GH100, GB10X and
+# GB20X load gsp_ga10x (nv_firmware_for_chip_family, nv-firmware.h:86-130 beside it). The
+# controls the image exports are gsp/ga10x-controls-615.71.09.tsv, one table for every chip
+# the image serves (src/chipctl.rs `GspControls`).
+gsp_image = "ga10x"
+
 # rm-tools/lab-rm-query.txt:3 MC_GET_ARCH_INFO: architecture 0x1B0 (GB20x),
 # implementation 0x6, revision 0xA1, chip_id 0x1B6; composed as for TU106
 # (common/inc/swref/published/nv_ref.h:97-150): BOOT_0 = architecture 0x1B in 28:24,

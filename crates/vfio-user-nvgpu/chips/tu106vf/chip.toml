@@ -14,6 +14,8 @@
 base = "tu106"
 name = "tu106vf"
 short_name = "TU106"
+# The TU106's image: chip family TU10X, gsp_tu10x.bin (chips/tu106/chip.toml).
+gsp_image = "tu10x"
 
 [identity]
 boot_0 = 0x1660_00A1

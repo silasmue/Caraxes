@@ -19,6 +19,10 @@
 base = "tu106"
 name = "ga106"
 short_name = "GA106"
+# An Ampere chip other than GA100 is chip family GA10X, which loads gsp_ga10x.bin
+# (nv-firmware-chip-family-select.h:46-50 and nv-firmware.h:93-109 of 615.71.09): another
+# image than the base chip's.
+gsp_image = "ga10x"
 
 # NV_PMC_BOOT_0/BOOT_42 of GA106 revision A1: architecture 0x17 (GA100 family,
 # NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GA100 0x170, ctrl2080mc.h:77) and implementation 6

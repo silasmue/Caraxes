@@ -61,7 +61,7 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
     and guest tokens, the MSI re-arm and GSP queue-head ioeventfds, the display, kick, usermode and
     invalidate pages, the BAR2 memfd, a zero-based FB;
   - `chip data:` the chip's recorded answers (their count, or `none for <chip>`: its
-    unmodelled controls are refused) and its GSP-RM control table;
+    unmodelled controls are refused) and the control table of its GSP-RM image;
   - `open switches:` and `diagnostics:` the set members, or `none`;
   - `inputs:`, and `not read by the device (launcher settings or misspelled):`, only when non-empty.
 

@@ -37,7 +37,8 @@ crates/vfio-user-nvgpu/
   chips/tu106/interrupts.toml   kernel interrupt table and subtree map
   chips/tu106/boot.toml      Turing firmware-boot registers and constants
   chips/tu106/recorded-controls.tsv  the card's recorded control answers (recorded.rs)
-  chips/gb206/gsp-controls-615.71.09.tsv  the controls of the chip's GSP-RM image (chipctl.rs)
+  gsp/<image>-controls-615.71.09.tsv  the controls of a GSP-RM image, one table per image
+                             (tu10x, ga10x); chip.toml `gsp_image` names the chip's (chipctl.rs)
   src/chip/mod.rs            trait Chip, trait FirmwareBoot, BootEvent, ChipData and its loader
   src/chip/turing.rs         the Turing firmware-boot model (was boot.rs), reusable by GA10x/AD10x
   src/chip/tu106.rs          TU106: the files above, include_str!, parsed once (OnceLock)
@@ -166,20 +167,33 @@ python3 caraxes/tools/gsp-classlist.py --ogkm <tree> --chip GB206 --capture cara
 
 ### The GSP-RM control table
 
-`chips/<chip>/gsp-controls-<driver>.tsv` lists the RM controls the chip's GSP-RM image
-exports: id, parameter size, flags and access right. Interface facts only.
+`gsp/<image>-controls-<driver>.tsv` lists the RM controls one GSP-RM image exports: id,
+parameter size, flags and access right. Interface facts only. There is one table per image,
+not per chip; `gsp_image` of `chip.toml` names the image that serves the chip.
 
-- GB206: 1996 controls of `gsp_ga10x.bin` 615.71.09, 1259 with a name from the open
-  headers. The image serves GA10x to GB20x, so GH100 has the same table.
+| Image | Controls | Chips | Chip family in the open tree |
+|---|---|---|---|
+| `gsp_tu10x.bin` | 2037, 1300 named | tu106, tu104, tu106vf | TU10X: Turing up to TU106 |
+| | | ga100 | GA100 |
+| `gsp_ga10x.bin` | 1996, 1259 named | ga106 | GA10X: Ampere but GA100 |
+| | | ad106 | AD10X |
+| | | gh100 | GH100 |
+| | | gb206 | GB20X: GB20x below GB20B |
+
+- The mapping is the driver's: `nv_firmware_get_chip_family`
+  (`src/nvidia/arch/nvalloc/common/inc/nv-firmware-chip-family-select.h:33-75` of 615.71.09)
+  gives the family, `nv_firmware_for_chip_family` (`nv-firmware.h:86-130` beside it) the
+  image. Each `chip.toml` cites its lines.
 - Source: a scan of the image's NVOC tables, made outside the repository.
   `caraxes/tools/gsp-controls.py` keeps the four columns and drops every address. A row
-  is kept when the TU10x image or the open tree confirms it.
-- The control surface is the driver's, not the chip's: the 1996 controls have the same
-  size and flags in `gsp_tu10x.bin`, which has 42 more (vGPU host and `NV_CE_UTILS`).
-- The table answers nothing. A refusal of `ctrl.rs` names what the firmware has for the
+  is kept when the other image or the open tree confirms it. Left out: six rows of the
+  ga10x scan that are no control ids, and `0xA0810121` of tu10x, which nothing confirms.
+- The control surface is the driver's, not the chip's: all 1996 controls of ga10x are in
+  tu10x with the same size and flags. tu10x has 41 more (vGPU host and `NV_CE_UTILS`).
+- A table answers nothing. A refusal of `ctrl.rs` names what the firmware has for the
   control, for a guest of the table's driver:
-  `the GB206 GSP-RM of 615.71.09 has this control: 136 bytes, flags 0x44`.
-- Test: 798 controls of the open tree's 615 surface are in the image at the open tree's
+  `the GB206 GSP-RM (gsp_ga10x.bin of 615.71.09) has this control: 136 bytes, flags 0x44`.
+- Test: 798 controls of the open tree's 615 surface are in each image at the open tree's
   sizes; five are not exported (`chipctl::gsp_controls_tests`).
 
 ### Open sources and captures
@@ -273,8 +287,8 @@ the right version produces no extra event.
    selectors in `src/nvidia/generated/g_*_nvoc.c` for which implementation the driver
    uses, and a capture of a real card where one exists (fifo-device-info.md explains
    which device-info columns the host can supply through unprivileged controls).
-   Generate `[classes]` with `caraxes/tools/gsp-classlist.py` and, when the firmware
-   image is at hand, `gsp-controls-<driver>.tsv` with `caraxes/tools/gsp-controls.py`.
+   Generate `[classes]` with `caraxes/tools/gsp-classlist.py` and name the chip's
+   `gsp_image`. A new image needs its table from `caraxes/tools/gsp-controls.py`.
    Leave out `recorded-controls.tsv` and `[recorded]` until the card's answers exist:
    the chip then refuses what it cannot answer.
 2. Implement `Chip` in `src/chip/<chip>.rs` (as `tu106.rs`) and add it to

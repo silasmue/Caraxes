@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# GB206: the RM controls of its GSP-RM, driver 615.71.09 (gsp_ga10x.bin, sha256 c420726d2c76c55f028a59f67ebd7a906563ef807c945bb3baa9e88c36bf334b).
+# gsp_ga10x.bin of driver 615.71.09 (sha256 c420726d2c76c55f028a59f67ebd7a906563ef807c945bb3baa9e88c36bf334b): the RM controls of the GSP-RM image.
 # One row per control the image exports (NVOC_EXPORTED_METHOD_DEF, src/nvidia/inc/
 # libraries/nvoc/runtime.h of the open tree): methodId, paramSize, flags (RMCTRL_FLAGS_*,
 # src/nvidia/inc/kernel/rmapi/control.h) and accessRight. Interface facts only: no

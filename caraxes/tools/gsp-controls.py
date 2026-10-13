@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-"""gsp-controls.py: the RM controls of a chip's GSP-RM image as a chip table
-(crates/vfio-user-nvgpu/chips/<chip>/gsp-controls-<driver>.tsv, src/chipctl.rs
-`GspControls`): control id, parameter size, flags and access right. Interface facts only.
+"""gsp-controls.py: the RM controls of one GSP-RM image as a table
+(crates/vfio-user-nvgpu/gsp/<image>-controls-<driver>.tsv, src/chipctl.rs `GspControls`):
+control id, parameter size, flags and access right. Interface facts only. One table per
+image; a chip names the image that serves it (`gsp_image` of chips/<chip>/chip.toml).
 
 The input is a scan of the image for its NVOC exported-method tables (arrays of
 NVOC_EXPORTED_METHOD_DEF, open-gpu-kernel-modules src/nvidia/inc/libraries/nvoc/runtime.h:
@@ -16,14 +17,15 @@ A scan is a pattern search, so a row is kept only when a second source confirms 
   --confirm FILE  the scan of another image of the same driver (gsp_tu10x.bin for
                   gsp_ga10x.bin): the same id with the same size, flags and access right
   --names FILE    the open tree's controls (caraxes/abi/gsp-<driver>/controls.tsv): the
-                  same id with the same parameter size; also the source of the names
+                  same id with the same parameter size (0 for a control without a
+                  parameter struct); also the source of the names
 A row neither confirms is left out and counted in the header. An id whose rows disagree
 stops the tool.
 
 Usage:
-  python3 caraxes/tools/gsp-controls.py --chip gb206 --driver 615.71.09 --image gsp_ga10x.bin \\
+  python3 caraxes/tools/gsp-controls.py --image gsp_ga10x.bin --driver 615.71.09 \\
       --sha256 HEX --scan SCAN.tsv --confirm OTHER.tsv \\
-      --names caraxes/abi/gsp-615.71.09/controls.tsv > chips/gb206/gsp-controls-615.71.09.tsv
+      --names caraxes/abi/gsp-615.71.09/controls.tsv > gsp/ga10x-controls-615.71.09.tsv
 
 Python 3.11 or later, standard library only.
 """
@@ -44,22 +46,22 @@ def scan(path):
 
 
 def open_controls(path):
-    """id -> (name, size or None) of a caraxes/abi controls.tsv."""
+    """id -> (name, size) of a caraxes/abi controls.tsv; a control without a parameter
+    struct has size 0."""
     out = {}
     with open(path) as f:
         rows = [l.rstrip("\n").split("\t") for l in f if not l.startswith("#")]
     col = {name: i for i, name in enumerate(rows[0])}
     for r in rows[1:]:
-        sized = r[col["params"]] != "-" and r[col["size"]].isdigit()
-        out[int(r[col["id"]], 16)] = (r[col["name"]], int(r[col["size"]]) if sized else None)
+        size = int(r[col["size"]]) if r[col["size"]].isdigit() else None
+        out[int(r[col["id"]], 16)] = (r[col["name"]], size)
     return out
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--chip", required=True)
-    ap.add_argument("--driver", required=True)
     ap.add_argument("--image", required=True, help="the image's file name, for the header")
+    ap.add_argument("--driver", required=True)
     ap.add_argument("--sha256", required=True, help="the image's sha256, for the header")
     ap.add_argument("--scan", required=True)
     ap.add_argument("--confirm", required=True)
@@ -77,8 +79,8 @@ def main():
             dropped.append(cid)
     named = sum(1 for cid, _ in kept if cid in names)
     print("# SPDX-License-Identifier: MIT")
-    print("# %s: the RM controls of its GSP-RM, driver %s (%s, sha256 %s)."
-          % (a.chip.upper(), a.driver, a.image, a.sha256))
+    print("# %s of driver %s (sha256 %s): the RM controls of the GSP-RM image."
+          % (a.image, a.driver, a.sha256))
     print("# One row per control the image exports (NVOC_EXPORTED_METHOD_DEF, src/nvidia/inc/")
     print("# libraries/nvoc/runtime.h of the open tree): methodId, paramSize, flags (RMCTRL_FLAGS_*,")
     print("# src/nvidia/inc/kernel/rmapi/control.h) and accessRight. Interface facts only: no")

@@ -67,8 +67,8 @@ Derived from the open kernel modules, the firmware image and the driver package
 - The class database: `caraxes/tools/gsp-classlist.py`. It reproduces TU106's table and gave
   GB206 its 128 classes. A card's own list is a subset: RTX 2070 96 of 101, RTX 5060 Ti 122
   of 128.
-- The control interface (ids, parameter sizes, flags): `caraxes/tools/gsp-controls.py`, 1996
-  controls for GB206.
+- The control interface (ids, parameter sizes, flags): `caraxes/tools/gsp-controls.py`, one
+  table per GSP-RM image: 2037 controls for `gsp_tu10x.bin`, 1996 for `gsp_ga10x.bin`.
 
 A capture is still the only source of:
 
