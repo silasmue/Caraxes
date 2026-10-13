@@ -14,6 +14,7 @@ pub(crate) const FILES: ChipFiles<'static> = ChipFiles {
     device_info: include_str!("../../chips/tu106/device-info.toml"),
     interrupts: include_str!("../../chips/tu106/interrupts.toml"),
     controls: include_str!("../../chips/tu106/controls.toml"),
+    recorded: Some(include_str!("../../chips/tu106/recorded-controls.tsv")),
 };
 pub(crate) const BOOT: &str = include_str!("../../chips/tu106/boot.toml");
 

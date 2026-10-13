@@ -644,6 +644,10 @@ fn config_block(c: &ConfigView) -> Vec<String> {
         paths.push("zero-based guest FB".to_string());
     }
     lines.push(format!("paths: {}", paths.join("; ")));
+    lines.push(format!(
+        "chip data: recorded answers: {}",
+        vfio_user_nvgpu::recorded::describe(a.chip.data())
+    ));
     let or_none = |v: Vec<String>| if v.is_empty() { "none".to_string() } else { v.join(" ") };
     lines.push(format!("open switches: {}", or_none(settings::set_of(c.env, Class::Open))));
     lines.push(format!("diagnostics: {}", or_none(settings::set_of(c.env, Class::Diag))));

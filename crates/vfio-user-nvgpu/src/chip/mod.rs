@@ -159,6 +159,10 @@ pub struct ChipData {
     /// `[compression]`: the card's compression facts (compression.rs); `None` for a chip
     /// whose card was never read: its guest is told no compression, whatever the switch.
     pub compression: Option<crate::compression::ComprData>,
+    /// The card's recorded control answers and the facts that go with them
+    /// (`recorded-controls.tsv` and `[recorded]`, recorded.rs); `None` for a chip without a
+    /// recording: recorded.rs then answers nothing but the class list of `classes`.
+    pub recorded: Option<crate::recorded::Recorded>,
 }
 
 impl ChipData {
@@ -441,6 +445,8 @@ pub struct ChipFiles<'a> {
     pub device_info: &'a str,
     pub interrupts: &'a str,
     pub controls: &'a str,
+    /// `recorded-controls.tsv`, for a chip whose card's answers were recorded.
+    pub recorded: Option<&'a str>,
 }
 
 // The file formats. Driver enums are strings here and numbers in [`ChipData`].
@@ -471,6 +477,8 @@ struct ChipFile {
     mig: Option<crate::families::mig::MigData>,
     #[serde(default)]
     compression: Option<crate::compression::ComprData>,
+    #[serde(default)]
+    recorded: Option<crate::recorded::CardFacts>,
 }
 
 #[derive(Deserialize)]
@@ -662,7 +670,25 @@ impl ChipData {
                 }
             }
         }
+        // The recording and its facts come together or not at all (recorded.rs).
+        let recorded = match (f.recorded, c.recorded) {
+            (Some(text), Some(facts)) => Some(crate::recorded::Recorded::parse(text, facts)?),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(format!(
+                    "chip {}: recorded-controls.tsv needs the [recorded] table of chip.toml",
+                    c.name
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "chip {}: chip.toml has [recorded], but the chip has no recorded-controls.tsv",
+                    c.name
+                ))
+            }
+        };
         Ok(ChipData {
+            recorded,
             ecc: c.ecc,
             mig: c.mig,
             compression: c.compression,

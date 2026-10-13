@@ -16,6 +16,9 @@ pub(crate) const FILES: ChipFiles<'static> = ChipFiles {
     device_info: include_str!("../../chips/gb206/device-info.toml"),
     interrupts: include_str!("../../chips/gb206/interrupts.toml"),
     controls: include_str!("../../chips/gb206/controls.toml"),
+    // No control trace of a GB206 exists (docs/wiki/captured-cards.md): recorded.rs
+    // refuses what it would answer from one.
+    recorded: None,
 };
 pub(crate) const BOOT: &str = include_str!("../../chips/gb206/boot.toml");
 

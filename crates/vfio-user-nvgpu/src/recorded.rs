@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Pure-emulation answers for the controls a host RM would answer: the RTX 2070's own
-//! answers from the native control traces (matrix/traces/610.57.04/control, extracted by
-//! caraxes/tools/recorded-controls.py into chips/tu106/recorded-controls.tsv), and chip
-//! facts for the few the traces do not cover.
+//! Pure-emulation answers for the controls a host RM would answer: a card's own answers
+//! from its native control traces (for the RTX 2070 matrix/traces/610.57.04/control,
+//! extracted by caraxes/tools/recorded-controls.py into chips/tu106/recorded-controls.tsv),
+//! and chip facts for the few the traces do not cover (`[recorded]` of chip.toml).
+//!
+//! The data are the chip's (decision D14): [`Recorded`] is loaded with the other chip tables
+//! into `ChipData::recorded`, and every answer here is built from the presented chip's own.
+//! TU106 is the one chip with a recording; a costume-ladder chip has its base's
+//! (chip/derived.rs), without the class list when it brings its own class database. A chip
+//! without a recording gets no card answer and no chip fact of another chip: its class list
+//! comes from its own class database ([`class_list`]), every other control keeps the
+//! dispatcher's refusal, and the refusal's note says so ([`no_recording`]).
 //!
 //! The Windows driver 617.14 in GSP-RM mode (the `EnableGpuFirmware` registry key) sends
 //! these from its adapter start where the Linux driver does not
@@ -21,16 +29,40 @@
 //! classes, the card's class list has none of them).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
 
+use serde::Deserialize;
+
+use crate::chip::ChipData;
 use crate::ctrl::Answer;
 use crate::ver::common as v;
 
-const TSV: &str = include_str!("../chips/tu106/recorded-controls.tsv");
+/// `[recorded]` of chip.toml: what goes with the chip's recorded-controls.tsv. The labels
+/// are the D9 labels of this module's answers; the numbers are the card facts no capture
+/// has, with their provenance in the chip file.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardFacts {
+    /// An answer the card gave: a row of the table, or built from rows.
+    pub label: String,
+    /// An answer from the chip facts.
+    pub label_chip: String,
+    /// The GR static info kgr.rs builds through [`EmuGrHost`].
+    pub label_emu_gr: String,
+    /// A slot of the GfxP pool ([`GR_GFX_POOL_QUERY_SIZE`]).
+    pub gfxp_slot_stride: u32,
+    /// `[engine id, bytes]`: the GR context buffers the recordings do not have.
+    pub gr_ctx_sizes: Vec<[u32; 2]>,
+    /// `[index, data]`: FB info no recording has.
+    pub fb_topology: Vec<[u32; 2]>,
+    /// SUSPEND_RESUME_RSVD_SIZE is the emulated FB over this.
+    pub fb_suspend_resume_rsvd_div: u64,
+    pub pes_per_gpc: u32,
+    pub tpcs_per_pes: u32,
+    pub zcull_mask: u32,
+}
 
-pub const LABEL: &str =
-    "card (native control trace of the RTX 2070 on 610.57.04, chips/tu106/recorded-controls.tsv)";
-pub const LABEL_CHIP: &str = "chip (pure emulation: TU106 facts, recorded.rs)";
+/// The D9 label of a class list built from the chip's class database.
+pub const LABEL_CLASSES: &str = "chip (class database, chip.toml [classes])";
 
 pub const FB_GET_INFO_V2: u32 = 0x2080_1303;
 pub const BUS_GET_INFO_V2: u32 = 0x2080_1823;
@@ -38,6 +70,10 @@ pub const GRMGR_GET_GR_FS_INFO: u32 = 0x2080_3801;
 pub const GPU_QUERY_FUNCTION_STATUS: u32 = 0x2080_0173;
 pub const INTERNAL_GET_ENABLED_SEC2_CLASSES: u32 = 0x2080_0AAF;
 pub const FIFO_GET_ENGINE_CONTEXT_PROPERTIES: u32 = 0x0080_1707;
+/// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (`{numClasses u32, classList u32[200]}`,
+/// ctrl0080gpu.h): the kernel RM answers it itself, so only a Windows KMD sends it to GSP.
+pub const GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
+const CLASSLIST_MAX: usize = 200;
 /// GSS-legacy clock commands (no public layout): `{flags u32, count u32, entries[]}`, each
 /// entry keyed by its clock domain. The recordings have one domain per call, the Windows
 /// KMD asks several in one; [`ENTRY_LISTS`] answers each entry from its recorded twin.
@@ -66,11 +102,9 @@ pub const ENTRY_LISTS: [EntryList; 2] = [
 ];
 /// `GR_GFX_POOL_QUERY_SIZE` (ctrl2080gr.h:1272-1307): the Windows KMD sizes its graphics
 /// preemption (GfxP) pool with it. The card refuses it to a user client, so no capture has
-/// its numbers: a slot is the card's graphics-preemption buffer (engine 0xb, 0x10f300) in
-/// 4 KiB pages, a control structure of 64 bytes plus 16 per slot in 4 KiB pages, 64 KiB
-/// pool alignment.
+/// its numbers: a slot is the chip's `gfxp_slot_stride`, a control structure of 64 bytes
+/// plus 16 per slot in 4 KiB pages, 64 KiB pool alignment.
 pub const GR_GFX_POOL_QUERY_SIZE: u32 = 0x2080_121F;
-const GFXP_SLOT_STRIDE: u32 = 0x11_0000;
 /// `GR_GFX_POOL_INITIALIZE`, `_ADD_SLOTS`, `_REMOVE_SLOTS` (ctrl2080gr.h:1310-1400): the pool
 /// and its control structure are the KMD's memory; nothing executes on the emulated GR, so
 /// the device acknowledges them (NV_OK, request unchanged).
@@ -164,33 +198,29 @@ pub const GSS_LEGACY_GPU_59: u32 = 0x2080_8159;
 /// `CARAXES_LPWR_2806_OK=1`, to test whether its refusal is the gate.
 pub const LPWR_2806: u32 = 0x2080_2806;
 pub const LPWR_2806_ENV: &str = "CARAXES_LPWR_2806_OK";
-/// The main GR context size the device reports (no capture has it; generous, the
-/// zcull buffer alone is 0x78600 on the card): 2 MiB, 4 KiB aligned.
-const GR_MAIN_CTX_SIZE: u32 = 0x20_0000;
-
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1F;
 const NV_ERR_INSUFFICIENT_PERMISSIONS: u32 = 0x1B;
 
 /// FB info indices (ctrl2080fb.h:318-390) the device answers from the emulated FB.
 const FB_LARGEST_FREE_REGION_SIZE_KB: u32 = 0x12;
 const FB_ZERO_BASES: [u32; 3] = [0x11, 0x13, 0x1E];
-/// SUSPEND_RESUME_RSVD_SIZE (bytes, not KiB): the card reserves 512 MiB of its 8 GiB for the
-/// FB save/restore; the emulated FB gets the same sixteenth, not the card's absolute size.
+/// SUSPEND_RESUME_RSVD_SIZE (bytes, not KiB): the chip's share of the emulated FB
+/// (`fb_suspend_resume_rsvd_div`), not the card's absolute size.
 const FB_SUSPEND_RESUME_RSVD: u32 = 0x29;
-/// PARTITION_COUNT, PARTITION_MASK and LTC_MASK, which no recording has: the card's four
-/// FBPs (FBP_COUNT 4, FBP_MASK 0xf recorded) and eight LTCs (LTC_COUNT 8 recorded).
-const FB_TOPOLOGY: [(u32, u32); 3] = [(0x04, 4), (0x14, 0xF), (0x2B, 0xFF)];
 /// BUS info indices of the host's PCI topology (ctrl2080bus.h:348-350): not the guest's.
 const BUS_TOPOLOGY: [u32; 3] = [0x0F, 0x10, 0x11];
 
+#[derive(Debug)]
 struct Entry {
     status: u32,
     answer: Vec<u8>,
     source: String,
 }
 
-/// The parsed table.
+/// A chip's recorded data: the parsed table and the facts that go with it.
+#[derive(Debug)]
 pub struct Recorded {
+    pub facts: CardFacts,
     exact: HashMap<(u32, Vec<u8>), Entry>,
     /// index → data of the index-list controls, from every recorded answer.
     index: HashMap<u32, BTreeMap<u32, u32>>,
@@ -234,8 +264,13 @@ fn list_entries(b: &[u8]) -> usize {
 }
 
 impl Recorded {
-    pub fn parse(text: &str) -> Result<Self, String> {
+    /// Parse a chip's recorded-controls.tsv; `facts` is its `[recorded]` table.
+    pub fn parse(text: &str, facts: CardFacts) -> Result<Self, String> {
+        if facts.fb_suspend_resume_rsvd_div == 0 || facts.tpcs_per_pes == 0 || facts.pes_per_gpc >= 32 {
+            return Err("chip.toml [recorded]: fb_suspend_resume_rsvd_div and tpcs_per_pes must not be 0, pes_per_gpc below 32".into());
+        }
         let mut r = Recorded {
+            facts,
             exact: HashMap::new(),
             index: HashMap::new(),
             entries: HashMap::new(),
@@ -294,16 +329,56 @@ impl Recorded {
             .map(|e| (e.status, e.answer.as_slice()))
     }
 
-    /// The embedded table (a malformed file fails the unit test, not the device).
-    pub fn get() -> &'static Recorded {
-        static T: OnceLock<Recorded> = OnceLock::new();
-        T.get_or_init(|| {
-            Recorded::parse(TSV).unwrap_or(Recorded {
-                exact: HashMap::new(),
-                index: HashMap::new(),
-                entries: HashMap::new(),
-            })
-        })
+    /// The number of recorded requests.
+    pub fn len(&self) -> usize {
+        self.exact.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    /// Whether the table has a row of `cmd`.
+    pub fn has(&self, cmd: u32) -> bool {
+        self.exact.keys().any(|(c, _)| *c == cmd)
+    }
+
+    /// Drop every row of `cmd`: a ladder chip does not take from its base's recording what
+    /// its own tables say otherwise (chip/derived.rs).
+    pub fn forget(&mut self, cmd: u32) {
+        self.exact.retain(|(c, _), _| *c != cmd);
+        self.index.remove(&cmd);
+        self.entries.remove(&cmd);
+    }
+}
+
+/// The note of a refusal on a chip without a recording, or `None` for a chip with one: no
+/// answer here ever comes from another chip's card.
+pub fn no_recording(chip: &ChipData) -> Option<String> {
+    chip.recorded.is_none().then(|| {
+        format!(
+            "; no recorded answers for {} (chips/{} has no recorded-controls.tsv): refused, never answered from another chip's card",
+            chip.short_name, chip.name
+        )
+    })
+}
+
+/// What the chip data hold for this module, for the configuration block.
+pub fn describe(chip: &ChipData) -> String {
+    match &chip.recorded {
+        Some(t) => format!(
+            "{} recorded requests answer unmodelled controls [{}]",
+            t.len(),
+            t.facts.label
+        ),
+        None => format!(
+            "none for {}: an unmodelled control is refused, the class list is {}; {EMU_GR_ENV}, {PREFER_RECORDED_ENV}, {WIN_ACKS_ENV} and {LPWR_2806_ENV} answer nothing",
+            chip.short_name,
+            match &chip.classes {
+                Some(db) => format!("the chip's own ({} classes)", db.ids.len()),
+                None => "refused too (no class database)".into(),
+            }
+        ),
     }
 }
 
@@ -356,9 +431,9 @@ fn ok(params: Vec<u8>, label: &'static str, note: String) -> Answer {
     }
 }
 
-/// The answer to `cmd` with request `params`, or `None` when nothing recorded or known fits.
-pub fn answer(cmd: u32, params: &[u8], f: &Facts) -> Option<Answer> {
-    let t = Recorded::get();
+/// The answer of `chip` to `cmd` with request `params`, or `None` when nothing the chip has
+/// recorded or knows fits.
+pub fn answer(chip: &'static ChipData, cmd: u32, params: &[u8], f: &Facts) -> Option<Answer> {
     let n = params.len();
     if ack_extra(cmd) {
         return Some(ok(
@@ -367,6 +442,11 @@ pub fn answer(cmd: u32, params: &[u8], f: &Facts) -> Option<Answer> {
             format!("{cmd:#x}: acknowledged ({n} bytes)"),
         ));
     }
+    // No recording of this chip: nothing below is its own but the class database.
+    let Some(t) = chip.recorded.as_ref() else {
+        return class_list(chip, cmd, params);
+    };
+    let (label, label_chip) = (t.facts.label.as_str(), t.facts.label_chip.as_str());
     if let Some(e) = t.exact.get(&(cmd, params.to_vec())) {
         let mut b = e.answer.clone();
         b.resize(n, 0);
@@ -377,39 +457,41 @@ pub fn answer(cmd: u32, params: &[u8], f: &Facts) -> Option<Answer> {
         return Some(Answer {
             status: e.status,
             params: b,
-            label: LABEL,
+            label,
             note: format!("recorded answer, exact request ({})", e.source),
         });
     }
     match cmd {
         FB_GET_INFO_V2 | BUS_GET_INFO_V2 => Some(list(t, cmd, params, f)),
-        GRMGR_GET_GR_FS_INFO => Some(gr_fs_info(params, f)),
+        GRMGR_GET_GR_FS_INFO => Some(gr_fs_info(t, params, f)),
         GPU_QUERY_FUNCTION_STATUS => Some(ok(
             vec![0; n],
-            LABEL_CHIP,
+            label_chip,
             "gpu query function status: no XUSB or PPC function (statusMask 0)".into(),
         )),
         INTERNAL_GET_ENABLED_SEC2_CLASSES => Some(ok(
             vec![0; n],
-            LABEL_CHIP,
+            label_chip,
             "enabled SEC2 classes: none (the card's class list has no SEC2 class)".into(),
         )),
-        FIFO_GET_ENGINE_CONTEXT_PROPERTIES => Some(engine_ctx(params)),
+        FIFO_GET_ENGINE_CONTEXT_PROPERTIES => Some(engine_ctx(t, params)),
         0x2080_0160 => Some(ok(
             vec![0; n],
-            LABEL_CHIP,
+            label_chip,
             "vpr caps: no VPR (minStart/maxEnd 0) in the emulated FB".into(),
         )),
         0x2080_1110 | 0x2080_1812 | 0x2080_220D => Some(ok(
             params.to_vec(),
-            LABEL_CHIP,
+            label_chip,
             format!("{cmd:#x}: acknowledged for the Windows KMD (nothing applied)"),
         )),
         c if ENTRY_LISTS.iter().any(|l| l.cmd == c) => entry_list(t, c, params),
-        GR_GFX_POOL_QUERY_SIZE => Some(gfx_pool_query_size(params)),
+        GR_GFX_POOL_QUERY_SIZE => Some(gfx_pool_query_size(t, params)),
+        // The base's recorded class list was dropped for this chip's own database.
+        GPU_GET_CLASSLIST_V2 if !t.has(cmd) => class_list(chip, cmd, params),
         FIFO_WINDOWS_1111 => Some(ok(
             params.to_vec(),
-            LABEL_CHIP,
+            label_chip,
             format!(
                 "fifo 0x1111 (Windows): acknowledged for objects {:#x}/{:#x}, memory {:#x}",
                 get32(params, 0),
@@ -419,75 +501,94 @@ pub fn answer(cmd: u32, params: &[u8], f: &Facts) -> Option<Answer> {
         )),
         c if GR_GFX_POOL_MANAGE.contains(&c) => Some(ok(
             params.to_vec(),
-            LABEL_CHIP,
+            label_chip,
             format!("gfx pool {c:#x}: acknowledged (the pool is the KMD's memory; no GR executes)"),
         )),
         GSS_LEGACY_GPU_59 => Some(ok(
             params.to_vec(),
-            LABEL,
+            label,
             "gss legacy gpu 0x59: NV_OK, request unchanged (as the card answered the recorded cuInit one)".into(),
         )),
         LPWR_2806 if std::env::var(LPWR_2806_ENV).is_ok_and(|v| v == "1") => Some(ok(
             vec![0; n],
-            LABEL_CHIP,
+            label_chip,
             format!("lpwr 0x2806: NV_OK, zeros ({LPWR_2806_ENV}=1)"),
         )),
         _ => None,
     }
 }
 
-/// The GR context buffer sizes by `NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_*`
-/// (ctrl0080fifo.h:120-146), 4 KiB aligned. Only zcull (8) is the card's (recorded); the
-/// rest is chosen generously (no capture has them), the same for the public FIFO and GR
-/// controls and the kernel's context buffer info. Engines 1-7 are not GR buffers.
-pub fn gr_ctx_size(id: u32) -> Option<u32> {
-    if let Some((_, sz)) = recorded_ctx(id) {
-        return sz;
+/// [`GPU_GET_CLASSLIST_V2`] from the chip's own class database (chip.toml `[classes]`), in
+/// ascending order; `None` for another control, a chip without a database (it is refused,
+/// not guessed) or a block too short for the list.
+pub fn class_list(chip: &'static ChipData, cmd: u32, params: &[u8]) -> Option<Answer> {
+    if cmd != GPU_GET_CLASSLIST_V2 {
+        return None;
     }
-    Some(match id {
-        0 => GR_MAIN_CTX_SIZE,
-        8 => 0x7_8600,
-        9 => 0x2_0000,
-        0xA | 0xB | 0x13 | 0x15 => GFXP_SLOT_STRIDE,
-        0xC | 0xF | 0x10 | 0x14 | 0x17 | 0x18 | 0x19 => 0x1_0000,
-        0xD | 0xE | 0x11 | 0x12 => 0x8_0000,
-        0x16 => 0x1000,
-        _ => return None,
-    })
+    let db = chip.classes.as_ref()?;
+    let mut ids = db.ids.clone();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() > CLASSLIST_MAX || params.len() < 4 + 4 * ids.len() {
+        return None;
+    }
+    let mut b = vec![0u8; params.len()];
+    put32(&mut b, 0, ids.len() as u32);
+    for (i, id) in ids.iter().enumerate() {
+        put32(&mut b, 4 + 4 * i, *id);
+    }
+    Some(ok(
+        b,
+        LABEL_CLASSES,
+        format!("class list v2: the {} classes of {} ({})", ids.len(), chip.short_name, db.source),
+    ))
 }
 
-/// The card's own FIFO_GET_ENGINE_CONTEXT_PROPERTIES answer for `id` (the KMD-block capture
-/// has engines 0-0x10): `Some((alignment, Some(size)))`, or `Some((0, None))` where the card
-/// refused it.
-fn recorded_ctx(id: u32) -> Option<(u32, Option<u32>)> {
-    let mut req = vec![0u8; 12];
-    put32(&mut req, 0, id);
-    let e = Recorded::get().exact.get(&(FIFO_GET_ENGINE_CONTEXT_PROPERTIES, req))?;
-    Some(if e.status == 0 {
-        (get32(&e.answer, 4), Some(get32(&e.answer, 8)))
-    } else {
-        (0, None)
-    })
-}
+impl Recorded {
+    /// The GR context buffer sizes by `NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_*`
+    /// (ctrl0080fifo.h:120-146), 4 KiB aligned: the card's where it is recorded, else the
+    /// chip's `gr_ctx_sizes`, the same for the public FIFO and GR controls and the kernel's
+    /// context buffer info.
+    pub fn gr_ctx_size(&self, id: u32) -> Option<u32> {
+        if let Some((_, sz)) = self.recorded_ctx(id) {
+            return sz;
+        }
+        self.facts.gr_ctx_sizes.iter().find(|e| e[0] == id).map(|e| e[1])
+    }
 
-fn gr_ctx_align(id: u32) -> u32 {
-    match recorded_ctx(id) {
-        Some((a, Some(_))) if a != 0 => a,
-        _ => 0x1000,
+    /// The card's own FIFO_GET_ENGINE_CONTEXT_PROPERTIES answer for `id` (the KMD-block capture
+    /// has engines 0-0x10): `Some((alignment, Some(size)))`, or `Some((0, None))` where the card
+    /// refused it.
+    fn recorded_ctx(&self, id: u32) -> Option<(u32, Option<u32>)> {
+        let mut req = vec![0u8; 12];
+        put32(&mut req, 0, id);
+        let e = self.exact.get(&(FIFO_GET_ENGINE_CONTEXT_PROPERTIES, req))?;
+        Some(if e.status == 0 {
+            (get32(&e.answer, 4), Some(get32(&e.answer, 8)))
+        } else {
+            (0, None)
+        })
+    }
+
+    fn gr_ctx_align(&self, id: u32) -> u32 {
+        match self.recorded_ctx(id) {
+            Some((a, Some(_))) if a != 0 => a,
+            _ => 0x1000,
+        }
     }
 }
 
 /// `FIFO_GET_ENGINE_CONTEXT_PROPERTIES` ({engineId, alignment, size}, ctrl0080fifo.h:92-135)
-/// for an engine the recordings do not have: [`gr_ctx_size`]; any other engine
+/// for an engine the recordings do not have: [`Recorded::gr_ctx_size`]; any other engine
 /// INVALID_ARGUMENT, one of the documented statuses.
-fn engine_ctx(params: &[u8]) -> Answer {
+fn engine_ctx(t: &'static Recorded, params: &[u8]) -> Answer {
     let mut b = params.to_vec();
     b.resize(params.len().max(12), 0);
     let id = get32(&b, 0) & 0x1F;
-    let size = gr_ctx_size(id);
+    let size = t.gr_ctx_size(id);
     let st = match size {
         Some(sz) => {
-            put32(&mut b, 4, gr_ctx_align(id));
+            put32(&mut b, 4, t.gr_ctx_align(id));
             put32(&mut b, 8, sz);
             v::NV_OK
         }
@@ -497,14 +598,14 @@ fn engine_ctx(params: &[u8]) -> Answer {
     Answer {
         status: st,
         params: b,
-        label: LABEL_CHIP,
+        label: t.facts.label_chip.as_str(),
         note: format!("engine context properties: engine {id:#x}"),
     }
 }
 
 /// An entry-list control, each entry from the recorded one of its key; `None` if a key was
 /// never recorded.
-fn entry_list(t: &Recorded, cmd: u32, params: &[u8]) -> Option<Answer> {
+fn entry_list(t: &'static Recorded, cmd: u32, params: &[u8]) -> Option<Answer> {
     let l = ENTRY_LISTS.iter().find(|l| l.cmd == cmd)?;
     let m = t.entries.get(&cmd)?;
     let mut b = params.to_vec();
@@ -516,14 +617,15 @@ fn entry_list(t: &Recorded, cmd: u32, params: &[u8]) -> Option<Answer> {
     }
     Some(ok(
         b,
-        LABEL,
+        t.facts.label.as_str(),
         format!("entry list {cmd:#x}: keys [{}] from the recordings", keys.join(" ")),
     ))
 }
 
 /// `{maxSlots u32, slotStride u32, ctrlStructSize u64, ctrlStructAlign u64, poolSize u64,
 /// poolAlign u64}`; `maxSlots` must be non-zero.
-fn gfx_pool_query_size(params: &[u8]) -> Answer {
+fn gfx_pool_query_size(t: &'static Recorded, params: &[u8]) -> Answer {
+    let stride = t.facts.gfxp_slot_stride;
     let mut b = params.to_vec();
     b.resize(params.len().max(40), 0);
     let slots = get32(&b, 0);
@@ -531,10 +633,10 @@ fn gfx_pool_query_size(params: &[u8]) -> Answer {
         NV_ERR_INVALID_ARGUMENT
     } else {
         let ctrl = (64 + 16 * slots as u64).div_ceil(0x1000) * 0x1000;
-        put32(&mut b, 4, GFXP_SLOT_STRIDE);
+        put32(&mut b, 4, stride);
         b[8..16].copy_from_slice(&ctrl.to_le_bytes());
         b[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
-        b[24..32].copy_from_slice(&(slots as u64 * GFXP_SLOT_STRIDE as u64).to_le_bytes());
+        b[24..32].copy_from_slice(&(slots as u64 * stride as u64).to_le_bytes());
         b[32..40].copy_from_slice(&0x1_0000u64.to_le_bytes());
         v::NV_OK
     };
@@ -542,13 +644,13 @@ fn gfx_pool_query_size(params: &[u8]) -> Answer {
     Answer {
         status: st,
         params: b,
-        label: LABEL_CHIP,
-        note: format!("gfx pool query size: maxSlots {slots}, slot stride {GFXP_SLOT_STRIDE:#x}"),
+        label: t.facts.label_chip.as_str(),
+        note: format!("gfx pool query size: maxSlots {slots}, slot stride {stride:#x}"),
     }
 }
 
 /// An index-list control: every requested index from the recordings, sizes from `f`.
-fn list(t: &Recorded, cmd: u32, params: &[u8], f: &Facts) -> Answer {
+fn list(t: &'static Recorded, cmd: u32, params: &[u8], f: &Facts) -> Answer {
     let mut b = params.to_vec();
     let empty = BTreeMap::new();
     let m = t.index.get(&cmd).unwrap_or(&empty);
@@ -561,9 +663,11 @@ fn list(t: &Recorded, cmd: u32, params: &[u8], f: &Facts) -> Answer {
             FB_GET_INFO_V2 if v::FB_INFO_SIZE_INDICES.contains(&idx) => kib,
             FB_GET_INFO_V2 if idx == FB_LARGEST_FREE_REGION_SIZE_KB => kib,
             FB_GET_INFO_V2 if FB_ZERO_BASES.contains(&idx) => 0,
-            FB_GET_INFO_V2 if idx == FB_SUSPEND_RESUME_RSVD => (f.fb_bytes / 16).min(u32::MAX as u64) as u32,
-            FB_GET_INFO_V2 if FB_TOPOLOGY.iter().any(|t| t.0 == idx) => {
-                FB_TOPOLOGY.iter().find(|t| t.0 == idx).unwrap().1
+            FB_GET_INFO_V2 if idx == FB_SUSPEND_RESUME_RSVD => {
+                (f.fb_bytes / t.facts.fb_suspend_resume_rsvd_div).min(u32::MAX as u64) as u32
+            }
+            FB_GET_INFO_V2 if t.facts.fb_topology.iter().any(|e| e[0] == idx) => {
+                t.facts.fb_topology.iter().find(|e| e[0] == idx).unwrap()[1]
             }
             BUS_GET_INFO_V2 if BUS_TOPOLOGY.contains(&idx) => 0,
             _ => match m.get(&idx) {
@@ -579,7 +683,7 @@ fn list(t: &Recorded, cmd: u32, params: &[u8], f: &Facts) -> Answer {
     let what = if cmd == FB_GET_INFO_V2 { "fb info v2" } else { "bus info v2" };
     ok(
         b,
-        LABEL,
+        t.facts.label.as_str(),
         format!(
             "{what}: {} entries from the recordings (sizes: {} MiB FB){}",
             list_entries(params),
@@ -596,7 +700,7 @@ fn list(t: &Recorded, cmd: u32, params: &[u8], f: &Facts) -> Answer {
 /// `GRMGR_GET_GR_FS_INFO` (ctrl2080grmgr.h:257-297): `numQueries` u16 at 0, the queries at
 /// 8, 20 bytes each (`queryType` u16, `status` u32 at +4, the 12-byte union at +8; the
 /// recorded answer is laid out so: 96 queries in 1928 bytes).
-fn gr_fs_info(params: &[u8], f: &Facts) -> Answer {
+fn gr_fs_info(t: &'static Recorded, params: &[u8], f: &Facts) -> Answer {
     const Q: usize = 8;
     const STRIDE: usize = 20;
     let mut b = params.to_vec();
@@ -608,7 +712,6 @@ fn gr_fs_info(params: &[u8], f: &Facts) -> Answer {
     let gpc_mask = (1u32 << f.gpcs) - 1;
     let tpc_mask = (1u32 << f.tpcs_per_gpc) - 1;
     let mut types = Vec::new();
-    let t = Recorded::get();
     for i in 0..count {
         let q = Q + STRIDE * i;
         let ty = u16::from_le_bytes([b[q], b[q + 1]]);
@@ -641,9 +744,9 @@ fn gr_fs_info(params: &[u8], f: &Facts) -> Answer {
                 put32(&mut b, d + 4, tpc_mask);
                 v::NV_OK
             }
-            // Three PES per GPC of six TPCs (GV100/TU10x GPC layout).
+            // Every PES of the GPC (the chip's `pes_per_gpc`).
             4 => {
-                put32(&mut b, d + 4, 0x7);
+                put32(&mut b, d + 4, (1u32 << t.facts.pes_per_gpc) - 1);
                 v::NV_OK
             }
             // CHIPLET_SYSPIPE_MASK, CHIPLET_GRAPHICS_SYSPIPE_MASK: the one GR.
@@ -675,7 +778,7 @@ fn gr_fs_info(params: &[u8], f: &Facts) -> Answer {
     }
     ok(
         b,
-        LABEL_CHIP,
+        t.facts.label_chip.as_str(),
         format!(
             "gr fs info: {count} queries (types {}; * the card's): {} GPCs, TPC mask {tpc_mask:#x}",
             types.join(","),
@@ -693,6 +796,20 @@ mod tests {
         gpcs: 3,
         tpcs_per_gpc: 6,
     };
+
+    fn tu106() -> &'static ChipData {
+        crate::chip::by_name("tu106").unwrap().data()
+    }
+
+    /// The TU106's recording (chips/tu106/recorded-controls.tsv and `[recorded]`).
+    fn card() -> &'static Recorded {
+        tu106().recorded.as_ref().unwrap()
+    }
+
+    /// The module's answer on the TU106.
+    fn answer(cmd: u32, params: &[u8], f: &Facts) -> Option<Answer> {
+        super::answer(tu106(), cmd, params, f)
+    }
 
     #[test]
     fn host_answers_are_recorded_in_the_table_format() {
@@ -721,7 +838,7 @@ mod tests {
 
     #[test]
     fn the_embedded_table_parses() {
-        let t = Recorded::parse(TSV).unwrap();
+        let t = card();
         assert!(t.exact.len() >= 15);
         // The card's bus type is PCIe (3) and its RAM type GDDR6 (0x11 recorded).
         assert_eq!(t.index[&BUS_GET_INFO_V2].get(&0), Some(&3));
@@ -734,7 +851,7 @@ mod tests {
     #[test]
     fn classlist_v2_is_the_cards() {
         let a = answer(0x0080_0292, &[0u8; 804], &F).unwrap();
-        assert_eq!((a.status, a.params.len(), a.label), (0, 804, LABEL));
+        assert_eq!((a.status, a.params.len(), a.label), (0, 804, card().facts.label.as_str()));
         assert_eq!(get32(&a.params, 0), 96);
         let classes: Vec<u32> = (0..96).map(|i| get32(&a.params, 4 + 4 * i)).collect();
         assert!(classes.contains(&0xC597) && classes.contains(&0xC5B5));
@@ -759,10 +876,11 @@ mod tests {
     fn permission_refusals_are_not_the_cards_answer() {
         let mut q = vec![0u8; 40];
         q[0] = 4;
+        let label_chip = card().facts.label_chip.as_str();
         let a = answer(GR_GFX_POOL_QUERY_SIZE, &q, &F).unwrap();
-        assert_eq!((a.status, a.label), (0, LABEL_CHIP));
+        assert_eq!((a.status, a.label), (0, label_chip));
         let a = answer(INTERNAL_GET_ENABLED_SEC2_CLASSES, &[0u8; 3], &F).unwrap();
-        assert_eq!((a.status, a.label), (0, LABEL_CHIP));
+        assert_eq!((a.status, a.label), (0, label_chip));
     }
 
     #[test]
@@ -780,7 +898,7 @@ mod tests {
         assert_eq!((a.status, get32(&a.params, 8)), (0, 0x10_F300));
         p[0] = 3;
         let a = answer(FIFO_GET_ENGINE_CONTEXT_PROPERTIES, &p, &F).unwrap();
-        assert!(gr_ctx_size(0x1A).is_none());
+        assert!(card().gr_ctx_size(0x1A).is_none());
         assert_eq!(a.status, v::NV_ERR_NOT_SUPPORTED, "the card refuses engine 3");
         p[0] = 0x11;
         let a = answer(FIFO_GET_ENGINE_CONTEXT_PROPERTIES, &p, &F).unwrap();
@@ -789,8 +907,9 @@ mod tests {
         q[0] = 8;
         let a = answer(GR_GFX_POOL_QUERY_SIZE, &q, &F).unwrap();
         assert_eq!(a.status, 0);
-        assert_eq!(get32(&a.params, 4), GFXP_SLOT_STRIDE);
-        assert_eq!(u64::from_le_bytes(a.params[24..32].try_into().unwrap()), 8 * GFXP_SLOT_STRIDE as u64);
+        let stride = card().facts.gfxp_slot_stride;
+        assert_eq!((stride, get32(&a.params, 4)), (0x11_0000, stride));
+        assert_eq!(u64::from_le_bytes(a.params[24..32].try_into().unwrap()), 8 * stride as u64);
         assert_eq!(answer(GR_GFX_POOL_QUERY_SIZE, &[0u8; 40], &F).unwrap().status, NV_ERR_INVALID_ARGUMENT);
         let mut g = vec![0u8; 332];
         g[0] = 1;
@@ -888,7 +1007,7 @@ mod tests {
         assert_eq!(q(3, 4), NV_ERR_INVALID_ARGUMENT);
         assert_eq!(q(4, 4), v::NV_ERR_NOT_SUPPORTED);
         // The recorded CUDA request (three chiplet GPC maps) gives the card's answer.
-        let t = Recorded::get();
+        let t = card();
         let (req, e) = t
             .exact
             .iter()
@@ -897,7 +1016,7 @@ mod tests {
             .unwrap();
         let a = answer(GRMGR_GET_GR_FS_INFO, &req, &F).unwrap();
         assert_eq!(a.params, e.answer);
-        let s = gr_fs_info(&req, &F);
+        let s = gr_fs_info(t, &req, &F);
         assert_eq!(s.params, e.answer, "the synthesized answer equals the card's");
     }
 }
@@ -914,22 +1033,21 @@ pub fn emu_gr() -> bool {
     std::env::var(EMU_GR_ENV).is_ok_and(|v| v == "1")
 }
 
-pub const LABEL_EMU_GR: &str =
-    "card+chip (pure emulation: kgr from the recorded GR controls and TU106 facts, recorded.rs EmuGrHost)";
-
 /// A stand-in for the host RM that kgr.rs asks for the public GR controls: the card's
 /// recorded answers (GPC and TPC masks, global SM order, caps), the chip facts for the rest
-/// (TPCs per GPC, zcull mask 0xf, three PES per GPC, the graphics GPC/TPC info), and
-/// [`gr_ctx_size`] for the context buffers. Anything else is NOT_SUPPORTED, which kgr.rs
-/// treats as it treats a host that lacks the control.
+/// (TPCs per GPC, the zcull mask, the PES per GPC, the graphics GPC/TPC info), and
+/// [`Recorded::gr_ctx_size`] for the context buffers. Anything else is NOT_SUPPORTED, which
+/// kgr.rs treats as it treats a host that lacks the control. Only a chip with a recording
+/// has one (ctrl.rs): the label of what it builds is the chip's `label_emu_gr`.
 pub struct EmuGrHost {
     pub facts: Facts,
+    pub recorded: &'static Recorded,
 }
 
 impl crate::ctrl::HostRm for EmuGrHost {
     fn control(&mut self, _class: u32, cmd: u32, params: &mut [u8]) -> u32 {
         use crate::ver::common as v;
-        let t = Recorded::get();
+        let t = self.recorded;
         if let Some(e) = t.exact.get(&(cmd, params.to_vec())) {
             let n = params.len().min(e.answer.len());
             params[..n].copy_from_slice(&e.answer[..n]);
@@ -939,13 +1057,13 @@ impl crate::ctrl::HostRm for EmuGrHost {
         let gpc = get32(params, 0);
         match cmd {
             v::CMD_GR_GET_NUM_TPCS_FOR_GPC if gpc < f.gpcs => put32(params, 4, f.tpcs_per_gpc),
-            v::CMD_GR_GET_ZCULL_MASK if gpc < f.gpcs => put32(params, 4, 0xF),
+            v::CMD_GR_GET_ZCULL_MASK if gpc < f.gpcs => put32(params, 4, t.facts.zcull_mask),
             v::CMD_GPU_GET_PES_INFO if gpc < f.gpcs => {
                 let hl = crate::hostabi::current();
-                put32(params, hl.pes_info_num_pes, 3);
-                // Two TPCs per PES (the host capture: numPesInGpc 3, activePesMask 0x7).
-                for t in 0..(f.tpcs_per_gpc as usize).min(hl.pes_info_map_len) {
-                    put32(params, hl.pes_info_tpc_to_pes_map + 4 * t, (t / 2) as u32);
+                put32(params, hl.pes_info_num_pes, t.facts.pes_per_gpc);
+                // The chip's TPCs per PES, in order.
+                for tpc in 0..(f.tpcs_per_gpc as usize).min(hl.pes_info_map_len) {
+                    put32(params, hl.pes_info_tpc_to_pes_map + 4 * tpc, tpc as u32 / t.facts.tpcs_per_pes);
                 }
             }
             v::CMD_GR_GET_GFX_GPC_AND_TPC_INFO => {
@@ -953,10 +1071,10 @@ impl crate::ctrl::HostRm for EmuGrHost {
                 put32(params, v::GR_ROUTED_OUT, f.gpcs * f.tpcs_per_gpc);
             }
             v::CMD_GR_GET_ENGINE_CONTEXT_PROPERTIES => {
-                match gr_ctx_size(get32(params, v::PUB_CTX_PROPS_ENGINE_ID)) {
+                match t.gr_ctx_size(get32(params, v::PUB_CTX_PROPS_ENGINE_ID)) {
                     Some(sz) => {
                         put32(params, v::PUB_CTX_PROPS_SIZE, sz);
-                        put32(params, v::PUB_CTX_PROPS_ALIGNMENT, gr_ctx_align(get32(params, v::PUB_CTX_PROPS_ENGINE_ID)));
+                        put32(params, v::PUB_CTX_PROPS_ALIGNMENT, t.gr_ctx_align(get32(params, v::PUB_CTX_PROPS_ENGINE_ID)));
                     }
                     None => return v::NV_ERR_NOT_SUPPORTED,
                 }
@@ -985,7 +1103,8 @@ mod emu_gr_tests {
     fn kgr_static_info_case() {
         let chip = crate::fixture::rtx2070().chip.data();
         let facts = Facts { fb_bytes: 1 << 30, gpcs: 3, tpcs_per_gpc: 6 };
-        let mut h: Box<dyn crate::ctrl::HostRm> = Box::new(EmuGrHost { facts });
+        let recorded = chip.recorded.as_ref().unwrap();
+        let mut h: Box<dyn crate::ctrl::HostRm> = Box::new(EmuGrHost { facts, recorded });
         let l = crate::ver::layouts();
         let fs = &l.fs;
         let a = crate::kgr::answer(chip, v::CMD_INTERNAL_STATIC_KGR_GET_FLOORSWEEPING_MASKS, &vec![0; fs.params], Some(&mut h)).unwrap();
@@ -1019,8 +1138,13 @@ mod golden {
     use std::collections::BTreeMap;
 
     const GOLDEN: &str = include_str!("../chips/tu106/recorded-golden.tsv");
+    const TSV: &str = include_str!("../chips/tu106/recorded-controls.tsv");
 
-    const FACTS: [Facts; 3] = [
+    fn tu106() -> &'static ChipData {
+        crate::chip::by_name("tu106").unwrap().data()
+    }
+
+    pub(super) const FACTS: [Facts; 3] = [
         Facts { fb_bytes: 1 << 30, gpcs: 3, tpcs_per_gpc: 6 },
         Facts { fb_bytes: 8 << 30, gpcs: 3, tpcs_per_gpc: 6 },
         Facts { fb_bytes: 4 << 30, gpcs: 1, tpcs_per_gpc: 1 },
@@ -1033,15 +1157,15 @@ mod golden {
 
     /// The module's answer to one request, as the device asks for it.
     fn ask(cmd: u32, req: &[u8], f: &Facts) -> Option<Answer> {
-        answer(cmd, req, f)
+        answer(tu106(), cmd, req, f)
     }
 
     fn emu_gr(facts: Facts) -> EmuGrHost {
-        EmuGrHost { facts }
+        EmuGrHost { facts, recorded: tu106().recorded.as_ref().unwrap() }
     }
 
     fn ctx_size(id: u32) -> Option<u32> {
-        gr_ctx_size(id)
+        tu106().recorded.as_ref().unwrap().gr_ctx_size(id)
     }
 
     /// Requests the recorded table does not hold: every synthesized answer over its inputs.
@@ -1123,7 +1247,7 @@ mod golden {
 
     /// Every request of the pin, in order: the table's rows (also the rows the parser
     /// skips), then the synthetic ones.
-    fn requests() -> Vec<(u32, Vec<u8>)> {
+    pub(super) fn requests() -> Vec<(u32, Vec<u8>)> {
         let mut out: Vec<(u32, Vec<u8>)> = TSV
             .lines()
             .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
@@ -1214,5 +1338,118 @@ mod golden {
         }
         assert_eq!(pinned, now.len(), "every control asked is pinned");
         assert!(pinned >= 200, "{pinned} lines pinned");
+    }
+}
+
+/// The chips that are not the TU106: one without a recording takes nothing from the
+/// TU106's, a ladder chip takes its base's and answers the class list from its own database.
+#[cfg(test)]
+mod other_chips {
+    use super::*;
+    use crate::ctrl::{Dispatcher, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE};
+
+    fn chip(name: &str) -> &'static ChipData {
+        crate::chip::by_name(name).unwrap().data()
+    }
+
+    fn classes(a: &Answer) -> Vec<u32> {
+        (0..get32(&a.params, 0) as usize).map(|i| get32(&a.params, 4 + 4 * i)).collect()
+    }
+
+    /// GB206 has no recording, and neither has GH100 on top of it: of everything the TU106
+    /// is asked in the pin, only the class list is answered, from the chip's own database.
+    #[test]
+    fn a_chip_without_a_recording_takes_nothing_from_the_tu106() {
+        for name in ["gb206", "gh100"] {
+            let c = chip(name);
+            assert!(c.recorded.is_none(), "{name}");
+            assert!(no_recording(c).unwrap().contains(&c.short_name), "{name}");
+            let mut answered = 0;
+            for (cmd, req) in golden::requests() {
+                for f in &golden::FACTS {
+                    let Some(a) = answer(c, cmd, &req, f) else { continue };
+                    assert_eq!((cmd, a.label), (GPU_GET_CLASSLIST_V2, LABEL_CLASSES), "{name}");
+                    let mut own = c.classes.as_ref().unwrap().ids.clone();
+                    own.sort_unstable();
+                    assert_eq!((a.status, classes(&a)), (v::NV_OK, own), "{name}");
+                    assert!(a.params[4 + 4 * classes(&a).len()..].iter().all(|b| *b == 0));
+                    answered += 1;
+                }
+            }
+            // The three class list requests of the pin (the table's two rows, the synthetic
+            // one), for a chip with a class database.
+            let want = if c.classes.is_some() { 3 * golden::FACTS.len() } else { 0 };
+            assert_eq!(answered, want, "{name}");
+            assert!(class_list(c, GPU_GET_CLASSLIST_V2, &[0u8; 8]).is_none(), "a short block");
+        }
+        assert!(no_recording(chip("tu106")).is_none());
+    }
+
+    /// The same through the dispatcher: no answer of a GB206 carries a label of the TU106's
+    /// recording, and what stays unanswered says why in its note.
+    #[test]
+    fn the_gb206_guest_is_refused_not_answered_from_the_tu106() {
+        let fx = crate::fixture::rtx5060ti();
+        let tu = &chip("tu106").recorded.as_ref().unwrap().facts;
+        let (mut refused, mut asked) = (0, 0);
+        for (cmd, req) in golden::requests() {
+            let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
+            let object = if cmd >> 16 == 0x2080 { INTERNAL_SUBDEVICE } else { INTERNAL_DEVICE };
+            let a = d.control(INTERNAL_CLIENT, object, cmd, &req);
+            for l in [&tu.label, &tu.label_chip, &tu.label_emu_gr] {
+                assert_ne!(a.label, l.as_str(), "{cmd:#x}");
+            }
+            assert!(!a.note.contains("recorded answer,") && !a.note.contains("from the recordings"), "{cmd:#x}: {}", a.note);
+            asked += 1;
+            if a.note.contains("no recorded answers for GB206") {
+                assert_eq!(a.status, v::NV_ERR_NOT_SUPPORTED, "{cmd:#x}");
+                refused += 1;
+            }
+        }
+        assert!(refused * 2 > asked, "{refused} of {asked} refused with the note");
+        assert!(describe(fx.chip.data()).starts_with("none for GB206"));
+        assert!(describe(chip("tu106")).contains("recorded requests"));
+    }
+
+    /// A ladder chip over the TU106 has the TU106's recording, labelled as the RTX 2070's;
+    /// with a class database of its own (GA106) the class list is its own, without (TU104)
+    /// the card's.
+    #[test]
+    fn a_ladder_chip_has_its_bases_recording_and_its_own_class_list() {
+        let f = &golden::FACTS[0];
+        let tu = chip("tu106");
+        let card = answer(tu, GPU_GET_CLASSLIST_V2, &[0u8; 804], f).unwrap();
+        assert_eq!(classes(&card).len(), 96);
+        let a = answer(chip("tu104"), GPU_GET_CLASSLIST_V2, &[0u8; 804], f).unwrap();
+        assert_eq!((a.label, &a.params), (card.label, &card.params));
+        for name in ["ga106", "ad106", "ga100"] {
+            let c = chip(name);
+            let t = c.recorded.as_ref().unwrap();
+            assert!(t.facts.label.contains("RTX 2070") && !t.has(GPU_GET_CLASSLIST_V2), "{name}");
+            // The class list's two rows carry one request.
+            assert_eq!(t.len() + 1, tu.recorded.as_ref().unwrap().len(), "{name}");
+            let a = answer(c, GPU_GET_CLASSLIST_V2, &[0u8; 804], f).unwrap();
+            assert_eq!(a.label, LABEL_CLASSES, "{name}");
+            assert!(classes(&a).contains(&c.channel.gpfifo) && !classes(&a).contains(&0xC597), "{name}");
+            // Everything else is the base's: the card's RAM type through the index list.
+            let mut p = vec![0u8; 1028];
+            put32(&mut p, 0, 1);
+            put32(&mut p, 4, 0xD);
+            let (a, b) = (answer(c, FB_GET_INFO_V2, &p, f).unwrap(), answer(tu, FB_GET_INFO_V2, &p, f).unwrap());
+            assert_eq!((a.label, a.params), (b.label, b.params), "{name}");
+        }
+    }
+
+    /// The recording and its facts come together (chip/mod.rs).
+    #[test]
+    fn a_recording_needs_its_facts() {
+        use crate::chip::{tu106, ChipFiles};
+        let e = ChipData::load(&ChipFiles { recorded: None, ..tu106::FILES }).unwrap_err();
+        assert!(e.contains("no recorded-controls.tsv"), "{e}");
+        let bare = tu106::FILES.chip.split("\n[recorded]").next().unwrap();
+        let e = ChipData::load(&ChipFiles { chip: bare, ..tu106::FILES }).unwrap_err();
+        assert!(e.contains("needs the [recorded] table"), "{e}");
+        let bad = ChipFiles { recorded: Some("0x1\t0x0\tzz\t00\tx"), ..tu106::FILES };
+        assert!(ChipData::load(&bad).unwrap_err().contains("recorded-controls.tsv:1"));
     }
 }

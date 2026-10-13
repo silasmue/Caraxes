@@ -526,11 +526,11 @@ mod tests {
     fn chip_facts_are_the_recorded_cards() {
         let f = chip().compression.as_ref().unwrap();
         assert_eq!((f.chip.as_str(), f.policy), ("TU106", Policy::OneToOne));
-        let r = crate::recorded::answer(FB_GET_INFO_V2, &fb_info_request(&[0x28, 0x01]), &FACTS).unwrap();
+        let r = crate::recorded::answer(chip(), FB_GET_INFO_V2, &fb_info_request(&[0x28, 0x01]), &FACTS).unwrap();
         assert_eq!(get32(&r.params, 8), 1, "1TO1_COMPTAG_ENABLED of the card");
         // The recorded compbit-store answer (the Windows KMD-block capture, the replay of
         // CARAXES_WIN_COMPBIT).
-        let (status, card) = crate::recorded::Recorded::get()
+        let (status, card) = chip().recorded.as_ref().unwrap()
             .exact_answer(FB_GET_COMPBIT_STORE_INFO, &[0u8; 88])
             .unwrap();
         assert_eq!(status, NV_OK);
@@ -655,7 +655,7 @@ mod tests {
             assert_eq!(g(p), 0, "{p}: no backing-store location reaches the guest");
         }
         // Not a byte of the card's store addresses (0x16a0000, CBC base 0x5a8).
-        let (_, card) = crate::recorded::Recorded::get().exact_answer(FB_GET_COMPBIT_STORE_INFO, &[0u8; 88]).unwrap();
+        let (_, card) = chip().recorded.as_ref().unwrap().exact_answer(FB_GET_COMPBIT_STORE_INFO, &[0u8; 88]).unwrap();
         assert_ne!(field(card, STORE, "backingStoreBase"), 0);
     }
 
@@ -938,6 +938,7 @@ mod tests {
     #[test]
     fn without_compression_the_fb_info_says_none() {
         let mut a = crate::recorded::answer(
+            chip(),
             FB_GET_INFO_V2,
             &fb_info_request(&[0x28, 0x01, 0x02]),
             &FACTS,
@@ -952,7 +953,7 @@ mod tests {
         assert!(a.note.contains("no compression, D16"), "{}", a.note);
         // Other controls pass untouched.
         let mut b =
-            crate::recorded::answer(FB_GET_INFO_V2, &fb_info_request(&[0x01]), &FACTS).unwrap();
+            crate::recorded::answer(chip(), FB_GET_INFO_V2, &fb_info_request(&[0x01]), &FACTS).unwrap();
         let before = b.params.clone();
         finish_off(FB_GET_COMPBIT_STORE_INFO, &mut b);
         assert_eq!(b.params, before);

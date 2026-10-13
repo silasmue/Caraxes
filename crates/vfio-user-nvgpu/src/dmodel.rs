@@ -776,7 +776,8 @@ mod tests {
             }
             // The Windows KMD's GfxP pool (recorded.rs) is answered before this table.
             if crate::recorded::OVERRIDES.contains(&r.id) {
-                assert_eq!(a.label, crate::recorded::LABEL_CHIP, "{}", r.name);
+                let facts = &chip.recorded.as_ref().unwrap().facts;
+                assert_eq!(a.label, facts.label_chip, "{}", r.name);
                 continue;
             }
             if MODELLED_HERE.contains(&r.name) {
