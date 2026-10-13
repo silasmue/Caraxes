@@ -266,8 +266,11 @@ fn list_entries(b: &[u8]) -> usize {
 impl Recorded {
     /// Parse a chip's recorded-controls.tsv; `facts` is its `[recorded]` table.
     pub fn parse(text: &str, facts: CardFacts) -> Result<Self, String> {
-        if facts.fb_suspend_resume_rsvd_div == 0 || facts.tpcs_per_pes == 0 || facts.pes_per_gpc >= 32 {
-            return Err("chip.toml [recorded]: fb_suspend_resume_rsvd_div and tpcs_per_pes must not be 0, pes_per_gpc below 32".into());
+        if facts.fb_suspend_resume_rsvd_div == 0
+            || facts.tpcs_per_pes == 0
+            || facts.pes_per_gpc >= 32
+        {
+            return Err("chip.toml [recorded]: a zero divisor or more than 31 PES per GPC".into());
         }
         let mut r = Recorded {
             facts,
@@ -540,7 +543,12 @@ pub fn class_list(chip: &'static ChipData, cmd: u32, params: &[u8]) -> Option<An
     Some(ok(
         b,
         LABEL_CLASSES,
-        format!("class list v2: the {} classes of {} ({})", ids.len(), chip.short_name, db.source),
+        format!(
+            "class list v2: the {} classes of {} ({})",
+            ids.len(),
+            chip.short_name,
+            db.source
+        ),
     ))
 }
 
@@ -553,7 +561,11 @@ impl Recorded {
         if let Some((_, sz)) = self.recorded_ctx(id) {
             return sz;
         }
-        self.facts.gr_ctx_sizes.iter().find(|e| e[0] == id).map(|e| e[1])
+        self.facts
+            .gr_ctx_sizes
+            .iter()
+            .find(|e| e[0] == id)
+            .map(|e| e[1])
     }
 
     /// The card's own FIFO_GET_ENGINE_CONTEXT_PROPERTIES answer for `id` (the KMD-block capture
@@ -1145,13 +1157,26 @@ mod golden {
     }
 
     pub(super) const FACTS: [Facts; 3] = [
-        Facts { fb_bytes: 1 << 30, gpcs: 3, tpcs_per_gpc: 6 },
-        Facts { fb_bytes: 8 << 30, gpcs: 3, tpcs_per_gpc: 6 },
-        Facts { fb_bytes: 4 << 30, gpcs: 1, tpcs_per_gpc: 1 },
+        Facts {
+            fb_bytes: 1 << 30,
+            gpcs: 3,
+            tpcs_per_gpc: 6,
+        },
+        Facts {
+            fb_bytes: 8 << 30,
+            gpcs: 3,
+            tpcs_per_gpc: 6,
+        },
+        Facts {
+            fb_bytes: 4 << 30,
+            gpcs: 1,
+            tpcs_per_gpc: 1,
+        },
     ];
 
     fn fnv(h: u64, b: &[u8]) -> u64 {
-        b.iter().fold(h, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
+        b.iter()
+            .fold(h, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
     }
     const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -1161,7 +1186,10 @@ mod golden {
     }
 
     fn emu_gr(facts: Facts) -> EmuGrHost {
-        EmuGrHost { facts, recorded: tu106().recorded.as_ref().unwrap() }
+        EmuGrHost {
+            facts,
+            recorded: tu106().recorded.as_ref().unwrap(),
+        }
     }
 
     fn ctx_size(id: u32) -> Option<u32> {
@@ -1205,9 +1233,15 @@ mod golden {
             put32(&mut b, q + 8, (i / 12) as u32);
         }
         out.push((GRMGR_GET_GR_FS_INFO, b));
-        out.push((GSS_LEGACY_CLK_64, words(520, &[(4, 3), (8, 1), (24, 4), (40, 8)])));
+        out.push((
+            GSS_LEGACY_CLK_64,
+            words(520, &[(4, 3), (8, 1), (24, 4), (40, 8)]),
+        ));
         out.push((GSS_LEGACY_CLK_64, words(520, &[(4, 1), (8, 2)])));
-        out.push((GSS_LEGACY_CLK_04, words(1544, &[(4, 2), (12, 0x10), (60, 1)])));
+        out.push((
+            GSS_LEGACY_CLK_04,
+            words(1544, &[(4, 2), (12, 0x10), (60, 1)]),
+        ));
         out.push((GSS_LEGACY_CLK_04, words(1544, &[(4, 1), (12, 0x77)])));
         for (cmd, n) in [
             (GPU_QUERY_FUNCTION_STATUS, 12),
@@ -1235,7 +1269,10 @@ mod golden {
             out.push((v::CMD_GR_GET_ZCULL_MASK, words(8, &[(0, gpc)])));
             out.push((v::CMD_GPU_GET_PES_INFO, words(64, &[(0, gpc)])));
         }
-        out.push((v::CMD_GR_GET_GFX_GPC_AND_TPC_INFO, vec![0u8; v::GR_ROUTED_SIZE]));
+        out.push((
+            v::CMD_GR_GET_GFX_GPC_AND_TPC_INFO,
+            vec![0u8; v::GR_ROUTED_SIZE],
+        ));
         for id in 0..0x20 {
             out.push((
                 v::CMD_GR_GET_ENGINE_CONTEXT_PROPERTIES,
@@ -1279,7 +1316,13 @@ mod golden {
                 match ask(*cmd, req, f) {
                     Some(a) => add(
                         key.clone(),
-                        &[req, &a.status.to_le_bytes(), &a.params, a.label.as_bytes(), a.note.as_bytes()],
+                        &[
+                            req,
+                            &a.status.to_le_bytes(),
+                            &a.params,
+                            a.label.as_bytes(),
+                            a.note.as_bytes(),
+                        ],
                     ),
                     None => add(key.clone(), &[req, b"none"]),
                 }
@@ -1289,7 +1332,10 @@ mod golden {
             }
         }
         for id in 0..0x40u32 {
-            add("ctx-size".into(), &[format!("{id} {:?}", ctx_size(id)).as_bytes()]);
+            add(
+                "ctx-size".into(),
+                &[format!("{id} {:?}", ctx_size(id)).as_bytes()],
+            );
         }
         // What the guest gets: each request through a fresh dispatcher of the RTX 2070 in
         // pure emulation, on the internal subdevice (a 0x2080 control) or device.
@@ -1304,7 +1350,13 @@ mod golden {
             let a = d.control(crate::ctrl::INTERNAL_CLIENT, object, *cmd, req);
             add(
                 format!("guest:{cmd:#010x}"),
-                &[req, &a.status.to_le_bytes(), &a.params, a.label.as_bytes(), a.note.as_bytes()],
+                &[
+                    req,
+                    &a.status.to_le_bytes(),
+                    &a.params,
+                    a.label.as_bytes(),
+                    a.note.as_bytes(),
+                ],
             );
         }
         out
@@ -1325,9 +1377,14 @@ mod golden {
     fn tu106_answers_are_the_pinned_ones() {
         let now = pin();
         let mut pinned = 0;
-        for l in GOLDEN.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        for l in GOLDEN
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        {
             let f: Vec<&str> = l.split('\t').collect();
-            let (n, digest) = now.get(f[0]).unwrap_or_else(|| panic!("{}: no longer asked", f[0]));
+            let (n, digest) = now
+                .get(f[0])
+                .unwrap_or_else(|| panic!("{}: no longer asked", f[0]));
             assert_eq!(
                 (n.to_string().as_str(), format!("{digest:016x}").as_str()),
                 (f[1], f[2]),
@@ -1353,7 +1410,9 @@ mod other_chips {
     }
 
     fn classes(a: &Answer) -> Vec<u32> {
-        (0..get32(&a.params, 0) as usize).map(|i| get32(&a.params, 4 + 4 * i)).collect()
+        (0..get32(&a.params, 0) as usize)
+            .map(|i| get32(&a.params, 4 + 4 * i))
+            .collect()
     }
 
     /// GB206 has no recording, and neither has GH100 on top of it: of everything the TU106
@@ -1367,20 +1426,35 @@ mod other_chips {
             let mut answered = 0;
             for (cmd, req) in golden::requests() {
                 for f in &golden::FACTS {
-                    let Some(a) = answer(c, cmd, &req, f) else { continue };
-                    assert_eq!((cmd, a.label), (GPU_GET_CLASSLIST_V2, LABEL_CLASSES), "{name}");
+                    let Some(a) = answer(c, cmd, &req, f) else {
+                        continue;
+                    };
+                    assert_eq!(
+                        (cmd, a.label),
+                        (GPU_GET_CLASSLIST_V2, LABEL_CLASSES),
+                        "{name}"
+                    );
                     let mut own = c.classes.as_ref().unwrap().ids.clone();
                     own.sort_unstable();
                     assert_eq!((a.status, classes(&a)), (v::NV_OK, own), "{name}");
-                    assert!(a.params[4 + 4 * classes(&a).len()..].iter().all(|b| *b == 0));
+                    assert!(a.params[4 + 4 * classes(&a).len()..]
+                        .iter()
+                        .all(|b| *b == 0));
                     answered += 1;
                 }
             }
             // The three class list requests of the pin (the table's two rows, the synthetic
             // one), for a chip with a class database.
-            let want = if c.classes.is_some() { 3 * golden::FACTS.len() } else { 0 };
+            let want = if c.classes.is_some() {
+                3 * golden::FACTS.len()
+            } else {
+                0
+            };
             assert_eq!(answered, want, "{name}");
-            assert!(class_list(c, GPU_GET_CLASSLIST_V2, &[0u8; 8]).is_none(), "a short block");
+            assert!(
+                class_list(c, GPU_GET_CLASSLIST_V2, &[0u8; 8]).is_none(),
+                "a short block"
+            );
         }
         assert!(no_recording(chip("tu106")).is_none());
     }
@@ -1394,24 +1468,45 @@ mod other_chips {
         let (mut refused, mut asked) = (0, 0);
         for (cmd, req) in golden::requests() {
             let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
-            let object = if cmd >> 16 == 0x2080 { INTERNAL_SUBDEVICE } else { INTERNAL_DEVICE };
+            let object = if cmd >> 16 == 0x2080 {
+                INTERNAL_SUBDEVICE
+            } else {
+                INTERNAL_DEVICE
+            };
             let a = d.control(INTERNAL_CLIENT, object, cmd, &req);
             for l in [&tu.label, &tu.label_chip, &tu.label_emu_gr] {
                 assert_ne!(a.label, l.as_str(), "{cmd:#x}");
             }
-            assert!(!a.note.contains("recorded answer,") && !a.note.contains("from the recordings"), "{cmd:#x}: {}", a.note);
+            assert!(
+                !a.note.contains("recorded answer,") && !a.note.contains("from the recordings"),
+                "{cmd:#x}: {}",
+                a.note
+            );
             asked += 1;
             if a.note.contains("no recorded answers for GB206") {
                 assert_eq!(a.status, v::NV_ERR_NOT_SUPPORTED, "{cmd:#x}");
                 refused += 1;
             }
         }
-        assert!(refused * 2 > asked, "{refused} of {asked} refused with the note");
+        assert!(
+            refused * 2 > asked,
+            "{refused} of {asked} refused with the note"
+        );
         // The class list the guest reads is GB206's own: the 128 classes of its database.
         let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
-        let a = d.control(INTERNAL_CLIENT, INTERNAL_DEVICE, GPU_GET_CLASSLIST_V2, &[0u8; 804]);
+        let a = d.control(
+            INTERNAL_CLIENT,
+            INTERNAL_DEVICE,
+            GPU_GET_CLASSLIST_V2,
+            &[0u8; 804],
+        );
         let list = classes(&a);
-        assert_eq!((a.status, a.label, list.len()), (v::NV_OK, LABEL_CLASSES, 128), "{}", a.note);
+        assert_eq!(
+            (a.status, a.label, list.len()),
+            (v::NV_OK, LABEL_CLASSES, 128),
+            "{}",
+            a.note
+        );
         assert!(list.contains(&0xCA6F) && !list.contains(&0xC597) && list.is_sorted());
         assert!(describe(fx.chip.data()).starts_with("none for GB206"));
         assert!(describe(chip("tu106")).contains("recorded requests"));
@@ -1431,17 +1526,26 @@ mod other_chips {
         for name in ["ga106", "ad106", "ga100"] {
             let c = chip(name);
             let t = c.recorded.as_ref().unwrap();
-            assert!(t.facts.label.contains("RTX 2070") && !t.has(GPU_GET_CLASSLIST_V2), "{name}");
+            assert!(
+                t.facts.label.contains("RTX 2070") && !t.has(GPU_GET_CLASSLIST_V2),
+                "{name}"
+            );
             // The class list's two rows carry one request.
             assert_eq!(t.len() + 1, tu.recorded.as_ref().unwrap().len(), "{name}");
             let a = answer(c, GPU_GET_CLASSLIST_V2, &[0u8; 804], f).unwrap();
             assert_eq!(a.label, LABEL_CLASSES, "{name}");
-            assert!(classes(&a).contains(&c.channel.gpfifo) && !classes(&a).contains(&0xC597), "{name}");
+            assert!(
+                classes(&a).contains(&c.channel.gpfifo) && !classes(&a).contains(&0xC597),
+                "{name}"
+            );
             // Everything else is the base's: the card's RAM type through the index list.
             let mut p = vec![0u8; 1028];
             put32(&mut p, 0, 1);
             put32(&mut p, 4, 0xD);
-            let (a, b) = (answer(c, FB_GET_INFO_V2, &p, f).unwrap(), answer(tu, FB_GET_INFO_V2, &p, f).unwrap());
+            let (a, b) = (
+                answer(c, FB_GET_INFO_V2, &p, f).unwrap(),
+                answer(tu, FB_GET_INFO_V2, &p, f).unwrap(),
+            );
             assert_eq!((a.label, a.params), (b.label, b.params), "{name}");
         }
     }
@@ -1450,12 +1554,25 @@ mod other_chips {
     #[test]
     fn a_recording_needs_its_facts() {
         use crate::chip::{tu106, ChipFiles};
-        let e = ChipData::load(&ChipFiles { recorded: None, ..tu106::FILES }).unwrap_err();
+        let e = ChipData::load(&ChipFiles {
+            recorded: None,
+            ..tu106::FILES
+        })
+        .unwrap_err();
         assert!(e.contains("no recorded-controls.tsv"), "{e}");
         let bare = tu106::FILES.chip.split("\n[recorded]").next().unwrap();
-        let e = ChipData::load(&ChipFiles { chip: bare, ..tu106::FILES }).unwrap_err();
+        let e = ChipData::load(&ChipFiles {
+            chip: bare,
+            ..tu106::FILES
+        })
+        .unwrap_err();
         assert!(e.contains("needs the [recorded] table"), "{e}");
-        let bad = ChipFiles { recorded: Some("0x1\t0x0\tzz\t00\tx"), ..tu106::FILES };
-        assert!(ChipData::load(&bad).unwrap_err().contains("recorded-controls.tsv:1"));
+        let bad = ChipFiles {
+            recorded: Some("0x1\t0x0\tzz\t00\tx"),
+            ..tu106::FILES
+        };
+        assert!(ChipData::load(&bad)
+            .unwrap_err()
+            .contains("recorded-controls.tsv:1"));
     }
 }

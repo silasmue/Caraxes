@@ -126,7 +126,9 @@ mod tests {
         let ch = gb206().channel;
         // The N gate (caraxes/runs/blackwell-2026-09-24/n4d/device-events.txt), the channel
         // classes, the other Blackwell channel class, the 3D class and the usermode class.
-        for c in [0x0000, 0x0080, 0x2080, 0x90F1, 0xA06C, ch.gpfifo, ch.uvm_sw, 0xC96F, 0xCE97, 0xC761] {
+        for c in [
+            0x0000, 0x0080, 0x2080, 0x90F1, 0xA06C, ch.gpfifo, ch.uvm_sw, 0xC96F, 0xCE97, 0xC761,
+        ] {
             assert_eq!(refusal(gb206(), c, false), None, "{c:#x}");
         }
         for c in [ch.copy, ch.compute, ch.uvm_sw] {
@@ -134,13 +136,27 @@ mod tests {
         }
         // The Turing classes: the channel, 3D, compute and copy classes, NVDEC and NVENC.
         for c in [0xC597, 0xC5C0, 0xC5B5, 0xC4B0, 0xC4B7] {
-            assert_eq!(refusal(gb206(), c, false).unwrap().0, NV_ERR_NOT_SUPPORTED, "{c:#x}");
-            assert_eq!(refusal(gb206(), c, true).unwrap().0, NV_ERR_INVALID_CLASS, "{c:#x}");
+            assert_eq!(
+                refusal(gb206(), c, false).unwrap().0,
+                NV_ERR_NOT_SUPPORTED,
+                "{c:#x}"
+            );
+            assert_eq!(
+                refusal(gb206(), c, true).unwrap().0,
+                NV_ERR_INVALID_CLASS,
+                "{c:#x}"
+            );
             assert_eq!(refusal(tu106(), c, false), None, "{c:#x} on TU106");
         }
         // A class no chip has, and the refusals that hold on every chip.
-        assert!(refusal(gb206(), 0xB298, false).unwrap().1.contains("GB206 class database"));
-        assert_eq!(refusal(gb206(), 0x0041, false).unwrap().0, NV_ERR_INVALID_CLASS);
+        assert!(refusal(gb206(), 0xB298, false)
+            .unwrap()
+            .1
+            .contains("GB206 class database"));
+        assert_eq!(
+            refusal(gb206(), 0x0041, false).unwrap().0,
+            NV_ERR_INVALID_CLASS
+        );
     }
 
     /// What the open RM lists and the cards do not report (docs/vfio/versatility.md, "The

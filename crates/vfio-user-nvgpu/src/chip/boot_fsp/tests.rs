@@ -397,14 +397,26 @@ fn gb206_allocations_follow_its_class_database() {
     let fx = crate::fixture::rtx5060ti();
     let fb = 4u64 << 30;
     let (mem, pages, base, path) = queue_fixture("gb206-classes");
-    let (libos, rmargs, meta, fmc) = (base + 0x9_0000, base + 0x9_1000, base + 0x9_2000, base + 0x9_3000);
+    let (libos, rmargs, meta, fmc) = (
+        base + 0x9_0000,
+        base + 0x9_1000,
+        base + 0x9_2000,
+        base + 0x9_3000,
+    );
     put64(&mem, libos + v::LIBOS_ARG_ID8, v::RMARGS_ID8);
     put64(&mem, libos + v::LIBOS_ARG_PA, rmargs);
     put64(&mem, libos + v::LIBOS_ARG_REGION_SIZE, 0x1000);
     put64(&mem, rmargs + crate::ver::v610::MQ_SHARED_MEM_PA, base);
-    assert!(mem.write(rmargs + crate::ver::v610::MQ_PAGE_TABLE_ENTRY_COUNT, &129u32.to_le_bytes()));
+    assert!(mem.write(
+        rmargs + crate::ver::v610::MQ_PAGE_TABLE_ENTRY_COUNT,
+        &129u32.to_le_bytes()
+    ));
     put64(&mem, rmargs + crate::ver::v610::MQ_CMD_QUEUE_OFFSET, 0x1000);
-    put64(&mem, rmargs + crate::ver::v610::MQ_STAT_QUEUE_OFFSET, 0x4_1000);
+    put64(
+        &mem,
+        rmargs + crate::ver::v610::MQ_STAT_QUEUE_OFFSET,
+        0x4_1000,
+    );
     cpu_wpr_meta(&mem, meta);
     cpu_fmc_params(&mem, fmc, meta, libos);
     let mut b = BootModel::new(fx.chip, FbLayout::plain(fb), fx.identity(fb));
@@ -414,8 +426,20 @@ fn gb206_allocations_follow_its_class_database() {
     let qm = QueueMemory::new(&mem, &pages);
     let mut cmd = TxHeader::standard(0x4_0000);
     assert!(qm.write(0x1000, &cmd.encode()));
-    cpu_send(&qm, &mut cmd, 0, &request(crate::rpc::FN_GSP_SET_SYSTEM_INFO), &[0u8; 64]);
-    cpu_send(&qm, &mut cmd, 1, &request(crate::rpc::FN_SET_REGISTRY), &[0u8; 16]);
+    cpu_send(
+        &qm,
+        &mut cmd,
+        0,
+        &request(crate::rpc::FN_GSP_SET_SYSTEM_INFO),
+        &[0u8; 64],
+    );
+    cpu_send(
+        &qm,
+        &mut cmd,
+        1,
+        &request(crate::rpc::FN_SET_REGISTRY),
+        &[0u8; 16],
+    );
     let notes = b.wr(d.gsp_queue_head, 0, &mem).join("\n");
     assert!(notes.contains("queues linked"), "{notes}");
 
@@ -432,12 +456,20 @@ fn gb206_allocations_follow_its_class_database() {
     .enumerate()
     {
         let req = crate::boot::tests::alloc_request(client, handle, class, &[0u8; 8]);
-        cpu_send(&qm, &mut cmd, 2 + seq as u32, &request(crate::rpc::FN_GSP_RM_ALLOC), &req);
+        cpu_send(
+            &qm,
+            &mut cmd,
+            2 + seq as u32,
+            &request(crate::rpc::FN_GSP_RM_ALLOC),
+            &req,
+        );
         let notes = b.wr(d.gsp_queue_head, 0, &mem).join("\n");
         // The guest's reply carries the status.
         assert!(
             notes.contains(&format!("hClass={class:#x} "))
-                && notes.contains(&format!("reply GSP_RM_ALLOC sequence 7 result {status:#x} ")),
+                && notes.contains(&format!(
+                    "reply GSP_RM_ALLOC sequence 7 result {status:#x} "
+                )),
             "class {class:#x}: {notes}"
         );
         assert_eq!(

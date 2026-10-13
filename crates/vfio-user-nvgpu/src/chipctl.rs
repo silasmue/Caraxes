@@ -1148,14 +1148,24 @@ mod gsp_controls_tests {
         let t = gb206();
         assert_eq!((t.driver, t.controls.len()), ("615.71.09", 1996));
         // The subdevice's controls: the same 1182 ids the TU10x image exports.
-        assert_eq!(t.controls.keys().filter(|id| *id >> 16 == 0x2080).count(), 1182);
+        assert_eq!(
+            t.controls.keys().filter(|id| *id >> 16 == 0x2080).count(),
+            1182
+        );
         assert_eq!(
             t.controls[&0x2080_2A0E],
-            GspControl { size: 136, flags: 0x44, access: 0 },
+            GspControl {
+                size: 136,
+                flags: 0x44,
+                access: 0
+            },
             "CE_GET_HUB_PCE_MASK_V2"
         );
         // gsp_ga10x.bin is GH100's image too; the TU106 keeps its tables as they are.
-        assert_eq!(chip("gh100").gsp_controls.as_ref().unwrap().controls.len(), 1996);
+        assert_eq!(
+            chip("gh100").gsp_controls.as_ref().unwrap().controls.len(),
+            1996
+        );
         assert!(chip("tu106").gsp_controls.is_none() && chip("ga106").gsp_controls.is_none());
         assert!(GspControls::parse("x", "0x1\t4\t0x0\t0x0").is_err());
         assert!(GspControls::parse("x", "0x1\t4\t0x0\t0x0\t-\n0x1\t4\t0x0\t0x0\t-").is_err());
@@ -1172,8 +1182,13 @@ mod gsp_controls_tests {
             .map(|l| l.split('\t').collect())
             .collect();
         let col = |name: &str| rows[0].iter().position(|c| *c == name).unwrap();
-        let (id, name, params, size, route) =
-            (col("id"), col("name"), col("params"), col("size"), col("route"));
+        let (id, name, params, size, route) = (
+            col("id"),
+            col("name"),
+            col("params"),
+            col("size"),
+            col("route"),
+        );
         let (mut same, mut absent) = (0, Vec::new());
         for r in rows[1..].iter().filter(|r| r[route] == "gsp") {
             let cmd = u32::from_str_radix(r[id].trim_start_matches("0x"), 16).unwrap();
@@ -1199,7 +1214,11 @@ mod gsp_controls_tests {
         );
         // The device's own 615 rule table (category D) agrees wherever the image has the id.
         let abi = Abi::of(GuestAbi::V615);
-        let known: Vec<_> = abi.d_rules.iter().filter_map(|r| t.controls.get(&r.id).map(|c| (r, c))).collect();
+        let known: Vec<_> = abi
+            .d_rules
+            .iter()
+            .filter_map(|r| t.controls.get(&r.id).map(|c| (r, c)))
+            .collect();
         for (r, c) in &known {
             assert_eq!(c.size, r.size, "{}", r.name);
         }
@@ -1213,16 +1232,34 @@ mod gsp_controls_tests {
         {
             let _g = TestGuest::set(GuestAbi::V615);
             let n = t.note("GB206", 0x2080_2A0E, 136).unwrap();
-            assert!(n.contains("has this control: 136 bytes, flags 0x44") && !n.contains("request has"), "{n}");
-            assert!(t.note("GB206", 0x2080_2A0E, 8).unwrap().contains("136 bytes (the request has 8)"));
-            assert!(t.note("GB206", 0x2080_FFFF, 4).unwrap().contains("has no control 0x2080ffff"));
+            assert!(
+                n.contains("has this control: 136 bytes, flags 0x44") && !n.contains("request has"),
+                "{n}"
+            );
+            assert!(t
+                .note("GB206", 0x2080_2A0E, 8)
+                .unwrap()
+                .contains("136 bytes (the request has 8)"));
+            assert!(t
+                .note("GB206", 0x2080_FFFF, 4)
+                .unwrap()
+                .contains("has no control 0x2080ffff"));
             // Through the dispatcher: an unanswered control of GB206 carries both notes.
             let fx = crate::fixture::rtx5060ti();
             let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
             let a = d.control(INTERNAL_CLIENT, INTERNAL_SUBDEVICE, 0x2080_FFFF, &[0u8; 4]);
             assert_eq!(a.status, v::NV_ERR_NOT_SUPPORTED);
-            assert!(a.note.contains("no recorded answers for GB206"), "{}", a.note);
-            assert!(a.note.contains("the GB206 GSP-RM of 615.71.09 has no control 0x2080ffff"), "{}", a.note);
+            assert!(
+                a.note.contains("no recorded answers for GB206"),
+                "{}",
+                a.note
+            );
+            assert!(
+                a.note
+                    .contains("the GB206 GSP-RM of 615.71.09 has no control 0x2080ffff"),
+                "{}",
+                a.note
+            );
             // The TU106 has no table: its notes are as they were.
             let fx = crate::fixture::rtx2070();
             let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);

@@ -2698,7 +2698,9 @@ impl Dispatcher {
                 }
                 // What the chip's own firmware has for the control (chipctl.rs).
                 let fw = self.chip.gsp_controls.as_ref();
-                if let Some(n) = fw.and_then(|t| t.note(&self.chip.short_name, cmd, params.len())) {
+                if let Some(n) =
+                    fw.and_then(|t| t.note(&self.chip.short_name, cmd, params.len()))
+                {
                     a.note.push_str(&n);
                 }
                 a
@@ -2890,7 +2892,11 @@ impl Dispatcher {
         // Graphics static-info rows (docs/caraxes/phase5-rpcs.md rows 35, 39-52) live in kgr.rs.
         // Pure emulation with `CARAXES_EMU_GR=1`: a whole GR from the chip's recordings
         // (the TU106's). A chip without a recording has no stand-in and keeps the fallbacks.
-        let recorded = self.chip.recorded.as_ref().filter(|_| self.host.is_none() && crate::recorded::emu_gr());
+        let recorded = self
+            .chip
+            .recorded
+            .as_ref()
+            .filter(|_| self.host.is_none() && crate::recorded::emu_gr());
         let kgr = if let Some(recorded) = recorded {
             let facts = crate::recorded::Facts {
                 fb_bytes: self.profile.fb_bytes,
