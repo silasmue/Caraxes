@@ -3546,12 +3546,21 @@ mod tests {
         /// Live sparse objects: handle -> `[lo, hi)`; every sparse allocation asked for; the
         /// VA ranges in which a sparse allocation answers the status; map VAs refused.
         sparse_live: BTreeMap<u32, (u64, u64)>,
+        /// The VA of every live virtual object, sparse or not: handle -> `[lo, hi)`.
+        objects: BTreeMap<u32, (u64, u64)>,
         sparse_asked: Vec<(u64, u64)>,
         sparse_refuse: Vec<((u64, u64), u32)>,
         map_refuse: Vec<u64>,
     }
 
     impl FakeHost {
+        /// The host's VA allocator: no two virtual objects of a VA space share VA.
+        fn hold_va(&mut self, handle: u32, va: u64, size: u64) {
+            for (h, (lo, hi)) in &self.objects {
+                assert!(va + size <= *lo || va >= *hi, "object [{va:#x}, {:#x}) over live object {h:#x} [{lo:#x}, {hi:#x})", va + size);
+            }
+            self.objects.insert(handle, (va, va + size));
+        }
         fn calls(&self, c: Call) -> Vec<Seen> {
             self.seen.borrow().iter().filter(|s| s.call == c).cloned().collect()
         }
@@ -3567,6 +3576,7 @@ mod tests {
             if let Some(st) = self.alloc_status {
                 return Err(st);
             }
+            self.hold_va(0x100 + self.next, va, size);
             Ok(0x100 + self.next)
         }
         fn alloc_sparse_fixed(&mut self, _vas: u32, va: u64, size: u64) -> Result<u32, u32> {
@@ -3576,13 +3586,8 @@ mod tests {
             if let Some((_, st)) = self.sparse_refuse.iter().find(|((lo, hi), _)| va < *hi && va + size > *lo) {
                 return Err(*st);
             }
-            // The host's VA allocator: no two objects share VA.
-            assert!(
-                self.sparse_live.values().all(|(lo, hi)| va + size <= *lo || va >= *hi),
-                "sparse object [{va:#x}, {:#x}) over a live one",
-                va + size
-            );
             let h = 0x500 + self.next;
+            self.hold_va(h, va, size);
             self.sparse_live.insert(h, (va, va + size));
             Ok(h)
         }
@@ -3613,6 +3618,7 @@ mod tests {
         fn free_object(&mut self, handle: u32) -> Result<(), u32> {
             self.seen.borrow_mut().push(Seen { call: Call::ObjectFree, va: handle as u64, len: 0, defer: false });
             self.sparse_live.remove(&handle);
+            self.objects.remove(&handle);
             self.live.borrow_mut().retain(|(h, _), _| *h != handle);
             self.freed.push(handle);
             Ok(())
@@ -5214,5 +5220,30 @@ mod tests {
         let mut plain = ShadowFront::new(root);
         let plan = plain.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
         assert!(plan.sparse.is_none(), "nothing to tell a fresh shadow");
+    }
+
+    /// A region object the shadow keeps without a leaf (the free list) does not stay in the
+    /// way of a sparse range, and a region the guest empties while a sparse range arrives
+    /// in it is not kept: the fake host refuses two objects over the same VA.
+    #[test]
+    fn a_pooled_or_emptied_region_object_gives_way_to_a_sparse_object() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        let leaf = [(0x1000, BASE + 0x1000, 0x1000, 6)];
+        s.apply(&host, &plan_of(&leaf, &[]), &[]);
+        s.apply(&host, &plan_of(&[], &[0]), &[]);
+        assert_eq!(s.pool.len(), 1, "the emptied region object is pooled");
+        // A sparse directory entry's worth over regions 0 and 1.
+        s.apply(&host, &sparse_plan(&[], &[], &[(0, 2 * REGION)]), &[]);
+        assert!(s.pool.is_empty());
+        assert_eq!(sparse_cover(&host.lock().unwrap()), vec![(0, 2 * REGION)]);
+        // Region 2: a leaf, then in one plan the leaf gone and the region sparse.
+        let leaf = [(2 * REGION + 0x1000, BASE + 0x1000, 0x1000, 6)];
+        s.apply(&host, &plan_of(&leaf, &[]), &[]);
+        s.apply(&host, &sparse_plan(&[], &[2 * REGION], &[(0, 3 * REGION)]), &[]);
+        let h = host.lock().unwrap();
+        assert!(s.pool.is_empty() && h.live.borrow().is_empty());
+        assert_eq!(sparse_cover(&h), vec![(0, 3 * REGION)]);
+        assert_eq!(h.objects.len(), 2);
     }
 }
