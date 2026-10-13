@@ -3355,7 +3355,7 @@ impl Dispatcher {
                             rec.seq,
                             if new { "" } else { " (repeated)" }
                         ));
-                        if self.mirror.is_some() {
+                        if self.mirror.as_ref().is_some_and(|m| m.zcull_enabled()) {
                             // Applied before the reply, with the guest's page tables at hand
                             // ([`Self::zcull_apply`], called by the boot model).
                             label = "guest (NV_OK echo; recorded per guest TSG, applied to its host GR context while the shadow maps the buffer: zcull.rs)";

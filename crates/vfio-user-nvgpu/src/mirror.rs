@@ -2481,6 +2481,10 @@ pub struct Mirror {
     pub gfxp_no_slot: u64,
     /// Steps 0 and 1 of the GR preemption fix (preempt.rs): the counters of the exit summary.
     preempt: crate::preempt::Stats,
+    /// `CARAXES_ZCULL_BIND=1` (zcull.rs [`crate::zcull::ENV`]): the guest's ZCULL binding is
+    /// applied to its host GR context. Off: recorded only, every host context stays in
+    /// NO_CTXSW (a Windows guest's Fire Strike ran into TDRs with it on, 2026-10-13).
+    zcull_on: bool,
     /// The ZCULL leases' counters, shared with every shadow VAS on the worker (zcull.rs).
     zcull_stats: Arc<crate::zcull::Stats>,
     /// The host's ZCULL save size and alignment (`FIFO_GET_ENGINE_CONTEXT_PROPERTIES` of
@@ -2640,6 +2644,19 @@ impl Mirror {
             gfxp_bound: 0,
             gfxp_no_slot: 0,
             preempt: crate::preempt::Stats::default(),
+            zcull_on: {
+                let on = std::env::var(crate::zcull::ENV).as_deref() == Ok("1");
+                eprintln!(
+                    "vfio-user-nvgpu: zcull: the guest's GR_CTXSW_ZCULL_BIND is {} [{}]",
+                    if on {
+                        "applied to its host GR context while the shadow mirrors the buffer"
+                    } else {
+                        "recorded only (off): host contexts stay in NO_CTXSW"
+                    },
+                    crate::zcull::ENV
+                );
+                on
+            },
             zcull_stats: Default::default(),
             zcull_props: None,
             zcull_applied: BTreeMap::new(),
@@ -5486,6 +5503,9 @@ impl Mirror {
     /// memory at once.
     fn zcull_sync(&mut self, reg: &Registry, key: TsgKey) -> Option<String> {
         use crate::zcull::{Op, Sent, Step};
+        if !self.zcull_on {
+            return None;
+        }
         let gr = v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1);
         let t = self.tsgs.get(&key).filter(|t| t.engine == gr)?;
         let (tsg, guest, lease) = (t.handle, t.guest, t.zcull);
@@ -5565,6 +5585,9 @@ impl Mirror {
     /// root is planned first, and the worker has applied the plan and the lease when this
     /// returns. The guest's next work then runs with the binding (or the take-back) in place.
     pub fn guest_zcull_bind(&mut self, reg: &Registry, gm: &mut GpuMem, guest: (u32, u32)) -> Option<String> {
+        if !self.zcull_on {
+            return None;
+        }
         let key = self.tsg_standing_for(guest)?;
         let root = self.zcull_members(reg, key).1;
         let t0 = Instant::now();
@@ -5627,8 +5650,16 @@ impl Mirror {
         self.worker.wait_root(lease.root);
     }
 
+    /// Whether the guest's ZCULL binding is applied to host contexts ([`crate::zcull::ENV`]).
+    pub fn zcull_enabled(&self) -> bool {
+        self.zcull_on
+    }
+
     /// The exit summary's ZCULL line of the host contexts (zcull.rs).
     pub fn zcull_summary(&self) -> String {
+        if !self.zcull_on {
+            return format!("zcull, host GR contexts: binding off ({}=1 applies the guest's)", crate::zcull::ENV);
+        }
         format!(
             "{}; {} request(s) not applied to a rebuilt host context (NO_CTXSW kept)",
             self.zcull_stats.summary(),
