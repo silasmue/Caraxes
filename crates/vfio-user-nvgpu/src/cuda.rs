@@ -21,9 +21,9 @@ fn answer(params: Vec<u8>, label: &'static str, note: String) -> Answer {
 }
 
 /// The controls of the context path that real GSP acts on (clock limits, exception masks,
-/// preemption modes, preemption, channel stop, eviction) and that the device
-/// acknowledges without effect, because no host channel exists yet (part 2 maps them to
-/// the host objects; cuda-lookahead.md §6.3). Native status for each is NV_OK
+/// preemption, channel stop, eviction) and that the device acknowledges without effect:
+/// nothing is applied to a host object. TSG PREEMPT and CHANNEL STOP get here only while
+/// the guest object has no host mirror (ctrl.rs `MIRROR_FORWARDED`). Native status is NV_OK
 /// (matrix/traces/610.57.04/cuda-core.tsv and cuda-launch.tsv). The clock boost
 /// `PERF_BOOST_SET_2X` is acknowledged the same way and handed to the host boost
 /// (hostboost.rs).
@@ -42,7 +42,7 @@ const ACKNOWLEDGED: &[(u32, &str)] = &[
     ),
     (
         v::CMD_DEBUG_SET_EXCEPTION_MASK,
-        "DEBUG_SET_EXCEPTION_MASK (no SM to trap)",
+        "DEBUG_SET_EXCEPTION_MASK (not applied to the host context)",
     ),
     (
         v::CMD_TSG_PREEMPT,
@@ -71,7 +71,7 @@ pub fn answer_control(
     if let Some((_, what)) = ACKNOWLEDGED.iter().find(|(c, _)| *c == cmd) {
         return Some(answer(
             params.to_vec(),
-            "synthesized (NV_OK echo, nothing acted on: no host channel before part 2)",
+            "synthesized (NV_OK echo, nothing acted on: not applied to a host object)",
             format!("{what}: ok"),
         ));
     }
@@ -81,7 +81,7 @@ pub fn answer_control(
     {
         return Some(answer(
             params.to_vec(),
-            "synthesized (NV_OK echo, nothing acted on: no host channel before part 2)",
+            "synthesized (NV_OK echo, nothing acted on: not applied to a host object)",
             "KGR_INIT_BUG4208224_WAR of 570.144 (no WAR channel run): ok".into(),
         ));
     }

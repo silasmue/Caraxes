@@ -2558,9 +2558,9 @@ impl Dispatcher {
     /// `GR_CTXSW_PREEMPTION_BIND` (0x20801211, the Windows KMD's: it sends BINDs, no SET;
     /// ctrl2080gr.h:917-929) on a mirrored device. Its compute part takes the SET's path
     /// (cuda.rs `set_ctxsw_preemption_mode`, preempt.rs): recorded for the guest TSG, bound on
-    /// the host TSG at its build or at once when it is built. The graphics part never forwards
-    /// the guest's buffers: a host TSG with a 3D object has GFXP from a slot of the VM's slice,
-    /// bound at its build (gfxpslot.rs), any other stays WFI; it is acknowledged.
+    /// the host TSG at its build or at once when it is built. The graphics part is acknowledged
+    /// and not applied: owned GFXP is off (`gfxpslot::ENABLED`), so every host GR context stays
+    /// in graphics WFI. The guest's buffers are never forwarded.
     fn preemption_bind(&mut self, params: &[u8]) -> Answer {
         let word = |o: usize| {
             params
@@ -2592,7 +2592,7 @@ impl Dispatcher {
         Answer {
             status: NV_OK,
             params: params.to_vec(),
-            label: "guest (acknowledged: a 3D host TSG has GFXP from a slot of the VM's slice, bound at its build; others WFI; the guest's buffers are never used)",
+            label: "guest (acknowledged, not applied: owned GFXP is off (gfxpslot::ENABLED), the host GR context stays in graphics WFI; the guest's buffers are never used)",
             note: format!("preemption bind {client:#x}/{tsg:#x} flags {flags:#x} gfxp {gfxp} cilp {cilp}: acknowledged"),
         }
     }
@@ -2614,8 +2614,8 @@ impl Dispatcher {
         }
         // The Windows KMD's graphics-preemption pool (GR_GFX_POOL_QUERY_SIZE and the three
         // pool controls) gets recorded.rs's answer: the pool is the KMD's own heap memory,
-        // part of the VM's slice; the host context's GFXP comes from a slot bound at its
-        // build (gfxpslot.rs). Refusing it unloads the KMD (P39: Code 43).
+        // part of the VM's slice; the host context gets no GFXP while `gfxpslot::ENABLED` is
+        // off (graphics WFI). Refusing it unloads the KMD (P39: Code 43).
         if cmd == CMD_GR_CTXSW_PREEMPTION_BIND && self.mirror.is_some() {
             return Ok(self.preemption_bind(params));
         }
