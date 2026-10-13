@@ -289,6 +289,7 @@ pub trait ShadowHost {
         snoop: bool,
         kind: Option<u8>,
         defer: bool,
+        cache: bool,
     ) -> u32;
     /// `RM_UNMAP_MEMORY_DMA` (NVOS47); `defer` skips the RM's TLB invalidate.
     fn unmap_dma(&self, h_dma: u32, h_mem: u32, va: u64, length: u64, defer: bool) -> u32;
@@ -328,8 +329,9 @@ impl ShadowHost for HostMemory {
         snoop: bool,
         kind: Option<u8>,
         defer: bool,
+        cache: bool,
     ) -> u32 {
-        HostMemory::map_dma_fixed(self, h_dma, h_mem, offset, length, va, page_size, snoop, kind, defer)
+        HostMemory::map_dma_fixed(self, h_dma, h_mem, offset, length, va, page_size, snoop, kind, defer, cache)
     }
     fn unmap_dma(&self, h_dma: u32, h_mem: u32, va: u64, length: u64, defer: bool) -> u32 {
         HostMemory::unmap_dma(self, h_dma, h_mem, va, length, defer)
@@ -520,6 +522,10 @@ pub struct Leaf {
     /// against its layout (Xid 13 "3D-Z KIND Violation" for a Z surface, display-e.md;
     /// "2D KIND Violation" for a pitch surface, SotTR 2026-09-28).
     pub kind: u8,
+    /// Mapped GPU cacheable on the host: guest RAM whose guest PTE is not volatile, with
+    /// `CARAXES_SYSMEM_GPU_CACHE=1` ([`ShadowFront::sys_cache`]). Otherwise the mapping
+    /// keeps the host allocation's attribute, which is volatile for guest RAM.
+    pub cached: bool,
 }
 
 /// The kind a shadow mapping overrides to: the guest's, for every uncompressed Turing kind
@@ -622,6 +628,7 @@ fn coalesce(items: &[ToMap]) -> Vec<std::ops::Range<usize>> {
             let ok = n.va == p.va + p.leaf.size
                 && n.leaf.size == p.leaf.size
                 && n.leaf.kind == p.leaf.kind
+                && n.leaf.cached == p.leaf.cached
                 && n.map_kind == p.map_kind
                 && n.h_mem == p.h_mem
                 && n.snoop == p.snoop
@@ -691,6 +698,9 @@ pub struct ShadowStats {
     /// compare it with the other VM's ranges.
     pub vid_extent: Option<(u64, u64)>,
     pub sys_chunks: BTreeMap<u64, u64>,
+    /// RM map calls made GPU cacheable ([`Leaf::cached`]) and their bytes.
+    pub cached_maps: u64,
+    pub cached_bytes: u64,
 }
 
 impl ShadowStats {
@@ -717,7 +727,7 @@ impl ShadowStats {
     /// `mapped PAs: vidmem [lo, hi); sysmem chunks base:n ...` (every map so far).
     pub fn extents(&self) -> String {
         format!(
-            "mapped PAs so far: vidmem {}; sysmem chunks {}",
+            "mapped PAs so far: vidmem {}; sysmem chunks {}{}",
             self.vid_extent
                 .map(|(lo, hi)| format!("[{lo:#x}, {hi:#x})"))
                 .unwrap_or_else(|| "none".into()),
@@ -729,6 +739,11 @@ impl ShadowStats {
                     .map(|(b, n)| format!("{b:#x}:{n}"))
                     .collect::<Vec<_>>()
                     .join(" ")
+            },
+            if self.cached_maps > 0 {
+                format!("; {} GPU cacheable sysmem map(s) of {:#x} bytes", self.cached_maps, self.cached_bytes)
+            } else {
+                String::new()
             }
         )
     }
@@ -804,6 +819,11 @@ impl Plan {
     }
 }
 
+/// `CARAXES_SYSMEM_GPU_CACHE=1` (settings.rs; off by default).
+pub fn sys_cache_enabled() -> bool {
+    std::env::var("CARAXES_SYSMEM_GPU_CACHE").as_deref() == Ok("1")
+}
+
 /// Diagnostic: where a walk's system-memory leaves lie, cached and volatile (ptcache.rs
 /// `census_sys_span`); empty without one.
 fn sys_spans(c: &crate::ptcache::WalkCache) -> String {
@@ -843,6 +863,10 @@ pub struct ShadowFront {
     census_peak: crate::ptcache::Census,
     /// Where the peak's system-memory leaves lay ([`sys_spans`]).
     census_peak_span: String,
+    /// `CARAXES_SYSMEM_GPU_CACHE=1`: a guest-RAM leaf whose guest PTE is not volatile is
+    /// mapped GPU cacheable ([`Leaf::cached`]); the guest's cache maintenance then has to
+    /// reach the host (mirror.rs `forward_guest_l2`).
+    pub sys_cache: bool,
     /// The compression policy (D16b, compslice.rs); `None` keeps D16.
     pub comp: Option<Arc<Policy>>,
     /// The policy generation the last plan used: a change re-plans every unit.
@@ -868,6 +892,7 @@ impl ShadowFront {
             census_noted: crate::ptcache::Census::default(),
             census_peak: crate::ptcache::Census::default(),
             census_peak_span: String::new(),
+            sys_cache: sys_cache_enabled(),
             comp: None,
             comp_gen: 0,
             downgraded: BTreeMap::new(),
@@ -1033,6 +1058,12 @@ impl ShadowFront {
             let mut refused_u: BTreeMap<u64, Leaf> = BTreeMap::new();
             let old_down: Vec<u64> = self.downgraded.range(u..u + REGION).map(|(v, _)| *v).collect();
             let mut down_u: BTreeMap<u64, Leaf> = BTreeMap::new();
+            // The guest-RAM leaves the guest lets the card cache (ptcache.rs).
+            let cached_sys = if self.sys_cache {
+                fb.with_walk(root, |c| c.unit_cached_sys(u).to_vec()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             for (va, t, size, kind) in &leaves {
                 if exclude.iter().any(|(lo, hi)| va < hi && va + size > *lo) {
                     plan.excluded += 1;
@@ -1042,6 +1073,7 @@ impl ShadowFront {
                     target: *t,
                     size: *size,
                     kind: *kind,
+                    cached: matches!(t, Target::Sys(_)) && cached_sys.binary_search(va).is_ok(),
                 };
                 let resolved = match self.layout.unmirrorable(*va, va + size) {
                     _ if wrong_root => Resolved::Refused("the root holds malformed entries (wrong root?)"),
@@ -1731,10 +1763,14 @@ impl ShadowVas {
     /// order, and its leaves are rewritten to that backing at offsets 0, 4 KiB, ...: they
     /// then coalesce into one run. The pages are the ones the filter resolved (each leaf's
     /// registered descriptor and offset); a stretch the host refuses keeps its leaves as
-    /// they were. Returns the gathers made.
+    /// they were. A GPU cacheable leaf ([`Leaf::cached`]) is never gathered: a gather gives
+    /// its pages a second IOVA, and the card's L2 would hold one page under two addresses.
+    /// Returns the gathers made.
     fn gather_stretches<H: ShadowHost>(&mut self, h: &mut H, todo: &mut [ToMap], notes: &mut Vec<String>) -> Vec<u32> {
         const PAGE: u64 = 0x1000;
-        let eligible = |m: &ToMap| m.snoop && m.leaf.size == PAGE && matches!(m.leaf.target, Target::Sys(_));
+        let eligible = |m: &ToMap| {
+            m.snoop && !m.leaf.cached && m.leaf.size == PAGE && matches!(m.leaf.target, Target::Sys(_))
+        };
         let mut made = Vec::new();
         let mut i = 0;
         while i < todo.len() {
@@ -2237,7 +2273,12 @@ impl ShadowVas {
             m.snoop,
             m.map_kind,
             self.defer_tlb,
+            m.leaf.cached && m.snoop,
         );
+        if m.leaf.cached && m.snoop {
+            self.stats.cached_maps += 1;
+            self.stats.cached_bytes += len;
+        }
         self.calls.add(Call::Map, t0);
         self.tlb_owed |= self.defer_tlb;
         st
@@ -2566,6 +2607,7 @@ mod tests {
                 target: Target::Fb(pa),
                 size,
                 kind,
+                cached: false,
             },
             h_mem: h,
             off: pa - BASE,
@@ -2750,6 +2792,64 @@ mod tests {
         assert_eq!(st.sys_chunks.get(&0x7fff_0000_0000), Some(&1));
     }
 
+    /// `CARAXES_SYSMEM_GPU_CACHE`: a guest-RAM leaf is mapped GPU cacheable exactly when
+    /// the switch is on and the guest PTE is not volatile; a volatile neighbour is its own
+    /// RM mapping; a change of the bit alone maps the leaf again; video memory is never
+    /// asked cacheable.
+    #[test]
+    fn guest_ram_is_mapped_gpu_cacheable_where_the_guest_pte_is_not_volatile() {
+        let mut fb = FakeFb::new(END + (64 << 20));
+        let vid = |a: u64| ((a >> 12) << 8) | 0b010;
+        let sys = |a: u64| ((a >> 12) << 8) | 0b101 | (6u64 << 56);
+        let (root, pd2, pd1, pd0, pt) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000, BASE + 0x4000);
+        fb.write_u64(root, vid(pd2));
+        fb.write_u64(pd2, vid(pd1));
+        fb.write_u64(pd1, vid(pd0));
+        fb.write_u64(pd0 + 8, vid(pt));
+        fb.write_u64(pt + 8, sys(0x7fff_0000_1000)); // VA 0x1000: cached
+        fb.write_u64(pt + 16, sys(0x7fff_0000_2000)); // VA 0x2000: cached
+        fb.write_u64(pt + 24, sys(0x7fff_0000_3000) | 0x8); // VA 0x3000: volatile
+        fb.write_u64(pt + 32, ((BASE + 0x10_0000) >> 12) << 8 | 1 | (6u64 << 56)); // VA 0x4000: video
+        let mut mem = GuestMemory::new();
+        mem.set_table(Some(crate::dmamap::DmaTable::parse("0:7fff00000000:40000000").unwrap()));
+        let descs = [(7u32, 0x7fff_0000_0000u64, 0x4000_0000u64)];
+        let flags = |p: &Plan| -> Vec<(u64, bool)> {
+            p.units.iter().flat_map(|(_, w)| w.iter().map(|m| (m.va, m.leaf.cached))).collect()
+        };
+        // Off: nothing is asked cacheable, and the three guest-RAM leaves are one mapping.
+        let mut off = ShadowFront::new(root);
+        off.sys_cache = false;
+        let p = off.plan(&fb, &mem, BASE, END, 1, &[], &descs).unwrap();
+        assert!(flags(&p).iter().all(|(_, c)| !c), "{:?}", flags(&p));
+        let host = Mutex::new(FakeHost::default());
+        sv(true, true).apply(&host, &p, &descs);
+        let h = host.lock().unwrap();
+        assert!(h.cached.borrow().is_empty());
+        assert!(h.calls(Call::Map).iter().any(|m| (m.va, m.len) == (0x1000, 0x3000)));
+        drop(h);
+        // On: the two leaves without the volatile bit, in one cacheable mapping.
+        let mut front = ShadowFront::new(root);
+        front.sys_cache = true;
+        let p = front.plan(&fb, &mem, BASE, END, 1, &[], &descs).unwrap();
+        assert_eq!(flags(&p), vec![(0x1000, true), (0x2000, true), (0x3000, false), (0x4000, false)]);
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(true, true);
+        s.apply(&host, &p, &descs);
+        assert_eq!(*host.lock().unwrap().cached.borrow(), vec![(0x1000, 0x2000)]);
+        assert_eq!((s.stats.cached_maps, s.stats.cached_bytes), (1, 0x2000));
+        assert!(s.stats.extents().ends_with("1 GPU cacheable sysmem map(s) of 0x2000 bytes"));
+        // The guest sets the volatile bit of VA 0x2000: that leaf is mapped again, not cacheable.
+        fb.write_u64(pt + 16, sys(0x7fff_0000_2000) | 0x8);
+        let p = front.plan(&fb, &mem, BASE, END, 1, &[], &descs).unwrap();
+        assert_eq!(flags(&p), vec![(0x1000, true), (0x2000, false), (0x3000, false), (0x4000, false)]);
+        let before = host.lock().unwrap().cached.borrow().len();
+        s.apply(&host, &p, &descs);
+        let h = host.lock().unwrap();
+        assert!(h.cached.borrow()[before..].iter().all(|(va, len)| !(*va..*va + *len).contains(&0x2000)));
+        assert!(h.calls(Call::Unmap).iter().any(|u| (u.va..u.va + u.len).contains(&0x2000)));
+        assert!(h.calls(Call::Map).iter().filter(|m| (m.va..m.va + m.len).contains(&0x2000)).count() >= 2);
+    }
+
     #[test]
     fn the_budget_counts_up_and_down() {
         let b = MapBudget::new(3);
@@ -2805,6 +2905,8 @@ mod tests {
         pte: Option<fn(u64, Option<u8>) -> PteBlock>,
         /// The VAs `pte_info` was asked for.
         audited: RefCell<Vec<u64>>,
+        /// The maps asked GPU cacheable: VA and length.
+        cached: RefCell<Vec<(u64, u64)>>,
     }
 
     impl FakeHost {
@@ -2825,10 +2927,14 @@ mod tests {
             }
             Ok(0x100 + self.next)
         }
-        fn map_dma_fixed(&self, h_dma: u32, h_mem: u32, o: u64, len: u64, va: u64, _ps: u32, _s: bool, k: Option<u8>, defer: bool) -> u32 {
+        #[allow(clippy::too_many_arguments)]
+        fn map_dma_fixed(&self, h_dma: u32, h_mem: u32, o: u64, len: u64, va: u64, _ps: u32, _s: bool, k: Option<u8>, defer: bool, cache: bool) -> u32 {
             self.seen.borrow_mut().push(Seen { call: Call::Map, va, len, defer });
             if let Some(st) = self.map_status {
                 return st;
+            }
+            if cache {
+                self.cached.borrow_mut().push((va, len));
             }
             self.maps.borrow_mut().insert(va, (o, len, k));
             self.live.borrow_mut().insert((h_dma, va), (len, h_mem));
@@ -2940,7 +3046,7 @@ mod tests {
         let k = 0x06;
         let sys = |va: u64, iova: u64, snoop: bool| ToMap {
             va,
-            leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: k },
+            leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: k, cached: false },
             h_mem: 7,
             off: iova,
             snoop,
@@ -3593,7 +3699,7 @@ mod tests {
         for &(va, iova) in leaves {
             by.entry(va & !(REGION - 1)).or_default().push(ToMap {
                 va,
-                leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: 6 },
+                leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: 6, cached: false },
                 h_mem: 7,
                 off: iova - SYS,
                 snoop: true,

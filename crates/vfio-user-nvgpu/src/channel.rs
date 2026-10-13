@@ -270,6 +270,11 @@ fn mem_op_d_name(op: usize) -> Option<&'static str> {
     })
 }
 
+/// MEM_OP_D methods of OPERATION `op` the software channels ran so far.
+pub fn mem_op_d_count(op: usize) -> u64 {
+    MEM_OP_D_OPS[op].load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Count guest control `cmd` when it is one of [`L2_CONTROLS`].
 pub fn note_l2_control(cmd: u32) {
     if let Some(i) = L2_CONTROLS.iter().position(|(id, _)| *id == cmd) {

@@ -968,6 +968,8 @@ impl Dispatcher {
         let tlb0 = gm.fb.exec_tlb_stats();
         let maps0 = gm.fb.vram_stats().map_or(0, |v| v.maps);
         let mut notes = self.doorbell_chid_inner(gm, token, chid, via_host_token);
+        // L2 maintenance of a software run that no TLB invalidate followed.
+        notes.extend(self.mirror.as_mut().and_then(|m| m.forward_guest_l2()));
         notes.extend(self.apply_migrations());
         let spent = t0.elapsed();
         let [translate, copy, fetch, inv_wait, gp_get] = crate::dlock::take_spent();
@@ -1144,6 +1146,9 @@ impl Dispatcher {
                     // invalidate plans the shadow, as at the register invalidate
                     // (docs/caraxes/bar1-pool.md §13).
                     crate::bar1pool::sync_untracked_tables(gm.fb);
+                    // The guest's L2 write-backs before its invalidates reach the shadow: the
+                    // unmaps they bring follow the write-back, as on the card.
+                    let l2 = m.forward_guest_l2();
                     // The table pages the guest wrote through the BAR2 memfd are synced by the
                     // shadow's re-plan below (mirror.rs `shadow_resync`), as at the register
                     // invalidate (bar2-memfd.md §3 rule 2).
@@ -1152,6 +1157,7 @@ impl Dispatcher {
                         "mirror: {} software TLB invalidate(s) -> invalidated on {n} mirror VA space(s) [host]",
                         inv.len()
                     )];
+                    notes.extend(l2);
                     notes.extend(m.software_invalidated(reg, gm, inv));
                     notes
                 },

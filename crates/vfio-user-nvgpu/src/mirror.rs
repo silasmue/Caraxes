@@ -823,6 +823,7 @@ fn attach_gfxp_slot(
                 false,
                 Some(0x06),
                 false,
+                false,
             );
             if st != sys::NV_OK {
                 return Err(format!(
@@ -946,6 +947,19 @@ impl crate::preempt::CtxswHost for LockedHost<'_> {
 struct HostVas {
     handle: u32,
     root: u64,
+}
+
+/// What [`Mirror::forward_guest_l2`] did so far: guest operations forwarded, host flushes
+/// made for them, their time, the failed ones, and guest operations skipped while no
+/// cacheable map existed.
+#[derive(Default)]
+struct L2Forward {
+    guest_ops: u64,
+    host_flushes: u64,
+    us: u64,
+    max_us: u64,
+    failed: u64,
+    skipped: u64,
 }
 
 /// The shadow VAS of one guest root, the set-B ranges excluded from it, and the guest
@@ -2411,6 +2425,12 @@ pub struct Mirror {
     /// for different pages, measured in the gpu gate's robustness stage), built at the
     /// first GR channel of that root and freed when its last channel and TSG are gone.
     shadows: BTreeMap<u64, ShadowSpace>,
+    /// `CARAXES_SYSMEM_GPU_CACHE=1` ([`Self::forward_guest_l2`]).
+    sys_cache: bool,
+    /// The guest's MEM_OP_D L2_FLUSH_DIRTY and L2_SYSMEM_INVALIDATE counts already
+    /// forwarded, and what the forwarding cost.
+    l2_forwarded: (u64, u64),
+    l2_stats: L2Forward,
     /// The device's budget of live RM mappings over all shadow VA spaces
     /// (`CARAXES_MAP_BUDGET`, docs/caraxes/mapping.md §2).
     map_budget: crate::shadow::MapBudget,
@@ -2579,6 +2599,9 @@ impl Mirror {
             device_ce: None,
             device_ce_tried: false,
             shadows: BTreeMap::new(),
+            sys_cache: crate::shadow::sys_cache_enabled(),
+            l2_forwarded: (0, 0),
+            l2_stats: L2Forward::default(),
             map_budget: crate::shadow::MapBudget::device(),
             worker,
             ring_gate,
@@ -3440,7 +3463,11 @@ impl Mirror {
                     "shadow: VAS {:#x} of guest root {r:#x} handed to the worker for an incremental teardown ({} resync(s) skipped clean on this thread) [host]",
                     sp.vas, sp.front.skipped
                 ));
-                notes.push(sp.front.census_line(fb));
+                // The teardown census also goes to the device log (a scored run has no trace),
+                // with what the L2 forwarding did so far.
+                let census = format!("{}; {}", sp.front.census_line(fb), self.l2_forward_line());
+                eprintln!("vfio-user-nvgpu: {census}");
+                notes.push(census);
                 match fb {
                     Some(fb) => fb.unwatch_tables(Target::Fb(r)),
                     None => self.reaped_roots.push(r),
@@ -6476,6 +6503,70 @@ impl Mirror {
     /// (boot.rs `mmu_invalidate_write`).
     pub fn walks_guest_tables(&self) -> bool {
         !self.vas.is_empty()
+    }
+
+    /// With `CARAXES_SYSMEM_GPU_CACHE=1`: the guest's L2 maintenance on its software
+    /// channels since the last call (MEM_OP_D L2_FLUSH_DIRTY and L2_SYSMEM_INVALIDATE,
+    /// clc46f.h:183-187) performed on the card, once per kind, as `FB_FLUSH_GPU_CACHE` on the
+    /// device's subdevice. Guest RAM is mapped GPU cacheable where the guest's PTE allows it,
+    /// so the lines the guest writes back or invalidates sit in the physical L2. Called
+    /// before the guest's TLB invalidates reach the shadow (its unmaps) and after every
+    /// software run. Without a cacheable map so far there is nothing to act on.
+    pub fn forward_guest_l2(&mut self) -> Option<String> {
+        use crate::hostabi::L2Flush;
+        if !self.sys_cache {
+            return None;
+        }
+        let now = (crate::channel::mem_op_d_count(0x10), crate::channel::mem_op_d_count(0x0E));
+        let (dirty, inval) = (now.0 - self.l2_forwarded.0, now.1 - self.l2_forwarded.1);
+        if dirty + inval == 0 {
+            return None;
+        }
+        self.l2_forwarded = now;
+        let h = self.hm.lock().unwrap();
+        if !h.l2_may_hold_guest_ram() {
+            self.l2_stats.skipped += dirty + inval;
+            return None;
+        }
+        // An invalidate is promoted to write-back plus invalidate by the host RM, so it
+        // covers a write-back asked in the same run.
+        let op = if inval > 0 { L2Flush::Invalidate } else { L2Flush::WriteBack };
+        let t0 = Instant::now();
+        let st = h.flush_gpu_cache(op);
+        let us = t0.elapsed().as_micros() as u64;
+        drop(h);
+        self.l2_stats.guest_ops += dirty + inval;
+        self.l2_stats.host_flushes += 1;
+        self.l2_stats.us += us;
+        self.l2_stats.max_us = self.l2_stats.max_us.max(us);
+        if st != sys::NV_OK {
+            self.l2_stats.failed += 1;
+        }
+        let n = self.l2_stats.host_flushes;
+        (st != sys::NV_OK || n <= 3 || n.is_power_of_two()).then(|| {
+            format!(
+                "mirror: {dirty} L2_FLUSH_DIRTY + {inval} L2_SYSMEM_INVALIDATE of the guest -> host FB_FLUSH_GPU_CACHE {op:?}: {} in {us} us; so far {} guest op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map [host]",
+                status_name(st),
+                self.l2_stats.guest_ops,
+                n,
+                self.l2_stats.us,
+                self.l2_stats.max_us,
+                self.l2_stats.failed,
+                self.l2_stats.skipped
+            )
+        })
+    }
+
+    /// What [`Self::forward_guest_l2`] did so far, for the teardown census line.
+    fn l2_forward_line(&self) -> String {
+        if !self.sys_cache {
+            return "guest RAM mapped volatile (CARAXES_SYSMEM_GPU_CACHE off)".into();
+        }
+        let s = &self.l2_stats;
+        format!(
+            "CARAXES_SYSMEM_GPU_CACHE on: {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map",
+            s.guest_ops, s.host_flushes, s.us, s.max_us, s.failed, s.skipped
+        )
     }
 
     pub fn invalidate_tlb(&mut self, fb: &mut FakeFb, pdb: Option<u64>) -> usize {

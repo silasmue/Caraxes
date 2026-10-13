@@ -181,6 +181,9 @@ struct Unit {
     sparse_low: u64,
     /// Its leaves by census slot ([`Census`]).
     census: [u16; Census::SLOTS],
+    /// The VAs of its system-memory leaves whose PTE is not volatile, ascending
+    /// ([`WalkCache::unit_cached_sys`]).
+    cached_sys: Vec<u64>,
 }
 
 /// Qwords of a directory table of `level`.
@@ -402,7 +405,7 @@ fn malformed_leaf(&(_, t, size, kind): &Leaf) -> bool {
 }
 
 /// Add the leaf of `pte` to `leaves` and to `census`, or count it in `bad` when it is
-/// malformed.
+/// malformed; a system-memory leaf without the volatile bit is noted in `cached_sys`.
 fn take_leaf(
     pte: u64,
     va: u64,
@@ -410,11 +413,15 @@ fn take_leaf(
     leaves: &mut Vec<Leaf>,
     bad: &mut usize,
     census: &mut [u16; Census::SLOTS],
+    cached_sys: &mut Vec<u64>,
 ) {
     match leaf(pte, va, size) {
         Some(l) if malformed_leaf(&l) => *bad += 1,
         Some(l) => {
             census[Census::slot_of(pte, size)] += 1;
+            if matches!(l.1, Target::Sys(_)) && pte & 0x8 == 0 {
+                cached_sys.push(va);
+            }
             leaves.push(l)
         }
         None => {}
@@ -719,6 +726,13 @@ impl WalkCache {
         self.units.get(&va).map_or(&[], |u| &u.leaves)
     }
 
+    /// The VAs of the unit's system-memory leaves whose guest PTE is not volatile
+    /// (NV_MMU_VER2_PTE_VOL 3:3 clear), ascending: the pages the guest lets the card's L2
+    /// cache hold (shadow.rs `Leaf::cached`).
+    pub fn unit_cached_sys(&self, va: u64) -> &[u64] {
+        self.units.get(&va).map_or(&[], |u| &u.cached_sys)
+    }
+
     /// Every unit with at least one leaf.
     pub fn units_with_leaves(&self) -> Vec<u64> {
         self.units
@@ -973,9 +987,10 @@ impl WalkCache {
         let mut sparse = [0u32; 3];
         let mut sparse_low = u64::MAX;
         let mut census = [0u16; Census::SLOTS];
+        let mut cached_sys = Vec::new();
         if lo & 1 == 1 {
             // A 2 MiB page: the low qword is a PTE.
-            take_leaf(lo, va, UNIT, &mut leaves, &mut bad, &mut census);
+            take_leaf(lo, va, UNIT, &mut leaves, &mut bad, &mut census, &mut cached_sys);
         } else {
             let bt = big_table(lo);
             let st = next_table(hi);
@@ -994,7 +1009,7 @@ impl WalkCache {
             });
             if let Some(b) = &big {
                 for (i, pte) in b.iter().enumerate() {
-                    take_leaf(*pte, va | ((i as u64) << 16), 0x1_0000, &mut leaves, &mut bad, &mut census);
+                    take_leaf(*pte, va | ((i as u64) << 16), 0x1_0000, &mut leaves, &mut bad, &mut census, &mut cached_sys);
                     if sparse_pte(*pte) {
                         sparse[1] += 1;
                         sparse_low = sparse_low.min(va | ((i as u64) << 16));
@@ -1015,7 +1030,7 @@ impl WalkCache {
                         if big.as_ref().is_some_and(|b| b[i >> 4] & 1 == 1) {
                             continue;
                         }
-                        take_leaf(*pte, va | ((i as u64) << 12), 0x1000, &mut leaves, &mut bad, &mut census);
+                        take_leaf(*pte, va | ((i as u64) << 12), 0x1000, &mut leaves, &mut bad, &mut census, &mut cached_sys);
                         if sparse_pte(*pte) {
                             sparse[2] += 1;
                             sparse_low = sparse_low.min(va | ((i as u64) << 12));
@@ -1028,7 +1043,9 @@ impl WalkCache {
             self.truncated = true;
             leaves.clear();
             census = [0; Census::SLOTS];
+            cached_sys.clear();
         }
+        cached_sys.sort_unstable();
         pages.sort_unstable();
         pages.dedup();
         for p in &pages {
@@ -1060,6 +1077,7 @@ impl WalkCache {
                 sparse,
                 sparse_low,
                 census,
+                cached_sys,
             },
         );
         // Every caller drops the unit first; a replaced one still counts as removed.
@@ -1100,10 +1118,11 @@ impl WalkCache {
         changed: &mut BTreeSet<u64>,
     ) {
         let old: Vec<Leaf> = self.unit_leaves(va).to_vec();
+        let old_cached: Vec<u64> = self.unit_cached_sys(va).to_vec();
         let mut scratch = BTreeSet::new();
         self.drop_unit(va, &mut scratch);
         self.build_unit(r, va, lo, hi, &mut scratch);
-        if self.unit_leaves(va) != old.as_slice() {
+        if self.unit_leaves(va) != old.as_slice() || self.unit_cached_sys(va) != old_cached.as_slice() {
             changed.insert(va);
         }
     }
@@ -1723,6 +1742,15 @@ mod tests {
         assert_eq!(n2.bytes(false, true), 0);
         assert!(n2.moved(&n), "a class vanished and one doubled");
         assert_eq!(c.census_sys_span(false), Some((1, 0, 0)));
+        // The cached guest-RAM leaves by VA; a change of the volatile bit alone changes the unit.
+        assert_eq!(c.unit_cached_sys(0), &[0x4000, 0x5000, 0x7000]);
+        m.w(0x14000 + 8 * 4, spte(0x5000, 2) | VOL);
+        c.mark_dirty(0x14);
+        assert_eq!(c.update(&m, false).changed, vec![0]);
+        assert_eq!(c.unit_cached_sys(0), &[0x5000, 0x7000]);
+        m.w(0x14000 + 8 * 4, spte(0x5000, 2));
+        c.mark_dirty(0x14);
+        c.update(&m, false);
         assert_eq!(c.census_sys_span(true), Some((1, 0, 0)));
         assert!(!n2.moved(&n2));
         let mut full = WalkCache::new(Target::Fb(0x10000), 1 << 20);
