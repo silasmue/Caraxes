@@ -7,11 +7,19 @@
 //!
 //! The data are the chip's (decision D14): [`Recorded`] is loaded with the other chip tables
 //! into `ChipData::recorded`, and every answer here is built from the presented chip's own.
-//! TU106 is the one chip with a recording; a costume-ladder chip has its base's
-//! (chip/derived.rs), without the class list when it brings its own class database. A chip
-//! without a recording gets no card answer and no chip fact of another chip: its class list
-//! comes from its own class database ([`class_list`]), every other control keeps the
-//! dispatcher's refusal, and the refusal's note says so ([`no_recording`]).
+//! TU106 is the one chip with a recording. A chip without one gets no card answer and no
+//! chip fact of another chip: its class list comes from its own class database
+//! ([`class_list`]), every other control keeps the dispatcher's refusal, and the refusal's
+//! note says so ([`no_recording`]).
+//!
+//! A costume-ladder chip has its base's recording (chip/derived.rs), sorted three ways
+//! (docs/vfio/versatility.md, "Recorded answers of a ladder chip"):
+//! - what open sources give for the chip is the chip's own: the class list and the SEC2
+//!   classes, from its class database ([`LABEL_CLASSES`]);
+//! - what holds no card value is the same for every chip: the acknowledgements and the
+//!   answers from the emulated device ([`LABEL_DEVICE`]);
+//! - everything else only a capture can give. It stays the base's, and its label says that
+//!   it is borrowed ([`Recorded::borrow`]): it never reads as the chip's own.
 //!
 //! The Windows driver 617.14 in GSP-RM mode (the `EnableGpuFirmware` registry key) sends
 //! these from its adapter start where the Linux driver does not
@@ -61,8 +69,15 @@ pub struct CardFacts {
     pub zcull_mask: u32,
 }
 
-/// The D9 label of a class list built from the chip's class database.
+/// The D9 label of an answer built from the chip's class database.
 pub const LABEL_CLASSES: &str = "chip (class database, chip.toml [classes])";
+/// The D9 label, on a chip that borrows its recording, of an answer that holds no card
+/// value: an acknowledgement, or what the emulated device itself is.
+pub const LABEL_DEVICE: &str =
+    "device (the same for every chip: acknowledged or the emulated device's own, recorded.rs)";
+/// `HOPPER_SEC2_WORK_LAUNCH_A` (g_allclasses.h): the one SEC2 class of
+/// [`INTERNAL_GET_ENABLED_SEC2_CLASSES`] that a class list of the open tree names.
+const HOPPER_SEC2_WORK_LAUNCH_A: u32 = 0xCBA2;
 
 pub const FB_GET_INFO_V2: u32 = 0x2080_1303;
 pub const BUS_GET_INFO_V2: u32 = 0x2080_1823;
@@ -221,6 +236,9 @@ struct Entry {
 #[derive(Debug)]
 pub struct Recorded {
     pub facts: CardFacts,
+    /// The chip whose capture this is, when it is not the presented chip's
+    /// ([`Recorded::borrow`]); `None` for the chip's own.
+    pub borrowed_from: Option<String>,
     exact: HashMap<(u32, Vec<u8>), Entry>,
     /// index → data of the index-list controls, from every recorded answer.
     index: HashMap<u32, BTreeMap<u32, u32>>,
@@ -274,6 +292,7 @@ impl Recorded {
         }
         let mut r = Recorded {
             facts,
+            borrowed_from: None,
             exact: HashMap::new(),
             index: HashMap::new(),
             entries: HashMap::new(),
@@ -353,6 +372,17 @@ impl Recorded {
         self.index.remove(&cmd);
         self.entries.remove(&cmd);
     }
+
+    /// Mark the recording as the capture of `base`, presented by another chip `chip` that
+    /// no capture exists of: every label of a card answer or card fact says so from here
+    /// on (chip/derived.rs).
+    pub fn borrow(&mut self, base: &str, chip: &str) {
+        let f = &mut self.facts;
+        for label in [&mut f.label, &mut f.label_chip, &mut f.label_emu_gr] {
+            *label = format!("borrowed from the {base} capture, not {chip}'s own: {label}");
+        }
+        self.borrowed_from = Some(base.to_string());
+    }
 }
 
 /// The note of a refusal on a chip without a recording, or `None` for a chip with one: no
@@ -370,9 +400,14 @@ pub fn no_recording(chip: &ChipData) -> Option<String> {
 pub fn describe(chip: &ChipData) -> String {
     match &chip.recorded {
         Some(t) => format!(
-            "{} recorded requests answer unmodelled controls [{}]",
+            "{} recorded requests answer unmodelled controls [{}]{}",
             t.len(),
-            t.facts.label
+            t.facts.label,
+            match &chip.classes {
+                Some(db) if !t.has(GPU_GET_CLASSLIST_V2) =>
+                    format!("; the class list is the chip's own ({} classes)", db.ids.len()),
+                _ => String::new(),
+            }
         ),
         None => format!(
             "none for {}: an unmodelled control is refused, the class list is {}; {EMU_GR_ENV}, {PREFER_RECORDED_ENV}, {WIN_ACKS_ENV} and {LPWR_2806_ENV} answer nothing",
@@ -447,9 +482,15 @@ pub fn answer(chip: &'static ChipData, cmd: u32, params: &[u8], f: &Facts) -> Op
     }
     // No recording of this chip: nothing below is its own but the class database.
     let Some(t) = chip.recorded.as_ref() else {
-        return class_list(chip, cmd, params);
+        return class_list(chip, cmd, params).or_else(|| sec2_classes(chip, cmd, params));
     };
     let (label, label_chip) = (t.facts.label.as_str(), t.facts.label_chip.as_str());
+    // An answer without a card value is not borrowed with the rest.
+    let label_device = if t.borrowed_from.is_some() {
+        LABEL_DEVICE
+    } else {
+        label_chip
+    };
     if let Some(e) = t.exact.get(&(cmd, params.to_vec())) {
         let mut b = e.answer.clone();
         b.resize(n, 0);
@@ -469,9 +510,13 @@ pub fn answer(chip: &'static ChipData, cmd: u32, params: &[u8], f: &Facts) -> Op
         GRMGR_GET_GR_FS_INFO => Some(gr_fs_info(t, params, f)),
         GPU_QUERY_FUNCTION_STATUS => Some(ok(
             vec![0; n],
-            label_chip,
+            label_device,
             "gpu query function status: no XUSB or PPC function (statusMask 0)".into(),
         )),
+        // A borrowed recording says nothing of this chip's classes: its own database does.
+        INTERNAL_GET_ENABLED_SEC2_CLASSES if t.borrowed_from.is_some() => {
+            sec2_classes(chip, cmd, params)
+        }
         INTERNAL_GET_ENABLED_SEC2_CLASSES => Some(ok(
             vec![0; n],
             label_chip,
@@ -480,12 +525,12 @@ pub fn answer(chip: &'static ChipData, cmd: u32, params: &[u8], f: &Facts) -> Op
         FIFO_GET_ENGINE_CONTEXT_PROPERTIES => Some(engine_ctx(t, params)),
         0x2080_0160 => Some(ok(
             vec![0; n],
-            label_chip,
+            label_device,
             "vpr caps: no VPR (minStart/maxEnd 0) in the emulated FB".into(),
         )),
         0x2080_1110 | 0x2080_1812 | 0x2080_220D => Some(ok(
             params.to_vec(),
-            label_chip,
+            label_device,
             format!("{cmd:#x}: acknowledged for the Windows KMD (nothing applied)"),
         )),
         c if ENTRY_LISTS.iter().any(|l| l.cmd == c) => entry_list(t, c, params),
@@ -494,7 +539,7 @@ pub fn answer(chip: &'static ChipData, cmd: u32, params: &[u8], f: &Facts) -> Op
         GPU_GET_CLASSLIST_V2 if !t.has(cmd) => class_list(chip, cmd, params),
         FIFO_WINDOWS_1111 => Some(ok(
             params.to_vec(),
-            label_chip,
+            label_device,
             format!(
                 "fifo 0x1111 (Windows): acknowledged for objects {:#x}/{:#x}, memory {:#x}",
                 get32(params, 0),
@@ -504,7 +549,7 @@ pub fn answer(chip: &'static ChipData, cmd: u32, params: &[u8], f: &Facts) -> Op
         )),
         c if GR_GFX_POOL_MANAGE.contains(&c) => Some(ok(
             params.to_vec(),
-            label_chip,
+            label_device,
             format!("gfx pool {c:#x}: acknowledged (the pool is the KMD's memory; no GR executes)"),
         )),
         GSS_LEGACY_GPU_59 => Some(ok(
@@ -514,7 +559,7 @@ pub fn answer(chip: &'static ChipData, cmd: u32, params: &[u8], f: &Facts) -> Op
         )),
         LPWR_2806 if std::env::var(LPWR_2806_ENV).is_ok_and(|v| v == "1") => Some(ok(
             vec![0; n],
-            label_chip,
+            label_device,
             format!("lpwr 0x2806: NV_OK, zeros ({LPWR_2806_ENV}=1)"),
         )),
         _ => None,
@@ -548,6 +593,32 @@ pub fn class_list(chip: &'static ChipData, cmd: u32, params: &[u8]) -> Option<An
             ids.len(),
             chip.short_name,
             db.source
+        ),
+    ))
+}
+
+/// [`INTERNAL_GET_ENABLED_SEC2_CLASSES`] (`{bMaxwellSec2Enabled, bNv95A1TsecEnabled,
+/// bHopperSec2WorkLaunchAEnabled}`, ctrl2080internal.h:4089-4093 of 615.71.09) from the
+/// chip's own class database: a class the chip does not list cannot be enabled. No class
+/// list of the open tree names MAXWELL_SEC2 or NV95A1_TSEC (g_allclasses.h has neither), so
+/// a chip without [`HOPPER_SEC2_WORK_LAUNCH_A`] has none of the three. `None` for another
+/// control, a chip without a database, and a chip that lists the class: whether it is
+/// enabled there is the card's to say.
+pub fn sec2_classes(chip: &'static ChipData, cmd: u32, params: &[u8]) -> Option<Answer> {
+    if cmd != INTERNAL_GET_ENABLED_SEC2_CLASSES {
+        return None;
+    }
+    let db = chip.classes.as_ref()?;
+    if db.ids.contains(&HOPPER_SEC2_WORK_LAUNCH_A) {
+        return None;
+    }
+    Some(ok(
+        vec![0; params.len()],
+        LABEL_CLASSES,
+        format!(
+            "enabled SEC2 classes: none (no SEC2 class among the {} classes of {})",
+            db.ids.len(),
+            chip.short_name
         ),
     ))
 }
@@ -1512,48 +1583,145 @@ mod other_chips {
         assert!(describe(chip("tu106")).contains("recorded requests"));
     }
 
-    /// A ladder chip over the TU106 has the TU106's recording, labelled as the RTX 2070's,
-    /// and answers the class list from its own class database (every ladder chip has one,
-    /// caraxes/tools/gsp-classlist.py).
+    /// The ladder chips over the TU106, request by request of the pin: every chip answers
+    /// what the TU106 answers, and each answer says whose it is. The class list and the SEC2
+    /// classes are the chip's own (its class database); what holds no card value is the
+    /// device's; everything else is the TU106 capture's and labelled as borrowed, except on
+    /// the TU106 as a virtual function, which is the captured chip.
     #[test]
-    fn a_ladder_chip_has_its_bases_recording_and_its_own_class_list() {
-        let f = &golden::FACTS[0];
+    fn a_ladder_chip_says_what_is_its_own_and_what_is_borrowed() {
         let tu = chip("tu106");
-        let card = answer(tu, GPU_GET_CLASSLIST_V2, &[0u8; 804], f).unwrap();
-        assert_eq!(classes(&card).len(), 96);
-        for (name, count) in [
-            ("tu104", 101),
-            ("tu106vf", 101),
-            ("ga106", 116),
-            ("ad106", 117),
-            ("ga100", 103),
+        let own = &tu.recorded.as_ref().unwrap().facts;
+        for (name, count, borrows) in [
+            ("tu104", 101, true),
+            ("tu106vf", 101, false),
+            ("ga106", 116, true),
+            ("ad106", 117, true),
+            ("ga100", 103, true),
         ] {
             let c = chip(name);
             let t = c.recorded.as_ref().unwrap();
-            assert!(
-                t.facts.label.contains("RTX 2070") && !t.has(GPU_GET_CLASSLIST_V2),
+            assert_eq!(
+                t.borrowed_from.as_deref(),
+                borrows.then_some("TU106"),
                 "{name}"
             );
+            assert!(!t.has(GPU_GET_CLASSLIST_V2), "{name}");
             // The class list's two rows carry one request.
             assert_eq!(t.len() + 1, tu.recorded.as_ref().unwrap().len(), "{name}");
-            let a = answer(c, GPU_GET_CLASSLIST_V2, &[0u8; 804], f).unwrap();
-            assert_eq!((a.label, classes(&a).len()), (LABEL_CLASSES, count), "{name}");
-            // Its own channel class, and the Turing 3D class only on a Turing chip.
-            let turing = name.starts_with("tu");
-            assert!(
-                classes(&a).contains(&c.channel.gpfifo) && classes(&a).contains(&0xC597) == turing,
-                "{name}"
+            let borrowed = format!(
+                "borrowed from the TU106 capture, not {}'s own: ",
+                c.short_name
             );
-            // Everything else is the base's: the card's RAM type through the index list.
-            let mut p = vec![0u8; 1028];
-            put32(&mut p, 0, 1);
-            put32(&mut p, 4, 0xD);
-            let (a, b) = (
-                answer(c, FB_GET_INFO_V2, &p, f).unwrap(),
-                answer(tu, FB_GET_INFO_V2, &p, f).unwrap(),
-            );
-            assert_eq!((a.label, a.params), (b.label, b.params), "{name}");
+            for l in [&t.facts.label, &t.facts.label_chip, &t.facts.label_emu_gr] {
+                assert_eq!(l.starts_with(&borrowed), borrows, "{name}: {l}");
+            }
+            let (mut device, mut classes_own, mut card) = (Vec::new(), Vec::new(), 0);
+            for (cmd, req) in golden::requests() {
+                for f in &golden::FACTS {
+                    let (theirs, base) = (answer(c, cmd, &req, f), answer(tu, cmd, &req, f));
+                    if cmd == GPU_GET_CLASSLIST_V2 {
+                        // Its own list for any request; the TU106 answers the recorded one.
+                        let a = theirs.unwrap();
+                        assert_eq!(
+                            (a.label, classes(&a).len()),
+                            (LABEL_CLASSES, count),
+                            "{name}"
+                        );
+                        let turing = name.starts_with("tu");
+                        assert!(classes(&a).contains(&c.channel.gpfifo), "{name}");
+                        assert_eq!(classes(&a).contains(&0xC597), turing, "{name}: TURING_A");
+                        continue;
+                    }
+                    let (Some(a), Some(b)) = (theirs, base) else {
+                        assert!(
+                            answer(c, cmd, &req, f).is_none() && answer(tu, cmd, &req, f).is_none()
+                        );
+                        continue;
+                    };
+                    assert_eq!(
+                        (a.status, &a.params),
+                        (b.status, &b.params),
+                        "{name} {cmd:#x}"
+                    );
+                    if !borrows {
+                        assert_eq!((a.label, &a.note), (b.label, &b.note), "{name} {cmd:#x}");
+                    } else if a.label == LABEL_DEVICE {
+                        assert_eq!(b.label, own.label_chip, "{name} {cmd:#x}");
+                        device.push(cmd);
+                    } else if a.label == LABEL_CLASSES {
+                        classes_own.push(cmd);
+                    } else {
+                        assert_eq!(a.label, format!("{borrowed}{}", b.label), "{name} {cmd:#x}");
+                        card += 1;
+                    }
+                }
+            }
+            if borrows {
+                device.sort_unstable();
+                device.dedup();
+                classes_own.dedup();
+                assert_eq!(
+                    device,
+                    [
+                        0x2080_0160, // GPU_GET_VPR_CAPS
+                        0x2080_0173, // GPU_QUERY_FUNCTION_STATUS
+                        0x2080_1110, // FIFO_CONFIG_CTXSW_TIMEOUT
+                        FIFO_WINDOWS_1111,
+                        GR_GFX_POOL_MANAGE[0],
+                        GR_GFX_POOL_MANAGE[1],
+                        GR_GFX_POOL_MANAGE[2],
+                        0x2080_1812, // BUS_SERVICE_GPU_MULTIFUNC_STATE
+                        0x2080_220D, // SET_RC_RECOVERY
+                    ],
+                    "{name}"
+                );
+                assert_eq!(classes_own, [INTERNAL_GET_ENABLED_SEC2_CLASSES], "{name}");
+                assert!(card > 1000, "{name}: {card} borrowed answers");
+            }
         }
+    }
+
+    /// The same through the dispatcher and the GR stand-in: a GA106 guest reads the RTX
+    /// 2070's answer under a label that says it is borrowed.
+    #[test]
+    fn the_ga106_guest_reads_borrowed_answers_as_borrowed() {
+        let (c, tu) = (chip("ga106"), chip("tu106"));
+        let fx = crate::fixture::rtx2070();
+        // FB_GET_INFO_V2 RAM_TYPE: the card's GDDR6, which only a capture gives.
+        let mut p = vec![0u8; 1028];
+        put32(&mut p, 0, 1);
+        put32(&mut p, 4, 0xD);
+        let mut answers = Vec::new();
+        for chip in [c, tu] {
+            let mut d = Dispatcher::new(chip, &fx.identity(4 << 30), None);
+            answers.push(d.control(INTERNAL_CLIENT, INTERNAL_SUBDEVICE, FB_GET_INFO_V2, &p));
+        }
+        assert_eq!(answers[0].params, answers[1].params);
+        assert_eq!(
+            answers[0].label,
+            format!(
+                "borrowed from the TU106 capture, not GA106's own: {}",
+                answers[1].label
+            )
+        );
+        assert!(describe(c).contains("borrowed from the TU106 capture"));
+        assert!(describe(c).contains("the class list is the chip's own (116 classes)"));
+        // The SEC2 classes come from the GA106 class database; a chip that lists
+        // HOPPER_SEC2_WORK_LAUNCH_A (GB206) is not answered.
+        let a = answer(
+            c,
+            INTERNAL_GET_ENABLED_SEC2_CLASSES,
+            &[0xAA; 3],
+            &golden::FACTS[0],
+        )
+        .unwrap();
+        assert_eq!(
+            (a.status, a.params.as_slice(), a.label),
+            (0, &[0u8; 3][..], LABEL_CLASSES)
+        );
+        assert!(a.note.contains("116 classes of GA106"), "{}", a.note);
+        assert!(sec2_classes(chip("gb206"), INTERNAL_GET_ENABLED_SEC2_CLASSES, &[0; 3]).is_none());
     }
 
     /// The recording and its facts come together (chip/mod.rs).

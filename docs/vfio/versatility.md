@@ -109,12 +109,38 @@ RTX 2070's answers and gave them to every identity, the class list included.
 - A chip without a recording (GB206, GH100) gets none of it. An unmodelled control stays
   `NV_ERR_NOT_SUPPORTED`, and the note says `no recorded answers for <chip>`. The class list
   (`GPU_GET_CLASSLIST_V2`) comes from the chip's own `[classes]`.
-- A costume-ladder chip has its base's recording, as it has the base's other tables. The
-  answers keep the label of the RTX 2070. When the overlay brings its own `[classes]`, the
-  base's recorded class list is dropped and the chip's own list answers.
+- A costume-ladder chip has its base's recording, as it has the base's other tables. What
+  it answers from it is sorted below; nothing borrowed reads as the chip's own.
 - `CARAXES_EMU_GR`, `CARAXES_PREFER_RECORDED`, `CARAXES_WIN_ACKS` and `CARAXES_LPWR_2806_OK`
   act only on a chip with a recording.
 - The configuration block names what the chip has (`chip data:`).
+
+#### Recorded answers of a ladder chip
+
+Every row of `recorded-controls.tsv` and every number of `[recorded]`, for the ladder chips
+over the TU106 (tu104, ga106, ad106, ga100). Class a: the same for every chip. Class b:
+derived from open sources for the chip. Class c: only a capture gives it; the base's value
+stays and its label starts `borrowed from the TU106 capture, not <chip>'s own`.
+
+| Answer | Class | The ladder chip answers | Why |
+|---|---|---|---|
+| Class list `GPU_GET_CLASSLIST_V2` | b | its own `[classes]` | `gsp-classlist.py` |
+| `INTERNAL_GET_ENABLED_SEC2_CLASSES` | b | none, from its own `[classes]` | no SEC2 class in its lists; of the three only 0xCBA2 is in an open list (GH100, Blackwell) |
+| Acknowledgements: FIFO 0x20801111, GfxP pool 0x20801220 to 0x20801222, the four `WIN_ACKS`, `GPU_QUERY_FUNCTION_STATUS` zeros, `LPWR_2806` | a | the same, label `device` | no card value: the device's own behaviour (`recorded.rs`) |
+| FB info: sizes and bases | a | the emulated FB's | the profile (`--fb-mib`) |
+| FB info: every other index; `fb_topology`, `fb_suspend_resume_rsvd_div` | c | the RTX 2070's | board and silicon facts in no open source |
+| BUS info: the PCIe link words | c | the RTX 2070's | the card's link; the ladder boards present the RTX 2070's config space |
+| GR context sizes (`FIFO_GET_ENGINE_CONTEXT_PROPERTIES`, latency buffers, GfxP pool size); `gfxp_slot_stride`, `gr_ctx_sizes` | c | TU106's | sizes of the GR that executes |
+| GR topology (GPC and TPC masks, SM order, caps, floorsweeping); `pes_per_gpc`, `tpcs_per_pes`, `zcull_mask` | c | TU106's | the open tree has no GPC, TPC, PES or zcull count per chip (`hwproject.h` has `NUM_FBPAS` only) |
+| CE PCE masks and physical caps | c | TU106's | physical-RM facts |
+| ECC, scrubber, power state, pstate | c | the RTX 2070's | card state |
+| GSS-legacy thermal, clock, perf and PMGR (0x2080 81xx, 85xx, 90xx, A0xx, A6xx), BINAPI 0x2081 | c | the RTX 2070's | telemetry without a public layout |
+
+- tu106vf is the captured chip (only `NV_PMC_BOOT_1` differs): nothing is borrowed. Its class
+  list is its own table, as on the others.
+- Test: `recorded::other_chips::a_ladder_chip_says_what_is_its_own_and_what_is_borrowed`
+  goes through every pinned request on all five chips.
+- GH100 sits on GB206 and has no recording.
 
 ### The class database
 

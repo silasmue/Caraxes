@@ -360,7 +360,8 @@ empty_ok = [
 # recorded-controls.tsv, and this table holds what goes with them: the D9 labels of those
 # answers and the card facts no capture has. The two come together; a chip directory
 # without them gets none of these answers (recorded.rs refuses and never answers from
-# another chip's recording). A costume-ladder chip has its base's (src/chip/derived.rs).
+# another chip's recording). A costume-ladder chip has its base's, labelled as borrowed where
+# the chip is not the captured one (src/chip/derived.rs, docs/vfio/versatility.md).
 [recorded]
 label = "card (native control trace of the RTX 2070 on 610.57.04, chips/tu106/recorded-controls.tsv)"
 label_chip = "chip (pure emulation: TU106 facts, recorded.rs)"

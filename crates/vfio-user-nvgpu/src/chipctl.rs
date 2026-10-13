@@ -1230,7 +1230,10 @@ mod gsp_controls_tests {
         // Every chip of the build is in the list above.
         let ladder = crate::chip::derived::DERIVED.iter().map(|d| d.name);
         for name in crate::chip::CHIPS.iter().copied().chain(ladder) {
-            assert!(served.iter().any(|(n, _)| *n == name), "{name} names no image");
+            assert!(
+                served.iter().any(|(n, _)| *n == name),
+                "{name} names no image"
+            );
         }
         // The subdevice's controls are the same 1182 in both images, row for row; the
         // tu10x image has 41 controls more: NV_CE_UTILS and the vGPU host's two classes.
@@ -1264,7 +1267,9 @@ mod gsp_controls_tests {
             },
             "CE_GET_HUB_PCE_MASK_V2"
         );
-        assert!(GspControls::of_image("gk110").unwrap_err().contains("tu10x, ga10x"));
+        assert!(GspControls::of_image("gk110")
+            .unwrap_err()
+            .contains("tu10x, ga10x"));
         assert!(GspControls::parse("x", "1", "0x1\t4\t0x0\t0x0").is_err());
         assert!(GspControls::parse("x", "1", "0x1\t4\t0x0\t0x0\t-\n0x1\t4\t0x0\t0x0\t-").is_err());
     }
@@ -1349,8 +1354,14 @@ mod gsp_controls_tests {
             // Through the dispatcher: an unanswered control of GB206 carries both notes,
             // one of the TU106 names its own image.
             for (fx, expect) in [
-                (crate::fixture::rtx5060ti(), "the GB206 GSP-RM (gsp_ga10x.bin of 615.71.09) has no control 0x2080ffff"),
-                (crate::fixture::rtx2070(), "the TU106 GSP-RM (gsp_tu10x.bin of 615.71.09) has no control 0x2080ffff"),
+                (
+                    crate::fixture::rtx5060ti(),
+                    "the GB206 GSP-RM (gsp_ga10x.bin of 615.71.09) has no control 0x2080ffff",
+                ),
+                (
+                    crate::fixture::rtx2070(),
+                    "the TU106 GSP-RM (gsp_tu10x.bin of 615.71.09) has no control 0x2080ffff",
+                ),
             ] {
                 let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
                 let a = d.control(INTERNAL_CLIENT, INTERNAL_SUBDEVICE, 0x2080_FFFF, &[0u8; 4]);
