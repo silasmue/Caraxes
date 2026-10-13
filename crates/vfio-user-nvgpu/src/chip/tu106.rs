@@ -192,14 +192,16 @@ mod tests {
             ),
             e("ce0", 0x793c_eb00, 0x09, 0, 15, 15, 0, 1, 19, &[[0, 32]]),
             e("ce1", 0x793c_eb01, 0x0A, 0, 16, 16, 1, 1, 19, &[[1, 33]]),
-            e("ce2", 0x793c_eb02, 0x0B, 1, 17, 17, 2, 1, 19, &[[2, 34]]),
-            e("ce3", 0x793c_eb03, 0x0C, 2, 18, 18, 3, 1, 19, &[[3, 35]]),
-            e("ce4", 0x793c_eb04, 0x0D, 3, 19, 19, 4, 1, 19, &[[4, 36]]),
-            e("nvdec0", 0x8f99_e100, 0x1D, 4, 10, 65, 0, 1, 0, &[[5, 37]]),
-            e("nvdec1", 0x8f99_e101, 0x1E, 5, 25, 66, 1, 1, 0, &[[6, 38]]),
-            e("nvdec2", 0x8f99_e102, 0x1F, 6, 26, 67, 2, 1, 0, &[[7, 39]]),
-            e("nvenc0", 0xe97b_6c00, 0x25, 7, 11, 38, 0, 1, 0, &[[8, 40]]),
-            e("sec2", 0x28c4_0800, 0x31, 8, 14, 47, 0, 1, 0, &[[9, 41]]),
+            // The runlist ids from CE2 on are the card's (the test below); the E4/E5a
+            // device had 1 to 8 in table order.
+            e("ce2", 0x793c_eb02, 0x0B, 8, 17, 17, 2, 1, 19, &[[2, 34]]),
+            e("ce3", 0x793c_eb03, 0x0C, 9, 18, 18, 3, 1, 19, &[[3, 35]]),
+            e("ce4", 0x793c_eb04, 0x0D, 10, 19, 19, 4, 1, 19, &[[4, 36]]),
+            e("nvdec0", 0x8f99_e100, 0x1D, 1, 10, 65, 0, 1, 0, &[[5, 37]]),
+            e("nvdec1", 0x8f99_e101, 0x1E, 6, 25, 66, 1, 1, 0, &[[6, 38]]),
+            e("nvdec2", 0x8f99_e102, 0x1F, 7, 26, 67, 2, 1, 0, &[[7, 39]]),
+            e("nvenc0", 0xe97b_6c00, 0x25, 2, 11, 38, 0, 1, 0, &[[8, 40]]),
+            e("sec2", 0x28c4_0800, 0x31, 3, 14, 47, 0, 1, 0, &[[9, 41]]),
             e("sw", 0x95a6_f500, 0x2D, 0, 0xFFFF_FFFF, 0, 0, 0, 0, &[]),
         ];
         assert_eq!(c.device_info.engines, want);
@@ -255,6 +257,84 @@ mod tests {
             (0x110000, 0x840000, 0x110C00)
         );
         assert_eq!(b.consts.len(), 7);
+    }
+
+    /// The runlist ids are the card's: `NV_PTOP_DEVICE_INFO(i)` at BAR0 0x22700 of the
+    /// capture, 64 dwords, in the pre-Ampere layout (the open NVIDIA tree has no Turing
+    /// `dev_top.h`; the layout is the one Linux decodes in drivers/gpu/drm/nouveau/nvkm/
+    /// subdev/top/gk104.c): bits 1:0 the entry kind (1 data, 2 enum, 3 engine type), bit 31
+    /// "more entries of this device"; a data entry has the instance in 29:26 and, with bit
+    /// 2, the MMU fault id in 9:3; an enum entry has, with bit 4, the runlist in 24:21; an
+    /// engine-type entry has the type in 30:2 (0 GR, 0xD SEC2, 0xE NVENC, 0x10 NVDEC, 0x13
+    /// LCE, 0x14 GSP). The fault ids decoded the same way equal the table's, which are the
+    /// host controls': that checks the decoding.
+    #[test]
+    fn runlists_are_the_captured_ptop_tables() {
+        let capture = crate::bar0::CapturedRegisters::parse(include_str!(
+            "../../../../caraxes/reference/rtx2070/bar0-registers-2026-09-25.txt"
+        ))
+        .unwrap();
+        // (engine name, runlist, MMU fault id) of every device of the card's table.
+        let mut card = Vec::new();
+        let (mut ty, mut inst, mut runlist, mut fault) = (None, 0, None, None);
+        for i in 0..64 {
+            let d = capture.get(0x22700 + 4 * i).expect("captured");
+            match d & 3 {
+                1 => {
+                    inst = (d >> 26) & 0xF;
+                    fault = (d & 4 != 0).then_some((d >> 3) & 0x7F);
+                }
+                2 => runlist = (d & 0x10 != 0).then_some((d >> 21) & 0xF),
+                3 => ty = Some((d >> 2) & 0x1FFF_FFFF),
+                _ => continue,
+            }
+            if d >> 31 == 0 {
+                let name = match ty.take().expect("an engine type per device") {
+                    0x00 => "gr0".to_string(),
+                    0x0D => "sec2".to_string(),
+                    0x0E => format!("nvenc{inst}"),
+                    0x10 => format!("nvdec{inst}"),
+                    0x13 => format!("ce{inst}"),
+                    0x14 => "gsp".to_string(),
+                    other => panic!("device type {other:#x}"),
+                };
+                card.push((name, runlist.take(), fault.take()));
+                inst = 0;
+            }
+        }
+        // The GSP has no runlist; every other device of the card is an engine of the table.
+        assert_eq!(card.pop(), Some(("gsp".to_string(), None, Some(2))));
+        let table: Vec<(String, Option<u32>, Option<u32>)> = chip()
+            .device_info
+            .engines
+            .iter()
+            .filter(|e| e.host_driven == 1)
+            .map(|e| (e.name.clone(), Some(e.runlist), Some(e.mmu_fault_id)))
+            .collect();
+        card.sort();
+        let mut sorted = table.clone();
+        sorted.sort();
+        assert_eq!(card, sorted);
+        let runlists: Vec<(&str, u32)> = table
+            .iter()
+            .map(|(n, r, _)| (n.as_str(), r.unwrap()))
+            .collect();
+        assert_eq!(
+            runlists,
+            [
+                ("gr0", 0),
+                ("ce0", 0),
+                ("ce1", 0),
+                ("ce2", 8),
+                ("ce3", 9),
+                ("ce4", 10),
+                ("nvdec0", 1),
+                ("nvdec1", 6),
+                ("nvdec2", 7),
+                ("nvenc0", 2),
+                ("sec2", 3)
+            ]
+        );
     }
 
     #[test]

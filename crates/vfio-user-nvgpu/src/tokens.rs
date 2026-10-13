@@ -583,9 +583,36 @@ mod tests {
         let _ = GuestTokens::auto(&[], 48, 253);
     }
 
-    /// The automatic set from TU106's device-info table (chips/tu106/device-info.toml):
-    /// GR (0) and CE2 (1) interleaved, then NVENC (7), CE3 (2), CE4 (3); the NVDECs do not
-    /// fit 253 eventfds at the base 48 ChIDs. With the pool's 64 fewer, only NVENC follows.
+    /// The automatic set from TU106's device-info table as it is (chips/tu106/
+    /// device-info.toml, the card's runlist ids): GR (0) and CE2 (8) interleaved, then NVENC
+    /// (2), CE3 (9), CE4 (10); the NVDECs (1, 6, 7) do not fit 252 eventfds at 48 ChIDs.
+    #[test]
+    fn automatic_guest_tokens_follow_the_cards_runlists() {
+        use super::GuestTokens;
+        let d = crate::fixture::rtx2070().chip.data();
+        let engines: Vec<(&str, u32, bool)> = d
+            .device_info
+            .engines
+            .iter()
+            .map(|e| (e.name.as_str(), e.runlist, e.host_driven == 1))
+            .collect();
+        let t = GuestTokens::auto(&engines, d.fifo.num_channels.value, 252).unwrap();
+        assert_eq!(
+            (t.hot.clone(), t.rest.clone(), t.chids, t.len()),
+            (vec![0, 8], vec![2, 9, 10], 50, 250)
+        );
+        let v = t.values();
+        assert_eq!(&v[..4], &[0x0, 0x8_0000, 0x1, 0x8_0001]);
+        assert!(v.contains(&0x8_000f) && v.contains(&0x2_0024) && !v.contains(&0x1_0000));
+        assert!(v.iter().all(|x| x >> super::TOKEN_RUNLIST_SHIFT <= super::TOKEN_RUNLIST_MAX));
+        let all = GuestTokens::auto(&engines, 37, super::MAX_TOKENS).unwrap();
+        assert_eq!(all.runlists(), vec![0, 8, 2, 9, 10, 1]);
+    }
+
+    /// The selection rule on the table of the E4 device, whose runlist ids were synthesized
+    /// in table order: GR (0) and CE2 (1) interleaved, then NVENC (7), CE3 (2), CE4 (3); the
+    /// NVDECs do not fit 253 eventfds at the base 48 ChIDs. With the pool's 64 fewer, only
+    /// NVENC follows.
     #[test]
     fn automatic_guest_tokens_on_tu106() {
         use super::GuestTokens;

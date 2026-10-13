@@ -3,6 +3,8 @@
 # recorded data moved behind the chip): per control the number of pinned requests and one FNV-1a
 # digest of their statuses, parameter bytes, labels and notes (recorded.rs `golden`); `guest:` lines
 # are the same requests through the dispatcher of the RTX 2070 in pure emulation.
+# One line changed since, on purpose: guest:0x20801112 (FIFO_GET_DEVICE_INFO_TABLE, the chip
+# table's answer, no recorded one) when the runlist ids became the card's on 2026-10-13.
 # Written by the ignored test recorded::golden::write_the_pin; do not edit.
 # control	requests	digest
 0x00800201	6	ea523322a2a0ace4
@@ -137,7 +139,7 @@ guest:0x20800b03	2	fd0a982a7b51ed83
 guest:0x20800b05	1	318bb9be4408c95e
 guest:0x20801110	1	8b961fdc2105b441
 guest:0x20801111	1	9fbf91312d3d691f
-guest:0x20801112	1	b6ca3af37bc72d76
+guest:0x20801112	1	7772b1c4cbf43c48
 guest:0x2080121b	1	c19dd4e271f0eef5
 guest:0x2080121f	8	bfb51e8d41cdb40e
 guest:0x20801220	1	e6f0da54bb4b4078

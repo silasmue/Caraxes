@@ -407,26 +407,31 @@ under the constraints above:
 Column provenance:
 - **H**: host (§5).
 - **T**: tree constant (§3).
+- **C**: the card's own, from a capture.
 - **S**: synthesized.
 
-Runlist ids and PBDMA ids are S but respect the host's sharing structure. PBDMA fault ids are
-`32 + pbdmaId` (S). The value 32 is chosen as the first free id above the TU10x engine ids
+Runlist ids are C since 2026-10-13: `NV_PTOP_DEVICE_INFO(i)` at BAR0 0x22700 of
+`caraxes/reference/rtx2070/bar0-registers-2026-09-25.txt`, decoded by the test
+`chip::tu106::tests::runlists_are_the_captured_ptop_tables`. Before, they were S in table
+order (CE2 to SEC2: 1 to 8). PBDMA ids are S but respect the host's sharing structure; the
+card keeps them in `NV_PFIFO_PBDMA_MAP` (BAR0 0x2390), which no capture holds. PBDMA fault
+ids are `32 + pbdmaId` (S). The value 32 is chosen as the first free id above the TU10x engine ids
 (dev_fault.h tops out at `PHYSICAL` = 31, published/turing/tu102/dev_fault.h:53) and below the GR
 range 64..127. It is also the Volta/Turing `HOST0` value outside this tree (see Open).
 
-| # | Name | ENG_DESC (T) | RM type (T) | RUNLIST (S) | MMU fault (H) | MC (T) | host-driven | PBDMA ids (S; count H) | PBDMA fault ids (S) | INSTANCE (S) | DEV_TYPE (S) | FIFO_TAG (S) |
+| # | Name | ENG_DESC (T) | RM type (T) | RUNLIST (C) | MMU fault (H) | MC (T) | host-driven | PBDMA ids (S; count H) | PBDMA fault ids (S) | INSTANCE (S) | DEV_TYPE (S) | FIFO_TAG (S) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 0 | GR0 | 0xd334df00 | 0x01 | 0 | 64 | 84 | 1 | 0, 1 | 32, 33 | 0 | 0x00 | 0 |
-| 1 | CE0 | 0x793ceb00 | 0x09 | 0 (H: shares GR) | 15 | 15 | 1 | 0 (H: GR rq0) | 32 | 0 | 0x13 | 1 |
-| 2 | CE1 | 0x793ceb01 | 0x0a | 0 (H: shares GR) | 16 | 16 | 1 | 1 (H: GR rq1) | 33 | 1 | 0x13 | 2 |
-| 3 | CE2 | 0x793ceb02 | 0x0b | 1 | 17 | 17 | 1 | 2 | 34 | 2 | 0x13 | 3 |
-| 4 | CE3 | 0x793ceb03 | 0x0c | 2 | 18 | 18 | 1 | 3 | 35 | 3 | 0x13 | 4 |
-| 5 | CE4 | 0x793ceb04 | 0x0d | 3 | 19 | 19 | 1 | 4 | 36 | 4 | 0x13 | 5 |
-| 6 | NVDEC0 | 0x8f99e100 | 0x1d | 4 | 10 | 65 | 1 | 5 | 37 | 0 | 0x10 | 6 |
-| 7 | NVDEC1 | 0x8f99e101 | 0x1e | 5 | 25 | 66 | 1 | 6 | 38 | 1 | 0x10 | 7 |
-| 8 | NVDEC2 | 0x8f99e102 | 0x1f | 6 | 26 | 67 | 1 | 7 | 39 | 2 | 0x10 | 8 |
-| 9 | NVENC0 | 0xe97b6c00 | 0x25 | 7 | 11 | 38 | 1 | 8 | 40 | 0 | 0x0e | 9 |
-| 10 | SEC2 | 0x28c40800 | 0x31 | 8 | 14 | 47 | 1 | 9 | 41 | 0 | 0x0d | 10 |
+| 1 | CE0 | 0x793ceb00 | 0x09 | 0 (H and C: shares GR) | 15 | 15 | 1 | 0 (H: GR rq0) | 32 | 0 | 0x13 | 1 |
+| 2 | CE1 | 0x793ceb01 | 0x0a | 0 (H and C: shares GR) | 16 | 16 | 1 | 1 (H: GR rq1) | 33 | 1 | 0x13 | 2 |
+| 3 | CE2 | 0x793ceb02 | 0x0b | 8 | 17 | 17 | 1 | 2 | 34 | 2 | 0x13 | 3 |
+| 4 | CE3 | 0x793ceb03 | 0x0c | 9 | 18 | 18 | 1 | 3 | 35 | 3 | 0x13 | 4 |
+| 5 | CE4 | 0x793ceb04 | 0x0d | 10 | 19 | 19 | 1 | 4 | 36 | 4 | 0x13 | 5 |
+| 6 | NVDEC0 | 0x8f99e100 | 0x1d | 1 | 10 | 65 | 1 | 5 | 37 | 0 | 0x10 | 6 |
+| 7 | NVDEC1 | 0x8f99e101 | 0x1e | 6 | 25 | 66 | 1 | 6 | 38 | 1 | 0x10 | 7 |
+| 8 | NVDEC2 | 0x8f99e102 | 0x1f | 7 | 26 | 67 | 1 | 7 | 39 | 2 | 0x10 | 8 |
+| 9 | NVENC0 | 0xe97b6c00 | 0x25 | 2 | 11 | 38 | 1 | 8 | 40 | 0 | 0x0e | 9 |
+| 10 | SEC2 | 0x28c40800 | 0x31 | 3 | 14 | 47 | 1 | 9 | 41 | 0 | 0x0d | 10 |
 | 11 | SW | 0x95a6f500 | 0x2d | 0 | 0xFFFFFFFF | 0 | 0 (T) | none | none | 0 | 0 | 0 |
 
 Notes on individual fields:
@@ -451,7 +456,7 @@ Notes on individual fields:
   - `engineInfoListSize` 12
   - `kfifoGetNumEngines` 11
   - `numRunlists` 11
-  - `maxNumRunlists` 9
+  - `maxNumRunlists` 11 (the highest runlist id is CE4's 10; it was 9 with the synthesized ids)
   - `maxNumPbdmas` 10
   - the lowest PBDMA fault id is 32, so `pbdmaId = faultId - 32`
 
@@ -592,17 +597,22 @@ either:
 
 ## 9. Open
 
-1. **Real runlist ids, PBDMA ids and PBDMA fault ids of TU106.** They are not in the tree.
+1. **Real PBDMA ids and PBDMA fault ids of TU106.** They are not in the tree.
    `published/turing/tu102/` has no `dev_top.h` or `dev_fifo.h`. The unprivileged controls
-   cannot see them, and `GPU_GET_ENGINE_RUNLIST_PRI_BASE` and the table itself are refused.
-   - The synthesized values satisfy every kernel constraint found in §4.
+   cannot see them, and the table itself is refused.
+   - The runlist ids are known since 2026-10-13 (§6): the capture of 2026-09-25 holds the
+     card's `NV_PTOP` device-info table. Its layout is not in the tree either; it is the one
+     Linux decodes (`drivers/gpu/drm/nouveau/nvkm/subdev/top/gk104.c`). The MMU fault ids
+     decoded from it equal the host controls' for all eleven engines.
+   - The same table has each engine's interrupt and reset ids and its register base. The
+     device still answers 0 for them; no Turing kernel-RM reader was found (§4.6).
+   - The synthesized PBDMA values satisfy every kernel constraint found in §4.
    - The HOST0 = 32 base is from nouveau's Volta fault enumeration, not from this tree.
-   - To get real values: run `GPU_GET_ENGINE_RUNLIST_PRI_BASE` (0x20800179, PRIVILEGED) as
-     root on the host once, which gives runlist ids per engine. PBDMA ids stay unavailable
-     without register access to PFIFO, which is off limits.
+   - To get the PBDMA ids: one more read-only capture of `NV_PFIFO_PBDMA_MAP`, the dwords
+     from BAR0 0x2390, each the runlist mask of one PBDMA.
 2. **SW entry.** The host's SW entry has one PBDMA with an unknown id and an unknown runlist
    (§5.1). The table uses `numPbdmas` = 0 and runlist 0. Whether the physical RM gives SW a
-   runlist larger than 8, which would change `maxNumRunlists` on the host, is unknown.
+   runlist larger than 10, which would change `maxNumRunlists` on the host, is unknown.
 3. **CE fault method buffer size.** 0x8000 is a proposal from an out-of-tree formula. The true
    GSP answer needs a kernel-privileged client on the host, for example a small kernel module,
    which is outside the current rules.

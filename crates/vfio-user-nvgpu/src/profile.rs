@@ -819,8 +819,9 @@ pub fn routed_rows() -> Vec<(&'static str, u64)> {
 }
 
 /// Runlists and ChIDs of the trapped-doorbell rows ([`doorbell_token`]); a ChID at or above
-/// [`DB_CHIDS`] is counted in its runlist's overflow row.
-pub const DB_RUNLISTS: usize = 8;
+/// [`DB_CHIDS`] is counted in its runlist's overflow row. Sixteen runlists: the TU106's ids
+/// reach 10 (its copy engines' are 8 to 10, chips/tu106/device-info.toml).
+pub const DB_RUNLISTS: usize = 16;
 pub const DB_CHIDS: usize = 64;
 const DB_SLOTS: usize = DB_RUNLISTS * (DB_CHIDS + 1) + 1;
 #[allow(clippy::declare_interior_mutable_const)]
@@ -1227,7 +1228,8 @@ mod tests {
         // A pool token (tokens.rs TOKEN_BASE), a runlist past the rows, bits outside the
         // token's fields: the other-value row.
         assert_eq!(doorbell_slot(0xCA70_0003), DB_SLOTS - 1);
-        assert_eq!(doorbell_slot(0x0008_0001), DB_SLOTS - 1);
+        assert_eq!(doorbell_slot(0x0008_0001), 8 * (DB_CHIDS + 1) + 1);
+        assert_eq!(doorbell_slot(0x0010_0001), DB_SLOTS - 1);
         assert_eq!(doorbell_slot(0x0000_1001), DB_SLOTS - 1);
         doorbell_token(0x0003_0011);
         doorbell_token(0x0003_0011);

@@ -240,8 +240,9 @@ What a chip needs, and where it comes from (study of 2026-10-13):
 | Display: caps page, EDIDs, DP tables | partly | yes |
 | Recorded control answers, category A values | no | yes |
 
-- TU106 has a capture for each row. Its runlists and PBDMA ids are still synthesized; the
-  captured `NV_PTOP` table is not used yet.
+- TU106 has a capture for each row. Its runlist ids are the captured `NV_PTOP` table's
+  since 2026-10-13. Its PBDMA ids are still synthesized: they are in `NV_PFIFO_PBDMA_MAP`,
+  which the capture does not hold ([fifo-device-info.md](fifo-device-info.md) §6, §9).
 - GB206 has a config space, a ROM without FWSEC and the engines with their fault ids. It
   lacks raw registers, runlists, PBDMA ids, display data and recorded answers
   ([captured-cards](../wiki/captured-cards.md)).
