@@ -38,24 +38,42 @@ Lead: Fire Strike in the Windows guest runs at a quarter of native, and the host
 
 ### Census (run D1)
 
-`D1` = one Windows session with the diagnostic of `ptcache.rs` `Census` (binary l2diag-fb964c74, trace on, 1556 s; `/mnt/vmstore/caraxes/alpha-2026-09-27/windows-plain/D1-diag-fb964c74/`, analysis `/mnt/vmstore/caraxes/runs-2026-10-13/l2/D1-diag-fb964c74/census.txt`). Fire Strike did not start in it: 3DMark stayed at "Systemdaten werden abgerufen" for 18 minutes after the run click, until the session's hold ended. So its own address space is not in the census; a D3D11 probe's is. No host Xid named the device.
+`D1` = one Windows session with the diagnostic of `ptcache.rs` `Census` (binary l2diag-fb964c74, trace on, 1556 s; `/mnt/vmstore/caraxes/alpha-2026-09-27/windows-plain/D1-diag-fb964c74/`, analysis `/mnt/vmstore/caraxes/runs-2026-10-13/l2/D1-diag-fb964c74/census.txt`, made by `census.py` beside it). No host Xid named the device.
 
-- 60 address spaces (shadow roots) were torn down; 55 held cacheable system memory at their peak. Every system-memory leaf is 4 KiB; the cacheable ones are all read-write, and 4 address spaces hold a few read-only volatile ones. No leaf of video memory is volatile; every address space has read-only video memory.
-- The guest sets both: over all peaks 120 MiB of system memory without the volatile bit against 253 MiB with it.
-- The D3D11 per-draw probe (below), one address space per run:
+- Fire Strike did not start: 3DMark stayed at "Systemdaten werden abgerufen" for 18 minutes after the run click, until the session's hold ended. Its own address space is not in the census.
+- 60 address spaces (shadow roots; a root page is reused, so one is a root from its first note to its teardown). Bytes at each one's peak:
 
-| Run | video, cached | system, cached | system, volatile | cached system-memory leaves |
-|---|---|---|---|---|
-| 16 quads per draw | 31.0 MiB | 11.2 MiB | 2.2 MiB | 2476 coherent, 379 non-coherent, VA [0x4000000, 0x15e00000) |
-| 64 quads per draw | 33.7 MiB | 16.5 MiB | 5.0 MiB | 2711 coherent, 1507 non-coherent, VA [0x4000000, 0x16a00000) |
-| 64 quads, shared data | 33.7 MiB | 16.5 MiB | 5.0 MiB | the same |
+| Address spaces | video, cacheable | system, cacheable | system, volatile |
+|---|---|---|---|
+| D3D11 per-draw probe, 3 runs (torn down inside each run's window) | 31.0 to 33.7 MiB | 11.2 to 16.5 MiB | 2.2 to 5.0 MiB |
+| the largest long-lived one (inference: the desktop compositor) | 222.4 MiB | 10.2 MiB | 4.6 MiB |
+| the other 56 | 9.3 to 90.4, median 22.0 MiB | 0 to 9.3, median 0.02 MiB | 0.7 to 37.4, median 1.1 MiB |
 
-- The long-lived address spaces of the desktop (58.6 and 29.1 MiB of video memory) hold volatile system memory only.
-- Cache maintenance of the guest in the whole session: 27898 MEM_OP_D L2_FLUSH_DIRTY on software channels, one before each of its 27898 MMU_TLB_INVALIDATE; no L2_SYSMEM_INVALIDATE; 4 INTERNAL_MEMSYS_L2_INVALIDATE_EVICT, 3 INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR; no FB_FLUSH_GPU_CACHE, SURFACE_FLUSH_GPU_CACHE or DMA_FLUSH; no `NV_UFLUSH_*` write. The same pairing holds in run K1 (46507 and 46507). So the write-back belongs to the KMD's page-table update, not to a resource.
+- The probe's address space at its peak (64 quads per draw), leaves as cacheable / volatile:
+  - video: 2 MiB 6 / 0, 64 KiB 306 / 0 (8 read-only), 4 KiB 667 / 0;
+  - system, coherent aperture: 4 KiB 2711 / 36; non-coherent: 4 KiB 1507 / 1248.
+- Rules without exception in the 60: every system-memory leaf is 4 KiB; no video-memory leaf is volatile; every cacheable system-memory leaf is read-write (read-only ones exist only volatile, in 4 address spaces); no cacheable system-memory leaf lies below VA 0x4000000, volatile ones start at VA 0.
+- 55 of the 60 have at least one cacheable system-memory leaf. Of the other 56, 14 have 0.25 to 2 MiB, 12 have 2 MiB or more and 4 of those 5 MiB or more. At the teardown the median is 0 and the largest 11.0 MiB: the peak is what counts.
+- Over all peaks the guest sets the volatile bit on 253 MiB of system memory and leaves it clear on 120 MiB.
+- What the cacheable part holds is not in the trace: the KMD writes its page tables itself, and no allocation attribute of this memory reaches the device. Two inferences from the probe:
+  - with 16 quads per draw its volatile system memory is 2.2 MiB, less than its 4 MiB staging texture, so the texture the GPU writes and the CPU reads is in the cacheable part (unless the driver keeps it in video memory);
+  - from 16 to 64 quads per draw each arm's buffers grow by 2.7 MiB. Video memory grows by 2.7 MiB (the immutable buffers), cacheable system memory by 5.3 MiB and volatile by 2.8 MiB: the dynamic buffers and their renamed copies are in system memory, in both parts.
+- Cache maintenance of the guest in the whole session:
+
+| Kind | Count |
+|---|---|
+| MEM_OP_D L2_FLUSH_DIRTY on software channels | 27898, one before each of the 27898 MMU_TLB_INVALIDATE |
+| MEM_OP_D L2_SYSMEM_INVALIDATE, L2_PEERMEM_INVALIDATE, L2_CLEAN_COMPTAGS | 0 |
+| MEM_OP_D MEMBAR | 4 |
+| control INTERNAL_MEMSYS_L2_INVALIDATE_EVICT | 4 |
+| control INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR | 3 |
+| controls FB_FLUSH_GPU_CACHE, SURFACE_FLUSH_GPU_CACHE, DMA_FLUSH; `NV_UFLUSH_*` writes | 0 |
+
+- The same pairing holds in run K1 (46507 and 46507). The write-back belongs to the KMD's page-table update, not to a resource, and the guest never invalidates system-memory lines.
 
 ### The per-draw probe
 
-`tools/windows/d3d11-draw-timing.ps1`: N indexed draws per frame (0, 250, 500, 1000), each with a constant-buffer update before it and its own vertices and indices (or, with `-Shared`, all draws fetch the first draw's); the buffers are immutable (`static`) or mapped with WRITE_DISCARD and rewritten every frame (`dynamic`). It checks the whole image every frame and the pipeline statistics once, and reports the least-squares slope of the GPU timestamp delta over N. In D1, with the trace on and the host mapping guest RAM volatile, all gates passed:
+`tools/windows/d3d11-draw-timing.ps1`: N indexed draws per frame (0, 250, 500, 1000), each with a constant-buffer update before it and its own vertices and indices (or, with `-Shared`, all draws fetch the first draw's); the buffers are immutable (`static`) or mapped with WRITE_DISCARD and rewritten every frame (`dynamic`). It checks the whole image every frame and the pipeline statistics once, and reports the least-squares slope of the GPU timestamp delta over N. In D1, with the trace on and the host mapping guest RAM volatile, all gates passed (`draw-*-status.txt` in the analysis directory):
 
 | Data per draw | static | dynamic |
 |---|---|---|
@@ -65,12 +83,33 @@ Lead: Fire Strike in the Windows guest runs at a quarter of native, and the host
 
 - The dynamic arm's extra time follows the bytes fetched: 0.13 us for 1 KiB and 0.49 us for 3.84 KiB, about 7.7 GiB/s.
 - Fetching the same 3.84 KiB again for every draw costs three times more than fetching new bytes, and 29 times the static arm: nothing of it is held between two draws.
-- The wall-clock slopes of these runs are not usable (trace on; the first run also timed the probe's own data generation).
+- One run per row, 8 frames per N. The wall-clock slopes of these runs are not usable (trace on; the first run also timed the probe's own data generation).
 
-## Judgement after the census (before any behaviour change)
+## Judgement after the census
 
-- The guest asks for cacheable system memory: yes. Not only for the desktop: a D3D11 application's address space holds 11 to 17 MiB of it, three times its volatile system memory, and the host maps all of it volatile.
-- The probe shows the cost the lead predicts in kind: geometry fetched from guest RAM is 10 to 29 times slower per draw than from video memory, and a repeated fetch is not served from a cache.
-- In size the probe is far from Fire Strike: 0.5 to 1.6 us per draw against the 38 us per draw that Fire Strike loses. At the probe's rate a Fire Strike draw would have to fetch about 90 KiB of guest RAM again and again. Whether Fire Strike keeps that much in system memory is open: its census is missing.
-- Not refuted. The A/B is worth one session: the probe with the switch off and on, then Fire Strike once with the better setting.
-- What speaks against a large gain: the guest never invalidates the L2 for system memory, although it rewrites the dynamic buffers every frame. Either the card does not hold such lines for long, or the volatile bit changes less than the lead assumes.
+- The premise holds: the guest leaves the volatile bit clear on part of its system memory, the host maps all of it volatile. It is a guest policy per resource, not a default: most address spaces hold a few pages of it, a D3D11 application that uses dynamic buffers and a staging texture 11 to 17 MiB, three times its volatile system memory.
+- The conclusion is not shown. Fire Strike's own address space is missing, so how much cacheable system memory the benchmark maps, and whether its geometry is in it, is open.
+- The probe shows the cost in kind: geometry fetched from guest RAM is 10 to 29 times slower per draw than from video memory, and a repeated fetch is not served from a cache.
+- In size the probe is far from Fire Strike: 0.5 to 1.6 us per draw against the 38 us per draw that Fire Strike loses. At the probe's 7.7 GiB/s a Fire Strike frame would fetch about 290 MiB of guest RAM. A few MiB of cacheable system memory explain that only if the same bytes are fetched many times per frame, which is what a cache would end.
+- Against a large gain: the guest never invalidates the L2 for system memory, although it rewrites the dynamic buffers every frame. Either the card does not keep such lines across a rewrite, or the volatile bit changes less on Turing than the lead assumes (the open RM does not say).
+- Verdict: neither proven nor refuted. A small cacheable part can matter (the shared-data row), but nothing measured so far says that it does in Fire Strike.
+
+## Proposal (nothing of it was run)
+
+- The switch is written and unit-tested, not on this branch and never run on the card: `/mnt/vmstore/caraxes/runs-2026-10-13/l2/sysmem-gpu-cache-switch-b07becfc.patch` (`CARAXES_SYSMEM_GPU_CACHE=1`, off by default):
+  - a guest-RAM leaf whose guest PTE is not volatile is mapped with `NVOS46_FLAGS_GPU_CACHEABLE_YES`; the bit is part of the leaf's identity; such a leaf never goes through a gather descriptor, which would give the page a second IOVA and the L2 a second tag for it;
+  - the guest's L2_FLUSH_DIRTY and L2_SYSMEM_INVALIDATE on software channels become `FB_FLUSH_GPU_CACHE` on the device's subdevice, before the TLB invalidates of the same run reach the shadow;
+  - before a guest-RAM or gather descriptor is freed the device writes the L2 back and invalidates it.
+- One VM session, same binary, scored settings, two starts (`ab-session.sh` beside the patch): switch off, then on; in each the three-frame readback gate, the depth probe, and the per-draw probe with static, dynamic and shared data. Then Fire Strike once with the switch on, unless a gate failed: its frame rates against today's 19.1 and 31.0 fps, and its census, which goes to the device log in that binary.
+- What to expect of the probe: the shared-data row should fall from 1.6 us per draw towards the static 0.06 if the volatile bit is the cause; the own-data rows should not move, because every byte is fetched once. If the shared row does not move, the lead is refuted for this chip without a Fire Strike run. A pass of the image gate with the switch on also answers whether the guest's own maintenance is enough.
+- What it costs other users of the card: each forwarded write-back is a sysmembar and a polled `NV_UFLUSH_L2_FLUSH_DIRTY` under the device's GPU lock, for the whole cache; 18 per second on average in D1, 400 per second in K1's bursts. The time per call is not measured yet; the patch counts it.
+- What stays open after the switch:
+  - a device that dies leaves the kernel to free its mappings and descriptors without a write-back. A dirty line of guest RAM written back after that goes to an IOVA that is unmapped (an IOMMU fault; the host GPU's domain is translated, DMA-FQ) or already reused by another mapping of the card. Closing that needs the host RM (`bInvalidateL2OnFree` on this chip), which the device cannot change;
+  - a write-back that no TLB invalidate follows reaches the card only after the software run it is in;
+  - the guest's read-only bit is still not kept; a cacheable read-only mapping could not leave dirty lines.
+
+## Open
+
+- Fire Strike's census (one run with the diagnostic; the trace is not needed if the teardown line goes to the device log).
+- Which resources the guest maps cacheable: the probe's arms in separate processes would split it.
+- Why 3DMark stalled before the workload in D1, and for 9 minutes in the ZCULL lane's W5.
