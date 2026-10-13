@@ -1004,3 +1004,215 @@ mod emu_gr_tests {
         assert_eq!(get32(&a.params, 8 * v::CTX_ENGINE_FECS_EVENT), 0x1_0000);
     }
 }
+
+/// The TU106 answers of this module, pinned before the recorded data moved behind the chip
+/// (2026-10-13): `chips/tu106/recorded-golden.tsv` was written once by the code of commit
+/// df30ffd3, and [`golden::tu106_answers_are_the_pinned_ones`] compares today's answers with
+/// it. Pinned per control: every row of the recorded table with its own request and the
+/// synthesized answers over their inputs ([`golden::synthetic`]), for three sets of facts,
+/// through `answer` and through the GR stand-in, and (`guest:` lines) through the dispatcher
+/// of the RTX 2070 in pure emulation; status, parameter bytes, label and note of all of a
+/// control's requests go into one FNV-1a digest.
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const GOLDEN: &str = include_str!("../chips/tu106/recorded-golden.tsv");
+
+    const FACTS: [Facts; 3] = [
+        Facts { fb_bytes: 1 << 30, gpcs: 3, tpcs_per_gpc: 6 },
+        Facts { fb_bytes: 8 << 30, gpcs: 3, tpcs_per_gpc: 6 },
+        Facts { fb_bytes: 4 << 30, gpcs: 1, tpcs_per_gpc: 1 },
+    ];
+
+    fn fnv(h: u64, b: &[u8]) -> u64 {
+        b.iter().fold(h, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
+    }
+    const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+    /// The module's answer to one request, as the device asks for it.
+    fn ask(cmd: u32, req: &[u8], f: &Facts) -> Option<Answer> {
+        answer(cmd, req, f)
+    }
+
+    fn emu_gr(facts: Facts) -> EmuGrHost {
+        EmuGrHost { facts }
+    }
+
+    fn ctx_size(id: u32) -> Option<u32> {
+        gr_ctx_size(id)
+    }
+
+    /// Requests the recorded table does not hold: every synthesized answer over its inputs.
+    fn synthetic() -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        let words = |n: usize, w: &[(usize, u32)]| {
+            let mut b = vec![0u8; n];
+            for &(o, x) in w {
+                put32(&mut b, o, x);
+            }
+            b
+        };
+        for id in 0..0x20 {
+            out.push((FIFO_GET_ENGINE_CONTEXT_PROPERTIES, words(12, &[(0, id)])));
+        }
+        out.push((FIFO_GET_ENGINE_CONTEXT_PROPERTIES, words(8, &[(0, 8)])));
+        for slots in [0, 1, 4, 8, 64, 1024] {
+            out.push((GR_GFX_POOL_QUERY_SIZE, words(40, &[(0, slots)])));
+        }
+        out.push((GR_GFX_POOL_QUERY_SIZE, words(16, &[(0, 4)])));
+        // The index lists: every index a request of the recorded size can name.
+        for (cmd, n) in [(FB_GET_INFO_V2, 1028), (BUS_GET_INFO_V2, 420)] {
+            let count = (n - 4) / 8;
+            let mut b = vec![0xAAu8; n];
+            put32(&mut b, 0, count as u32);
+            for i in 0..count {
+                put32(&mut b, 4 + 8 * i, i as u32);
+            }
+            out.push((cmd, b));
+        }
+        // GR floorsweeping: every query type for GPC 0 to 7, 96 queries.
+        let mut b = vec![0u8; 1928];
+        b[0] = 96;
+        for i in 0..96usize {
+            let q = 8 + 20 * i;
+            b[q..q + 2].copy_from_slice(&((1 + i % 12) as u16).to_le_bytes());
+            put32(&mut b, q + 8, (i / 12) as u32);
+        }
+        out.push((GRMGR_GET_GR_FS_INFO, b));
+        out.push((GSS_LEGACY_CLK_64, words(520, &[(4, 3), (8, 1), (24, 4), (40, 8)])));
+        out.push((GSS_LEGACY_CLK_64, words(520, &[(4, 1), (8, 2)])));
+        out.push((GSS_LEGACY_CLK_04, words(1544, &[(4, 2), (12, 0x10), (60, 1)])));
+        out.push((GSS_LEGACY_CLK_04, words(1544, &[(4, 1), (12, 0x77)])));
+        for (cmd, n) in [
+            (GPU_QUERY_FUNCTION_STATUS, 12),
+            (INTERNAL_GET_ENABLED_SEC2_CLASSES, 3),
+            (0x2080_0160, 16),
+            (0x2080_1110, 8),
+            (0x2080_1812, 4),
+            (0x2080_220D, 8),
+            (FIFO_WINDOWS_1111, 40),
+            (GR_GFX_POOL_MANAGE[0], 24),
+            (GR_GFX_POOL_MANAGE[1], 24),
+            (GR_GFX_POOL_MANAGE[2], 24),
+            (GSS_LEGACY_GPU_59, 332),
+            (LPWR_2806, 4),
+            (FB_GET_COMPBIT_STORE_INFO, 88),
+            (0x0080_0292, 804),
+            (0x0080_0201, 16),
+            (0x2080_FFFF, 16),
+        ] {
+            out.push((cmd, (0..n).map(|i| 0x40 + (i % 7) as u8).collect()));
+        }
+        // The stand-in host of CARAXES_EMU_GR: the public GR controls kgr.rs asks.
+        for gpc in 0..4 {
+            out.push((v::CMD_GR_GET_NUM_TPCS_FOR_GPC, words(8, &[(0, gpc)])));
+            out.push((v::CMD_GR_GET_ZCULL_MASK, words(8, &[(0, gpc)])));
+            out.push((v::CMD_GPU_GET_PES_INFO, words(64, &[(0, gpc)])));
+        }
+        out.push((v::CMD_GR_GET_GFX_GPC_AND_TPC_INFO, vec![0u8; v::GR_ROUTED_SIZE]));
+        for id in 0..0x20 {
+            out.push((
+                v::CMD_GR_GET_ENGINE_CONTEXT_PROPERTIES,
+                words(64, &[(v::PUB_CTX_PROPS_ENGINE_ID, id)]),
+            ));
+        }
+        out
+    }
+
+    /// Every request of the pin, in order: the table's rows (also the rows the parser
+    /// skips), then the synthetic ones.
+    fn requests() -> Vec<(u32, Vec<u8>)> {
+        let mut out: Vec<(u32, Vec<u8>)> = TSV
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (num(f[0]).unwrap(), unhex(f[2]).unwrap())
+            })
+            .collect();
+        out.extend(synthetic());
+        out
+    }
+
+    /// The pin: per control (and `ctx-size` for [`gr_ctx_size`]) the number of requests and
+    /// the digest of what they were answered.
+    fn pin() -> BTreeMap<String, (usize, u64)> {
+        use crate::ctrl::HostRm;
+        let mut out: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut add = |key: String, parts: &[&[u8]]| {
+            let e = out.entry(key).or_insert((0, FNV_START));
+            e.0 += 1;
+            for p in parts {
+                // The length first: two buffers never run into each other.
+                e.1 = fnv(fnv(e.1, &(p.len() as u64).to_le_bytes()), p);
+            }
+        };
+        for (cmd, req) in &requests() {
+            for f in &FACTS {
+                let key = format!("{cmd:#010x}");
+                match ask(*cmd, req, f) {
+                    Some(a) => add(
+                        key.clone(),
+                        &[req, &a.status.to_le_bytes(), &a.params, a.label.as_bytes(), a.note.as_bytes()],
+                    ),
+                    None => add(key.clone(), &[req, b"none"]),
+                }
+                let mut p = req.clone();
+                let st = emu_gr(*f).control(0x2080, *cmd, &mut p);
+                add(key, &[req, &st.to_le_bytes(), &p]);
+            }
+        }
+        for id in 0..0x40u32 {
+            add("ctx-size".into(), &[format!("{id} {:?}", ctx_size(id)).as_bytes()]);
+        }
+        // What the guest gets: each request through a fresh dispatcher of the RTX 2070 in
+        // pure emulation, on the internal subdevice (a 0x2080 control) or device.
+        let fx = crate::fixture::rtx2070();
+        for (cmd, req) in &requests() {
+            let mut d = crate::ctrl::Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
+            let object = if cmd >> 16 == 0x2080 {
+                crate::ctrl::INTERNAL_SUBDEVICE
+            } else {
+                crate::ctrl::INTERNAL_DEVICE
+            };
+            let a = d.control(crate::ctrl::INTERNAL_CLIENT, object, *cmd, req);
+            add(
+                format!("guest:{cmd:#010x}"),
+                &[req, &a.status.to_le_bytes(), &a.params, a.label.as_bytes(), a.note.as_bytes()],
+            );
+        }
+        out
+    }
+
+    /// Prints the pin (`cargo test -p vfio-user-nvgpu write_the_pin -- --ignored --nocapture`,
+    /// the lines after `PIN`). Only for a deliberate change of the TU106 answers: the pin is
+    /// the proof that a refactor changed none.
+    #[test]
+    #[ignore]
+    fn write_the_pin() {
+        for (key, (n, digest)) in pin() {
+            println!("PIN\t{key}\t{n}\t{digest:016x}");
+        }
+    }
+
+    #[test]
+    fn tu106_answers_are_the_pinned_ones() {
+        let now = pin();
+        let mut pinned = 0;
+        for l in GOLDEN.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = l.split('\t').collect();
+            let (n, digest) = now.get(f[0]).unwrap_or_else(|| panic!("{}: no longer asked", f[0]));
+            assert_eq!(
+                (n.to_string().as_str(), format!("{digest:016x}").as_str()),
+                (f[1], f[2]),
+                "{}: the TU106 answers changed",
+                f[0]
+            );
+            pinned += 1;
+        }
+        assert_eq!(pinned, now.len(), "every control asked is pinned");
+        assert!(pinned >= 200, "{pinned} lines pinned");
+    }
+}
