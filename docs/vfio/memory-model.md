@@ -756,6 +756,9 @@ pass, 0 guest Xid, 0 host lines. glmark2 `[build]` is not bound by the GPU here 
 | B1 | 8dbc9777 | 19 to 15 | 1127, 675, 74 | 16.8 s |
 | L3 | 8dbc9777 | about 15 | 27 | - |
 
+Not run with b4e92960: kick-smoke (queued as L5, cancelled). Not run with either mirror device:
+the Windows D3D11 stages and Heaven, the nova and nouveau guests.
+
 Unexplained: B1 and L3. Both are the mirror's and both ran on a loaded host. The shadow did
 little in them (B1: 105 ms of apply in the 35 s of glmark2; no GL process has a sparse entry;
 per doorbell the device held its lock 49 us in B1 against 29 to 37 us in A2 and B3), and one
