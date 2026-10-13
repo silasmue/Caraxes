@@ -154,6 +154,7 @@ mod tests {
             ("shadow-vaspace", "vas"),
             ("inv-vaspace", "vas"),
             ("shadow-virtual-fixed", "virtual"),
+            ("shadow-virtual-sparse", "virtual"),
             ("shadow-tsg", "tsg"),
             ("inv-tsg", "tsg"),
             ("channel", "channel"),
