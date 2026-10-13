@@ -472,11 +472,13 @@ clock's per-tick work takes the display engine's lock and never D.
 - A shadow channel's first doorbell takes the build's inputs under D and hands the host RM calls
   to the shadow worker as one job (`mirror.rs` `shadow_build`, `build_on_host`).
   - The inputs: the VAS (made under D if the root is new) and its set-A plan, the USERD plan, the
-    error-notifier page, the engine objects, the preemption request, a reserved GFXP slot.
+    error-notifier page, the engine objects, the preemption request. A GFXP slot is reserved
+    only with `gfxpslot::ENABLED`, which is off.
   - The job is queued after the root's plans, and a root's jobs never pass each other, so the
     set-A mirror is there before the host RM validates the GPFIFO VA. Nothing waits for it.
 - The job makes the host TSG, the USERD and error-notifier objects, the channel and the engine
-  objects, then binds GFXP and the compute preemption mode. It takes `hm` per RM call. It does not
+  objects, then binds the compute preemption mode the guest asked for. It binds no GFXP: owned
+  GFXP is off, so the context stays in graphics WFI. It takes `hm` per RM call. It does not
   schedule: the channel cannot run before the commit.
 - The builds of one guest TSG share a cell (`mbuild.rs` `TsgCell`): the first job the worker runs
   makes the host TSG, the later ones join it, and the preemption check is claimed once.
