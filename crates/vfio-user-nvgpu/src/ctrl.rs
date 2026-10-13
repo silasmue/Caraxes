@@ -3306,42 +3306,51 @@ impl Dispatcher {
                 label: "synthesized fallback (no host: sizes unknown)",
                 note: "engine context properties: not supported".into(),
             }),
-            // Guest ZCULL bindings are recorded without host translation. Measured mirrored
-            // contexts use NO_CTXSW (1): tables reset on context switches, without separate
-            // buffer save/restore (ctrl2080gr.h). ZCULL can still operate within a context.
+            // The guest's ZCULL binding (zcull.rs): NV_OK as before, recorded for the GR
+            // context its embedded handles name (the channel's TSG), and applied to the
+            // mirrored host context: SEPARATE_BUFFER on the guest's own buffer while the
+            // shadow maps it whole, NO_CTXSW (the host default) otherwise.
             CMD_GR_CTXSW_ZCULL_BIND => {
                 // The fixed SDK ABI includes four trailing alignment bytes. A short
                 // payload must not become a successful all-zero binding in the log.
-                if params.len() != std::mem::size_of::<nvrm_sys::NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS>() {
+                let Some(bind) = crate::zcull::Bind::decode(params) else {
                     return Ok(Answer {
                         status: v::NV_ERR_INVALID_ARGUMENT,
                         params: params.to_vec(),
                         label: "guest (invalid ZCULL binding)",
                         note: format!("gr ctxsw zcull bind: expected 24 bytes, received {}", params.len()),
                     });
-                }
-                let g32 = |o: usize| u32::from_le_bytes(params[o..o + 4].try_into().unwrap());
-                let g64 = |o: usize| u64::from_le_bytes(params[o..o + 8].try_into().unwrap());
-                let mode = g32(16);
-                if mode > 2 {
+                };
+                if bind.mode > crate::zcull::MODE_SEPARATE_BUFFER {
                     return Ok(Answer {
                         status: v::NV_ERR_INVALID_ARGUMENT,
                         params: params.to_vec(),
                         label: "guest (invalid ZCULL binding)",
-                        note: format!("gr ctxsw zcull bind: invalid mode {mode:#x}"),
+                        note: format!("gr ctxsw zcull bind: invalid mode {:#x}", bind.mode),
                     });
                 }
-                Answer::ok(
-                    params.to_vec(),
-                    "guest (recorded; not applied to the host context)",
-                    format!(
-                        "gr ctxsw zcull bind: client {:#x} channel {:#x} va {:#x} mode {}",
-                        g32(0),
-                        g32(4),
-                        g64(8),
-                        mode
-                    ),
-                )
+                let mut note = format!("gr ctxsw zcull bind: {}", bind.describe());
+                let mut label = "guest (recorded; not applied to the host context)";
+                match self.channels.record_zcull(&bind) {
+                    None => note.push_str("; the handles name no channel or TSG of this device"),
+                    Some((guest, rec, new)) => {
+                        note.push_str(&format!(
+                            "; recorded for guest TSG {:#x}/{:#x} as request {}{}",
+                            guest.0,
+                            guest.1,
+                            rec.seq,
+                            if new { "" } else { " (repeated)" }
+                        ));
+                        if let Some(m) = self.mirror.as_mut() {
+                            label = "guest (NV_OK echo; recorded per guest TSG, applied to its host GR context while the shadow maps the buffer: zcull.rs)";
+                            match m.guest_zcull_bind(&self.channels, guest) {
+                                Some(n) => note.push_str(&format!("; {n}")),
+                                None => note.push_str("; nothing to change on the host now"),
+                            }
+                        }
+                    }
+                }
+                Answer::ok(params.to_vec(), label, note)
             }
             _ => Answer {
                 status: NV_ERR_NOT_SUPPORTED,
@@ -3588,7 +3597,7 @@ mod tests {
     #[test]
     fn zcull_binding_validates_fixed_abi_and_modes_before_acknowledging() {
         // Embedded handles can belong to a different client than the kernel caller.
-        // Keep the existing valid-request echo; this test does not qualify translation.
+        // The valid-request echo; the translation is zcull.rs's.
         struct NoForward;
         impl HostRm for NoForward {
             fn control(&mut self, _: u32, _: u32, _: &mut [u8]) -> u32 {
@@ -3621,7 +3630,9 @@ mod tests {
             assert!(a
                 .note
                 .contains("client 0xc1d000c4 channel 0xff040029 va 0x1234000bf000"));
-            assert!(a.note.ends_with(&format!("mode {mode}")));
+            assert!(a.note.contains(&format!("mode {mode} (")), "{}", a.note);
+            // No channel of this device is named and no mirror exists: recorded only.
+            assert!(a.note.ends_with("the handles name no channel or TSG of this device"));
             assert!(a.label.contains("not applied to the host context"));
         }
         for n in 0..24 {

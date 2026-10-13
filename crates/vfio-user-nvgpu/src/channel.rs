@@ -675,6 +675,9 @@ pub struct Registry {
     /// The guest's `GR_SET_CTXSW_PREEMPTION_MODE` requests by guest TSG (or bare channel),
     /// for the host TSG's build (preempt.rs, [`Self::record_preemption`]).
     preempt: crate::preempt::Ledger,
+    /// The guest's `GR_CTXSW_ZCULL_BIND` by guest TSG (or bare channel), for its host GR
+    /// context (zcull.rs, [`Self::record_zcull`]).
+    zcull: crate::zcull::Ledger,
 }
 
 fn rd32(b: &[u8], off: usize) -> u32 {
@@ -739,6 +742,7 @@ impl Registry {
                 .ok()
                 .and_then(|s| s.parse().ok()),
             preempt: crate::preempt::Ledger::default(),
+            zcull: crate::zcull::Ledger::default(),
         }
     }
 
@@ -1385,6 +1389,12 @@ impl Registry {
             self.preempt.retain(|k| tsgs.contains_key(k)
                 || channels.values().any(|c| (c.h_client, c.h_object) == *k));
         }
+        // A ZCULL binding lives as long as its guest TSG or bare channel too (zcull.rs).
+        if !self.zcull.is_empty() {
+            let (tsgs, channels) = (&self.tsgs, &self.channels);
+            self.zcull.retain(|k| tsgs.contains_key(k)
+                || channels.values().any(|c| (c.h_client, c.h_object) == *k));
+        }
     }
 
     /// Identity of the current owned TSG, or a bare channel's internal TSG.
@@ -1962,6 +1972,29 @@ impl Registry {
     /// The exit summary's line of the guest's SETs; `None` when there was none.
     pub fn preemption_summary(&self) -> Option<String> {
         self.preempt.summary()
+    }
+
+    /// Record the guest's `GR_CTXSW_ZCULL_BIND` (zcull.rs) under the guest object whose GR
+    /// context its embedded hClient/hChannel name: the channel's TSG, or a bare channel.
+    /// Returns that object with the record and whether it is a new request; `None`: the
+    /// handles name no channel or TSG of this device.
+    pub fn record_zcull(
+        &mut self,
+        b: &crate::zcull::Bind,
+    ) -> Option<((u32, u32), crate::zcull::Recorded, bool)> {
+        let guest = self.tsg_guest_of(b.h_client, b.h_channel);
+        let (rec, new) = self.zcull.record(guest, b)?;
+        Some((guest?, rec, new))
+    }
+
+    /// The guest's ZCULL binding of guest TSG (or bare channel) `guest`.
+    pub fn zcull(&self, guest: (u32, u32)) -> Option<crate::zcull::Recorded> {
+        self.zcull.get(guest)
+    }
+
+    /// The exit summary's line of the guest's ZCULL BINDs; `None` when there was none.
+    pub fn zcull_summary(&self) -> Option<String> {
+        self.zcull.summary()
     }
 
     /// Forget the last engine object of `class` recorded under channel `(h_client,

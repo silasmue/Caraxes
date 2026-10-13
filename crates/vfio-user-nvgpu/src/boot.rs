@@ -1161,9 +1161,13 @@ impl BootModel {
         if let Some(m) = &self.ctrl.mirror {
             s.push(m.summary());
             s.push(m.preemption_summary());
+            s.push(m.zcull_summary());
         }
         if let Some(p) = self.ctrl.channels.preemption_summary() {
             s.push(p);
+        }
+        if let Some(z) = self.ctrl.channels.zcull_summary() {
+            s.push(z);
         }
         if let Some(p) = &self.ctrl.channels.tokens {
             s.push(p.summary());

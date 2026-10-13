@@ -90,6 +90,7 @@ pub mod userd;
 pub mod uvm;
 pub mod vbios;
 pub mod zbc;
+pub mod zcull;
 pub mod ver;
 
 #[cfg(test)]
