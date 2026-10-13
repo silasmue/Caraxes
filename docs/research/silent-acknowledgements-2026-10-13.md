@@ -119,9 +119,29 @@ Scope: every guest request (RM control, allocation parameter, channel or TSG set
 - What the card does with the control: it begins an update of that engine's runlist, sets the timeslice of each listed TSG where asked, puts the listed TSGs or channels on the runlist in list order, submits it, and on a graphics runlist writes the per-context value.
 - It returns a status only. No parameter field and nothing in the memory is written, so the driver gets no value back.
 - In W: six 0xB297 objects (two each for three engines) and three sysmem buffers of 32 KiB at start [W trace 16717-16765]; 443 calls, about three per TSG (145 TSG allocations). 142 calls fall into the benchmark's first 30 s and 39 into the next 179 s. None falls into the 83 s before the first host fault: the last call is at 396.3 s [W trace 977073], the first host RC event at 479.2 s [W trace 1165102].
-- What the acknowledgement costs: the KMD's runlist (which TSGs run, in which order) is not applied; every enabled mirror TSG stays on the host runlist. The driver's later behaviour can differ only through that. The lists themselves were not read: the trace keeps the first three words of a request.
+- What the acknowledgement costs: the KMD's runlist (which TSGs run, in which order) is not applied; every enabled mirror TSG stays on the host runlist. The driver's later behaviour can differ only through that. The lists were read in a later run, see "What the KMD lists".
 - Applicable: the scheduler mode of an engine is host-wide, so the allocation of class 0xB297 must stay recorded only. For the guest's own TSGs the device could read the list from guest memory and apply it to the mirror TSGs: membership as GPFIFO_SCHEDULE (NON_PRIVILEGED, 0x10008) and the timeslice as SET_TIMESLICE [T]. Order is not reachable for an unprivileged client.
 - Source of the layout and the semantics: reverse engineering of the 615.71.09 GSP firmware, kept outside the repository (`/mnt/vmstore/caraxes/re/ctrl-20801111/NOTES.md`).
+
+### What the KMD lists (run K1)
+
+`K1` = one Windows session with the diagnostic of `kmdrunlist.rs` (binary kmdrunlist-80c964eb, trace on, Fire Strike once; `/mnt/vmstore/caraxes/alpha-2026-09-27/windows-plain/K1-fs-80c964eb/`, analysis under `/mnt/vmstore/caraxes/runs-2026-10-13/kmd-runlist/`). The trace was on, so its score (5728) does not compare with scored runs. No host Xid named the device.
+
+- The layout holds: 573 calls, 22117 listed entries, every one a known guest handle (11621 channels, 10496 TSGs); no index outside the table, no list cut [K1 analyze.txt].
+- Field facts the run adds:
+  - u32 @12 counts the distinct entries; the list at u16 @16 (always 0x6000 of the 0x8000-byte memory) is longer, because entries repeat;
+  - u8 @24 is 1 on every call with a list and 0 on every call with an empty list; u8 @25, u8 @26 and u64 @32 are always 0;
+  - u32 @4 is 0 on an engine's second queue; on the normal queue it is always below the list length and changes with nearly every list (inference: a position in the list, not a count);
+  - no entry set the timeslice flag or the per-context flag; u8 @8 is 1 on one TSG in 56 of 421 lists with u8 @10 clear, so there it is a mark, not a value (in graphics test 1 the benchmark's own context);
+  - entries name channels for the KMD's own kernel channels and for copy-engine contexts, TSGs for graphics contexts;
+  - the two 0xB297 objects of an engine have the same allocation words (engine type, 0, 0); engines 0x1, 0xc and 0xd have them.
+- The normal list is an interleaved runlist: a favoured group repeated before each other entry. 373 of 375 non-empty normal lists have the length (repeated entries + 1) x (single entries) [K1 analyze3.txt].
+- During both graphics tests the list does not change: no call in the 49.4 s of test 1 (405.4 to 454.8 s) and none in the 81.1 s of test 2 with its loading (458.0 to 539.1 s). A test change costs 8 calls: 2 per engine for the freed context and 2 for the new one.
+- The graphics list in both tests: 88 positions, 18 entries (the KMD's 2 kernel channels and 16 TSGs), 7 of them repeated before each of the other 11. The copy list: 50 positions, 14 channels, 4 repeated before each of the other 10.
+- One phase is different: from 63.7 to 77.6 s (the desktop came up at 41 s) the KMD submits the normal list empty and runs a short list on the engine's second queue: its 2 kernel channels and 1 to 4 TSGs, no repetition. 99 calls go to the second queues, none outside this phase. `W` has the same phase from 200 to 300 s (desktop up at 169 s), into the benchmark's start.
+- In that phase 35 calls show a TSG with unfetched work on no list of its engine, 28 TSGs in all. Until the next call that lists it or finds it fetched: median 5 ms, longest 183 ms, 524 ms in total. The host ran these TSGs meanwhile. The resolution is the call times, and the work is read from the guest's USERD.
+- Judgement: in steady state, both graphics tests included, the KMD does not run one context at a time; an always-on host runlist reproduces the membership and not the weights. The restricted phase is what the host cannot reproduce today.
+- The smallest faithful mirroring (not implemented): per engine, a mirror TSG on neither current list gets GPFIFO_SCHEDULE off on its host TSG and on again when it is listed; a TSG that repeats in the list gets the higher interleave level within the MEDIUM cap. Whether the host runlist honours interleave levels in its current policy is not checked.
 
 ### Adjacent findings, outside the class
 
@@ -158,7 +178,7 @@ Scope: every guest request (RM control, allocation parameter, channel or TSG set
 
 ## Open
 
-- 0x20801111: the meaning of u32 @4, the two flag bytes and the u64; whether a list ever leaves out a TSG that has pending work. A diagnostic that logs the 40 bytes and the named entries answers both.
+- 0x20801111: what u32 @4 and the mark at entry byte @8 mean; what starts and ends the restricted phase after the desktop comes up; whether the host runlist honours interleave levels.
 - Whether a user client may set KERNEL_MAPPING on a map.
 - Whether the guest uses GF100_DISP_SW methods on mirrored channels, and what the host does with them.
 - The frame-rate effect of the dropped runqueue flag and of compression off on Windows: not measured.
