@@ -11,9 +11,11 @@
 //! (`resservResourceFactory`, src/nvidia/src/kernel/rmapi/alloc_free.c:1393-1398) and
 //! with `NV_ERR_INVALID_CLASS` under a channel (the class and engine lookup of
 //! src/nvidia/src/kernel/gpu/fifo/channel_descendant.c:185-233). The database is the
-//! chip's (`[classes]` of chip.toml, from g_gpu_class_list.c). A stock kernel applies
-//! the same check first, so a correct guest never sends such a class; the refusal keeps
-//! a modified or confused guest from creating phantom objects.
+//! chip's (`[classes]` of chip.toml: the union of the generic list and the chip's two
+//! lists of g_gpu_class_list.c, which caraxes/tools/gsp-classlist.py derives from the open
+//! tree and checks). A stock kernel applies the same check first, on its own narrower
+//! run-time list, so a correct guest never sends such a class; the refusal keeps a
+//! modified or confused guest from creating phantom objects.
 //!
 //! Some classes of the database are refused as well, because a GSP client never sends
 //! them or because they reach host-global state (classes.md §3 and §8):
@@ -107,6 +109,72 @@ mod tests {
             assert_eq!(refusal(tu106(), c, true), None, "{c:#x} under a channel");
         }
         assert_eq!(tu106().classes.as_ref().unwrap().ids.len(), 101);
+    }
+
+    fn gb206() -> &'static ChipData {
+        crate::fixture::rtx5060ti().chip.data()
+    }
+
+    /// GB206's database is the open RM's (chips/gb206/chip.toml, caraxes/tools/
+    /// gsp-classlist.py): what the N gate's guest allocates and the chip's own channel
+    /// classes are accepted, a class of another chip is refused as GSP-RM refuses it.
+    #[test]
+    fn gb206_accepts_its_classes_and_refuses_the_others() {
+        let db = gb206().classes.as_ref().unwrap();
+        assert_eq!(db.ids.len(), 128);
+        assert!(db.source.contains("615.71.09") && db.source.contains("GB206"));
+        let ch = gb206().channel;
+        // The N gate (caraxes/runs/blackwell-2026-09-24/n4d/device-events.txt), the channel
+        // classes, the other Blackwell channel class, the 3D class and the usermode class.
+        for c in [0x0000, 0x0080, 0x2080, 0x90F1, 0xA06C, ch.gpfifo, ch.uvm_sw, 0xC96F, 0xCE97, 0xC761] {
+            assert_eq!(refusal(gb206(), c, false), None, "{c:#x}");
+        }
+        for c in [ch.copy, ch.compute, ch.uvm_sw] {
+            assert_eq!(refusal(gb206(), c, true), None, "{c:#x} under a channel");
+        }
+        // The Turing classes: the channel, 3D, compute and copy classes, NVDEC and NVENC.
+        for c in [0xC597, 0xC5C0, 0xC5B5, 0xC4B0, 0xC4B7] {
+            assert_eq!(refusal(gb206(), c, false).unwrap().0, NV_ERR_NOT_SUPPORTED, "{c:#x}");
+            assert_eq!(refusal(gb206(), c, true).unwrap().0, NV_ERR_INVALID_CLASS, "{c:#x}");
+            assert_eq!(refusal(tu106(), c, false), None, "{c:#x} on TU106");
+        }
+        // A class no chip has, and the refusals that hold on every chip.
+        assert!(refusal(gb206(), 0xB298, false).unwrap().1.contains("GB206 class database"));
+        assert_eq!(refusal(gb206(), 0x0041, false).unwrap().0, NV_ERR_INVALID_CLASS);
+    }
+
+    /// What the open RM lists and the cards do not report (docs/vfio/versatility.md, "The
+    /// class database"): the tables carry the union, the cards' own lists are subsets, and
+    /// the difference is the same on both but for FABRIC_VASPACE_A, which only GB206 lists.
+    #[test]
+    fn the_cards_own_lists_are_subsets_of_the_tables() {
+        let ids = |c: &ChipData| -> std::collections::BTreeSet<u32> {
+            c.classes.as_ref().unwrap().ids.iter().copied().collect()
+        };
+        // RTX 5060 Ti: the lab capture's GPU_GET_CLASSLIST.
+        let capture = include_str!("../../../caraxes/reference/gb206/rm-tools/lab-rm-query.txt");
+        let card: std::collections::BTreeSet<u32> = capture
+            .lines()
+            .filter_map(|l| l.strip_prefix("class 0x"))
+            .map(|h| u32::from_str_radix(h, 16).unwrap())
+            .collect();
+        assert_eq!(card.len(), 122);
+        let over: Vec<u32> = ids(gb206()).difference(&card).copied().collect();
+        assert!(card.is_subset(&ids(gb206())));
+        assert_eq!(over, [0x00F2, 0x00FC, 0x506F, 0x90EC, 0xA083, 0xB0CC]);
+        // RTX 2070: the recorded GPU_GET_CLASSLIST_V2 (chips/tu106/recorded-controls.tsv).
+        let (st, a) = tu106()
+            .recorded
+            .as_ref()
+            .unwrap()
+            .exact_answer(crate::recorded::GPU_GET_CLASSLIST_V2, &[0u8; 804])
+            .unwrap();
+        let word = |i: usize| u32::from_le_bytes(a[4 * i..4 * i + 4].try_into().unwrap());
+        let card: std::collections::BTreeSet<u32> = (1..=word(0) as usize).map(word).collect();
+        assert_eq!((st, card.len()), (0, 96));
+        let over: Vec<u32> = ids(tu106()).difference(&card).copied().collect();
+        assert!(card.is_subset(&ids(tu106())));
+        assert_eq!(over, [0x00F2, 0x506F, 0x90EC, 0xA083, 0xB0CC]);
     }
 
     #[test]

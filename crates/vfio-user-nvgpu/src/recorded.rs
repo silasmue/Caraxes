@@ -1407,6 +1407,12 @@ mod other_chips {
             }
         }
         assert!(refused * 2 > asked, "{refused} of {asked} refused with the note");
+        // The class list the guest reads is GB206's own: the 128 classes of its database.
+        let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
+        let a = d.control(INTERNAL_CLIENT, INTERNAL_DEVICE, GPU_GET_CLASSLIST_V2, &[0u8; 804]);
+        let list = classes(&a);
+        assert_eq!((a.status, a.label, list.len()), (v::NV_OK, LABEL_CLASSES, 128), "{}", a.note);
+        assert!(list.contains(&0xCA6F) && !list.contains(&0xC597) && list.is_sorted());
         assert!(describe(fx.chip.data()).starts_with("none for GB206"));
         assert!(describe(chip("tu106")).contains("recorded requests"));
     }
