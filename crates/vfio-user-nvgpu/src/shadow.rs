@@ -5246,4 +5246,38 @@ mod tests {
         assert_eq!(sparse_cover(&h), vec![(0, 3 * REGION)]);
         assert_eq!(h.objects.len(), 2);
     }
+
+    /// A sparse range inside the fence takes its VA from the fence and gives it back: the
+    /// placeholder is carved before the sparse object is made (the fake host refuses two
+    /// objects over the same VA), a leaf beside it gets its own carve, and when the range
+    /// and the leaf are gone the fence covers its whole span again.
+    #[test]
+    fn a_sparse_range_in_the_fence_is_carved_out_and_put_back() {
+        const F0: u64 = 0x1_2000_0000;
+        const F1: u64 = F0 + 4 * REGION;
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        s.fence_up(&mut *host.lock().unwrap(), F0, F1).unwrap();
+        let sparse = [(F0 + REGION + 0x1_0000, F0 + 3 * REGION)];
+        let leaf = [(F0 + REGION + 0x2000, BASE + 0x1000, 0x1000, 6)];
+        s.apply(&host, &sparse_plan(&leaf, &[], &sparse), &[]);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(sparse_cover(&h), sparse.to_vec());
+            assert_eq!(h.live.borrow().len(), 1);
+        }
+        let around = [(F0, F0 + REGION + 0x2000), (F0 + REGION + 0x3000, F0 + REGION + 0x1_0000), (F0 + 3 * REGION, F1)];
+        assert_eq!(fence_cover(&s), around.to_vec());
+        // The page mapped over sparse VA and back does not touch the fence.
+        let over = (F0 + 2 * REGION, BASE + 0x40_0000, 0x1_0000, 6);
+        let less = [(sparse[0].0, F0 + 2 * REGION), (F0 + 2 * REGION + 0x1_0000, sparse[0].1)];
+        s.apply(&host, &sparse_plan(&[leaf[0], over], &[], &less), &[]);
+        s.apply(&host, &sparse_plan(&leaf, &[F0 + 2 * REGION], &sparse), &[]);
+        assert_eq!(fence_cover(&s), around.to_vec());
+        // Everything gone: the fence is whole again.
+        s.apply(&host, &sparse_plan(&[], &[F0 + REGION], &[]), &[]);
+        let h = host.lock().unwrap();
+        assert!(h.sparse_live.is_empty() && h.live.borrow().is_empty());
+        assert_eq!(fence_cover(&s), vec![(F0, F1)]);
+    }
 }
