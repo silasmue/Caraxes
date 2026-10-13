@@ -919,7 +919,7 @@ impl ShadowFront {
             .with_walk(root, |c| (c.sparse(), c.sparse_lowest(), c.describe_va(0)))
             .unwrap_or_default();
         let (now, before) = (sparse.total(), self.sparse_noted.total());
-        let sparse_note = ((now == 0) != (before == 0) || now >= 2 * before.max(1) || 2 * now <= before)
+        let sparse_note = ((now == 0) != (before == 0) || (now != 0 && (now >= 2 * before || 2 * now <= before)))
             .then(|| {
                 self.sparse_noted = sparse;
                 format!(
