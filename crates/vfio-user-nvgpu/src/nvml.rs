@@ -767,6 +767,22 @@ mod tests {
         .is_none());
     }
 
+    #[test]
+    fn unmeasured_r620_and_r621_legacy_controls_stay_local() {
+        use crate::hostabi::{HOST_620, HOST_621};
+        for hl in [&HOST_620, &HOST_621] {
+            for (cmd, n) in [(0x2080_A618, 20512), (0x2080_8536, 24532), (0x2080_A0F1, 9216)] {
+                let mut fake = FakeHost::default();
+                let mut host: Host<'_> = Some(&mut fake);
+                let params = vec![0x5a; n];
+                let reply = host_sized_legacy(&mut host, hl, cmd, &params);
+                assert_eq!(reply.status, NV_ERR_NOT_SUPPORTED);
+                assert_eq!(reply.params, params);
+                assert!(fake.seen.lock().unwrap().is_empty());
+            }
+        }
+    }
+
     /// The host-sized GSS legacy controls on both hosts, with the 610 and the 615
     /// guest's sizes: forwarded exactly when the sizes agree.
     #[test]

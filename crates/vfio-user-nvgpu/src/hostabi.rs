@@ -15,7 +15,12 @@
 //!     because the host driver is replaced underneath an unchanged guest image
 //!     (2026-09-24: 610.57.04 to 615.71.09).
 //!
-//! What moves between the two host versions the device supports, read from the
+//! R620 and R621 add a second reserved handle to the TSG allocation and
+//! expand the PES map to 32 entries. Their host sizes come from the selected
+//! bindings. The three opaque legacy controls stay unavailable until measured.
+//! Guest firmware and guest control layouts are selected independently.
+//!
+//! Earlier differences between R610 and R615, read from the
 //! generated bindings `nvrm_sys::v610` and `nvrm_sys::v615` (every struct both
 //! modules define was compared by `size_of` and by field list; the tests below
 //! pin each size from both modules):
@@ -80,24 +85,28 @@
 use std::mem::{offset_of, size_of};
 use std::sync::OnceLock;
 
-use nvrm_sys::{v610, v615, DriverVersion, RmAbi, V610, V615};
+use nvrm_sys::{v610, v615, v620, v621, DriverVersion, RmAbi, V610, V615, V620, V621};
 
 /// The environment variable that overrides the host ABI.
 pub const ENV: &str = "CARAXES_HOST_ABI";
 
-/// `NV_CHANNEL_ALLOC_PARAMS` for the host. The same type serves both versions:
-/// `nvrm_sys::V610` and `V615` agree on its size and on every field offset
+/// `NV_CHANNEL_ALLOC_PARAMS` for the host. The same type serves all supported hosts.
+/// Their bindings agree on its size and on every field offset
 /// (asserted below at compile time, from the generated `RmAbi` constants).
 pub type ChannelAllocParams = v610::NV_CHANNEL_ALLOC_PARAMS;
 
-macro_rules! same_on_both {
+macro_rules! same_on_all_hosts {
     ($($c:ident),* $(,)?) => {
         const _: () = {
-            $( assert!(<V610 as RmAbi>::$c == <V615 as RmAbi>::$c); )*
+            $(
+                assert!(<V610 as RmAbi>::$c == <V615 as RmAbi>::$c);
+                assert!(<V610 as RmAbi>::$c == <V620 as RmAbi>::$c);
+                assert!(<V610 as RmAbi>::$c == <V621 as RmAbi>::$c);
+            )*
         };
     };
 }
-same_on_both!(
+same_on_all_hosts!(
     ALLOC_CHANNEL_PARAMS_SIZE,
     ALLOC_CHANNEL_PARAMS_OFF_hObjectError,
     ALLOC_CHANNEL_PARAMS_OFF_hObjectBuffer,
@@ -332,6 +341,37 @@ pub static HOST_615: HostLayouts = HostLayouts {
     perf_boost_flags: crate::hostboost::FLAGS_CMD | crate::hostboost::FLAG_MULTIMEDIA,
 };
 
+// Both tags keep the R615 cache flags (ctrl2080fb.h), boost flags
+// (ctrl2080perf.h) and public LCE getter (g_subdevice_nvoc.c, 0x149).
+// Bind each layout to its own SDK, including the individual SM field offsets.
+macro_rules! r62_host {
+    ($abi:ident, $sdk:ident) => {{
+        type Pes = $sdk::NV2080_CTRL_GPU_GET_PES_INFO_PARAMS;
+        type Sm = $sdk::NV2080_CTRL_GR_GET_GLOBAL_SM_ORDER_PARAMS__bindgen_ty_1;
+        const _: () = assert!(size_of::<Pes>() == offset_of!(Pes, tpcToPesMap) + 32 * 4);
+        HostLayouts {
+            version: DriverVersion::$abi,
+            tsg_size: <$abi as RmAbi>::TSG_PARAMS_SIZE as usize,
+            tsg_h_vaspace: <$abi as RmAbi>::TSG_PARAMS_OFF_hVASpace,
+            tsg_engine_type: <$abi as RmAbi>::TSG_PARAMS_OFF_engineType,
+            pes_info_size: size_of::<Pes>(),
+            pes_info_num_pes: offset_of!(Pes, numPesInGpc),
+            pes_info_tpc_to_pes_map: offset_of!(Pes, tpcToPesMap),
+            pes_info_map_len: 32,
+            sm_order: sm_order_layout!($sdk::NV2080_CTRL_GR_GET_GLOBAL_SM_ORDER_PARAMS, Sm;
+                gpcId, localTpcId, localSmId, globalTpcId, virtualGpcId, virtualDpcId,
+                migratableTpcId, ugpuId, physicalCpcId, virtualTpcId),
+            legacy: &[],
+            flush: HOST_615.flush,
+            lce_shim_info_public: true,
+            perf_boost_flags: HOST_615.perf_boost_flags,
+        }
+    }};
+}
+
+pub static HOST_620: HostLayouts = r62_host!(V620, v620);
+pub static HOST_621: HostLayouts = r62_host!(V621, v621);
+
 // The map lengths are array lengths the bindings cannot give as constants; pin
 // them to the struct sizes they imply.
 const _: () = assert!(HOST_610_PES_END == size_of::<v610::NV2080_CTRL_GPU_GET_PES_INFO_PARAMS>());
@@ -426,6 +466,8 @@ pub fn for_version(v: DriverVersion) -> Option<&'static HostLayouts> {
     match v {
         DriverVersion::V610 => Some(&HOST_610),
         DriverVersion::V615 => Some(&HOST_615),
+        DriverVersion::V620 => Some(&HOST_620),
+        DriverVersion::V621 => Some(&HOST_621),
         #[allow(unreachable_patterns)]
         _ => None,
     }
@@ -441,7 +483,7 @@ pub struct Selection {
 
 fn refusal(what: &str) -> String {
     format!(
-        "{what}; this device carries host layouts for 610.57.04 and 615.71.09 only. \
+        "{what}; this device carries host layouts for 610.57.04, 615.71.09, 620.73.04 and 621.73.07 only. \
          A version with no measured layout is refused rather than approximated \
          (crates/nvrm-sys/src/version.rs `detect`). Set {ENV}=610 or {ENV}=615 only \
          if you know the running driver has that layout."
@@ -891,6 +933,29 @@ mod tests {
     }
 
     #[test]
+    fn exact_r620_and_r621_host_layouts() {
+        for (version, abi) in [
+            ("620.73.04", DriverVersion::V620),
+            ("621.73.07", DriverVersion::V621),
+        ] {
+            let host = resolve(None, Ok(version.into())).unwrap().layouts;
+            assert_eq!(host.version, abi);
+            assert_eq!(host.driver(), version);
+            let mut tsg = [0; 32];
+            tsg[8..12].copy_from_slice(&0x11223344u32.to_le_bytes());
+            tsg[12..16].copy_from_slice(&0x55667788u32.to_le_bytes());
+            assert_eq!(host.tsg_params(0x11223344, 0x55667788), tsg);
+            assert_eq!((host.pes_info_size, host.pes_info_map_len), (144, 32));
+            assert_eq!((host.pes_info_num_pes, host.pes_info_tpc_to_pes_map), (4, 16));
+            assert_eq!(host.sm_order, HOST_615.sm_order);
+            assert_eq!(host.flush_gpu_cache_flags(L2Flush::WriteBack), 0x29);
+            assert_eq!(host.flush_gpu_cache_flags(L2Flush::Invalidate), 0x31);
+        }
+        assert_eq!(<V620 as RmAbi>::TSG_PARAMS_OFF_internalFlags, 28);
+        assert_eq!(<V621 as RmAbi>::TSG_PARAMS_OFF_internalFlags, 28);
+    }
+
+    #[test]
     fn resolve_refuses_other_versions() {
         for v in [
             "615.71.10",
@@ -898,6 +963,8 @@ mod tests {
             "595.99.02",
             "580.178.04",
             "620.1.2",
+            "620.73.05",
+            "621.73.06",
             "",
         ] {
             let e = resolve(None, Ok(v.into())).unwrap_err();

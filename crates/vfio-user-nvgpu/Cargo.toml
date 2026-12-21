@@ -18,10 +18,10 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 libc.workspace = true
-# Both versions' layouts in every build: the host driver is chosen at run time from the
+# All supported host layouts in every build: the host driver is chosen at run time from the
 # running driver (src/hostabi.rs, docs/caraxes/cutover-615.md), the guest ABI from what the
 # guest sends (src/ver, docs/research/one-abi-binary-2026-09-28.md).
-nvrm-sys = { workspace = true, features = ["v610", "v615"] }
+nvrm-sys = { workspace = true, features = ["v610", "v615", "v620", "v621"] }
 nvrm-abi.workspace = true
 nvrm-client = { path = "../nvrm-client" }
 # The DisplayPort sink behind the emulated connector (docs/caraxes/display-ab.md).

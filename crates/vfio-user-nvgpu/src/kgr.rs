@@ -1383,16 +1383,16 @@ mod tests {
     }
 
     /// Both host selections against both guest layouts in one build: the host calls are
-    /// sized by the host (56/76 bytes PES info, 9240/10264 SM order) and the guest
+    /// sized by the host (56/76/144 bytes PES info, 9240/10264 SM order) and the guest
     /// element is laid out as the guest ABI in force has it.
     #[test]
     fn host_selection_610_and_615() {
-        use crate::hostabi::{HOST_610, HOST_615};
+        use crate::hostabi::{HOST_610, HOST_615, HOST_620, HOST_621};
         for g in [GuestAbi::V610, GuestAbi::V615] {
             let _g = TestGuest::set(g);
             let gl = crate::ver::layouts();
             let gs = &gl.sm_order;
-            for l in [&HOST_610, &HOST_615] {
+            for l in [&HOST_610, &HOST_615, &HOST_620, &HOST_621] {
                 let mut h: Box<dyn HostRm> = Box::new(SizedHost(l));
                 let mut host: Host<'_> = Some(h.as_mut());
                 let (fs, _) = floorsweeping(&mut host, l).unwrap();
