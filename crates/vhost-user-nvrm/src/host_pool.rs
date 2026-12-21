@@ -1594,6 +1594,10 @@ mod tests {
         check::<nvrm_sys::V610>();
         #[cfg(feature = "v615")]
         check::<nvrm_sys::V615>();
+        #[cfg(feature = "v620")]
+        check::<nvrm_sys::V620>();
+        #[cfg(feature = "v621")]
+        check::<nvrm_sys::V621>();
     }
 
     #[test]

@@ -92,6 +92,20 @@ NV_CHANNEL_ALLOC_PARAMS = "v610"
 headers = "open-gpu-kernel-modules@615.71.09"
 branch  = "R615 feature"
 
+# Pin the installed lab host and the separately measured R621 target.
+[versions."620.73.04"]
+headers = "open-gpu-kernel-modules@620.73.04"
+branch  = "R620"
+
+# reserved2 at 24 moves internalFlags to 28. Both allocation
+# size queries take their result from the selected RmAbi.
+[versions."620.73.04".layout]
+NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS = "v620"
+
+[versions."621.73.07"]
+headers = "open-gpu-kernel-modules@621.73.07"
+branch  = "R621"
+
 # ---------------------------------------------------------------------------
 # Footprint
 # ---------------------------------------------------------------------------
@@ -261,6 +275,8 @@ constants = [
 # is used directly -- that is the rule the crate shape rests on.
 
 [footprint.mediated]
+# Context share (0x9067) appends a reserved handle in R620.
+CtxShareParams = "NV_CTXSHARE_ALLOCATION_PARAMETERS"
 # The channel allocation. 368 bytes through 595.99.02, 376 from 610.43.02:
 # hHandleVASpace was inserted at offset 32 and seventeen fields moved behind
 # it. This is the one that would corrupt a real call.

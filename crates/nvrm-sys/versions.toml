@@ -11,12 +11,13 @@
 
 default = "610.57.04"
 
-stable_names = 3791
-volatile_names = 588
+stable_names = 3757
+volatile_names = 667
 
 # The RmAbi associated types, derived from [footprint.mediated].
 rm_abi = [
     "AllocChannelParams = NV_CHANNEL_ALLOC_PARAMS",
+    "CtxShareParams = NV_CTXSHARE_ALLOCATION_PARAMETERS",
     "GpuNameStringBuffer = NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1",
     "GpuNameStringParams = NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS",
     "P2pCapsMatrixParams = NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS",
@@ -52,4 +53,18 @@ commit = "61dcc93722ecb418bb5f2e00923f05b4b8051dd1"
 manifest = "sha256:9bb4d1baa4608e5f807fdf2f185a0d6f049c3dd073b8dd3e4862d3886313cb85"
 layout = "v615"
 feature = "v615"
+
+[versions."620.73.04"]
+headers = "open-gpu-kernel-modules@620.73.04"
+commit = "a4b95f6a2db0bba10ccaccef79190a3c18dcf14a"
+manifest = "sha256:3590420e7b575262e6cf6d4aca3fa9d5c00d17280eea0d7bf33fc1d00e86f5bc"
+layout = "v620"
+feature = "v620"
+
+[versions."621.73.07"]
+headers = "open-gpu-kernel-modules@621.73.07"
+commit = "e1c62f6b3c880db869f27ee8d8b5a05398154196"
+manifest = "sha256:d8dd4f5f99e8fc9a82f35ea1a1534ce405077c8536eb69d6189445ecef056ee9"
+layout = "v621"
+feature = "v621"
 

@@ -52,13 +52,24 @@ pub mod v595;
 pub mod v610;
 #[cfg(feature = "v615")]
 pub mod v615;
+#[cfg(feature = "v620")]
+pub mod v620;
+#[cfg(feature = "v621")]
+pub mod v621;
 
 /// The driver version this crate defaults to: the one in `DRIVER_VERSION`
 /// at the repository root, and the one the `default` feature enables.
 pub const DRIVER_VERSION: &str = "610.57.04";
 
 /// Every driver version this crate carries a layout for, oldest first.
-pub const SUPPORTED_VERSIONS: &[&str] = &["580.178.04", "595.99.02", "610.57.04", "615.71.09"];
+pub const SUPPORTED_VERSIONS: &[&str] = &[
+    "580.178.04",
+    "595.99.02",
+    "610.57.04",
+    "615.71.09",
+    "620.73.04",
+    "621.73.07",
+];
 
 /// Which supported driver a running system has.
 ///
@@ -78,6 +89,12 @@ pub enum DriverVersion {
     /// 615.71.09
     #[cfg(feature = "v615")]
     V615,
+    /// 620.73.04
+    #[cfg(feature = "v620")]
+    V620,
+    /// 621.73.07
+    #[cfg(feature = "v621")]
+    V621,
 }
 
 impl DriverVersion {
@@ -92,6 +109,10 @@ impl DriverVersion {
             DriverVersion::V610 => "610.57.04",
             #[cfg(feature = "v615")]
             DriverVersion::V615 => "615.71.09",
+            #[cfg(feature = "v620")]
+            DriverVersion::V620 => "620.73.04",
+            #[cfg(feature = "v621")]
+            DriverVersion::V621 => "621.73.07",
         }
     }
 
@@ -112,6 +133,10 @@ impl DriverVersion {
             "610.57.04" => Some(DriverVersion::V610),
             #[cfg(feature = "v615")]
             "615.71.09" => Some(DriverVersion::V615),
+            #[cfg(feature = "v620")]
+            "620.73.04" => Some(DriverVersion::V620),
+            #[cfg(feature = "v621")]
+            "621.73.07" => Some(DriverVersion::V621),
             _ => None,
         }
     }
@@ -215,6 +240,19 @@ pub trait RmAbi: Copy + 'static {
     /// `offset_of!(NV_CHANNEL_ALLOC_PARAMS, hHandleVASpace)`.
     const ALLOC_CHANNEL_PARAMS_OFF_hHandleVASpace: usize;
 
+    /// `NV_CTXSHARE_ALLOCATION_PARAMETERS`, as this driver version lays it out.
+    type CtxShareParams: Copy;
+    /// `size_of::<Self::CtxShareParams>()`, for the `paramsSize` a call carries.
+    const CTX_SHARE_PARAMS_SIZE: u32;
+    /// `offset_of!(NV_CTXSHARE_ALLOCATION_PARAMETERS, hVASpace)`.
+    const CTX_SHARE_PARAMS_OFF_hVASpace: usize;
+    /// `offset_of!(NV_CTXSHARE_ALLOCATION_PARAMETERS, flags)`.
+    const CTX_SHARE_PARAMS_OFF_flags: usize;
+    /// `offset_of!(NV_CTXSHARE_ALLOCATION_PARAMETERS, subctxId)`.
+    const CTX_SHARE_PARAMS_OFF_subctxId: usize;
+    /// `offset_of!(NV_CTXSHARE_ALLOCATION_PARAMETERS, reserved)`.
+    const CTX_SHARE_PARAMS_OFF_reserved: usize;
+
     /// `NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1`, as this driver version lays it out.
     type GpuNameStringBuffer: Copy;
     /// `size_of::<Self::GpuNameStringBuffer>()`, for the `paramsSize` a call carries.
@@ -274,6 +312,8 @@ pub trait RmAbi: Copy + 'static {
     const TSG_PARAMS_OFF_reserved: usize;
     /// `offset_of!(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS, internalFlags)`.
     const TSG_PARAMS_OFF_internalFlags: usize;
+    /// `offset_of!(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS, reserved2)`.
+    const TSG_PARAMS_OFF_reserved2: usize;
 
     /// `UVM_FREE_PARAMS`, as this driver version lays it out.
     type UvmFreeParams: Copy;
@@ -351,6 +391,10 @@ pub fn dispatch<V: AbiVisitor>(version: DriverVersion, work: V) -> V::Out {
         DriverVersion::V610 => work.visit::<V610>(),
         #[cfg(feature = "v615")]
         DriverVersion::V615 => work.visit::<V615>(),
+        #[cfg(feature = "v620")]
+        DriverVersion::V620 => work.visit::<V620>(),
+        #[cfg(feature = "v621")]
+        DriverVersion::V621 => work.visit::<V621>(),
     }
 }
 
@@ -392,6 +436,12 @@ impl RmAbi for V580 {
     const ALLOC_CHANNEL_PARAMS_OFF_hmacNonce: usize = 328;
     const ALLOC_CHANNEL_PARAMS_OFF_tpcConfigID: usize = 360;
     const ALLOC_CHANNEL_PARAMS_OFF_hHandleVASpace: usize = 368;
+    type CtxShareParams = crate::v580::NV_CTXSHARE_ALLOCATION_PARAMETERS;
+    const CTX_SHARE_PARAMS_SIZE: u32 = 12;
+    const CTX_SHARE_PARAMS_OFF_hVASpace: usize = 0;
+    const CTX_SHARE_PARAMS_OFF_flags: usize = 4;
+    const CTX_SHARE_PARAMS_OFF_subctxId: usize = 8;
+    const CTX_SHARE_PARAMS_OFF_reserved: usize = 12;
     type GpuNameStringBuffer = crate::v580::NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1;
     const GPU_NAME_STRING_BUFFER_SIZE: u32 = 128;
     const GPU_NAME_STRING_BUFFER_OFF_ascii: usize = 0;
@@ -420,6 +470,7 @@ impl RmAbi for V580 {
     const TSG_PARAMS_OFF_bIsCallingContextVgpuPlugin: usize = 16;
     const TSG_PARAMS_OFF_reserved: usize = 20;
     const TSG_PARAMS_OFF_internalFlags: usize = 20;
+    const TSG_PARAMS_OFF_reserved2: usize = 20;
     type UvmFreeParams = crate::v580::UVM_FREE_PARAMS;
     const UVM_FREE_PARAMS_SIZE: u32 = 24;
     const UVM_FREE_PARAMS_OFF_base: usize = 0;
@@ -478,6 +529,12 @@ impl RmAbi for V595 {
     const ALLOC_CHANNEL_PARAMS_OFF_hmacNonce: usize = 328;
     const ALLOC_CHANNEL_PARAMS_OFF_tpcConfigID: usize = 360;
     const ALLOC_CHANNEL_PARAMS_OFF_hHandleVASpace: usize = 368;
+    type CtxShareParams = crate::v595::NV_CTXSHARE_ALLOCATION_PARAMETERS;
+    const CTX_SHARE_PARAMS_SIZE: u32 = 12;
+    const CTX_SHARE_PARAMS_OFF_hVASpace: usize = 0;
+    const CTX_SHARE_PARAMS_OFF_flags: usize = 4;
+    const CTX_SHARE_PARAMS_OFF_subctxId: usize = 8;
+    const CTX_SHARE_PARAMS_OFF_reserved: usize = 12;
     type GpuNameStringBuffer = crate::v595::NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1;
     const GPU_NAME_STRING_BUFFER_SIZE: u32 = 64;
     const GPU_NAME_STRING_BUFFER_OFF_ascii: usize = 0;
@@ -506,6 +563,7 @@ impl RmAbi for V595 {
     const TSG_PARAMS_OFF_bIsCallingContextVgpuPlugin: usize = 16;
     const TSG_PARAMS_OFF_reserved: usize = 20;
     const TSG_PARAMS_OFF_internalFlags: usize = 20;
+    const TSG_PARAMS_OFF_reserved2: usize = 20;
     type UvmFreeParams = crate::v595::UVM_FREE_PARAMS;
     const UVM_FREE_PARAMS_SIZE: u32 = 16;
     const UVM_FREE_PARAMS_OFF_base: usize = 0;
@@ -564,6 +622,12 @@ impl RmAbi for V610 {
     const ALLOC_CHANNEL_PARAMS_OFF_hmacNonce: usize = 336;
     const ALLOC_CHANNEL_PARAMS_OFF_tpcConfigID: usize = 368;
     const ALLOC_CHANNEL_PARAMS_OFF_hHandleVASpace: usize = 32;
+    type CtxShareParams = crate::v610::NV_CTXSHARE_ALLOCATION_PARAMETERS;
+    const CTX_SHARE_PARAMS_SIZE: u32 = 12;
+    const CTX_SHARE_PARAMS_OFF_hVASpace: usize = 0;
+    const CTX_SHARE_PARAMS_OFF_flags: usize = 4;
+    const CTX_SHARE_PARAMS_OFF_subctxId: usize = 8;
+    const CTX_SHARE_PARAMS_OFF_reserved: usize = 12;
     type GpuNameStringBuffer = crate::v610::NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1;
     const GPU_NAME_STRING_BUFFER_SIZE: u32 = 64;
     const GPU_NAME_STRING_BUFFER_OFF_ascii: usize = 0;
@@ -592,6 +656,7 @@ impl RmAbi for V610 {
     const TSG_PARAMS_OFF_bIsCallingContextVgpuPlugin: usize = 16;
     const TSG_PARAMS_OFF_reserved: usize = 20;
     const TSG_PARAMS_OFF_internalFlags: usize = 20;
+    const TSG_PARAMS_OFF_reserved2: usize = 20;
     type UvmFreeParams = crate::v610::UVM_FREE_PARAMS;
     const UVM_FREE_PARAMS_SIZE: u32 = 16;
     const UVM_FREE_PARAMS_OFF_base: usize = 0;
@@ -650,6 +715,12 @@ impl RmAbi for V615 {
     const ALLOC_CHANNEL_PARAMS_OFF_hmacNonce: usize = 336;
     const ALLOC_CHANNEL_PARAMS_OFF_tpcConfigID: usize = 368;
     const ALLOC_CHANNEL_PARAMS_OFF_hHandleVASpace: usize = 32;
+    type CtxShareParams = crate::v615::NV_CTXSHARE_ALLOCATION_PARAMETERS;
+    const CTX_SHARE_PARAMS_SIZE: u32 = 12;
+    const CTX_SHARE_PARAMS_OFF_hVASpace: usize = 0;
+    const CTX_SHARE_PARAMS_OFF_flags: usize = 4;
+    const CTX_SHARE_PARAMS_OFF_subctxId: usize = 8;
+    const CTX_SHARE_PARAMS_OFF_reserved: usize = 12;
     type GpuNameStringBuffer = crate::v615::NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1;
     const GPU_NAME_STRING_BUFFER_SIZE: u32 = 64;
     const GPU_NAME_STRING_BUFFER_OFF_ascii: usize = 0;
@@ -678,12 +749,199 @@ impl RmAbi for V615 {
     const TSG_PARAMS_OFF_bIsCallingContextVgpuPlugin: usize = 16;
     const TSG_PARAMS_OFF_reserved: usize = 20;
     const TSG_PARAMS_OFF_internalFlags: usize = 24;
+    const TSG_PARAMS_OFF_reserved2: usize = 28;
     type UvmFreeParams = crate::v615::UVM_FREE_PARAMS;
     const UVM_FREE_PARAMS_SIZE: u32 = 16;
     const UVM_FREE_PARAMS_OFF_base: usize = 0;
     const UVM_FREE_PARAMS_OFF_length: usize = 16;
     const UVM_FREE_PARAMS_OFF_rmStatus: usize = 8;
     type UvmUnregisterChannelParams = crate::v615::UVM_UNREGISTER_CHANNEL_PARAMS;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_SIZE: u32 = 12;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_gpuUuid: usize = 12;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_hClient: usize = 0;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_hChannel: usize = 4;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_rmStatus: usize = 8;
+    const CLASS_DISPLAYLESS: Option<u32> = Some(41091);
+    const CTRL_VD_GET_DEFAULT_EDID: Option<u32> = Some(2692940035);
+    const CTRL_VD_GET_MAX_PIXELS: Option<u32> = Some(2692940038);
+    const CTRL_VD_GET_MAX_RESOLUTION: Option<u32> = Some(2692940034);
+    const CTRL_VD_GET_NUM_HEADS: Option<u32> = Some(2692940033);
+    const CTRL_VD_IS_ACTIVE: Option<u32> = Some(2692940036);
+    const CTRL_VD_IS_CONNECTED: Option<u32> = Some(2692940037);
+}
+
+/// The ABI of driver 620.73.04. See [`RmAbi`].
+#[cfg(feature = "v620")]
+#[derive(Clone, Copy, Debug)]
+pub struct V620;
+
+#[cfg(feature = "v620")]
+impl RmAbi for V620 {
+    const VERSION: DriverVersion = DriverVersion::V620;
+    type AllocChannelParams = crate::v620::NV_CHANNEL_ALLOC_PARAMS;
+    const ALLOC_CHANNEL_PARAMS_SIZE: u32 = 376;
+    const ALLOC_CHANNEL_PARAMS_OFF_hObjectError: usize = 0;
+    const ALLOC_CHANNEL_PARAMS_OFF_hObjectBuffer: usize = 4;
+    const ALLOC_CHANNEL_PARAMS_OFF_gpFifoOffset: usize = 8;
+    const ALLOC_CHANNEL_PARAMS_OFF_gpFifoEntries: usize = 16;
+    const ALLOC_CHANNEL_PARAMS_OFF_flags: usize = 20;
+    const ALLOC_CHANNEL_PARAMS_OFF_hContextShare: usize = 24;
+    const ALLOC_CHANNEL_PARAMS_OFF_hVASpace: usize = 28;
+    const ALLOC_CHANNEL_PARAMS_OFF_hUserdMemory: usize = 36;
+    const ALLOC_CHANNEL_PARAMS_OFF_userdOffset: usize = 72;
+    const ALLOC_CHANNEL_PARAMS_OFF_engineType: usize = 136;
+    const ALLOC_CHANNEL_PARAMS_OFF_cid: usize = 140;
+    const ALLOC_CHANNEL_PARAMS_OFF_subDeviceId: usize = 144;
+    const ALLOC_CHANNEL_PARAMS_OFF_hObjectEccError: usize = 148;
+    const ALLOC_CHANNEL_PARAMS_OFF_instanceMem: usize = 152;
+    const ALLOC_CHANNEL_PARAMS_OFF_userdMem: usize = 176;
+    const ALLOC_CHANNEL_PARAMS_OFF_ramfcMem: usize = 200;
+    const ALLOC_CHANNEL_PARAMS_OFF_mthdbufMem: usize = 224;
+    const ALLOC_CHANNEL_PARAMS_OFF_hPhysChannelGroup: usize = 248;
+    const ALLOC_CHANNEL_PARAMS_OFF_internalFlags: usize = 252;
+    const ALLOC_CHANNEL_PARAMS_OFF_errorNotifierMem: usize = 256;
+    const ALLOC_CHANNEL_PARAMS_OFF_eccErrorNotifierMem: usize = 280;
+    const ALLOC_CHANNEL_PARAMS_OFF_ProcessID: usize = 304;
+    const ALLOC_CHANNEL_PARAMS_OFF_SubProcessID: usize = 308;
+    const ALLOC_CHANNEL_PARAMS_OFF_encryptIv: usize = 312;
+    const ALLOC_CHANNEL_PARAMS_OFF_decryptIv: usize = 324;
+    const ALLOC_CHANNEL_PARAMS_OFF_hmacNonce: usize = 336;
+    const ALLOC_CHANNEL_PARAMS_OFF_tpcConfigID: usize = 368;
+    const ALLOC_CHANNEL_PARAMS_OFF_hHandleVASpace: usize = 32;
+    type CtxShareParams = crate::v620::NV_CTXSHARE_ALLOCATION_PARAMETERS;
+    const CTX_SHARE_PARAMS_SIZE: u32 = 16;
+    const CTX_SHARE_PARAMS_OFF_hVASpace: usize = 0;
+    const CTX_SHARE_PARAMS_OFF_flags: usize = 4;
+    const CTX_SHARE_PARAMS_OFF_subctxId: usize = 8;
+    const CTX_SHARE_PARAMS_OFF_reserved: usize = 12;
+    type GpuNameStringBuffer = crate::v620::NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1;
+    const GPU_NAME_STRING_BUFFER_SIZE: u32 = 64;
+    const GPU_NAME_STRING_BUFFER_OFF_ascii: usize = 0;
+    const GPU_NAME_STRING_BUFFER_OFF_unicode: usize = 64;
+    type GpuNameStringParams = crate::v620::NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS;
+    const GPU_NAME_STRING_PARAMS_SIZE: u32 = 68;
+    const GPU_NAME_STRING_PARAMS_OFF_gpuNameStringFlags: usize = 0;
+    const GPU_NAME_STRING_PARAMS_OFF_gpuNameString: usize = 4;
+    type P2pCapsMatrixParams = crate::v620::NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS;
+    const P2P_CAPS_MATRIX_PARAMS_SIZE: u32 = 1352;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_grpACount: usize = 0;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_grpBCount: usize = 4;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_gpuIdGrpA: usize = 8;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_gpuIdGrpB: usize = 40;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_p2pCaps: usize = 72;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_a2bOptimalReadCes: usize = 328;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_a2bOptimalWriteCes: usize = 584;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_b2aOptimalReadCes: usize = 840;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_b2aOptimalWriteCes: usize = 1096;
+    type TsgParams = crate::v620::NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS;
+    const TSG_PARAMS_SIZE: u32 = 32;
+    const TSG_PARAMS_OFF_hObjectError: usize = 0;
+    const TSG_PARAMS_OFF_hObjectEccError: usize = 4;
+    const TSG_PARAMS_OFF_hVASpace: usize = 8;
+    const TSG_PARAMS_OFF_engineType: usize = 12;
+    const TSG_PARAMS_OFF_bIsCallingContextVgpuPlugin: usize = 16;
+    const TSG_PARAMS_OFF_reserved: usize = 20;
+    const TSG_PARAMS_OFF_internalFlags: usize = 28;
+    const TSG_PARAMS_OFF_reserved2: usize = 24;
+    type UvmFreeParams = crate::v620::UVM_FREE_PARAMS;
+    const UVM_FREE_PARAMS_SIZE: u32 = 16;
+    const UVM_FREE_PARAMS_OFF_base: usize = 0;
+    const UVM_FREE_PARAMS_OFF_length: usize = 16;
+    const UVM_FREE_PARAMS_OFF_rmStatus: usize = 8;
+    type UvmUnregisterChannelParams = crate::v620::UVM_UNREGISTER_CHANNEL_PARAMS;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_SIZE: u32 = 12;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_gpuUuid: usize = 12;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_hClient: usize = 0;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_hChannel: usize = 4;
+    const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_rmStatus: usize = 8;
+    const CLASS_DISPLAYLESS: Option<u32> = Some(41091);
+    const CTRL_VD_GET_DEFAULT_EDID: Option<u32> = Some(2692940035);
+    const CTRL_VD_GET_MAX_PIXELS: Option<u32> = Some(2692940038);
+    const CTRL_VD_GET_MAX_RESOLUTION: Option<u32> = Some(2692940034);
+    const CTRL_VD_GET_NUM_HEADS: Option<u32> = Some(2692940033);
+    const CTRL_VD_IS_ACTIVE: Option<u32> = Some(2692940036);
+    const CTRL_VD_IS_CONNECTED: Option<u32> = Some(2692940037);
+}
+
+/// The ABI of driver 621.73.07. See [`RmAbi`].
+#[cfg(feature = "v621")]
+#[derive(Clone, Copy, Debug)]
+pub struct V621;
+
+#[cfg(feature = "v621")]
+impl RmAbi for V621 {
+    const VERSION: DriverVersion = DriverVersion::V621;
+    type AllocChannelParams = crate::v621::NV_CHANNEL_ALLOC_PARAMS;
+    const ALLOC_CHANNEL_PARAMS_SIZE: u32 = 376;
+    const ALLOC_CHANNEL_PARAMS_OFF_hObjectError: usize = 0;
+    const ALLOC_CHANNEL_PARAMS_OFF_hObjectBuffer: usize = 4;
+    const ALLOC_CHANNEL_PARAMS_OFF_gpFifoOffset: usize = 8;
+    const ALLOC_CHANNEL_PARAMS_OFF_gpFifoEntries: usize = 16;
+    const ALLOC_CHANNEL_PARAMS_OFF_flags: usize = 20;
+    const ALLOC_CHANNEL_PARAMS_OFF_hContextShare: usize = 24;
+    const ALLOC_CHANNEL_PARAMS_OFF_hVASpace: usize = 28;
+    const ALLOC_CHANNEL_PARAMS_OFF_hUserdMemory: usize = 36;
+    const ALLOC_CHANNEL_PARAMS_OFF_userdOffset: usize = 72;
+    const ALLOC_CHANNEL_PARAMS_OFF_engineType: usize = 136;
+    const ALLOC_CHANNEL_PARAMS_OFF_cid: usize = 140;
+    const ALLOC_CHANNEL_PARAMS_OFF_subDeviceId: usize = 144;
+    const ALLOC_CHANNEL_PARAMS_OFF_hObjectEccError: usize = 148;
+    const ALLOC_CHANNEL_PARAMS_OFF_instanceMem: usize = 152;
+    const ALLOC_CHANNEL_PARAMS_OFF_userdMem: usize = 176;
+    const ALLOC_CHANNEL_PARAMS_OFF_ramfcMem: usize = 200;
+    const ALLOC_CHANNEL_PARAMS_OFF_mthdbufMem: usize = 224;
+    const ALLOC_CHANNEL_PARAMS_OFF_hPhysChannelGroup: usize = 248;
+    const ALLOC_CHANNEL_PARAMS_OFF_internalFlags: usize = 252;
+    const ALLOC_CHANNEL_PARAMS_OFF_errorNotifierMem: usize = 256;
+    const ALLOC_CHANNEL_PARAMS_OFF_eccErrorNotifierMem: usize = 280;
+    const ALLOC_CHANNEL_PARAMS_OFF_ProcessID: usize = 304;
+    const ALLOC_CHANNEL_PARAMS_OFF_SubProcessID: usize = 308;
+    const ALLOC_CHANNEL_PARAMS_OFF_encryptIv: usize = 312;
+    const ALLOC_CHANNEL_PARAMS_OFF_decryptIv: usize = 324;
+    const ALLOC_CHANNEL_PARAMS_OFF_hmacNonce: usize = 336;
+    const ALLOC_CHANNEL_PARAMS_OFF_tpcConfigID: usize = 368;
+    const ALLOC_CHANNEL_PARAMS_OFF_hHandleVASpace: usize = 32;
+    type CtxShareParams = crate::v621::NV_CTXSHARE_ALLOCATION_PARAMETERS;
+    const CTX_SHARE_PARAMS_SIZE: u32 = 16;
+    const CTX_SHARE_PARAMS_OFF_hVASpace: usize = 0;
+    const CTX_SHARE_PARAMS_OFF_flags: usize = 4;
+    const CTX_SHARE_PARAMS_OFF_subctxId: usize = 8;
+    const CTX_SHARE_PARAMS_OFF_reserved: usize = 12;
+    type GpuNameStringBuffer = crate::v621::NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1;
+    const GPU_NAME_STRING_BUFFER_SIZE: u32 = 64;
+    const GPU_NAME_STRING_BUFFER_OFF_ascii: usize = 0;
+    const GPU_NAME_STRING_BUFFER_OFF_unicode: usize = 64;
+    type GpuNameStringParams = crate::v621::NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS;
+    const GPU_NAME_STRING_PARAMS_SIZE: u32 = 68;
+    const GPU_NAME_STRING_PARAMS_OFF_gpuNameStringFlags: usize = 0;
+    const GPU_NAME_STRING_PARAMS_OFF_gpuNameString: usize = 4;
+    type P2pCapsMatrixParams = crate::v621::NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS;
+    const P2P_CAPS_MATRIX_PARAMS_SIZE: u32 = 1352;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_grpACount: usize = 0;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_grpBCount: usize = 4;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_gpuIdGrpA: usize = 8;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_gpuIdGrpB: usize = 40;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_p2pCaps: usize = 72;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_a2bOptimalReadCes: usize = 328;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_a2bOptimalWriteCes: usize = 584;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_b2aOptimalReadCes: usize = 840;
+    const P2P_CAPS_MATRIX_PARAMS_OFF_b2aOptimalWriteCes: usize = 1096;
+    type TsgParams = crate::v621::NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS;
+    const TSG_PARAMS_SIZE: u32 = 32;
+    const TSG_PARAMS_OFF_hObjectError: usize = 0;
+    const TSG_PARAMS_OFF_hObjectEccError: usize = 4;
+    const TSG_PARAMS_OFF_hVASpace: usize = 8;
+    const TSG_PARAMS_OFF_engineType: usize = 12;
+    const TSG_PARAMS_OFF_bIsCallingContextVgpuPlugin: usize = 16;
+    const TSG_PARAMS_OFF_reserved: usize = 20;
+    const TSG_PARAMS_OFF_internalFlags: usize = 28;
+    const TSG_PARAMS_OFF_reserved2: usize = 24;
+    type UvmFreeParams = crate::v621::UVM_FREE_PARAMS;
+    const UVM_FREE_PARAMS_SIZE: u32 = 16;
+    const UVM_FREE_PARAMS_OFF_base: usize = 0;
+    const UVM_FREE_PARAMS_OFF_length: usize = 16;
+    const UVM_FREE_PARAMS_OFF_rmStatus: usize = 8;
+    type UvmUnregisterChannelParams = crate::v621::UVM_UNREGISTER_CHANNEL_PARAMS;
     const UVM_UNREGISTER_CHANNEL_PARAMS_SIZE: u32 = 12;
     const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_gpuUuid: usize = 12;
     const UVM_UNREGISTER_CHANNEL_PARAMS_OFF_hClient: usize = 0;

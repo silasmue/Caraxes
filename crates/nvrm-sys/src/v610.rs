@@ -37,6 +37,8 @@ pub const NV_IOCTL_NUMA_STATUS_OFFLINE_IN_PROGRESS: u32 = 5;
 /// Layout verified for: 610.57.04
 pub const NV_IOCTL_NUMA_STATUS_OFFLINE_FAILED: u32 = 6;
 /// Layout verified for: 610.57.04
+pub const NVOS30_FLAGS_IDLE_CALLBACKS: u32 = 256;
+/// Layout verified for: 610.57.04
 pub const NVOS32_ATTR2_ENABLE_LOCALIZED_MEMORY_UGPU_COUNT: u32 = 2;
 /// Layout verified for: 610.57.04
 pub const NVOS33_FLAGS_BUS_DEFAULT: u32 = 0;
@@ -44,6 +46,18 @@ pub const NVOS33_FLAGS_BUS_DEFAULT: u32 = 0;
 pub const NVOS33_FLAGS_BUS_COHERENT_LINK: u32 = 1;
 /// Layout verified for: 610.57.04
 pub const NVOS33_FLAGS_BUS_PCIE: u32 = 2;
+/// Layout verified for: 610.57.04
+pub const NVOS33_FLAGS_CACHING_TYPE_CACHED: u32 = 0;
+/// Layout verified for: 610.57.04
+pub const NVOS33_FLAGS_CACHING_TYPE_UNCACHED: u32 = 1;
+/// Layout verified for: 610.57.04
+pub const NVOS33_FLAGS_CACHING_TYPE_WRITECOMBINED: u32 = 2;
+/// Layout verified for: 610.57.04
+pub const NVOS33_FLAGS_CACHING_TYPE_WRITEBACK: u32 = 5;
+/// Layout verified for: 610.57.04
+pub const NVOS33_FLAGS_CACHING_TYPE_DEFAULT: u32 = 6;
+/// Layout verified for: 610.57.04
+pub const NVOS33_FLAGS_CACHING_TYPE_UNCACHED_WEAK: u32 = 7;
 /// Layout verified for: 610.57.04
 pub const NV2080_NOTIFIERS_RESERVED_198: u32 = 198;
 /// Layout verified for: 610.57.04
@@ -120,6 +134,14 @@ pub const NV0000_CTRL_SYSTEM_SOC_SET_PERF_LIMITS_PARAMS_MESSAGE_ID: u32 = 336;
 pub const NV2080_GPU_CMD_GPU_GET_GID_FLAGS_MODE_GPU: u32 = 0;
 /// Layout verified for: 610.57.04
 pub const NV2080_GPU_CMD_GPU_GET_GID_FLAGS_MODE_UGPU: u32 = 1;
+/// Layout verified for: 610.57.04
+pub const NVA06C_CTRL_CMD_INTERNAL_GPFIFO_SCHEDULE: u32 = 2691432961;
+/// Layout verified for: 610.57.04
+pub const NVA06C_CTRL_INTERNAL_GPFIFO_SCHEDULE_PARAMS_MESSAGE_ID: u32 = 1;
+/// Layout verified for: 610.57.04
+pub const NVA06C_CTRL_CMD_INTERNAL_SET_TIMESLICE: u32 = 2691432962;
+/// Layout verified for: 610.57.04
+pub const NVA06C_CTRL_INTERNAL_SET_TIMESLICE_PARAMS_MESSAGE_ID: u32 = 2;
 /// Layout verified for: 610.57.04
 pub const NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_INSTANCES: u32 = 2;
 /// Layout verified for: 610.57.04
@@ -222,6 +244,14 @@ pub struct NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS {
     pub hVASpace: NvHandle,
     pub engineType: NvU32,
     pub bIsCallingContextVgpuPlugin: NvBool,
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NV_CTXSHARE_ALLOCATION_PARAMETERS {
+    pub hVASpace: NvHandle,
+    pub flags: NvU32,
+    pub subctxId: NvU32,
 }
 /// Layout verified for: 610.57.04
 #[repr(C)]
@@ -386,6 +416,13 @@ pub struct NV2080_CTRL_GR_GET_GLOBAL_SM_ORDER_PARAMS__bindgen_ty_1 {
     pub ugpuId: NvU16,
     pub physicalCpcId: NvU16,
     pub virtualTpcId: NvU16,
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NV2080_CTRL_GR_GET_CURRENT_RESIDENT_CHANNEL_PARAMS {
+    pub chID: NvU32,
+    pub grRouteInfo: NV2080_CTRL_GR_ROUTE_INFO,
 }
 /// Layout verified for: 610.57.04
 pub type NV2080_CTRL_GR_GET_INFO_V2_PARAMS = NV0080_CTRL_GR_GET_INFO_V2_PARAMS;
@@ -568,6 +605,12 @@ impl Default for NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1 {
 }
 /// Layout verified for: 610.57.04
 #[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NV2080_CTRL_GPU_SET_SDM_PARAMS {
+    pub subdeviceMask: NvU32,
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS {
     pub units: [NV2080_CTRL_GPU_QUERY_ECC_UNIT_STATUS; 41usize],
@@ -597,6 +640,76 @@ pub struct NV2080_CTRL_GPU_GET_PES_INFO_PARAMS {
 }
 /// Layout verified for: 610.57.04
 pub type NV2080_CTRL_GPU_GET_CACHED_INFO_PARAMS = NV2080_CTRL_GPU_GET_INFO_V2_PARAMS;
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG {
+    pub type_: NvU32,
+    pub data: NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG__bindgen_ty_1,
+}
+impl Default for NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG__bindgen_ty_1 {
+    pub timeslice: NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_TIMESLICE,
+}
+impl Default for NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct NV2080_CTRL_GPU_SET_COMPUTE_POLICY_CONFIG_PARAMS {
+    pub config: NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG,
+}
+impl Default for NV2080_CTRL_GPU_SET_COMPUTE_POLICY_CONFIG_PARAMS {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct NV2080_CTRL_GPU_GET_COMPUTE_POLICY_CONFIG_PARAMS {
+    pub numConfigs: NvU32,
+    pub configList: [NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG; 32usize],
+}
+impl Default for NV2080_CTRL_GPU_GET_COMPUTE_POLICY_CONFIG_PARAMS {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NV2080_CTRL_GPU_VALIDATE_MEM_MAP_REQUEST_PARAMS {
+    pub addressStart: NvU64,
+    pub addressLength: NvU64,
+    pub protection: NvU32,
+}
 /// Layout verified for: 610.57.04
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -976,6 +1089,28 @@ impl Default for NV2080_CTRL_CMD_FIFO_ROTATE_KEYS_PARAMS {
             s.assume_init()
         }
     }
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NV2080_CTRL_MC_GET_STATIC_INTR_TABLE_PARAMS {
+    pub numEntries: NvU32,
+    pub entries: [NV2080_CTRL_MC_STATIC_INTR_ENTRY; 32usize],
+}
+/// Layout verified for: 610.57.04
+pub const NV2080_INTR_CATEGORY_ENUM_COUNT: NV2080_INTR_CATEGORY = 7;
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NV2080_CTRL_MC_GET_INTR_CATEGORY_SUBTREE_MAP_PARAMS {
+    pub subtreeMap: [NV2080_INTR_CATEGORY_SUBTREE_MAP; 7usize],
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NV2080_CTRL_NVLINK_LINK_MASK {
+    pub lenMasks: NvU8,
+    pub masks: [NvU64; 1usize],
 }
 /// Layout verified for: 610.57.04
 #[repr(C)]
@@ -2572,6 +2707,23 @@ impl Default for NV2080_CTRL_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP_PARAMS {
 /// Layout verified for: 610.57.04
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS {
+    pub tableLen: NvU32,
+    pub table: [NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_ENTRY; 128usize],
+    pub subtreeMap: [NV2080_INTR_CATEGORY_SUBTREE_MAP; 7usize],
+}
+impl Default for NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct NV2080_CTRL_INTERNAL_GRMGR_SKYLINE_INFO {
     pub skylineVgpcSize: [NvU8; 64usize],
     pub singletonVgpcMask: NvU32,
@@ -2603,6 +2755,12 @@ impl Default for NV2080_CTRL_INTERNAL_STATIC_GRMGR_GET_SKYLINE_INFO_PARAMS {
             s.assume_init()
         }
     }
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NV2080_CTRL_INTERNAL_HSHUB_EGM_CONFIG_PARAMS {
+    pub egmPeerId: NvU32,
 }
 /// Layout verified for: 610.57.04
 #[repr(C)]
@@ -2684,9 +2842,41 @@ pub struct NV2080_CTRL_CMD_INTERNAL_CONTROL_GSP_TRACE_PARAMS {
 /// Layout verified for: 610.57.04
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
+pub struct NV2080_CTRL_INTERNAL_NVLINK_PRE_SETUP_NVLINK_PEER_PARAMS {
+    pub peerId: NvU32,
+    pub peerLinkMask: NvU64,
+    pub bEgmPeer: NvBool,
+    pub bNvswitchConn: NvBool,
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
 pub struct NV2080_CTRL_INTERNAL_NVLINK_SAVE_RESTORE_HSHUB_STATE_PARAMS {
     pub bSave: NvBool,
     pub linkMask: NV2080_CTRL_NVLINK_LINK_MASK,
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NV2080_CTRL_INTERNAL_NVLINK_ENABLE_LINKS_POST_TOPOLOGY_PARAMS {
+    pub linkMask: NvU32,
+    pub initializedLinks: NvU32,
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET_PARAMS {
+    pub postRxDetLinkMask: NvU64,
+    pub laneRxdetStatusMask: [NvU32; 64usize],
+}
+impl Default for NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET_PARAMS {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
 }
 /// Layout verified for: 610.57.04
 #[repr(C)]
@@ -2782,6 +2972,24 @@ impl Default for NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_INFO_PARAMS {
 }
 /// Layout verified for: 610.57.04
 #[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct NV2080_CTRL_INTERNAL_NVLINK_PROCESS_FORCED_CONFIGS_PARAMS {
+    pub bLegacyForcedConfig: NvBool,
+    pub bOverrideComputePeerMode: NvBool,
+    pub phase: NvU32,
+    pub linkConnection: [NvU32; 64usize],
+}
+impl Default for NV2080_CTRL_INTERNAL_NVLINK_PROCESS_FORCED_CONFIGS_PARAMS {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+/// Layout verified for: 610.57.04
+#[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct NV2080_CTRL_INTERNAL_SEND_CMC_UMD_API_OP_PARAMS {
     pub opType: NvU32,
@@ -2866,6 +3074,10 @@ impl Default for NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_GET_DATA_PARAMS {
     }
 }
 /// Layout verified for: 610.57.04
+pub type NVA06C_CTRL_INTERNAL_GPFIFO_SCHEDULE_PARAMS = NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS;
+/// Layout verified for: 610.57.04
+pub type NVA06C_CTRL_INTERNAL_SET_TIMESLICE_PARAMS = NVA06C_CTRL_TIMESLICE_PARAMS;
+/// Layout verified for: 610.57.04
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct NV2080_CTRL_CMD_BUS_GET_C2C_INFO_PARAMS {
@@ -2919,6 +3131,8 @@ pub struct NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_IDLE_THRESHOLD_PARAMS {
 pub struct NV2080_CTRL_CMD_BUS_GET_C2C_PACKET_COUNTERS_PARAMS {
     pub packetCounters: [NvU32; 14usize],
 }
+/// Layout verified for: 610.57.04
+pub type NV0000_CTRL_NVLINK_LINK_MASK = NV2080_CTRL_NVLINK_LINK_MASK;
 /// Layout verified for: 610.57.04
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -3102,6 +3316,12 @@ impl Default for NV2080_CTRL_CMD_FB_STATS_GET_PARAMS {
         }
     }
 }
+/// Layout verified for: 610.57.04
+pub const NV2080_CTRL_FB_GET_CARVEOUT_REGION_CARVEOUT_TYPE_DISPLAY_FRM_RESERVED:
+    NV2080_CTRL_FB_GET_CARVEOUT_REGION_CARVEOUT_TYPE = 1;
+/// Layout verified for: 610.57.04
+pub const NV2080_CTRL_FB_GET_CARVEOUT_REGION_CARVEOUT_TYPE_UEFI:
+    NV2080_CTRL_FB_GET_CARVEOUT_REGION_CARVEOUT_TYPE = 2;
 /// Layout verified for: 610.57.04
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -3301,6 +3521,10 @@ assert_layout!(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS, size = 20, align = 4,
     hVASpace @ 8,
     engineType @ 12,
     bIsCallingContextVgpuPlugin @ 16);
+assert_layout!(NV_CTXSHARE_ALLOCATION_PARAMETERS, size = 12, align = 4,
+    hVASpace @ 0,
+    flags @ 4,
+    subctxId @ 8);
 assert_layout!(NV_CHANNEL_ALLOC_PARAMS, size = 376, align = 8,
     hObjectError @ 0,
     hObjectBuffer @ 4,
@@ -3375,6 +3599,9 @@ assert_layout!(NV2080_CTRL_GR_GET_GLOBAL_SM_ORDER_PARAMS__bindgen_ty_1, size = 1
     ugpuId @ 12,
     physicalCpcId @ 14,
     virtualTpcId @ 16);
+assert_layout!(NV2080_CTRL_GR_GET_CURRENT_RESIDENT_CHANNEL_PARAMS, size = 24, align = 8,
+    chID @ 0,
+    grRouteInfo @ 8);
 assert_layout!(NV2080_CTRL_GR_TEST_CTXSW_ERROR_LOGS_PARAMS, size = 8, align = 4,
     expectedCharCount @ 0,
     bUseInterrupt @ 4);
@@ -3467,6 +3694,8 @@ assert_layout!(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS, size = 68, align = 4,
     gpuNameString @ 4);
 assert_layout!(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS__bindgen_ty_1, size = 64, align = 1,
     ascii @ 0);
+assert_layout!(NV2080_CTRL_GPU_SET_SDM_PARAMS, size = 4, align = 4,
+    subdeviceMask @ 0);
 assert_layout!(NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS, size = 1664, align = 8,
     units @ 0,
     bFatalPoisonError @ 1640,
@@ -3479,6 +3708,20 @@ assert_layout!(NV2080_CTRL_GPU_GET_PES_INFO_PARAMS, size = 56, align = 4,
     activePesMask @ 8,
     maxTpcPerGpcCount @ 12,
     tpcToPesMap @ 16);
+assert_layout!(NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG, size = 8, align = 4,
+    type_ @ 0,
+    data @ 4);
+assert_layout!(NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG__bindgen_ty_1, size = 4, align = 4,
+    timeslice @ 0);
+assert_layout!(NV2080_CTRL_GPU_SET_COMPUTE_POLICY_CONFIG_PARAMS, size = 8, align = 4,
+    config @ 0);
+assert_layout!(NV2080_CTRL_GPU_GET_COMPUTE_POLICY_CONFIG_PARAMS, size = 260, align = 4,
+    numConfigs @ 0,
+    configList @ 4);
+assert_layout!(NV2080_CTRL_GPU_VALIDATE_MEM_MAP_REQUEST_PARAMS, size = 24, align = 8,
+    addressStart @ 0,
+    addressLength @ 8,
+    protection @ 16);
 assert_layout!(NV2080_CTRL_GPU_GET_ENGINE_LOAD_TIMES_PARAMS, size = 2608, align = 8,
     engineCount @ 0,
     engineList @ 4,
@@ -3603,6 +3846,14 @@ assert_layout!(NV2080_CTRL_CMD_FIFO_ROTATE_KEYS_PARAMS, size = 520, align = 4,
     hClientList @ 4,
     hChannelList @ 260,
     bEnableAfterKeyRotation @ 516);
+assert_layout!(NV2080_CTRL_MC_GET_STATIC_INTR_TABLE_PARAMS, size = 516, align = 4,
+    numEntries @ 0,
+    entries @ 4);
+assert_layout!(NV2080_CTRL_MC_GET_INTR_CATEGORY_SUBTREE_MAP_PARAMS, size = 56, align = 8,
+    subtreeMap @ 0);
+assert_layout!(NV2080_CTRL_NVLINK_LINK_MASK, size = 16, align = 8,
+    lenMasks @ 0,
+    masks @ 8);
 assert_layout!(NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS_PARAMS, size = 48, align = 8,
     capsTbl @ 0,
     lowestNvlinkVersion @ 4,
@@ -4175,6 +4426,10 @@ assert_layout!(NV2080_CTRL_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP_PARAMS, siz
     compressedData @ 8,
     profilingRangesSize @ 16392,
     profilingRanges @ 16396);
+assert_layout!(NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS, size = 2112, align = 8,
+    tableLen @ 0,
+    table @ 4,
+    subtreeMap @ 2056);
 assert_layout!(NV2080_CTRL_INTERNAL_GRMGR_SKYLINE_INFO, size = 80, align = 4,
     skylineVgpcSize @ 0,
     singletonVgpcMask @ 64,
@@ -4184,6 +4439,8 @@ assert_layout!(NV2080_CTRL_INTERNAL_GRMGR_SKYLINE_INFO, size = 80, align = 4,
 assert_layout!(NV2080_CTRL_INTERNAL_STATIC_GRMGR_GET_SKYLINE_INFO_PARAMS, size = 724, align = 4,
     skylineTable @ 0,
     validEntries @ 720);
+assert_layout!(NV2080_CTRL_INTERNAL_HSHUB_EGM_CONFIG_PARAMS, size = 4, align = 4,
+    egmPeerId @ 0);
 assert_layout!(NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS, size = 3, align = 1,
     bCommonPciSwitchFound @ 0,
     p2pReadCapsStatus @ 1,
@@ -4217,9 +4474,20 @@ assert_layout!(NV2080_CTRL_CMD_INTERNAL_CONTROL_GSP_TRACE_PARAMS, size = 32, ali
     bufferSize @ 16,
     bufferWatermark @ 20,
     flag @ 24);
+assert_layout!(NV2080_CTRL_INTERNAL_NVLINK_PRE_SETUP_NVLINK_PEER_PARAMS, size = 24, align = 8,
+    peerId @ 0,
+    peerLinkMask @ 8,
+    bEgmPeer @ 16,
+    bNvswitchConn @ 17);
 assert_layout!(NV2080_CTRL_INTERNAL_NVLINK_SAVE_RESTORE_HSHUB_STATE_PARAMS, size = 24, align = 8,
     bSave @ 0,
     linkMask @ 8);
+assert_layout!(NV2080_CTRL_INTERNAL_NVLINK_ENABLE_LINKS_POST_TOPOLOGY_PARAMS, size = 8, align = 4,
+    linkMask @ 0,
+    initializedLinks @ 4);
+assert_layout!(NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET_PARAMS, size = 264, align = 8,
+    postRxDetLinkMask @ 0,
+    laneRxdetStatusMask @ 8);
 assert_layout!(NV2080_CTRL_INTERNAL_NVLINK_LINK_TRAIN_ALI_PARAMS, size = 32, align = 8,
     linkMask @ 0,
     links @ 8,
@@ -4265,6 +4533,11 @@ assert_layout!(NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_INFO_PARAMS, size 
     nvlinkRefClkSpeedKHz @ 32,
     bSublinkStateInst @ 36,
     linkInfo @ 40);
+assert_layout!(NV2080_CTRL_INTERNAL_NVLINK_PROCESS_FORCED_CONFIGS_PARAMS, size = 264, align = 4,
+    bLegacyForcedConfig @ 0,
+    bOverrideComputePeerMode @ 1,
+    phase @ 4,
+    linkConnection @ 8);
 assert_layout!(NV2080_CTRL_INTERNAL_SEND_CMC_UMD_API_OP_PARAMS, size = 72, align = 8,
     opType @ 0,
     flags @ 4,

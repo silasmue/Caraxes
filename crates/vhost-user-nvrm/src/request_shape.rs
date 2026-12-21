@@ -675,6 +675,10 @@ mod tests {
         check_uvm::<sys::V610>();
         #[cfg(feature = "v615")]
         check_uvm::<sys::V615>();
+        #[cfg(feature = "v620")]
+        check_uvm::<sys::V620>();
+        #[cfg(feature = "v621")]
+        check_uvm::<sys::V621>();
         let unknown = Req {
             ioctl_nr: 0x12345678,
             ..Req::default()

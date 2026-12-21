@@ -267,7 +267,7 @@ pub fn alloc_param_size_compiled<A: RmAbi>(hclass: u32) -> Option<usize> {
         0x0080 => size_of::<sys::NV0080_ALLOC_PARAMETERS>(),
         0x90f1 => size_of::<sys::NV_VASPACE_ALLOCATION_PARAMETERS>(),
         0xa06c => size_of::<A::TsgParams>(),
-        0x9067 => size_of::<sys::NV_CTXSHARE_ALLOCATION_PARAMETERS>(),
+        0x9067 => size_of::<A::CtxShareParams>(),
         0x906f | 0xa06f | 0xa16f | 0xb06f | 0xc06f | 0xc36f | 0xc46f | 0xc56f | 0xc86f | 0xc96f
         | 0xca6f => size_of::<A::AllocChannelParams>(),
         0x902d | 0xa140 | 0xc597 | 0xc5c0 | 0xc697 | 0xc6c0 | 0xc797 | 0xc7c0 | 0xc997 | 0xc9c0
@@ -488,6 +488,28 @@ mod ctrl_nested_tests {
 #[cfg(test)]
 mod uvm_size_tests {
     use super::*;
+
+    #[test]
+    fn context_share_and_channel_group_sizes_follow_the_selected_driver() {
+        fn check<A: RmAbi>(ctx: u32, tsg: u32) {
+            for (class, size) in [(0x9067, ctx), (0xa06c, tsg)] {
+                assert_eq!(alloc_param_size::<A>(class), Some(size));
+                assert_eq!(alloc_param_size_compiled::<A>(class), Some(size as usize));
+            }
+        }
+        #[cfg(feature = "v580")]
+        check::<sys::V580>(12, 20);
+        #[cfg(feature = "v595")]
+        check::<sys::V595>(12, 20);
+        #[cfg(feature = "v610")]
+        check::<sys::V610>(12, 20);
+        #[cfg(feature = "v615")]
+        check::<sys::V615>(12, 28);
+        #[cfg(feature = "v620")]
+        check::<sys::V620>(16, 32);
+        #[cfg(feature = "v621")]
+        check::<sys::V621>(16, 32);
+    }
 
     /// Cross-check allocation sizes against bindgen where types are available.
     /// A wrong shared size can truncate or over-read identically on both sides,
@@ -844,7 +866,7 @@ pub fn alloc_param_size<A: RmAbi>(hclass: u32) -> Option<u32> {
         0x0080 => sz::<sys::NV0080_ALLOC_PARAMETERS>(), // NV01_DEVICE_0
         0x90f1 => sz::<sys::NV_VASPACE_ALLOCATION_PARAMETERS>(), // FERMI_VASPACE_A
         0xa06c => sz::<A::TsgParams>(),                 // TSG
-        0x9067 => sz::<sys::NV_CTXSHARE_ALLOCATION_PARAMETERS>(),
+        0x9067 => sz::<A::CtxShareParams>(),
         0xc46f => sz::<A::AllocChannelParams>(), // this version's layout
 
         // --- by hand, because not in the bindgen allowlist ---
