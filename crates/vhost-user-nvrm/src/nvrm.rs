@@ -1323,7 +1323,7 @@ fn serve_with<A: RmAbi>(socket: &str) -> anyhow::Result<()> {
 
     eprintln!(
         "vhost-user-nvrm: virtio-nvrm on {socket} (device_type {VIRTIO_ID_NVRM}), driver {}",
-        nvrm_sys::DRIVER_VERSION
+        A::VERSION.as_str()
     );
     daemon
         .serve(socket)
