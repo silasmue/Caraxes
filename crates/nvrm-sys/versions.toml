@@ -54,10 +54,10 @@ manifest = "sha256:9bb4d1baa4608e5f807fdf2f185a0d6f049c3dd073b8dd3e4862d3886313c
 layout = "v615"
 feature = "v615"
 
-[versions."620.73.04"]
-headers = "open-gpu-kernel-modules@620.73.04"
-commit = "a4b95f6a2db0bba10ccaccef79190a3c18dcf14a"
-manifest = "sha256:3590420e7b575262e6cf6d4aca3fa9d5c00d17280eea0d7bf33fc1d00e86f5bc"
+[versions."620.85.02"]
+headers = "open-gpu-kernel-modules@620.85.02"
+commit = "f6913565e860631c94879f463d0f3e0a7e7da9e2"
+manifest = "sha256:2221b4efbf97da5a42038537f228715d2addf820c6a21ee24bcb664381fb0869"
 layout = "v620"
 feature = "v620"
 

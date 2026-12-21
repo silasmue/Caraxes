@@ -67,7 +67,7 @@ pub const SUPPORTED_VERSIONS: &[&str] = &[
     "595.99.02",
     "610.57.04",
     "615.71.09",
-    "620.73.04",
+    "620.85.02",
     "621.73.07",
 ];
 
@@ -89,7 +89,7 @@ pub enum DriverVersion {
     /// 615.71.09
     #[cfg(feature = "v615")]
     V615,
-    /// 620.73.04
+    /// 620.85.02
     #[cfg(feature = "v620")]
     V620,
     /// 621.73.07
@@ -110,7 +110,7 @@ impl DriverVersion {
             #[cfg(feature = "v615")]
             DriverVersion::V615 => "615.71.09",
             #[cfg(feature = "v620")]
-            DriverVersion::V620 => "620.73.04",
+            DriverVersion::V620 => "620.85.02",
             #[cfg(feature = "v621")]
             DriverVersion::V621 => "621.73.07",
         }
@@ -134,7 +134,7 @@ impl DriverVersion {
             #[cfg(feature = "v615")]
             "615.71.09" => Some(DriverVersion::V615),
             #[cfg(feature = "v620")]
-            "620.73.04" => Some(DriverVersion::V620),
+            "620.85.02" => Some(DriverVersion::V620),
             #[cfg(feature = "v621")]
             "621.73.07" => Some(DriverVersion::V621),
             _ => None,
@@ -770,7 +770,7 @@ impl RmAbi for V615 {
     const CTRL_VD_IS_CONNECTED: Option<u32> = Some(2692940037);
 }
 
-/// The ABI of driver 620.73.04. See [`RmAbi`].
+/// The ABI of driver 620.85.02. See [`RmAbi`].
 #[cfg(feature = "v620")]
 #[derive(Clone, Copy, Debug)]
 pub struct V620;

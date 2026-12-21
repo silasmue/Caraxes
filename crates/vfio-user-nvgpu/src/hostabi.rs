@@ -483,7 +483,7 @@ pub struct Selection {
 
 fn refusal(what: &str) -> String {
     format!(
-        "{what}; this device carries host layouts for 610.57.04, 615.71.09, 620.73.04 and 621.73.07 only. \
+        "{what}; this device carries host layouts for 610.57.04, 615.71.09, 620.85.02 and 621.73.07 only. \
          A version with no measured layout is refused rather than approximated \
          (crates/nvrm-sys/src/version.rs `detect`). Set {ENV}=610 or {ENV}=615 only \
          if you know the running driver has that layout."
@@ -935,7 +935,7 @@ mod tests {
     #[test]
     fn exact_r620_and_r621_host_layouts() {
         for (version, abi) in [
-            ("620.73.04", DriverVersion::V620),
+            ("620.85.02", DriverVersion::V620),
             ("621.73.07", DriverVersion::V621),
         ] {
             let host = resolve(None, Ok(version.into())).unwrap().layouts;
@@ -963,7 +963,8 @@ mod tests {
             "595.99.02",
             "580.178.04",
             "620.1.2",
-            "620.73.05",
+            "620.73.04",
+            "620.85.03",
             "621.73.06",
             "",
         ] {

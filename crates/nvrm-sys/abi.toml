@@ -92,14 +92,14 @@ NV_CHANNEL_ALLOC_PARAMS = "v610"
 headers = "open-gpu-kernel-modules@615.71.09"
 branch  = "R615 feature"
 
-# Pin the installed lab host and the separately measured R621 target.
-[versions."620.73.04"]
-headers = "open-gpu-kernel-modules@620.73.04"
+# Pin the Arch repository package and the separately measured R621 target.
+[versions."620.85.02"]
+headers = "open-gpu-kernel-modules@620.85.02"
 branch  = "R620"
 
 # reserved2 at 24 moves internalFlags to 28. Both allocation
 # size queries take their result from the selected RmAbi.
-[versions."620.73.04".layout]
+[versions."620.85.02".layout]
 NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS = "v620"
 
 [versions."621.73.07"]
