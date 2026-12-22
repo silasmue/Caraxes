@@ -22,8 +22,9 @@ issues at the end are listed because their symptoms are easy to mistake for an o
 
 ## Limits by design, for now
 
-- One VRAM slice per VM, fixed at start; no QoS for GPU time, channel count or RM work
-  between VMs ([performance-shape](../wiki/performance-shape.md)).
+- One VRAM slice per VM, fixed at start; upper limits per VM for channels, time slices and host
+  driver time ([host-resources](host-resources.md) §8), but no QoS for GPU time between VMs
+  ([performance-shape](../wiki/performance-shape.md)).
 - Execution only for Turing identities on the RTX 2070; other chips boot in pure emulation
   ([identity-and-costume](../wiki/identity-and-costume.md)).
 - Every isolation run used a stock driver; no adversarial guest has been tested

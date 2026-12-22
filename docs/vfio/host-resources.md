@@ -226,7 +226,60 @@ Rule for operators until the dynamic check has run on the GPU:
 - A VRAM-store access that fails closed returns all-ones: the guest driver treats that as a
   lost GPU. Correct for the host, fatal for the guest session.
 - A TSG built for a channel whose build then failed stays until the guest frees its TSG.
-- The floor is a free-VRAM floor, not a per-device budget: a device can still take all VRAM
-  above the floor. A per-device budget of host VRAM outside the reservation needs the host's
-  per-object sizes (the GR context is the large one).
+- The floor is a free-VRAM floor, not a per-device budget in bytes. The number of objects is
+  limited (§8); a budget in bytes needs the host's per-object sizes (the GR context is the
+  large one).
 - The 270 MiB creep (§3, last paragraph) waits for a soak run.
+
+## 8. The VM's share
+
+Written 2026-12-22. Every client of the host driver shares its channel IDs, runlists, GSP heap,
+locks and the graphics engine. `limits.rs` holds what one VM may take of them. The largest
+values come from 24 Windows runs with 3D load and 83 Linux runs with CUDA and Vulkan.
+
+| What | Limit | Largest value seen | Beyond it |
+|---|---|---|---|
+| host channels | 256 | 35 | `NV_ERR_NO_MEMORY`, RC of the channel (§1) |
+| host channel groups | 128 | 35 | the same |
+| of these on the graphics engine | 64 | 19 | the same |
+| shadow VA spaces | 64 | 15 | the same |
+| host engine objects | 2048 | 146 | the same |
+| sparse ranges over all VA spaces | 4096 | 0 | the range is not mapped |
+| host objects of any kind | 40960 | 5073 | as for the kind |
+| channel IDs | the announced 512 | 49 | the allocation: `NV_ERR_NO_FREE_FIFOS` |
+| live guest channels | 256 | 49 | the allocation: `NV_ERR_NO_FREE_FIFOS` |
+| live guest channel groups | 256 | 45 | the allocation: `NV_ERR_INSUFFICIENT_RESOURCES` |
+| engine objects of one guest channel | 64 | 8 | the same |
+| guest handles | 65536 | 649 | the same, also for a duplicate |
+| parameters kept of an engine object or VA space | 256 bytes | 56 | `NV_ERR_INVALID_PARAM_STRUCT` |
+| cached page-table leaves over all roots | 8388608 | 90807 | the walk ends as at the limit of one root |
+| event lines kept for the trace | 65536 | 14574 | the oldest go |
+| raises of one interrupt vector | 10000 per second after 1000 at once | 280 per second in the mean | the raise comes later, merged |
+| time slice on the graphics engine | 400 to 4000 us | 400 to 16000 us (host default 1024) | the nearest value; the guest reads its own |
+| time slice on other engines | 400 to 16000 us | 400 to 16000 us | the same |
+| one host wait for a group the guest preempts, stops or frees to leave its engine | 50 ms | | repeated with the driver's lock free in between, 5 s in all |
+| host driver time | 50 % after 10 s at once | 17 % over a run (12.5 s of 72 s) | the guest's next request waits |
+
+- **VRAM.** The floor of §1 now debits an estimate for what is not in the reservation: 16 MiB
+  for a graphics group, 1 MiB for a channel or VA space, 16 KiB for a map. A refusal that rests
+  on estimates reads the free size first. Windows with 19 graphics groups and its desktop took
+  less than 81 MiB.
+- **Graphics groups.** A group counts as one on the graphics engine by the objects of its first
+  channel, as the host driver places it (mirror.rs `graphics_group`): the engine type a guest
+  gives its group is ignored there. COPY0 and COPY1 share that engine's runlist. No traced
+  guest names another engine than it uses. A graphics object in a group on another engine is
+  refused, as by the driver itself.
+- **Hung graphics work.** The host takes a group off that has not left the engine after
+  4.29 s (Xid 109), and everybody's graphics work waits until then. The device counts such a
+  group once, from an error notifier page of its own; a group that stays for more than 500 ms
+  at its free counts too. After two in a minute, or five in an hour, the VM's graphics channels
+  end with an RC and new ones are refused for 60 s, then 120 s, up to 15 min; an hour without a
+  hang resets it. A guest reboot does not.
+- **Switches** (settings.rs): `CARAXES_TSG_SLICE_MAX_US`, `CARAXES_PREEMPT_STEP_MS`,
+  `CARAXES_HOST_TIME_SHARE` and `CARAXES_GR_STRIKES`; 0 turns each off.
+- **Off by default, not yet run on a card:** `CARAXES_GR_CILP=1` (compute preemption at
+  instruction level on every graphics context), `CARAXES_GR_HANG_MS=N` (a group that has not
+  left the engine for N ms is ended, a legal long computation too) and
+  `CARAXES_GR_INTERLEAVE_LOW=1` (the guest's groups below the desktop's interleave level).
+- **Exit summary.** `host share:` has the refusals, hangs and pauses, `host calls:` the time in
+  the host driver and the most of the 10 s that was used.

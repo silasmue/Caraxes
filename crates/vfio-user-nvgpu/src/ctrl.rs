@@ -2194,14 +2194,35 @@ impl Dispatcher {
         for r in m.take_reaped_roots() {
             gm.fb.unwatch_tables(crate::fb::Target::Fb(r));
         }
+        Self::rc_exhausted(m, reg, dstate, notes);
+        m.take_committed()
+    }
+
+    /// An RC for every channel the host refused or the device stopped.
+    fn rc_exhausted(
+        m: &mut crate::mirror::Mirror,
+        reg: &crate::channel::Registry,
+        dstate: &mut crate::dmodel::DState,
+        notes: &mut Vec<String>,
+    ) {
         for c in m.take_exhausted() {
             let engine = reg.channel(c).map_or(0, |ch| ch.engine_type);
             dstate.rc.host_refused(c, engine);
             notes.push(format!(
-                "shadow: chid {c} refused by the host for memory: RC queued (PREEMPTIVE_REMOVAL) [host protection]"
+                "shadow: chid {c} refused by the host: RC queued (PREEMPTIVE_REMOVAL) [host protection]"
             ));
         }
-        m.take_committed()
+    }
+
+    /// Hung graphics work of the guest, looked for ten times a second (mirror.rs
+    /// `guard_graphics`).
+    pub fn guard_graphics(&mut self) -> Vec<String> {
+        let Some(m) = self.mirror.as_mut() else {
+            return Vec::new();
+        };
+        let mut notes = m.guard_graphics();
+        Self::rc_exhausted(m, &self.channels, &mut self.dstate, &mut notes);
+        notes
     }
 
     /// The mirror's ring gate, when there is a mirror.
@@ -2273,6 +2294,19 @@ impl Dispatcher {
                 note: format!(
                     "alloc {h_class:#x}: engine {h_client:#x}/{h_object:#x} is still live"
                 ),
+            };
+        }
+        // What the registry keeps for one guest ends somewhere (limits.rs).
+        let full = self.handles_full(h_client, h_object).or_else(|| {
+            let channels = self.chip.fifo.num_channels.value;
+            self.channels.refuse_alloc(h_client, h_parent, h_class, params, channels)
+        });
+        if let Some(r) = full {
+            return Answer {
+                status: r.status,
+                params: params.to_vec(),
+                label: "refused (beyond the guest's share)",
+                note: format!("alloc {h_class:#x} object {h_object:#x} under {h_parent:#x}: {}", r.why),
             };
         }
         // Profiler classes are refused (dmodel.rs, d-device-model.md 6.16); the D models note
@@ -2386,6 +2420,14 @@ impl Dispatcher {
             "synthesized (object recorded, no host object yet)",
             note,
         )
+    }
+
+    /// Whether the guest has as many live handles as the device keeps and `key` is not one of
+    /// them: the refusal of its allocation or duplicate.
+    pub fn handles_full(&self, h_client: u32, h_object: u32) -> Option<crate::limits::Refusal> {
+        use crate::limits::{Refusal, MAX_HANDLES};
+        (self.objects.len() >= MAX_HANDLES && !self.objects.contains_key(&(h_client, h_object)))
+            .then(|| Refusal::new(crate::hostfloor::INSUFFICIENT_RESOURCES, "handles", format!("{MAX_HANDLES} handles are live")))
     }
 
     /// `DUP_OBJECT`: the duplicate has the source's class; a duplicated VA space is
@@ -3516,6 +3558,75 @@ mod tests {
         p[off..off + 4].copy_from_slice(&flags.to_le_bytes());
         assert_eq!(d.alloc(1, object, parent, d.chip.channel.gpfifo, &p).status, NV_OK);
         p
+    }
+
+    /// What the registry keeps for a guest (limits.rs): below and at each limit an allocation
+    /// is recorded, above it the guest gets the status of a card with nothing left, and a
+    /// free makes room.
+    #[test]
+    fn allocations_beyond_the_guests_share_are_refused() {
+        use crate::limits::{MAX_CHANNELS, MAX_ENGINE_OBJECTS_PER_CHANNEL, MAX_HANDLES, MAX_KEPT_PARAMS, NO_FREE_FIFOS};
+        const NO_RESOURCES: u32 = crate::hostfloor::INSUFFICIENT_RESOURCES;
+        let mut d = dispatcher(None);
+        // Engine objects of one channel, and the bytes kept of each.
+        let sample = timeslice_child(&mut d, 0x40, 0x30, 1);
+        for i in 0..MAX_ENGINE_OBJECTS_PER_CHANNEL as u32 {
+            assert_eq!(d.alloc(1, 0x1000 + i, 0x40, 0xc5b5, &[0; MAX_KEPT_PARAMS]).status, NV_OK, "{i}");
+        }
+        let a = d.alloc(1, 0x2000, 0x40, 0xc5b5, &[0; 8]);
+        assert_eq!(a.status, NO_RESOURCES, "{}", a.note);
+        d.free(1, 0x1000);
+        assert_eq!(
+            d.alloc(1, 0x2000, 0x40, 0xc5b5, &[0; MAX_KEPT_PARAMS + 1]).status,
+            crate::msgq::NV_ERR_INVALID_PARAM_STRUCT
+        );
+        assert_eq!(d.alloc(1, 0x2000, 0x40, 0xc5b5, &[0; 8]).status, NV_OK);
+        // A VA space's parameters.
+        assert_eq!(d.alloc(1, 0x50, 0x10, 0x90f1, &[0; MAX_KEPT_PARAMS]).status, NV_OK);
+        assert_eq!(
+            d.alloc(1, 0x51, 0x10, 0x90f1, &[0; MAX_KEPT_PARAMS + 1]).status,
+            crate::msgq::NV_ERR_INVALID_PARAM_STRUCT
+        );
+        // Channel IDs: what the device announced.
+        let gpfifo = d.chip.channel.gpfifo;
+        let with_chid = |chid: u32| {
+            let mut p = sample.clone();
+            let off = <nvrm_sys::V610 as nvrm_sys::RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_flags;
+            p[off..off + 4].copy_from_slice(&(((chid / 8) << 12) | ((chid % 8) << 8)).to_le_bytes());
+            p
+        };
+        let announced = d.chip.fifo.num_channels.value;
+        assert_eq!(d.alloc(1, 0x60, 0x30, gpfifo, &with_chid(announced - 1)).status, NV_OK);
+        for chid in [announced, announced + 1, 4095] {
+            assert_eq!(d.alloc(1, 0x61, 0x30, gpfifo, &with_chid(chid)).status, NO_FREE_FIFOS, "{chid}");
+        }
+        // Channels: two are live.
+        for i in 2..MAX_CHANNELS as u32 {
+            assert_eq!(d.alloc(1, 0x3000 + i, 0x30, gpfifo, &with_chid(i)).status, NV_OK, "{i}");
+        }
+        let above = with_chid(MAX_CHANNELS as u32);
+        assert_eq!(d.alloc(1, 0x4000, 0x30, gpfifo, &above).status, NO_FREE_FIFOS);
+        d.free(1, 0x3002);
+        assert_eq!(d.alloc(1, 0x4000, 0x30, gpfifo, &above).status, NV_OK);
+        // Channel groups.
+        let group = vec![0; crate::ver::layouts().tsg_size];
+        for i in 0..MAX_CHANNELS as u32 {
+            assert_eq!(d.alloc(2, 0x100 + i, 0x10, v::KEPLER_CHANNEL_GROUP_A, &group).status, NV_OK, "{i}");
+        }
+        assert_eq!(d.alloc(2, 0x900, 0x10, v::KEPLER_CHANNEL_GROUP_A, &group).status, NO_RESOURCES);
+        d.free(2, 0x100);
+        assert_eq!(d.alloc(2, 0x900, 0x10, v::KEPLER_CHANNEL_GROUP_A, &group).status, NV_OK);
+        // Handles.
+        let live = d.objects.len();
+        for i in live..MAX_HANDLES {
+            assert!(d.handles_full(3, i as u32).is_none());
+            d.objects.insert((3, i as u32), 0);
+        }
+        assert_eq!(d.handles_full(4, 1).map(|r| r.status), Some(NO_RESOURCES));
+        assert_eq!(d.alloc(4, 1, 0x10, NV20_SUBDEVICE_0, &[]).status, NO_RESOURCES);
+        assert!(d.handles_full(3, live as u32).is_none(), "a handle that is there already");
+        d.free(3, live as u32);
+        assert_eq!(d.alloc(4, 1, 0x10, NV20_SUBDEVICE_0, &[]).status, NV_OK);
     }
 
     #[test]

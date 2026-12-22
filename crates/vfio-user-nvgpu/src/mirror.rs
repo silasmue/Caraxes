@@ -175,6 +175,53 @@ pub fn copy_bind(ch: &Channel) -> Option<u32> {
     ((0x09..=0x12).contains(&t) || (0x34..=0x3D).contains(&t)).then_some(t)
 }
 
+/// Whether `objects` `(handle, class, params)` put their channel on the graphics engine's
+/// runlist, `None` when they do not say. The host driver goes by the object and not by the
+/// engine the group was allocated for (kernel_fifo_gm107.c `kfifoRunlistSetIdByEngine`), and
+/// its software classes fit every runlist. COPY0 and COPY1 are on the graphics engine's
+/// (docs/vfio/fifo-device-info.md §5.1).
+fn on_graphics(chip: &ChipData, objects: &[(u32, u32, Vec<u8>)]) -> Option<bool> {
+    let word = |p: &[u8], at: usize| p.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    objects
+        .iter()
+        .filter_map(|(_, class, params)| match *class {
+            // GF100_DISP_SW, GF100_TIMED_SEMAPHORE_SW.
+            DEFERRED_API_CLASS | 0x9072 | 0x9074 => None,
+            c if c == chip.channel.uvm_sw => None,
+            c if video_class_ok(chip, c) => Some(false),
+            // NVB0B5_ALLOCATION_PARAMETERS {version, engineType}: the instance or its type.
+            c if c == chip.channel.copy => Some(!matches!(
+                (word(params, 0), word(params, 4)),
+                (Some(0), Some(2..=19)) | (Some(1), Some(0x0B..=0x12 | 0x34..=0x3D))
+            )),
+            _ => Some(true),
+        })
+        .reduce(|a, b| a || b)
+}
+
+/// Whether a channel's host group counts as one on the graphics engine (limits.rs): `group`
+/// is the answer for the group it joins, `declared` whether the guest allocated the group for
+/// that engine, `bind` the engine the channel is bound to without an object. A channel that
+/// says nothing lands there too. `None`: the group is on another engine and the channel's
+/// object is not; the host refuses that.
+fn graphics_group(
+    chip: &ChipData,
+    group: Option<bool>,
+    declared: bool,
+    objects: &[(u32, u32, Vec<u8>)],
+    bind: Option<u32>,
+) -> Option<bool> {
+    let on = match bind.filter(|_| objects.is_empty()) {
+        Some(engine) => Some(matches!(engine, 0x09 | 0x0A)),
+        None => on_graphics(chip, objects),
+    };
+    match group {
+        Some(false) if on == Some(true) => None,
+        Some(g) => Some(g),
+        None => Some(declared || on.unwrap_or(true)),
+    }
+}
+
 /// The allocation flags of every guest channel's host mirror:
 /// `NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE` (bit 7). With it the host RM makes the
 /// channel unprivileged whatever the host client's privilege (alloc_channel.h:159-170), so
@@ -598,6 +645,13 @@ const SETPD_ALL_CHANNELS: u32 = 1 << 3;
 const SETPD_SIZE: usize = 32;
 const CMD_GPFIFO_SCHEDULE: u32 = 0xA06F_0103;
 const CMD_GET_WORK_SUBMIT_TOKEN: u32 = 0xC36F_0108;
+/// `NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL` {tsgInterleaveLevel u32} and its lowest level
+/// (ctrla06c.h).
+const CMD_TSG_SET_INTERLEAVE_LEVEL: u32 = 0xA06C_0107;
+const INTERLEAVE_LEVEL_LOW: u32 = 0;
+/// `NV906F_CTRL_CMD_RESET_CHANNEL` {engineID @0, subdeviceInstance @4, resetReason @8 (0: the
+/// default), bIsRcPending @12} (ctrl906f.h:105-148; export flags 0x10008: NON_PRIVILEGED).
+const CMD_RESET_CHANNEL: u32 = 0x906F_0102;
 /// `NV0080_CTRL_CMD_DMA_INVALIDATE_TLB` (ctrl0080dma.h:484), NON_PRIVILEGED (0x10008):
 /// `{hVASpace, flags}`.
 const CMD_DMA_INVALIDATE_TLB: u32 = 0x0080_180C;
@@ -1025,6 +1079,8 @@ struct HostTsg {
     handle: u32,
     vas: (u32, u32),
     engine: u32,
+    /// On the graphics engine's runlist, whatever `engine` says ([`graphics_group`]).
+    graphics: bool,
     /// The guest object the host TSG stands for: the guest TSG `(hClient, hTsg)`, or the
     /// channel itself for a bare channel's own TSG.
     guest: (u32, u32),
@@ -1038,6 +1094,19 @@ struct HostTsg {
     /// The ZCULL lease the shadow worker holds for this TSG's GR context (zcull.rs); it
     /// names a live host channel of the TSG, so it goes or moves before that channel does.
     zcull: Option<crate::zcull::Sent>,
+    /// It held the graphics engine and was counted (limits.rs `Strikes`).
+    struck: bool,
+}
+
+/// Why a group counts as hung when the host says so.
+const TIMED_OUT: &str = "the host's context-switch timeout";
+
+/// Whether the host's error notifier entry `n` of a channel says that its group was taken off
+/// the engine at the context-switch timeout.
+fn held_the_engine(n: &[u8; crate::events::NOTIFIER_SIZE]) -> bool {
+    let mut fresh = crate::events::ChannelWatch::default();
+    crate::events::notifier_error(&mut fresh, n)
+        .is_some_and(|(xid, _)| xid == crate::gspmem::XID_CTXSW_TIMEOUT)
 }
 
 /// Apply the latest accepted request and schedule under the caller's HostMemory lock.
@@ -1053,7 +1122,7 @@ fn first_schedule(
         return Err("TSG allocation changed before first host schedule".into());
     }
     if let Some(request) = desired.filter(|r| Some(*r) != tsg.timeslice_applied) {
-        let mut p = request.microseconds.to_le_bytes();
+        let mut p = crate::limits::host_timeslice(tsg.graphics, request.microseconds).to_le_bytes();
         let st = control(tsg.handle, v::CMD_TSG_SET_TIMESLICE, &mut p);
         if st != sys::NV_OK {
             return Err(format!("host TSG SET_TIMESLICE before first schedule: {}", status_name(st)));
@@ -1081,10 +1150,23 @@ fn control_owned_timeslice(
             "host TSG belongs to another allocation; timeslice control refused".into());
     }
     let mut p = params.to_vec();
+    let value = u64::from_le_bytes(params.try_into().expect("validated timeslice size"));
+    // The host group gets the guest's value within the VM's limit (limits.rs); the guest reads
+    // its own value back.
+    if cmd == v::CMD_TSG_SET_TIMESLICE {
+        let mut host = crate::limits::host_timeslice(t.graphics, value).to_le_bytes();
+        let st = control(t.handle, cmd, &mut host);
+        if st == sys::NV_OK {
+            t.timeslice_applied = reg.accept_timeslice(guest, value);
+        }
+        return (st, p, format!("timeslice {value} us on owned host TSG, {} us there: {} [host]",
+            u64::from_le_bytes(host), status_name(st)));
+    }
     let st = control(t.handle, cmd, &mut p);
-    if st == sys::NV_OK && cmd == v::CMD_TSG_SET_TIMESLICE {
-        let value = u64::from_le_bytes(params.try_into().expect("validated timeslice size"));
-        t.timeslice_applied = reg.accept_timeslice(guest, value);
+    if let Some(r) = t.timeslice_applied.filter(|r| {
+        st == sys::NV_OK && crate::limits::host_timeslice(t.graphics, r.microseconds) != r.microseconds
+    }) {
+        p = r.microseconds.to_le_bytes().to_vec();
     }
     (st, p, format!("timeslice control {cmd:#x} on owned host TSG: {} [host]", status_name(st)))
 }
@@ -1662,6 +1744,8 @@ struct PendingBuild {
     vas_key: (u32, u32),
     /// The host TSG's engine (for a TSG the build makes).
     engine_type: u32,
+    /// That TSG is on the graphics engine's runlist ([`graphics_group`]).
+    graphics: bool,
     /// A GFXP slot reserved for the build (the first build of a guest TSG with a 3D object).
     slot: Option<usize>,
     out: Arc<Mutex<Option<BuildOut>>>,
@@ -1715,7 +1799,8 @@ struct BuildInput {
     gfxp_slot: Option<GfxpSlot>,
     reservation: u32,
     base: u64,
-    /// On a GR TSG: the guest's compute preemption request (steps 0 and 1, preempt.rs).
+    /// On a TSG of the graphics engine: the guest's compute preemption request (steps 0 and 1,
+    /// preempt.rs).
     preempt: Option<Option<u32>>,
     sw_classes: [u32; 2],
     diag: Option<GpfifoDiag>,
@@ -1764,13 +1849,17 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
     let t0 = Instant::now();
     let lock = || hm.lock().unwrap_or_else(PoisonError::into_inner);
     let chid = b.chid;
+    // On the graphics engine ([`graphics_group`]): a kind of its own in the VM's share
+    // (limits.rs).
+    let gr = b.preempt.is_some();
     let mut notes = Vec::new();
     let tsg = crate::mbuild::tsg_for_build(&b.cell, || {
         // The host driver's layout (hostabi.rs).
         let mut tp = crate::hostabi::current().tsg_params(b.vas_handle, b.engine_type);
         let mut h = lock();
         let device = h.device();
-        h.alloc_object(device, sys::KEPLER_CHANNEL_GROUP_A, &mut tp, "shadow-tsg")
+        let what = if gr { crate::limits::GR_GROUP } else { "shadow-tsg" };
+        h.alloc_object(device, sys::KEPLER_CHANNEL_GROUP_A, &mut tp, what)
     });
     let (tsg, made_tsg) = match tsg {
         Ok((t, made)) => {
@@ -1785,6 +1874,10 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                     b.tsg_guest.1, b.tsg_key
                 )
             });
+            if made && gr && crate::limits::gr_low() {
+                let st = lock().control(t, CMD_TSG_SET_INTERLEAVE_LEVEL, &mut INTERLEAVE_LEVEL_LOW.to_le_bytes());
+                notes.push(format!("shadow: host TSG {t:#x} at interleave level LOW: {} [host]", status_name(st)));
+            }
             (t, made)
         }
         Err(st) => {
@@ -1837,9 +1930,13 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                 }
             }
         };
-        // The error notifier: the guest's page, else a page of the device's own.
+        // The error notifier: the guest's page, else a page of the device's own. On the
+        // graphics engine always the device's own while hangs count (limits.rs `Strikes`): the
+        // guest writes its page as it likes. The guest's page gets a copy.
+        let own = gr && lock().limits().strikes.borrow().on();
         let guest_error = b
             .error_page
+            .filter(|_| !own)
             .and_then(|ptr| lock().guest_page_object(ptr as *mut u8, PAGE, "shadow-error-notifier").ok());
         let h_error = match guest_error {
             Some(d) => {
@@ -1851,6 +1948,12 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                     owned.push(d);
                     rc_page = Some(page);
                     d
+                }
+                Err(e) if own => {
+                    return Err((
+                        format!("shadow: chid {chid}: no host error notifier ({e:#})"),
+                        Some(crate::hostfloor::NO_MEMORY),
+                    ))
                 }
                 Err(e) => {
                     notes.push(format!(
@@ -1876,7 +1979,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
             ));
         }
         let channel = lock()
-            .alloc_object(tsg, b.gpfifo_class, as_bytes(&mut cp), "shadow-channel")
+            .alloc_object(tsg, b.gpfifo_class, as_bytes(&mut cp), if gr { "shadow-gr-channel" } else { "shadow-channel" })
             .map_err(|st| {
                 (
                     format!(
@@ -2526,6 +2629,12 @@ pub struct Mirror {
     /// sees an error instead of a channel that never runs.
     exhausted: std::collections::BTreeSet<u32>,
     exhausted_raised: std::collections::BTreeSet<u32>,
+    /// The guest's group that did not leave the graphics engine, and since when
+    /// ([`Self::probe_graphics`]).
+    gr_held: Option<(TsgKey, Instant)>,
+    /// A pause of the graphics work may last (true at first: the host connection outlives a
+    /// guest reboot, limits.rs `Strikes`).
+    may_be_paused: bool,
 }
 
 // SAFETY: the doorbell mapping (`CpuMap`, a raw pointer) is only ever written from the
@@ -2687,6 +2796,8 @@ impl Mirror {
             released_roots: Vec::new(),
             exhausted: Default::default(),
             exhausted_raised: Default::default(),
+            gr_held: None,
+            may_be_paused: true,
         })
     }
 
@@ -4135,13 +4246,29 @@ impl Mirror {
                 _ => gr_engine,
             },
         };
-        let first_of_tsg =
-            !self.tsgs.contains_key(&tsg_key) && !self.builds.values().any(|b| b.tsg_key == tsg_key);
-        let cell = self.tsg_cell(tsg_key);
         let objects: Vec<(u32, u32, Vec<u8>)> = ch
             .engine_objects_with_handles()
             .map(|(handle, class, params)| (handle, class, params.to_vec()))
             .collect();
+        let bind_engine = video_bind(self.chip, &ch).or_else(|| copy_bind(&ch));
+        let group = self
+            .tsgs
+            .get(&tsg_key)
+            .map(|t| t.graphics)
+            .or_else(|| self.builds.values().find(|b| b.tsg_key == tsg_key).map(|b| b.graphics));
+        let Some(graphics) =
+            graphics_group(self.chip, group, engine_type == gr_engine, &objects, bind_engine)
+        else {
+            notes.push(format!(
+                "shadow: chid {chid}: an object of the graphics engine in guest TSG {:#x} ({tsg_key}) on another engine: refused",
+                tsg_guest.1
+            ));
+            self.exhausted.insert(chid);
+            self.abandon_shadow_build(root, chid, tsg_key, &mut notes);
+            return notes;
+        };
+        let first_of_tsg = group.is_none();
+        let cell = self.tsg_cell(tsg_key);
         // Owned GFXP (gfxpslot.rs): a slot for the new host TSG of a channel with a 3D object,
         // bound on the worker before its first schedule; given back at the commit if unused.
         let gfxp_slot = (first_of_tsg
@@ -4175,12 +4302,16 @@ impl Mirror {
             channel_engine: ch.engine_type,
             alloc_flags: ch.alloc_flags,
             objects,
-            bind_engine: video_bind(self.chip, &ch).or_else(|| copy_bind(&ch)),
+            bind_engine,
             gpfifo_class: crate::board::host_class_of(self.chip.channel.gpfifo),
             gfxp_slot: gfxp_slot.clone(),
             reservation: self.reservation,
             base: self.base,
-            preempt: (engine_type == gr_engine).then_some(preempt_request.and_then(|r| r.compute)),
+            preempt: graphics.then_some(if crate::limits::gr_cilp() {
+                Some(COMPUTE_CILP)
+            } else {
+                preempt_request.and_then(|r| r.compute)
+            }),
             sw_classes: [self.chip.channel.uvm_sw, 0x5080],
             diag: diag_gpfifo,
         };
@@ -4211,6 +4342,7 @@ impl Mirror {
                 tsg_generation: reg.tsg_generation(tsg_guest).expect("owned TSG at build"),
                 vas_key,
                 engine_type,
+                graphics,
                 slot: gfxp_slot.and_then(|r| r.ok()).map(|(i, _)| i),
                 out,
                 saved_userd,
@@ -4537,12 +4669,14 @@ impl Mirror {
                 handle,
                 vas: pb.vas_key,
                 engine: pb.engine_type,
+                graphics: pb.graphics,
                 guest: pb.tsg_guest,
                 generation: pb.tsg_generation,
                 timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
                 zcull: None,
+                struck: false,
             });
             if made && t.handle != handle {
                 notes.push(format!(
@@ -4804,6 +4938,17 @@ impl Mirror {
         let gr_capture = (std::env::var(crate::grcapture::ENV).as_deref() == Ok("1")
             && built.objects.iter().any(|(class, _)| *class == 0xC597))
             .then(|| crate::grcapture::Capture::new(&built.objects));
+        // The host wrote the token into the device's page: into the guest's, where it reads it.
+        if let (Some(page), Some(Target::Sys(iova))) =
+            (&built.rc_page, reg.channel(chid).and_then(|c| c.error_notifier))
+        {
+            if iova % PAGE == 0 {
+                const N: usize = crate::events::NOTIFIER_SIZE;
+                let mut n = [0u8; 2 * N];
+                page.read(&mut n);
+                crate::events::write_notifier(gm, Target::Sys(iova + N as u64), n[N..].try_into().unwrap());
+            }
+        }
         self.stats.channels_created += 1;
         let private_userd = built.shadow_userd.is_some();
         self.channels.insert(
@@ -5402,9 +5547,8 @@ impl Mirror {
     /// for it yet: its build binds the request.
     pub fn guest_preemption_set(&mut self, reg: &Registry, guest: (u32, u32)) -> Option<String> {
         let key = self.tsg_standing_for(guest)?;
-        let gr = v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1);
         let t = self.tsgs.get(&key)?;
-        if t.engine != gr {
+        if !t.graphics {
             return Some(format!("host TSG ({key}) is not on GR: nothing bound"));
         }
         if !t.preempt.checked {
@@ -6148,12 +6292,15 @@ impl Mirror {
                 handle,
                 vas: vas_key,
                 engine,
+                // `eligible` leaves out channels of the graphics engine.
+                graphics: false,
                 guest,
                 generation,
                 timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
                 zcull: None,
+                struck: false,
             },
         );
         Ok(handle)
@@ -6543,6 +6690,14 @@ impl Mirror {
         let hc = self.channels.get_mut(&chid)?;
         if hc.engine_map.contains_key(&guest_handle) {
             return Some(format!("chid {chid}: duplicate live engine handle {guest_handle:#x} refused"));
+        }
+        // The host driver says no as well once the group's runlist is set.
+        if self.tsgs.get(&hc.tsg).is_some_and(|t| !t.graphics)
+            && on_graphics(self.chip, &[(guest_handle, class, params.to_vec())]) == Some(true)
+        {
+            return Some(format!(
+                "chid {chid}: host object class {class:#x} refused: its group is on another engine"
+            ));
         }
         // A video object on a shadow channel: placed by `place_video_object` once the
         // guest's own context page has left the shadow.
@@ -6943,7 +7098,63 @@ impl Mirror {
                 .map(|hc| ("channel", hc.handle))
         };
         let (kind, handle) = target?;
+        // A stopped channel (a pause of the VM's graphics work, limits.rs) stays off.
+        if matches!(cmd, v::CMD_CHANNEL_GPFIFO_SCHEDULE | v::CMD_TSG_GPFIFO_SCHEDULE)
+            && params.first().is_some_and(|enable| *enable != 0)
+            && self.channels.values().any(|hc| {
+                hc.cleanup_quarantined
+                    && (hc.handle == handle || self.tsgs.get(&hc.tsg).is_some_and(|t| t.handle == handle))
+            })
+        {
+            return Some((
+                sys::NV_ERR_INVALID_STATE as u32,
+                format!("scheduling of the host {kind} {handle:#x} refused: a channel of it was stopped"),
+            ));
+        }
+        // A wait for the group to leave its engine holds the host driver's lock: in steps
+        // (limits.rs).
+        let step = crate::limits::preempt_step();
+        if cmd == v::CMD_TSG_PREEMPT && !step.is_zero() {
+            let Some(limit) = crate::limits::preempt_limit(params) else {
+                return Some((
+                    crate::msgq::NV_ERR_INVALID_PARAM_STRUCT,
+                    format!("TSG PREEMPT with {} bytes of parameters not forwarded", params.len()),
+                ));
+            };
+            let w = self.preempt_host_tsg(handle, limit, step);
+            return Some((
+                w.status,
+                format!(
+                    "TSG PREEMPT of the host {kind} {handle:#x} in {} step(s), {} ms: {} [host]",
+                    w.calls,
+                    w.took.as_millis(),
+                    status_name(w.status)
+                ),
+            ));
+        }
         let mut p = params.to_vec();
+        if cmd == v::CMD_CHANNEL_STOP && kind == "channel" && !step.is_zero() {
+            // STOP_CHANNEL without bImmediate waits for idle up to the driver's own timeout,
+            // and then takes the channel off: both waits happen here.
+            if params.first() == Some(&0) {
+                let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
+                    | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+                crate::limits::in_steps(
+                    crate::limits::PREEMPT_LIMIT,
+                    step,
+                    |t| {
+                        let t0 = Instant::now();
+                        let st = self.idle_host_channels(&[(0, handle)], flags, t.as_micros() as u32).0;
+                        (st, t0.elapsed())
+                    },
+                    std::thread::sleep,
+                );
+                p[0] = 1;
+            }
+            if let Some(t) = self.channels.values().find(|hc| hc.handle == handle).and_then(|hc| self.tsgs.get(&hc.tsg)) {
+                self.preempt_host_tsg(t.handle, crate::limits::PREEMPT_LIMIT, step);
+            }
+        }
         let st = self.hm.lock().unwrap().control(handle, cmd, &mut p);
         Some((
             st,
@@ -6952,6 +7163,23 @@ impl Mirror {
                 status_name(st)
             ),
         ))
+    }
+
+    /// Take host TSG `tsg` off its engine within `limit`, in host calls of at most `step`; the
+    /// host's memory and driver are free for others in between (limits.rs `in_steps`).
+    fn preempt_host_tsg(&self, tsg: u32, limit: Duration, step: Duration) -> crate::limits::Waited {
+        crate::limits::in_steps(
+            limit,
+            step,
+            |t| {
+                let mut p = crate::limits::preempt_params(t);
+                let h = self.hm.lock().unwrap();
+                let t0 = Instant::now();
+                let st = h.control(tsg, v::CMD_TSG_PREEMPT, &mut p);
+                (st, t0.elapsed())
+            },
+            std::thread::sleep,
+        )
     }
 
     /// The host TSG handle of guest TSG `(hClient, hTsg)`, `None` when it has no mirror
@@ -7055,6 +7283,24 @@ impl Mirror {
             return Some((sys::NV_ERR_INVALID_STATE as u32,
                 "owned GFXP cleanup is quarantined; scheduling enable refused".into()));
         }
+        // Taking the channels off their engines waits as a PREEMPT does: in steps first
+        // (limits.rs).
+        let step = crate::limits::preempt_step();
+        if disable && !only_scheduling && !step.is_zero() {
+            self.schedule_hosts(&hosts, true, true);
+            let tsgs: std::collections::BTreeSet<u32> = hosts
+                .iter()
+                .filter_map(|(chid, _)| self.tsgs.get(&self.channels.get(chid)?.tsg).map(|t| t.handle))
+                .collect();
+            for t in tsgs {
+                self.preempt_host_tsg(t, crate::limits::PREEMPT_LIMIT, step);
+            }
+        }
+        Some(self.schedule_hosts(&hosts, disable, only_scheduling))
+    }
+
+    /// [`Self::set_scheduling`] on `(guest chid, host channel)` pairs of this mirror.
+    fn schedule_hosts(&self, hosts: &[(u32, u32)], disable: bool, only_scheduling: bool) -> (u32, String) {
         let h = self.hm.lock().unwrap();
         let mut worst = sys::NV_OK;
         let mut parts = Vec::new();
@@ -7076,13 +7322,122 @@ impl Mirror {
             let chids: Vec<String> = batch.iter().map(|(c, _)| c.to_string()).collect();
             parts.push(format!("chids {}: {}", chids.join(","), status_name(st)));
         }
-        Some((
+        (
             worst,
             format!(
                 "NV2080 FIFO_DISABLE_CHANNELS bDisable {disable} bOnlyDisableScheduling {only_scheduling} on the mirror's own host channels ({}) [host]",
                 parts.join("; ")
             ),
-        ))
+        )
+    }
+
+    /// The graphics group `key` held the engine: count it, once (limits.rs `Strikes`).
+    fn strike(&mut self, key: TsgKey, why: &str, notes: &mut Vec<String>) {
+        let Some(t) = self.tsgs.get_mut(&key).filter(|t| t.graphics && !t.struck) else {
+            return;
+        };
+        let h = self.hm.lock().unwrap();
+        let mut s = h.limits().strikes.borrow_mut();
+        if !s.on() {
+            return;
+        }
+        t.struck = true;
+        let pause = s.strike(Instant::now());
+        self.may_be_paused |= pause.is_some();
+        let line = format!(
+            "limit: graphics work of guest TSG {:#x}/{:#x} held the engine: {why}; {} so far{} [host protection]",
+            t.guest.0,
+            t.guest.1,
+            s.count,
+            pause.map_or(String::new(), |d| format!("; the VM's graphics work stops for {} s", d.as_secs())),
+        );
+        if s.count == 1 || pause.is_some() {
+            eprintln!("vfio-user-nvgpu: {line}");
+        }
+        notes.push(line);
+    }
+
+    /// Ten times a second (main.rs): count the graphics groups the host took off because they
+    /// did not let others in, and while the VM's graphics work is paused stop what still
+    /// runs. A stopped channel is the guest's to free; it gets an RC
+    /// ([`Self::take_exhausted`]).
+    pub fn guard_graphics(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let hung: Vec<TsgKey> = self
+            .channels
+            .iter()
+            .filter(|(chid, _)| self.rc_notifier(**chid).is_some_and(|n| held_the_engine(&n)))
+            .map(|(_, hc)| hc.tsg)
+            .collect();
+        for key in hung {
+            self.strike(key, TIMED_OUT, &mut notes);
+        }
+        self.probe_graphics(&mut notes);
+        // The host connection's lock only while a pause may last.
+        self.may_be_paused = self.may_be_paused
+            && self.hm.lock().unwrap().limits().strikes.borrow().paused(Instant::now());
+        if !self.may_be_paused {
+            return notes;
+        }
+        let hosts: Vec<(u32, u32)> = self
+            .channels
+            .iter()
+            .filter(|(_, hc)| {
+                !hc.cleanup_quarantined
+                    && self.tsgs.get(&hc.tsg).is_some_and(|t| t.graphics)
+            })
+            .map(|(chid, hc)| (*chid, hc.handle))
+            .collect();
+        if hosts.is_empty() {
+            return notes;
+        }
+        notes.push(self.schedule_hosts(&hosts, true, true).1);
+        for (chid, _) in hosts {
+            if let Some(hc) = self.channels.get_mut(&chid) {
+                hc.quarantine_cleanup();
+            }
+            self.exhausted.insert(chid);
+        }
+        notes
+    }
+
+    /// With a limit set (limits.rs `gr_hang`): whether the group on the graphics engine is the
+    /// guest's and leaves it when asked. One that has not left for the limit is ended by a
+    /// reset of its channel, before the host's own timeout.
+    fn probe_graphics(&mut self, notes: &mut Vec<String>) {
+        let limit = crate::limits::gr_hang();
+        if limit.is_zero() {
+            return;
+        }
+        let on_engine = self
+            .resident_guest_chid(&[0; 24])
+            .and_then(|(_, chid, _)| chid)
+            .and_then(|chid| self.channels.get(&chid))
+            .and_then(|hc| self.tsgs.get(&hc.tsg).map(|t| (hc.tsg, t.handle, hc.handle, t.struck)));
+        let Some((key, tsg, channel, false)) = on_engine else {
+            self.gr_held = None;
+            return;
+        };
+        let now = Instant::now();
+        if !self.preempt_host_tsg(tsg, Duration::ZERO, crate::limits::PREEMPT_STEP).busy {
+            self.gr_held = None;
+            return;
+        }
+        let since = self.gr_held.filter(|(k, _)| *k == key).map_or(now, |(_, t)| t);
+        self.gr_held = Some((key, since));
+        if since.elapsed() < limit {
+            return;
+        }
+        self.gr_held = None;
+        let mut p = [0u8; 16];
+        p[..4].copy_from_slice(&sys::NV2080_ENGINE_TYPE_GR0.to_le_bytes());
+        let st = self.hm.lock().unwrap().control(channel, CMD_RESET_CHANNEL, &mut p);
+        notes.push(format!(
+            "tsg {key}: on the graphics engine for {} ms: RESET_CHANNEL of host channel {channel:#x}: {} [host protection]",
+            since.elapsed().as_millis(),
+            status_name(st)
+        ));
+        self.strike(key, "longer than the limit", notes);
     }
 
     /// A subdevice control that names guest channel `(h_client, h_channel)` in its
@@ -7274,6 +7629,43 @@ impl Mirror {
         true
     }
 
+    /// Before the free of a channel that ran on the graphics engine: its group off the engine
+    /// first, in steps. `RM_FREE` takes it off too, but in one wait under the driver's lock.
+    fn leave_graphics(&mut self, chid: u32, notes: &mut Vec<String>) {
+        let Some((key, tsg, host)) = self
+            .channels
+            .get(&chid)
+            .filter(|hc| hc.doorbells > 0)
+            .and_then(|hc| self.tsgs.get(&hc.tsg).map(|t| (hc.tsg, t, hc.handle)))
+            .filter(|(_, t, _)| t.graphics)
+            .map(|(key, t, host)| (key, t.handle, host))
+        else {
+            return;
+        };
+        // A timeout since the last look goes with the channel's notifier.
+        if self.rc_notifier(chid).is_some_and(|n| held_the_engine(&n)) {
+            self.strike(key, TIMED_OUT, notes);
+        }
+        let step = crate::limits::preempt_step();
+        if step.is_zero() {
+            return;
+        }
+        // Its next work does not start in between.
+        self.schedule_hosts(&[(chid, host)], true, true);
+        let w = self.preempt_host_tsg(tsg, crate::limits::PREEMPT_LIMIT, step);
+        if w.held(step) >= crate::limits::LEAVE_MAX {
+            self.strike(key, "it was freed and did not leave", notes);
+        }
+        if w.calls > 1 || w.busy {
+            notes.push(format!(
+                "chid {chid}: its host TSG {tsg:#x} left the graphics engine after {} step(s), {} ms: {} [host]",
+                w.calls,
+                w.took.as_millis(),
+                status_name(w.status)
+            ));
+        }
+    }
+
     fn free_channel(&mut self, chid: u32, notes: &mut Vec<String>) -> bool {
         // A build in flight is waited for and freed as a built channel (execution.md §9.2).
         self.settle_build(chid, notes);
@@ -7292,6 +7684,7 @@ impl Mirror {
         }
         self.exhausted.remove(&chid);
         self.exhausted_raised.remove(&chid);
+        self.leave_graphics(chid, notes);
         if self.held_rings.remove(&chid).is_some() {
             self.ring_stats.dropped += 1;
             self.update_waiting();
@@ -8008,6 +8401,8 @@ impl ShadowWorker {
                         }
                         continue;
                     };
+                    // A VM that keeps the host driver busy waits here (limits.rs).
+                    crate::limits::host_time().pause();
                     let lines: Vec<String> = match job {
                         Job::Create(root, sv) => {
                             spaces.insert(root, *sv);
@@ -8292,6 +8687,8 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
         .collect();
     // The host interrupt gate (launch.rs `GATE_ENV`, backlog item 5): off unless set.
     let mut gate = crate::launch::gate_hold().map(crate::launch::Gate::new);
+    // The rate limit of the raises (limits.rs): it only delays, as the gate does.
+    let mut pacer = crate::limits::RaisePacer::default();
     let raise_mask = |mask: u64| {
         for v in (0..64).filter(|v| mask & (1u64 << v) != 0) {
             backend_markers::record(Kind::VectorRaiseRequested, Ids {
@@ -8301,13 +8698,20 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
         }
     };
     while !stop.load(Ordering::SeqCst) {
+        if let Some(d) = pacer.wait() {
+            // Above the rate: the events of this time come with the waiting raise.
+            std::thread::sleep(d);
+            raise_mask(pacer.due(std::time::Instant::now()));
+        }
         for f in fds.iter_mut() {
             f.revents = 0;
         }
-        let wait_ms = gate.as_ref().map_or(250, |g| {
-            g.wait(std::time::Instant::now(), std::time::Duration::from_millis(250))
+        let longest = if pacer.wait().is_some() { 0 } else { 250 };
+        let wait_ms = gate.as_ref().map_or(longest, |g| {
+            (g.wait(std::time::Instant::now(), std::time::Duration::from_millis(250))
                 .as_millis()
-                .max(1) as i32
+                .max(1) as i32)
+                .min(longest)
         });
         // SAFETY: a pollfd array over fds this thread owns.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
@@ -8344,13 +8748,16 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
                             Some(held) => raise_mask(held),
                         }
                     }
+                    if !pacer.event(std::time::Instant::now(), *vec) {
+                        continue;
+                    }
                     backend_markers::record(Kind::VectorRaiseRequested, Ids {
                         producer_generation: Some(generation), vector: Some(*vec),
                         notifier: Some(ev.notifier), ..Ids::default()
                     });
                     let msi = intr.raise_in_generation(generation, *vec);
                     crate::launch::raised();
-                    intr.note(format!(
+                    intr.note_with(|| format!(
                         "event: host notifier {:#x} fired ({} record(s)) -> guest vector {vec}{} [host]",
                         ev.notifier,
                         recs.len(),
@@ -8381,6 +8788,13 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
     }
     if let Some(g) = gate {
         eprintln!("vfio-user-nvgpu: {}", g.summary());
+    }
+    if pacer.delayed > 0 {
+        eprintln!(
+            "vfio-user-nvgpu: limit: {} host event(s) above {} raises per second and vector came with a later raise [host protection]",
+            pacer.delayed,
+            crate::limits::RAISES_PER_SECOND
+        );
     }
 }
 
@@ -9056,9 +9470,102 @@ mod tests {
     }
 
     fn timeslice_host(reg: &Registry, guest: (u32, u32)) -> HostTsg {
-        HostTsg { handle: 0x700, vas: (1, 0x20), engine: 1, guest,
+        HostTsg { handle: 0x700, vas: (1, 0x20), engine: 1, graphics: true, guest,
             generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None,
-            gfxp: None, preempt: TsgPreempt::default(), zcull: None }
+            gfxp: None, preempt: TsgPreempt::default(), zcull: None, struck: false }
+    }
+
+    /// A group counts as one on the graphics engine by what its channels carry, not by the
+    /// engine the guest named; the objects of the traced guests keep their groups where they
+    /// were.
+    #[test]
+    fn a_group_is_a_graphics_group_by_its_objects() {
+        let chip = crate::fixture::rtx2070().chip.data();
+        let copy = |version: u32, engine: u32| {
+            (1, chip.channel.copy, [version.to_le_bytes(), engine.to_le_bytes()].concat())
+        };
+        let object = |class: u32| (1, class, vec![0; 16]);
+        let on = |objects: &[(u32, u32, Vec<u8>)]| on_graphics(chip, objects);
+        // Every class of the graphics engine, also beside a copy object of another engine.
+        for class in [0xC597, 0xC5C0, 0x902D, 0xA140] {
+            assert_eq!(on(&[object(class)]), Some(true), "{class:#x}");
+            assert_eq!(on(&[copy(1, 0xB), object(class)]), Some(true), "{class:#x}");
+        }
+        for (version, engine, want) in [
+            (0, 0, true), (0, 1, true), (0, 2, false), (0, 4, false), (0, 20, true),
+            (1, 0x8, true), (1, 0x9, true), (1, 0xA, true), (1, 0xB, false), (1, 0xD, false),
+            (1, 0x12, false), (1, 0x13, true), (1, 0x34, false), (1, 0x3D, false), (1, 0x3E, true),
+            (2, 0xB, true),
+        ] {
+            assert_eq!(on(&[copy(version, engine)]), Some(want), "{version} {engine:#x}");
+        }
+        assert_eq!(on(&[(1, chip.channel.copy, vec![0; 7])]), Some(true), "short parameters");
+        assert_eq!((on(&[object(0xC4B0)]), on(&[object(0xC4B7)])), (Some(false), Some(false)));
+        for class in [DEFERRED_API_CLASS, 0x9072, 0x9074, chip.channel.uvm_sw] {
+            assert_eq!(on(&[object(class)]), None, "{class:#x}");
+            assert_eq!(on(&[object(class), copy(1, 0xC)]), Some(false), "{class:#x}");
+        }
+        assert_eq!(on(&[]), None);
+
+        let group = |group, declared, objects: &[(u32, u32, Vec<u8>)], bind| {
+            graphics_group(chip, group, declared, objects, bind)
+        };
+        let compute = [object(chip.channel.compute)];
+        // The first channel decides; the guest's word only adds.
+        assert_eq!(group(None, true, &[copy(1, 0xB)], Some(0xB)), Some(true));
+        assert_eq!(group(None, false, &[copy(1, 0xB)], Some(0xB)), Some(false));
+        assert_eq!(group(None, false, &compute, Some(0xB)), Some(true));
+        assert_eq!(group(None, false, &[], Some(0xB)), Some(false), "bound to COPY2");
+        assert_eq!(group(None, false, &[], Some(0x9)), Some(true), "bound to COPY0");
+        assert_eq!(group(None, false, &[], None), Some(true));
+        assert_eq!(group(None, false, &[object(DEFERRED_API_CLASS)], Some(0x1B)), Some(true));
+        // A later one stays with its group, or is refused.
+        assert_eq!(group(Some(true), false, &[copy(1, 0xB)], None), Some(true));
+        assert_eq!(group(Some(false), false, &[object(DEFERRED_API_CLASS)], None), Some(false));
+        assert_eq!(group(Some(false), false, &[], None), Some(false));
+        assert_eq!(group(Some(false), true, &compute, None), None);
+        assert_eq!(group(Some(false), false, &[copy(0, 0)], None), None);
+    }
+
+    /// The host group's slice follows the engine it is on, not the one the guest named.
+    #[test]
+    fn a_time_slice_follows_the_engine_of_the_group() {
+        let mut reg = registry();
+        let guest = (1, 0x30);
+        reg.record_alloc(1, 0x10, guest.1, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(Some(7)));
+        let asked = reg.accept_timeslice(guest, 16_000).unwrap();
+        for (engine, graphics, want) in [(1, true, 4000u64), (0xB, true, 4000), (0xB, false, 16_000)] {
+            let mut host = timeslice_host(&reg, guest);
+            (host.engine, host.graphics) = (engine, graphics);
+            let mut set = Vec::new();
+            first_schedule(&mut host, asked.generation, Some(asked), 0x41, |_, cmd, p| {
+                if cmd == v::CMD_TSG_SET_TIMESLICE {
+                    set.push(p.to_vec());
+                }
+                sys::NV_OK
+            })
+            .unwrap();
+            assert_eq!(set, [want.to_le_bytes()], "{engine:#x} {graphics}");
+        }
+    }
+
+    /// Only the host's context-switch timeout counts as a hang; other errors of a channel, a
+    /// work-submit token and an empty entry do not.
+    #[test]
+    fn a_hang_is_the_context_switch_timeout() {
+        let entry = |xid: u32, status: u16| {
+            let mut n = [0u8; crate::events::NOTIFIER_SIZE];
+            n[8..12].copy_from_slice(&xid.to_le_bytes());
+            n[12..14].copy_from_slice(&1u16.to_le_bytes());
+            n[14..].copy_from_slice(&status.to_le_bytes());
+            n
+        };
+        assert!(held_the_engine(&entry(109, 0xFFFF)));
+        assert!(!held_the_engine(&entry(109, 0)), "no status: not written yet");
+        assert!(!held_the_engine(&[0; crate::events::NOTIFIER_SIZE]));
+        for xid in [13, 31, 32, 45, 108, 110] {
+            assert!(!held_the_engine(&entry(xid, 0xFFFF)), "{xid}");
+        }
     }
 
     #[test]
@@ -9077,7 +9584,7 @@ mod tests {
         }
         assert_eq!(calls.iter().map(|c| c.1).collect::<Vec<_>>(),
             [v::CMD_TSG_SET_TIMESLICE, CMD_GPFIFO_SCHEDULE, CMD_GPFIFO_SCHEDULE]);
-        assert_eq!(calls[0].2, 0u64.to_le_bytes());
+        assert_eq!(calls[0].2, 400u64.to_le_bytes(), "the shortest slice (limits.rs)");
         assert_eq!(host.timeslice_applied, Some(latest));
         // Host eviction resets only the physical applied state, not guest policy.
         let mut rebuilt = timeslice_host(&reg, guest);
@@ -9107,7 +9614,7 @@ mod tests {
         host.timeslice_applied = None; // rebuilt host has not applied the accepted request
         let mut commands = Vec::new();
         assert!(first_schedule(&mut host, old.generation, reg.timeslice_desired(guest), 0x41,
-            |_, cmd, p| { commands.push(cmd); assert_eq!(p, u64::MAX.to_le_bytes());
+            |_, cmd, p| { commands.push(cmd); assert_eq!(p, 4000u64.to_le_bytes(), "the longest slice");
                 sys::NV_ERR_INVALID_STATE }).is_err());
         assert_eq!(commands, [v::CMD_TSG_SET_TIMESLICE]);
         assert_eq!(host.timeslice_applied, None);
@@ -9119,12 +9626,25 @@ mod tests {
             });
         assert_eq!((st, p), (sys::NV_ERR_INVALID_STATE, 77u64.to_le_bytes().to_vec()));
         assert_eq!(reg.timeslice_desired(guest), Some(old));
+        // A live SET beyond the limits: the host group gets the nearest slice, the guest its
+        // own value back, from the reply and from the GET.
+        for (us, there) in [(0u64, 400u64), (16_000, 4000), (4001, 4000), (u64::MAX, 4000)] {
+            let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+                v::CMD_TSG_SET_TIMESLICE, &us.to_le_bytes(), |_, _, p| {
+                    assert_eq!(p, there.to_le_bytes()); sys::NV_OK });
+            assert_eq!((st, p), (sys::NV_OK, us.to_le_bytes().to_vec()));
+            let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+                v::CMD_TSG_GET_TIMESLICE, &[0; 8], |_, _, p| {
+                    p.copy_from_slice(&there.to_le_bytes()); sys::NV_OK });
+            assert_eq!((st, p), (sys::NV_OK, us.to_le_bytes().to_vec()));
+        }
         // A successful live SET accepts the new exact input at a fresh revision.
         let (st, _, _) = control_owned_timeslice(&mut host, &mut reg, guest,
-            v::CMD_TSG_SET_TIMESLICE, &0u64.to_le_bytes(), |_, _, _| sys::NV_OK);
+            v::CMD_TSG_SET_TIMESLICE, &1000u64.to_le_bytes(), |_, _, p| {
+                assert_eq!(p, 1000u64.to_le_bytes()); sys::NV_OK });
         assert_eq!(st, sys::NV_OK);
         let accepted = reg.timeslice_desired(guest).unwrap();
-        assert_eq!(accepted.microseconds, 0);
+        assert_eq!(accepted.microseconds, 1000);
         assert!(accepted.revision > old.revision);
         assert_eq!(host.timeslice_applied, Some(accepted));
         let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
@@ -9651,12 +10171,14 @@ mod tests {
                 handle: 0x72,
                 vas: OWNER,
                 engine: 1,
+                graphics: true,
                 guest: (0xb4, 0x30),
                 generation: reg.tsg_generation((0xb4, 0x30)).unwrap(),
                 timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
                 zcull: None,
+                struck: false,
             })]);
             let plan = reg.vas_rehomes_for_free(OWNER.0, freed_object);
             assert_eq!(plan, vec![(OWNER, vec![FIRST_HEIR, LAST_HEIR])]);

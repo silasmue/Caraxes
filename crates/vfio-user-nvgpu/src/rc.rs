@@ -447,14 +447,14 @@ impl RcState {
         ans(0, params, RC, note)
     }
 
-    /// The host refused a guest channel's mirror for memory (NO_MEMORY, or the host VRAM
-    /// floor, hostfloor.rs): the channel is RC'd with ROBUST_CHANNEL_PREEMPTIVE_REMOVAL at
+    /// The host refused a guest channel's mirror for memory (NO_MEMORY, the host VRAM floor,
+    /// hostfloor.rs, or a limit, limits.rs) or the device stopped it: the channel is RC'd with ROBUST_CHANNEL_PREEMPTIVE_REMOVAL at
     /// the next event scan, so the guest's context fails with an error instead of waiting
     /// on a channel that never runs (docs/caraxes/host-resources.md).
     pub fn host_refused(&mut self, chid: u32, engine_type: u32) {
         let xid = enum_("ROBUST_CHANNEL_PREEMPTIVE_REMOVAL");
         let text = format!(
-            "Caraxes: channel {chid} refused by the host (out of host VRAM or below the host VRAM floor)"
+            "Caraxes: channel {chid} refused by the host (out of memory, or beyond this VM's share)"
         );
         self.pending.push(RcRequest::Channel {
             chid,

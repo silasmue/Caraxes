@@ -2231,6 +2231,20 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     }
     let soak_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let soak = spawn_soak_thread(device.clone(), host_mem.clone(), soak_stop.clone());
+    // Hung graphics work of the guest (limits.rs `Strikes`): with or without a display, and
+    // whether or not the guest makes a trapped access meanwhile.
+    let graphics_guard = if host_mem.is_some() {
+        let d = device.clone();
+        let stop = soak_stop.clone();
+        Some(std::thread::Builder::new().name("graphics-guard".into()).spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                vfio_user_nvgpu::dlock::lock(&d, "graphics guard").guard_graphics();
+            }
+        }).context("spawn the graphics guard")?)
+    } else {
+        None
+    };
     // Private USERD needs progress even before display initialization or in a headless
     // guest. The host sees guest submissions only after the shadow mapping barrier.
     let userd_poll = if std::env::var("CARAXES_SHADOW_USERD").as_deref() == Ok("1") {
@@ -2421,6 +2435,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     if let Some(t) = userd_poll {
         let _ = t.join();
     }
+    if let Some(t) = graphics_guard {
+        let _ = t.join();
+    }
     if let Some(t) = soak {
         let _ = t.join();
     }
@@ -2467,9 +2484,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         let h = hm.lock().unwrap_or_else(PoisonError::into_inner);
         let held = h.soak_held();
         eprintln!(
-            "vfio-user-nvgpu: {}; {}",
+            "vfio-user-nvgpu: {}; {}; {}; {}",
             vfio_user_nvgpu::soak::line("after teardown", vfio_user_nvgpu::soak::rss_kib(), None, Some(&held), None),
-            h.guard().line()
+            h.guard().line(),
+            h.limits().line(),
+            vfio_user_nvgpu::limits::host_time().line()
         );
     }
     eprint!("{}", device.summary());

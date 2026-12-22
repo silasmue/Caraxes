@@ -26,6 +26,7 @@ use nvrm_client::mem::CpuMap;
 use nvrm_client::RmClient;
 
 use crate::dmamap::DmaRange;
+use crate::limits::host_call;
 use crate::privilege::Privilege;
 use crate::ver::common as v;
 
@@ -311,7 +312,7 @@ impl Drop for Window {
             p.flags = 0;
             // SAFETY: NVOS34 is this escape's ABI; plain data, no host pointers besides
             // the RM cookie it returned for this mapping.
-            let r = unsafe { ctl.ioctl_raw(sys::NV_ESC_RM_UNMAP_MEMORY, &mut p) };
+            let r = host_call(|| unsafe { ctl.ioctl_raw(sys::NV_ESC_RM_UNMAP_MEMORY, &mut p) });
             if r.is_err() || p.status as u32 != sys::NV_OK {
                 eprintln!(
                     "vfio-user-nvgpu: ERROR: fb: RM_UNMAP_MEMORY of the BAR1 window at reservation offset {:#x} (+{:#x}): {:?} status {:#x}",
@@ -391,7 +392,7 @@ fn map_window(
     params.flags = nvos33_flags::ACCESS.set(nvos33_flags::ACCESS_READ_WRITE);
     let mut p = Nvos33WithFd::new(params, target.as_raw_fd());
     // SAFETY: NVOS33-with-fd is this escape's ABI; the context lands on `target`.
-    if unsafe { ctl.ioctl_raw(sys::NV_ESC_RM_MAP_MEMORY, &mut p) }.is_err() {
+    if host_call(|| unsafe { ctl.ioctl_raw(sys::NV_ESC_RM_MAP_MEMORY, &mut p) }).is_err() {
         return Err(0xFFFF_FFFF);
     }
     if p.params.status as u32 != sys::NV_OK {
@@ -1156,6 +1157,8 @@ pub struct HostMemory {
     /// The host VRAM floor (hostfloor.rs): every host allocation and map outside the
     /// reservation is admitted here first.
     guard: crate::hostfloor::HostGuard,
+    /// The VM's share of the host's objects (limits.rs).
+    limits: crate::limits::HostLimits,
     /// BAR1 budget for private mappings made while holding `HostMemory`. Reservation
     /// windows use `ReservationMapper`'s equivalent guard because they map off-thread.
     userd_bar1: crate::hostfloor::HostGuard,
@@ -1500,6 +1503,7 @@ impl HostMemory {
             free_failures: Vec::new(),
             fail_closed: None,
             guard: crate::hostfloor::HostGuard::device(),
+            limits: crate::limits::HostLimits::default(),
             userd_bar1: crate::hostfloor::HostGuard::bar1_from_env(),
         })
     }
@@ -1556,7 +1560,7 @@ impl HostMemory {
         // SAFETY: NVOS64 is the escape ABI; `params` is the class's whole parameter block,
         // which this crate built (the guest's: `alloc_engine_object`), and RM derives the
         // size from the class.
-        if unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_ALLOC, &mut p) }.is_err() {
+        if host_call(|| unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_ALLOC, &mut p) }).is_err() {
             return Err(0xFFFF_FFFF);
         }
         if p.status as u32 != sys::NV_OK {
@@ -1639,13 +1643,23 @@ impl HostMemory {
         if class == sys::NV01_EVENT_OS_EVENT || class == sys::VOLTA_USERMODE_A {
             return Ok(());
         }
+        self.limits.admit(what, &self.live)?;
         self.admit(what)
+    }
+
+    /// The VM's share of the host (limits.rs).
+    pub fn limits(&self) -> &crate::limits::HostLimits {
+        &self.limits
     }
 
     /// Admit one host allocation or map outside the reservation (hostfloor.rs): the
     /// host's free VRAM, cached for a short TTL, against the floor.
     pub fn admit(&self, what: &str) -> Result<(), Status> {
-        self.guard.admit(what, 0, Instant::now(), || self.heap_free())
+        if what == crate::limits::GR_GROUP {
+            self.guard.refresh();
+        }
+        let need = crate::limits::vram_need(what);
+        self.guard.admit(what, need, Instant::now(), || self.heap_free())
     }
 
     /// The host's `HEAP_FREE` in bytes (read-only `FB_GET_INFO_V2`), `None` when the
@@ -1922,11 +1936,11 @@ impl HostMemory {
         p.dmaOffset = va;
         p.size = length;
         // SAFETY: NVOS47 is the escape ABI; plain-data params, no host pointers.
-        match unsafe {
+        match host_call(|| unsafe {
             self.rm
                 .ctl()
                 .ioctl_raw(sys::NV_ESC_RM_UNMAP_MEMORY_DMA, &mut p)
-        } {
+        }) {
             Ok(()) => p.status as u32,
             Err(_) => 0xFFFF_FFFF,
         }
@@ -1995,11 +2009,11 @@ impl HostMemory {
         }
         // SAFETY: NVOS46 is the escape ABI; plain-data params, no host pointers.
         // The caller (shadow.rs) logs a refusal once per leaf, with VA, PA and reason.
-        let st = match unsafe {
+        let st = match host_call(|| unsafe {
             self.rm
                 .ctl()
                 .ioctl_raw(sys::NV_ESC_RM_MAP_MEMORY_DMA, &mut p)
-        } {
+        }) {
             Ok(()) => p.status as u32,
             Err(_) => 0xFFFF_FFFF,
         };
@@ -2052,7 +2066,7 @@ impl HostMemory {
         };
         p.paramsSize = params.len() as u32;
         // SAFETY: NVOS54 is the escape ABI; `params` is the control's parameter block.
-        match unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_CONTROL, &mut p) } {
+        match host_call(|| unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_CONTROL, &mut p) }) {
             Ok(()) => p.status as u32,
             Err(_) => 0xFFFF_FFFF,
         }
@@ -2098,7 +2112,7 @@ impl HostMemory {
         p.hObjectParent = parent;
         p.hObjectOld = handle;
         // SAFETY: NVOS00 carries only handles and status.
-        if unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_FREE, &mut p) }.is_err() {
+        if host_call(|| unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_FREE, &mut p) }).is_err() {
             return Err(0xFFFF_FFFF);
         }
         if p.status as u32 == sys::NV_OK {

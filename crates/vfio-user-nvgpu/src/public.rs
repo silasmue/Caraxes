@@ -409,7 +409,8 @@ fn guest(ctx: &mut Ctx<'_>, row: &PublicControl, g: Guest, params: &[u8]) -> Ans
                 .recorded
                 .insert(row.id, params.to_vec());
             let level = get32(params, 0);
-            if max_level.is_some_and(|m| level > m) {
+            // With the guest's groups below the desktop (limits.rs `gr_low`) they stay there.
+            if max_level.is_some_and(|m| level > m || level != 0 && crate::limits::gr_low()) {
                 return ok(
                     params.to_vec(),
                     "guest (recorded; a level above MEDIUM is not forwarded: a guest must not outrank the host desktop)",

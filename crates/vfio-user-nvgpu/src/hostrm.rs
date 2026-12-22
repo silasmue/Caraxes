@@ -182,7 +182,7 @@ impl HostRm for HostRmClient {
         p.paramsSize = params.len() as u32;
         // SAFETY: NVOS54 is the escape ABI; `params` is the guest's own copy of the
         // control payload, sized by the guest, and only public controls are forwarded.
-        match unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_CONTROL, &mut p) } {
+        match crate::limits::host_call(|| unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_CONTROL, &mut p) }) {
             Ok(()) => p.status as u32,
             Err(_) => 0xFFFF_FFFF,
         }
