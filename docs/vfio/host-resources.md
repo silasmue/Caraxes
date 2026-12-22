@@ -264,6 +264,11 @@ values come from 24 Windows runs with 3D load and 83 Linux runs with CUDA and Vu
   for a graphics group, 1 MiB for a channel or VA space, 16 KiB for a map. A refusal that rests
   on estimates reads the free size first. Windows with 19 graphics groups and its desktop took
   less than 81 MiB.
+- **Graphics groups.** A group counts as one on the graphics engine by the objects of its first
+  channel, as the host driver places it (mirror.rs `graphics_group`): the engine type a guest
+  gives its group is ignored there. COPY0 and COPY1 share that engine's runlist. No traced
+  guest names another engine than it uses. A graphics object in a group on another engine is
+  refused, as by the driver itself.
 - **Hung graphics work.** The host takes a group off that has not left the engine after
   4.29 s (Xid 109), and everybody's graphics work waits until then. The device counts such a
   group once, from an error notifier page of its own; a group that needs more than 500 ms to

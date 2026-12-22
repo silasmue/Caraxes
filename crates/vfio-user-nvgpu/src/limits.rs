@@ -330,17 +330,18 @@ pub const OTHER_SLICE_MAX_US: u64 = 16_000;
 /// The shortest slice (seen: 400): below it the engine mostly switches.
 pub const SLICE_MIN_US: u64 = 400;
 
-/// The time slice the host group on `engine` gets when the guest asks for `us`.
-pub fn host_timeslice(engine: u32, us: u64) -> u64 {
+/// The time slice a host group gets when the guest asks for `us`; `graphics`: it is on the
+/// graphics engine (mirror.rs `graphics_group`).
+pub fn host_timeslice(graphics: bool, us: u64) -> u64 {
     static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    clamp_timeslice(engine, us, *MAX.get_or_init(|| env_number(TSG_SLICE_ENV, GR_SLICE_MAX_US)))
+    clamp_timeslice(graphics, us, *MAX.get_or_init(|| env_number(TSG_SLICE_ENV, GR_SLICE_MAX_US)))
 }
 
-fn clamp_timeslice(engine: u32, us: u64, gr_max: u64) -> u64 {
+fn clamp_timeslice(graphics: bool, us: u64, gr_max: u64) -> u64 {
     if gr_max == 0 {
         return us;
     }
-    let max = if engine == nvrm_sys::NV2080_ENGINE_TYPE_GR0 { gr_max } else { gr_max.max(OTHER_SLICE_MAX_US) };
+    let max = if graphics { gr_max } else { gr_max.max(OTHER_SLICE_MAX_US) };
     us.max(SLICE_MIN_US).min(max)
 }
 
@@ -545,7 +546,7 @@ pub const STRIKE_WINDOW: Duration = Duration::from_secs(60);
 /// The first pause; each further one is twice as long, up to [`STRIKE_PAUSE_MAX`].
 pub const STRIKE_PAUSE: Duration = Duration::from_secs(60);
 pub const STRIKE_PAUSE_MAX: Duration = Duration::from_secs(15 * 60);
-/// After this time without a hang the pauses start short again.
+/// A hang counts for this long; after as long without one the pauses start short again.
 pub const STRIKE_FORGOTTEN: Duration = Duration::from_secs(3600);
 /// A freed group that needs longer to leave the engine hung (mirror.rs `leave_graphics`).
 pub const LEAVE_MAX: Duration = Duration::from_millis(500);
@@ -771,21 +772,20 @@ mod tests {
     /// The time slice below, at and above both ends, on the graphics engine and elsewhere.
     #[test]
     fn a_time_slice_stays_between_its_ends() {
-        let gr = nvrm_sys::NV2080_ENGINE_TYPE_GR0;
-        let on = |engine, us| clamp_timeslice(engine, us, GR_SLICE_MAX_US);
+        let on = |graphics, us| clamp_timeslice(graphics, us, GR_SLICE_MAX_US);
         for (us, want) in [
             (0, 400), (399, 400), (400, 400), (1024, 1024), (2048, 2048), (3999, 3999), (4000, 4000),
             (4001, 4000), (16_000, 4000), (1 << 32, 4000), (u64::MAX, 4000),
         ] {
-            assert_eq!(on(gr, us), want, "{us}");
+            assert_eq!(on(true, us), want, "{us}");
         }
         for (us, want) in [(0, 400), (400, 400), (4001, 4001), (16_000, 16_000), (16_001, 16_000), (u64::MAX, 16_000)] {
-            assert_eq!(on(0xb, us), want, "{us}");
+            assert_eq!(on(false, us), want, "{us}");
         }
-        assert_eq!(clamp_timeslice(gr, 20_000, 20_000), 20_000, "a larger limit");
-        assert_eq!(clamp_timeslice(0xb, 20_000, 20_000), 20_000);
-        assert_eq!(clamp_timeslice(gr, 100, 100), 100, "a limit below the shortest slice");
-        assert_eq!(clamp_timeslice(gr, u64::MAX, 0), u64::MAX, "off");
+        assert_eq!(clamp_timeslice(true, 20_000, 20_000), 20_000, "a larger limit");
+        assert_eq!(clamp_timeslice(false, 20_000, 20_000), 20_000);
+        assert_eq!(clamp_timeslice(true, 100, 100), 100, "a limit below the shortest slice");
+        assert_eq!(clamp_timeslice(true, u64::MAX, 0), u64::MAX, "off");
     }
 
     #[test]
