@@ -103,16 +103,33 @@ backend alone produces records, and the VMM alone advances head. Both are
 trusted host processes: the O_RDWR memfd can be remapped despite each side's
 cooperative read-only mmap protection. This is not an access-control boundary.
 
-## Private synchronous BAR0 transport (experimental, opt-in)
+## Region accesses through shared memory (experimental, opt-in)
 
-The additional `bar_shmem_required` client option and `bar_shmem_offer` backend
-hook negotiate `x_caraxes_bar_shmem` only with local IRQ support. After local IRQ
-COMMIT, private command `0x8001` PREPARE returns fixed metadata and exactly
-three descriptors: a sealed-size 4 KiB memfd and distinct nonblocking request
-and reply eventfds. The existing server command thread polls the socket and
-request eventfd; there is no backend worker. Only in-bounds BAR0 reads/writes
-of 1, 2, 4 or 8 bytes use the single atomic request/reply slot. Commands on
-the socket cannot overtake one because the Client remains mutably borrowed.
-The local IRQ reply fence runs before each shared reply. Accepted request
-faults and timeouts close the session without socket fallback. This first
-layout is limited to cooperating Linux/x86_64 host peers, never guest mapping.
+`Server::enable_region_shmem(limit)` and `ClientOptions { region_shmem: true }`
+negotiate `"x_region_shmem": {"version": 1}` in VERSION. The client offers it, and a
+server that takes it repeats it and sends one descriptor with its reply: a memfd of
+4 KiB, sealed against resizing. A peer that does not know the capability ignores it,
+and all accesses stay on the socket. It needs neither local IRQ nor `x86_64`.
+
+Region reads and writes of 1, 2, 4 or 8 bytes in any region then use the one request
+slot in that page (`src/bar_shmem.rs`). Every other command, and every other length,
+stays on the socket. The client is borrowed mutably for each command, so the two paths
+cannot overtake each other. The slot is for two cooperating host processes; it is never
+guest memory.
+
+- Server: the command thread serves both paths. It spins for up to `limit` after an
+  access through the slot, for a time that adapts to the gaps between the accesses. Then
+  it says that it sleeps and blocks in the socket receive. A client that sees this sends
+  the header-only command `0x8001` behind its request.
+- Client: it spins for up to 50 us, then says that it sleeps and waits on the server's
+  sequence number as a futex. Every 100 ms it looks for a closed socket.
+- Errors: a malformed slot ends the session. A closed socket, a reply out of sequence or
+  30 s without a reply fail the access with `Error::RegionShmem` and close the
+  connection. The request is not repeated on the socket, because the server may have
+  carried it out. An errno of the backend fails only that access (`Error::ErrorReply`).
+
+Measured on 2026-12-22 in a guest without a GPU, medians of eight alternating runs on a
+host whose 16 threads were all busy (load 17 to 51): back to back 9 us instead of 43 to
+48 us (p99 0.6 ms instead of 2.0 to 2.2 ms); 50 to 200 us apart 42 us instead of 51 to
+55 us, with no clear difference at p99. The wake-ups dominate as soon as the server
+sleeps, and it finds no CPU of its own to spin on when all of them are busy.

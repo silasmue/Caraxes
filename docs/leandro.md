@@ -77,7 +77,7 @@ under [docs/vfio](vfio/README.md). Driver references name the open kernel module
 | What breaks | a driver whose ioctl layouts changed needs a new ABI entry; refused controls stop debugging, P2P, MIG, profiling paths | a change in the stable transport layer (a baseline break); user space that stops on a refused control; a chip identity outside the Turing family for execution |
 | What scales | VMs up to the host's pin budget and VRAM ledger | VMs up to the VRAM slots (2 GiB slots on an 8 GiB card beside the desktop), the 256 MiB host BAR1 and one device process per VM; one GPU VM at a time in the gates until host VRAM pressure is budgeted |
 | Host driver changes | none | none |
-| Hypervisor | Cloud Hypervisor with patches 0001 and 0003 (vhost-user shared memory) | Cloud Hypervisor with patches 0005, 0007 and 0009 to 0012 (vfio-user region I/O fds, read-only mmap areas, pages of further files) |
+| Hypervisor | Cloud Hypervisor with patches 0001 and 0003 (vhost-user shared memory) | Cloud Hypervisor with patches 0005, 0007 and 0009 to 0014 (vfio-user region I/O fds, read-only mmap areas, pages of further files, shared memory for region accesses) |
 
 ## 3. The NVIDIA driver as seen from a virtual GPU
 

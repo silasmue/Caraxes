@@ -59,7 +59,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_DISPLAY_SINGLE_ACK", Open, "off", "1: with CARAXES_DISPLAY_PAGE=1 and a read-only VMM mapping of the page, one trapped ack per flip instead of two (A/B open)"),
     var("CARAXES_DISPLAY_WINDOW_RO", Open, "0", "window:0..31: one exact read-only window USERD page, a diagnostic part of CARAXES_DISPLAY_PAGE=ro; no legacy kick page"),
     var("CARAXES_LOCAL_IRQ", Open, "0", "1: require negotiated VMM-owned exact interrupt tree; fresh boot only; restart backend after disconnect"),
-    var("CARAXES_BAR_SHMEM", Open, "0", "1: experimental synchronous BAR0 shared-memory transport; fresh TU106 host execution with local IRQ only; default off"),
+    var("CARAXES_BAR_SHMEM", Open, "0", "1: trapped accesses up to 8 bytes through shared memory when the VMM offers it, else the socket; the server spins at most 100 us after one (CARAXES_VFIO_IDLE_POLL=hybrid:N: N us)"),
     var("CARAXES_ALLOC_LAZY", Open, "off", "1: shadow plans deferred to the next doorbell (Linux B)"),
     var("CARAXES_ALLOC_LAZY_MS", Open, "20", "the lazy plans' deadline in ms"),
     var("CARAXES_HOST_BOOST_POLICY", Open, "vm", "vm: finite highest-P-state hints throughout host-exec backend lifetime; activity: prior activity policy; no MHz guarantee"),

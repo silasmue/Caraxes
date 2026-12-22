@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Tue, 22 Dec 2026 15:26:00 +0100
+Subject: [PATCH] vmm: Offer vfio-user region accesses in shared memory
+
+Every trapped access to a vfio-user device costs a message exchange over
+the socket, and most of that time goes into waking both processes.
+
+Offer the experimental capability x_region_shmem in VFIO_USER_VERSION.
+A server that accepts it returns a sealed memfd with one request slot,
+and the vfio_user client then passes reads and writes of up to 8 bytes
+through it. Both sides spin for a bounded time before they sleep. With a
+server that does not know the capability nothing changes. All other
+messages stay on the socket.
+
+The client's lock already serializes the accesses of all vCPUs, so one
+slot is enough. A server that dies, hangs or breaks the protocol ends
+the access with an error and closes the connection.
+
+The client asks for its CPU number with sched_getcpu(), which is a
+system call where the C library has no faster way. Allow getcpu for the
+vCPU and VMM threads. The vCPU filter already allows the futex and
+socket calls.
+
+The client side is in the patched vfio_user crate.
+
+Assisted-by: Claude:Opus-5.6
+---
+ docs/vfio-user.md          | 11 +++++++++++
+ vmm/src/device_manager.rs  | 10 ++++++++--
+ vmm/src/seccomp_filters.rs |  2 ++
+ 3 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/docs/vfio-user.md b/docs/vfio-user.md
+index 9d1c3c578..013e3a300 100644
+--- a/docs/vfio-user.md
++++ b/docs/vfio-user.md
+@@ -45,6 +45,17 @@ read-only into the guest and answers reads of a single 32-bit register from
+ the page itself, without a message. Writes trap as in a read-only mmap area.
+ A view that cannot be used is logged, and the range stays trapped.
+ 
++## Region accesses through shared memory
++
++Cloud Hypervisor offers the experimental capability
++`"x_region_shmem": {"version": 1}` in its `VFIO_USER_VERSION` message. A
++server that accepts it returns the same capability and one file
++descriptor, a sealed memfd of one page. Trapped reads and writes of 1, 2,
++4 or 8 bytes then use a request slot in this page. All other messages, and
++all accesses of a server that ignores the capability, use the socket. Both
++sides spin for a short time after an access and sleep otherwise. A server
++that closes the socket ends the access with an error.
++
+ ## Example (GPIO device)
+ 
+ There is a simple GPIO device included in the libvfio-user repository:
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index b3a54ab87..11fea00b4 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -4975,8 +4975,14 @@ fn add_vfio_user_device(
+             };
+ 
+         let client = Arc::new(Mutex::new(
+-            vfio_user::Client::new(&device_cfg.socket)
+-                .map_err(DeviceManagerError::VfioUserCreateClient)?,
++            vfio_user::Client::new_with_options(
++                &device_cfg.socket,
++                vfio_user::ClientOptions {
++                    region_shmem: true,
++                    ..Default::default()
++                },
++            )
++            .map_err(DeviceManagerError::VfioUserCreateClient)?,
+         ));
+ 
+         let memory_manager = Arc::clone(&self.memory_manager);
+diff --git a/vmm/src/seccomp_filters.rs b/vmm/src/seccomp_filters.rs
+index 3d677dbb5..3bdd75508 100644
+--- a/vmm/src/seccomp_filters.rs
++++ b/vmm/src/seccomp_filters.rs
+@@ -773,6 +773,7 @@ fn vmm_thread_rules(
+         #[cfg(target_arch = "aarch64")]
+         (libc::SYS_newfstatat, vec![]),
+         (libc::SYS_futex, vec![]),
++        (libc::SYS_getcpu, vec![]),
+         (libc::SYS_getcwd, vec![]),
+         (libc::SYS_getdents64, vec![]),
+         (libc::SYS_getpgid, vec![]),
+@@ -1020,6 +1021,7 @@ fn vcpu_thread_rules(
+         (libc::SYS_fstat, vec![]),
+         (libc::SYS_fsync, vec![]),
+         (libc::SYS_futex, vec![]),
++        (libc::SYS_getcpu, vec![]),
+         (libc::SYS_getcwd, vec![]),
+         (libc::SYS_getrandom, vec![]),
+         (
+-- 
+2.56.1
+

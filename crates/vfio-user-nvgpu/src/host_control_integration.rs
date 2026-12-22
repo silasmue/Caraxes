@@ -160,7 +160,7 @@ impl Fixture {
             &path,
             vfio_user::ClientOptions {
                 local_irq_required: local_irq,
-                bar_shmem_required: false,
+                region_shmem: false,
             },
         )
         .unwrap();

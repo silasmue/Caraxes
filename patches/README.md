@@ -2,7 +2,7 @@
 # Cloud Hypervisor patches
 
 Apply the patches in numeric order to the tag in [CH_VERSION](../CH_VERSION),
-currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005, 0007 and 0009 to 0012
+currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005, 0007 and 0009 to 0014
 for the Leandro VFIO device (v2); each group also applies without the other. Within a group the
 later patches need the earlier ones.
 `tools/build.sh ch` fetches, patches and builds it. The
@@ -12,8 +12,8 @@ shows the equivalent commands. The patches are `git format-patch` output, so
 
 The patches extend Cloud Hypervisor's generic vhost-user device
 (`--generic-vhost-user`) and the vhost-user backend channel; 0005 extends the
-vfio-user client (`--user-device`), 0007 adds read-only mmap areas to it, and 0009 to 0012 let a
-server show the guest pages of further files. None of
+vfio-user client (`--user-device`), 0007 adds read-only mmap areas to it, 0009 to 0012 let a
+server show the guest pages of further files, and 0013 region accesses through shared memory. None of
 them refers to NVIDIA or to Leandro; virtio-nvrm is one user, the Leandro VFIO device another.
 
 | Patch | Change | Files |
@@ -26,6 +26,8 @@ them refers to NVIDIA or to Leandro; virtio-nvrm is one user, the Leandro VFIO d
 | [0010](0010-vfio-user-readonly-ioeventfds.patch) | Register the server's ioeventfds inside read-only areas too, because stores there trap | `docs/vfio-user.md`, `pci/src/vfio_user.rs` |
 | [0011](0011-kvm-wait-for-host-pages.patch) | Repeat `KVM_RUN` for up to 60 s when the host has no page for a guest access (`EFAULT`), as the NVIDIA driver does around a system suspend. Applies to every KVM guest: an access that can never succeed ends the VM after that time instead of at once. A real suspend is untested | `hypervisor/src/kvm/mod.rs` |
 | [0012](0012-vfio-user-region-views.patch) | Region views (experimental capability 0xC001): a server region with a file of its own shows through at bytes of a BAR, always read-only. Used by `CARAXES_USERMODE_PAGE=gpu` | `docs/vfio-user.md`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/views.rs` |
+| [0013](0013-vfio-user-region-shmem.patch) | Offer the vfio-user capability `x_region_shmem`: a server that takes it gets trapped region accesses of up to 8 bytes through a request slot in a sealed memfd instead of the socket ([README.caraxes.md](../vendor/vfio-user-rs/README.caraxes.md)); without it nothing changes. Off in the device unless `CARAXES_BAR_SHMEM=1` | `vmm/src/device_manager.rs`, `vmm/src/seccomp_filters.rs`, `docs/vfio-user.md` |
+| [0014](0014-vfio-user-intx-unmask.patch) | Send the INTx unmask after each trapped access only to a vfio-user server whose INTx has `VFIO_IRQ_INFO_AUTOMASKED`. The Leandro VFIO device does not set it, so an access costs one round trip instead of two while the guest has MSI off | `pci/src/vfio_user.rs` |
 
 Dropped with the move from v53.0 to v55.0 (2026-12-22); the last commit that has them is
 `c1065733`:

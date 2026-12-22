@@ -168,6 +168,10 @@ fn describe_guest_abi(pin: Option<ver::GuestAbi>) -> String {
 }
 
 const VFIO_IDLE_POLL_ENV: &str = "CARAXES_VFIO_IDLE_POLL";
+/// How long the server spins at most after an access through shared memory, unless
+/// [`VFIO_IDLE_POLL_ENV`] says otherwise. Longer than the gaps inside a burst; twice as
+/// long only cost CPU time and worse outliers on a busy host.
+const BAR_SHMEM_SPIN: std::time::Duration = std::time::Duration::from_micros(100);
 const GUEST_TOKEN_EXTRAS_ENV: &str = "CARAXES_GUEST_TOKEN_EXTRAS";
 const DISPLAY_WINDOW_RO_ENV: &str = "CARAXES_DISPLAY_WINDOW_RO";
 
@@ -290,28 +294,30 @@ fn requested_vfio_idle_poll() -> Result<IdlePollMode> {
     parse_vfio_idle_poll(value.as_deref()).map_err(anyhow::Error::msg)
 }
 
+/// `CARAXES_BAR_SHMEM`: whether trapped accesses may come through shared memory, and then
+/// for how long the server spins at most after one (vendor/vfio-user-rs/src/bar_shmem.rs).
 fn parse_bar_shmem(
-    value: Option<&str>, host_exec: bool, boot_model: bool, chip: &str, local_irq: bool,
-) -> std::result::Result<bool, String> {
-    let enabled = match value {
-        None | Some("0") => false,
-        Some("1") => true,
-        Some(other) => return Err(format!("CARAXES_BAR_SHMEM={other:?}: expected 0 or 1")),
-    };
-    if enabled && (!host_exec || !boot_model || !chip.eq_ignore_ascii_case("tu106") || !local_irq) {
-        return Err("CARAXES_BAR_SHMEM=1 requires fresh TU106 host execution, a boot model and CARAXES_LOCAL_IRQ=1".into());
+    value: Option<&str>,
+    idle_poll: IdlePollMode,
+) -> std::result::Result<Option<std::time::Duration>, String> {
+    match (value, idle_poll) {
+        (None | Some("0"), _) => Ok(None),
+        (Some("1"), IdlePollMode::Off) => Ok(Some(BAR_SHMEM_SPIN)),
+        (Some("1"), IdlePollMode::Hybrid(limit)) => Ok(Some(limit)),
+        (Some("1"), IdlePollMode::Spin) => Err(format!(
+            "CARAXES_BAR_SHMEM=1 spins for a bounded time; use {VFIO_IDLE_POLL_ENV}=0 or hybrid:1..1000"
+        )),
+        (Some(other), _) => Err(format!("CARAXES_BAR_SHMEM={other:?}: expected 0 or 1")),
     }
-    Ok(enabled)
 }
 
-fn requested_bar_shmem(a: &Args, local_irq: bool) -> Result<bool> {
+fn requested_bar_shmem(idle_poll: IdlePollMode) -> Result<Option<std::time::Duration>> {
     let value = match std::env::var("CARAXES_BAR_SHMEM") {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => bail!("CARAXES_BAR_SHMEM is not Unicode"),
     };
-    parse_bar_shmem(value.as_deref(), a.host_exec, a.boot_model, &a.chip.data().short_name, local_irq)
-        .map_err(anyhow::Error::msg)
+    parse_bar_shmem(value.as_deref(), idle_poll).map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]
@@ -354,18 +360,21 @@ mod vfio_idle_poll_tests {
     }
 
     #[test]
-    fn bar_shmem_is_explicit_and_limited_to_host_tu106_with_local_irq() {
-        assert!(!parse_bar_shmem(None, false, false, "ga102", false).unwrap());
-        assert!(!parse_bar_shmem(Some("0"), false, false, "ga102", false).unwrap());
-        assert!(parse_bar_shmem(Some("1"), true, true, "TU106", true).unwrap());
-        for bad in ["", "on", "true", "2", " 1", "1 "] {
-            assert!(parse_bar_shmem(Some(bad), true, true, "tu106", true).is_err());
+    fn bar_shmem_is_explicit_and_bounded() {
+        let hybrid = IdlePollMode::Hybrid(std::time::Duration::from_micros(70));
+        for off in [None, Some("0")] {
+            for mode in [IdlePollMode::Off, hybrid, IdlePollMode::Spin] {
+                assert_eq!(parse_bar_shmem(off, mode).unwrap(), None);
+            }
         }
-        for (host, boot, chip, irq) in [
-            (false, true, "tu106", true), (true, false, "tu106", true),
-            (true, true, "ga102", true), (true, true, "tu106", false),
-        ] {
-            assert!(parse_bar_shmem(Some("1"), host, boot, chip, irq).is_err());
+        assert_eq!(parse_bar_shmem(Some("1"), IdlePollMode::Off).unwrap(), Some(BAR_SHMEM_SPIN));
+        assert_eq!(
+            parse_bar_shmem(Some("1"), hybrid).unwrap(),
+            Some(std::time::Duration::from_micros(70))
+        );
+        assert!(parse_bar_shmem(Some("1"), IdlePollMode::Spin).is_err());
+        for bad in ["", "on", "true", "2", " 1", "1 "] {
+            assert!(parse_bar_shmem(Some(bad), IdlePollMode::Off).is_err());
         }
     }
 
@@ -947,10 +956,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     if local_irq && (!a.host_exec || !a.boot_model || !a.chip.data().short_name.eq_ignore_ascii_case("tu106")) {
         bail!("CARAXES_LOCAL_IRQ=1 requires fresh TU106 host execution and a boot model");
     }
-    let bar_shmem = requested_bar_shmem(a, local_irq)?;
-    if bar_shmem && vfio_idle_poll != IdlePollMode::Off {
-        anyhow::bail!("CARAXES_BAR_SHMEM=1 requires CARAXES_VFIO_IDLE_POLL=0");
-    }
+    let bar_shmem = requested_bar_shmem(vfio_idle_poll)?;
     // The datamatch token pool: one eventfd per pool token, so the eventfd names the
     // channel (docs/caraxes/doorbell-token-pool.md).
     let doorbell_tokens = tokens::requested().map_err(anyhow::Error::msg)?;
@@ -1823,9 +1829,6 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         }
         device = device.with_local_irq(page, b.pcfg + NV_XVE_CYA_2).map_err(anyhow::Error::msg)?;
     }
-    if bar_shmem {
-        device = device.with_bar_shmem().map_err(anyhow::Error::msg)?;
-    }
     if let Some(r) = host_mem
         .as_ref()
         .and_then(|h| h.lock().unwrap().reservation().cloned())
@@ -1914,6 +1917,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         server
             .add_views(page.as_raw_fd(), vfio_user_nvgpu::gpuclock::ClockPage::SIZE, views.clone())
             .map_err(|e| anyhow::anyhow!("{}=gpu: {e}", vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV))?;
+    }
+    if let Some(limit) = bar_shmem {
+        server.enable_region_shmem(limit);
     }
     // The datamatch doorbell eventfds: the pool's first (registered first, so KVM passes
     // them first: Linux's libcuda rings pool tokens), then the guest tokens'. Both only
