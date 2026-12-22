@@ -458,9 +458,9 @@ fn malformed_size_does_not_enter_async_admission() {
             f.completed.try_recv().is_err(),
             "no asynchronous job/result wake"
         );
-        assert_eq!(
-            f.calls.lock().unwrap()[0].1.len(),
-            if truncated { 0 } else { 8 }
+        assert!(
+            f.calls.lock().unwrap().is_empty(),
+            "a size that is not the control's is refused, not sent"
         );
     }
 }

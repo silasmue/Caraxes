@@ -91,6 +91,8 @@ pub enum Dev {
     /// `GSP_GET_RM_HEAP_STATS`: the device's own GSP heap view (decision under D9, Q-B6):
     /// the emulated GSP has no RM heap, so every number is 0; the host GSP is not asked.
     RmHeapStats,
+    /// `GSP_GET_LIBOS_HEAP_STATS`: the same for the heap below it.
+    LibosHeapStats,
     /// `TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO`: logical GSP OS CPU time and
     /// selected GPU time; these share an epoch only with pure emulation.
     TimeCorrelation,
@@ -167,6 +169,7 @@ pub const PUBLIC: &[PublicControl] = &[
     // answer: the guest's GSP is the device, not the host's (decision recorded in
     // b-host-forwardable.md, Q-B6).
     row(0x2080_3602, "GSP_GET_RM_HEAP_STATS", RM_HEAP_STATS_SIZE, Rule::Device(Dev::RmHeapStats)),
+    row(0x2080_3604, "GSP_GET_LIBOS_HEAP_STATS", LIBOS_HEAP_STATS_SIZE, Rule::Device(Dev::LibosHeapStats)),
     // Group S: device-owned answers (the other five are chip data in chips/tu106/controls.toml).
     row(0x2080_0406, "TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO", TIME_CORR_SIZE, Rule::Device(Dev::TimeCorrelation)),
     row(0x2080_080E, "BIOS_GET_NBSI_V2", NBSI_V2_SIZE, Rule::Device(Dev::NbsiNotFound)),
@@ -429,6 +432,11 @@ pub const GPUMON_ENGINE_PROC: std::ops::Range<usize> = 8..128;
 /// `NV2080_CTRL_GSP_GET_RM_HEAP_STATS_PARAMS` (ctrl2080gsp.h:131-137): `gfid` @0 (input),
 /// then the managed size, largest free chunk and two snapshots; 88 bytes.
 pub const RM_HEAP_STATS_SIZE: usize = 88;
+
+/// `NV2080_CTRL_CMD_GSP_GET_LIBOS_HEAP_STATS_PARAMS` (ctrl2080gsp.h:175-188): 64 pools of
+/// `{allocations u32, peakAllocations u32, objectSize u64}`, `totalHeapSize` u64, `poolCount`
+/// u8; 1040 bytes.
+pub const LIBOS_HEAP_STATS_SIZE: usize = 1040;
 
 /// `NV2080_CTRL_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO_PARAMS` (ctrl2080tmr.h:201-205):
 /// `cpuClkId` u8 @0, `sampleCount` u8 @1, `samples[16]` of `{cpuTime u64, gpuTime u64}` @8;

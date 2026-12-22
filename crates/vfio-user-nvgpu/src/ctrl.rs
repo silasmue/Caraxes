@@ -214,6 +214,8 @@ pub struct Dispatcher {
     pub bar1_pde: Option<u64>,
     /// The identity the nvidia-smi controls must not take from the host (nvml.rs).
     pub profile: crate::nvml::Profile,
+    /// The video sessions the guest has open on the host (nvml.rs).
+    video_sessions: crate::nvml::VideoSessions,
     /// The guest's channels, TSGs and VA spaces for the channel emulation (E5a).
     pub channels: crate::channel::Registry,
     /// The fault and access-counter buffers nvidia-uvm registered (E5a).
@@ -371,7 +373,9 @@ impl Dispatcher {
                 fb_bytes: id.fb_bytes,
                 gid: id.gid,
                 pci_device_id: id.pci.device,
+                bar1_bytes: id.bar_sizes.get(1).copied().unwrap_or(0),
             },
+            video_sessions: Vec::new(),
             channels: crate::channel::Registry::new(chip.channel),
             uvm: crate::uvm::UvmBuffers::default(),
             mirror: None,
@@ -448,7 +452,9 @@ impl Dispatcher {
         crate::compression::GuestView::of(self.fb_layout.as_ref()?, self.chip)
     }
 
+    /// The host client leaves the dispatcher; the guest's video sessions on the host end.
     pub fn take_host(&mut self) -> Option<Box<dyn HostRm>> {
+        crate::nvml::close_video_sessions(self.host.as_mut(), &mut self.video_sessions);
         self.host.take()
     }
 
@@ -3003,6 +3009,11 @@ impl Dispatcher {
                 Err(error) => return Err(ControlFlow::Failed(error)),
             }
         }
+        if let Some(a) =
+            crate::nvml::video_session(self.host.as_mut(), &mut self.video_sessions, cmd, params)
+        {
+            return Ok(a);
+        }
         if let Some(a) = crate::nvml::answer_with_diagnostics(
             self.chip,
             cmd,
@@ -3226,8 +3237,12 @@ impl Dispatcher {
             CMD_CE_UPDATE_CLASS_DB => Answer::ok(vec![0u8; n], "synthesized (stubbedCeMask 0)", "ce update class db: no CE stubbed"),
             // Row 32: real GSP reprograms PCE2LCE; the device only records the request.
             CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2 => Answer::ok(params.to_vec(), "synthesized (mapping recorded, nothing programmed)", "ce update pce/lce mappings: ok"),
-            // Row 79: forwardable as-is; zeros when there is no host.
-            CMD_GPU_GET_OEM_BOARD_INFO => self.forward_or(class, cmd, params, |n| Answer::ok(vec![0u8; n], "synthesized fallback (no OEM board info)", "oem board info: zeros")),
+            // Row 79: the host's without its serial and part numbers; zeros without a host.
+            CMD_GPU_GET_OEM_BOARD_INFO => {
+                let mut a = self.forward_or(class, cmd, params, |n| Answer::ok(vec![0u8; n], "synthesized fallback (no OEM board info)", "oem board info: zeros"));
+                crate::nvml::anonymous_board_info(&mut a.params);
+                a
+            }
             // Row 96 (ctrl2080gsp.h:64-75): gspFeatures @0, bValid @4, bDefaultGspRmGpu @5,
             // firmwareVersion[64] @6. The version string is what nvidia-smi shows.
             CMD_GSP_GET_FEATURES => {
