@@ -1022,6 +1022,10 @@ struct L2Forward {
     skipped: u64,
 }
 
+/// The invalidates of the card's L2 after software copies into guest RAM
+/// ([`Mirror::set_l2_drop`]): how many, their time in us, the longest, the failed ones.
+static COPY_L2: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// The shadow VAS of one guest root, the set-B ranges excluded from it, and the guest
 /// channels and TSGs placed on it.
 struct ShadowSpace {
@@ -6965,6 +6969,7 @@ impl Mirror {
             return;
         }
         self.device_ce_tried = true;
+        self.set_l2_drop(fb);
         let mut h = self.hm.lock().unwrap();
         let Some((host_base, host_end)) = h.reservation().map(|r| (r.base, r.end())) else {
             return;
@@ -6997,6 +7002,37 @@ impl Mirror {
                 self.intr.note(line);
             }
         }
+    }
+
+    /// With `CARAXES_SYSMEM_GPU_CACHE=1`: let the software CE invalidate the card's L2 after
+    /// it wrote guest RAM. The kernel driver's copies (a resource moved out of video memory)
+    /// run on the CPU here. On a card they go through the L2, so the guest owes no
+    /// invalidate for them and sends none; a line cached before the copy would stay and be
+    /// read again. An invalidate that fails is tried once more.
+    fn set_l2_drop(&self, fb: &mut FakeFb) {
+        use crate::hostabi::L2Flush;
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.sys_cache {
+            return;
+        }
+        let hm = Arc::downgrade(&self.hm);
+        fb.set_l2_drop(Some(Arc::new(move || {
+            let Some(hm) = hm.upgrade() else { return };
+            let h = hm.lock().unwrap();
+            if !h.l2_may_hold_guest_ram() {
+                return;
+            }
+            let t0 = Instant::now();
+            let ok = (0..2).any(|_| h.flush_gpu_cache(L2Flush::Invalidate) == sys::NV_OK);
+            drop(h);
+            let us = t0.elapsed().as_micros() as u64;
+            COPY_L2[0].fetch_add(1, Relaxed);
+            COPY_L2[1].fetch_add(us, Relaxed);
+            COPY_L2[2].fetch_max(us, Relaxed);
+            if !ok && COPY_L2[3].fetch_add(1, Relaxed) == 0 {
+                crate::guest_log!("ERROR: the L2 invalidate after a copy into guest RAM failed twice; the card may read old bytes");
+            }
+        })));
     }
 
     fn ensure_invalidator(&mut self, fb: &mut FakeFb, notes: &mut Vec<String>) {
@@ -7103,14 +7139,19 @@ impl Mirror {
             return format!("CARAXES_SYSMEM_GPU_CACHE off, guest RAM mapped volatile: {mapped}; {}", self.map_budget.line());
         }
         let s = &self.l2_stats;
+        let copies = COPY_L2.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
         format!(
-            "CARAXES_SYSMEM_GPU_CACHE on: {mapped}; {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map; {}",
+            "CARAXES_SYSMEM_GPU_CACHE on: {mapped}; {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map; {} L2 invalidate(s) after software copies into guest RAM, {} us in all, longest {} us, {} failed; {}",
             s.guest_ops,
             s.host_flushes,
             s.us,
             s.max_us,
             s.failed,
             s.skipped,
+            copies[0],
+            copies[1],
+            copies[2],
+            copies[3],
             self.map_budget.line()
         )
     }

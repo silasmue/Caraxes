@@ -228,6 +228,9 @@ struct CeState {
     progress: Option<CeProgress>,
     /// A transfer running on the device CE (devce.rs): the push it waits for.
     device_wait: Option<DeviceWait>,
+    /// The transfer wrote guest RAM from the CPU, and the card's L2 may still hold the old
+    /// bytes ([`FakeFb::drop_l2_guest_ram`]).
+    wrote_sys: bool,
 }
 
 /// The device-CE push a LAUNCH_DMA waits for, and the FB ranges it writes.
@@ -310,6 +313,8 @@ static MEM_OP_D_OPS: [std::sync::atomic::AtomicU64; 32] = [const { std::sync::at
 static L2_CONTROL_HITS: [std::sync::atomic::AtomicU64; L2_CONTROLS.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; L2_CONTROLS.len()];
 static L2_REGISTER_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Software CE transfers that wrote guest RAM from the CPU.
+static CE_SYS_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The guest controls counted as L2 cache maintenance: the kernel driver's internal ones
 /// (ctrl2080internal.h) and the public flushes (ctrl2080fb.h, ctrl0041.h, ctrl0080dma.h).
@@ -379,10 +384,11 @@ pub fn l2_maintenance_line() -> String {
         .collect();
     let none = |v: Vec<String>| if v.is_empty() { "none".into() } else { v.join(", ") };
     format!(
-        "guest cache maintenance: MEM_OP_D on software channels [{}], controls [{}], UFLUSH register operations {}",
+        "guest cache maintenance: MEM_OP_D on software channels [{}], controls [{}], UFLUSH register operations {}; software copies into guest RAM {}",
         none(ops),
         none(controls),
-        L2_REGISTER_OPS.load(Relaxed)
+        L2_REGISTER_OPS.load(Relaxed),
+        CE_SYS_WRITES.load(Relaxed)
     )
 }
 
@@ -4335,6 +4341,7 @@ impl Registry {
                     .ok_or("CE destination address overflow")?;
                 let n = (bytes_per_line - offset).min(chunk);
                 let to = ce_pieces(mem, root, dst_phys, c.dst_phys, d_at, n, fb_range)?;
+                c.wrote_sys |= to.iter().any(|(t, _)| matches!(t, Target::Sys(_)));
                 if let Some(s) = shape.filter(|_| general) {
                     // Elements [first, first + count) of this row.
                     let first = offset / s.dst_elem() as u64;
@@ -4406,6 +4413,12 @@ impl Registry {
         // BAR1 WC stores must be visible before a CPU/GPU waiter observes completion.
         mem.fb.flush();
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        // A copy engine writes guest RAM through the card's L2, so no line of it stays old.
+        // The CPU wrote behind the L2 here: it drops its lines before a waiter goes on.
+        if std::mem::take(&mut c.wrote_sys) {
+            CE_SYS_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            mem.fb.drop_l2_guest_ram();
+        }
         if sem == 1 {
             let payload = if v & (1 << 19) != 0 {
                 let mut b = [0u8; 4];
@@ -5156,6 +5169,41 @@ mod tests {
 
     /// LAUNCH_DMA of a physical-to-physical pitch copy, no semaphore, no interrupt.
     const PHYS_COPY: u32 = 0x3182;
+
+    /// A copy into guest RAM makes the card's L2 drop its lines, once per copy and after the
+    /// last byte is written; a copy into the FB does not.
+    #[test]
+    fn a_copy_into_guest_ram_drops_the_cards_l2_lines() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let (mut fb, sys, path, root) = world("ce-l2-drop");
+        let drops = std::sync::Arc::new(AtomicU64::new(0));
+        let seen = drops.clone();
+        fb.set_l2_drop(Some(std::sync::Arc::new(move || {
+            seen.fetch_add(1, Relaxed);
+        })));
+        let mut gm = GpuMem { fb: &mut fb, sys: &sys };
+        // DST_PHYS_MODE's target 1 is coherent system memory (clc5b5.h).
+        for (target, dst, want) in [(0, 0x4000, 0), (1, 0x4000_0000, 1), (1, 0x4000_0000, 2)] {
+            let mut ce = physical_copy(0, dst, 0x1000);
+            ce.dst_phys = target;
+            let r = Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, CE_SLICE);
+            assert!(matches!(r, Ok(CeOutcome::Done(_))), "{r:?}");
+            assert_eq!(drops.load(Relaxed), want);
+        }
+        // In slices: only the last one, when every byte is there.
+        let mut ce = physical_copy(0, 0x4000_0000, 0x1_8000);
+        ce.dst_phys = 1;
+        let mut slices = 0;
+        while let CeOutcome::Sliced(_) =
+            Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, std::time::Duration::ZERO).unwrap()
+        {
+            slices += 1;
+            assert_eq!(drops.load(Relaxed), 2);
+        }
+        assert!(slices > 0);
+        assert_eq!(drops.load(Relaxed), 3);
+        std::fs::remove_file(path).ok();
+    }
 
     /// Runs P29/P29b and the Linux scrub stalls: a 1 GiB software copy never holds the
     /// caller (the vfio-user loop) longer than the slice bound; each call ends within

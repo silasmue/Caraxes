@@ -134,6 +134,14 @@ addresses, so scattered guest RAM costs one RM mapping per page. 3DMark Time Spy
 Windows, 6 GB RAM) passed 32768 while it loaded: 8309 leaves were refused and the first draw
 ended in a host Xid 31. The exit log names the most mappings the device had at once.
 
+**Copies behind the L2.** The software CE's copies into guest RAM run on the CPU of the device
+process, not on a copy engine. A copy engine writes through the card's L2, so on a card no old
+line survives such a copy and the guest sends no invalidate for it. With
+`CARAXES_SYSMEM_GPU_CACHE=1` the device therefore invalidates the L2's guest RAM lines
+(`FB_FLUSH_GPU_CACHE`) after the last byte of each such copy and before its semaphore. The exit
+log counts them. They are rare: 3DMark Time Spy Extreme (2026-12-22) made one such copy, before
+any guest page was mapped cacheable, so no invalidate was needed.
+
 **Incremental teardown.** A shadow VA space is freed in steps:
 
 1. unmap up to 64 runs;

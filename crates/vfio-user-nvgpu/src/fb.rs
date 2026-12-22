@@ -1304,6 +1304,8 @@ pub struct FakeFb {
     /// The device-owned host copy engine that moves the software CE's large transfers
     /// (devce.rs), when the mirror built one; shared with the mirror, which frees it.
     device_ce: Option<crate::devce::SharedEngine>,
+    /// Drops the card's L2 lines of guest RAM; set where guest RAM is mapped GPU cacheable.
+    l2_drop: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// The guest's page tables are in the GMMU v3 format (Hopper and Blackwell,
     /// `gmmu-v3-57bit`): the walks below hand over to [`crate::gmmu_v3`]; false keeps the
     /// v2 walker of this file.
@@ -1349,6 +1351,7 @@ impl FakeFb {
             pool: RefCell::new(None),
             bar2: None,
             device_ce: None,
+            l2_drop: None,
             mmu_v3: false,
             private: Vec::new(),
             carve_out: None,
@@ -1415,6 +1418,19 @@ impl FakeFb {
     /// The device-owned host copy engine for the software CE's large transfers (devce.rs).
     pub fn device_ce(&self) -> Option<crate::devce::SharedEngine> {
         self.device_ce.clone()
+    }
+
+    /// The software CE wrote guest RAM from the CPU: the card's L2 drops the lines it holds
+    /// of guest RAM. Nothing to do unless `CARAXES_SYSMEM_GPU_CACHE=1`.
+    pub fn drop_l2_guest_ram(&self) {
+        if let Some(drop) = &self.l2_drop {
+            drop();
+        }
+    }
+
+    /// How [`Self::drop_l2_guest_ram`] reaches the card.
+    pub fn set_l2_drop(&mut self, drop: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        self.l2_drop = drop;
     }
 
     /// Hand the software CE a device-owned copy engine (`None`: CPU only again).
