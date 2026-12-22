@@ -1279,12 +1279,12 @@ impl BootModel {
         };
         let refused = self.fb.private_refused();
         let t = self.fb.bar_access(mem, root, offset, data, write);
-        if bar == 3 && !write {
-            self.publish_flush_page(offset, t);
-        }
         if let (Target::Fb(pa), true) = (t, self.fb.private_refused() != refused) {
             private_refused_line(refused + 1, pa);
             return format!("fb {pa:#x} REFUSED: the device's private pages");
+        }
+        if bar == 3 && !write {
+            self.publish_flush_page(offset, t);
         }
         match t {
             Target::Fb(pa) => format!("fb {pa:#x}{held}"),
@@ -5832,6 +5832,26 @@ pub(crate) mod tests {
         p.finish(3);
         assert_eq!(b.read32(r.mmu_invalidate), Some(5));
         assert!(fast.summary().contains("1 held invalidate(s) completed by a read"));
+    }
+
+    /// The guest's BAR2 tables name one of the device's private pages as the flush page: the
+    /// refused read publishes nothing.
+    #[test]
+    fn a_private_page_is_not_published_as_the_flush_page() {
+        let (mut b, _x, _guest) = memfd_model(true);
+        let mem = GuestMemory::new();
+        b.settle_deferred_flush(&mem, crate::bar2area::Settle::Clock);
+        let flush_fb = 0x400_0000u64 + 0x2_0000;
+        b.fb.write_u64(flush_fb + 8, 0xfeed);
+        b.fb.set_private(vec![(flush_fb, flush_fb + 0x1000)]);
+        let mut d = [0u8; 4];
+        for _ in 0..2 {
+            let label = b.bar_access(&mem, 3, 0x1f008, &mut d, false);
+            assert!(label.contains("REFUSED"), "{label}");
+            assert_eq!(d, [0; 4]);
+            b.settle_deferred_flush(&mem, crate::bar2area::Settle::Clock);
+            assert!(!b.fast().try_read(3, 0x1f008, &mut d));
+        }
     }
 
     fn vram_u64(b: &BootModel, pa: u64) -> u64 {
