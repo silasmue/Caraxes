@@ -204,6 +204,9 @@ struct CeKey {
     dst: u64,
     lines: u64,
     bytes_per_line: u64,
+    /// The remap components: the progress is whole elements of them, and the guest may
+    /// change the push between two slices.
+    components: u32,
 }
 
 /// Where a sliced transfer continues: the row and the byte offset in it.
@@ -3758,6 +3761,7 @@ impl Registry {
                 dst,
                 lines,
                 bytes_per_line,
+                components: c.remap_components,
             };
             let row_at = |base: u64, pitch: u32, line: u64| {
                 base.checked_add(if multi { line * pitch as u64 } else { 0 })
