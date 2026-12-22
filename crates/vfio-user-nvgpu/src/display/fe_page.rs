@@ -402,6 +402,8 @@ impl FePage {
             self.write_exact(off, data);
             return;
         }
+        // Past the page's end nothing is stored.
+        let data = &data[..data.len().min((FE_PAGE + PAGE).saturating_sub(off) as usize)];
         let raise = {
             let mut st = self.lock();
             let (mut signal, seen) = self.sync(&mut st);

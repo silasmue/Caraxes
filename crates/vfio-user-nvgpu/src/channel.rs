@@ -698,6 +698,10 @@ fn rd64(b: &[u8], off: usize) -> u64 {
 /// (`alloc_channel.h:51-56`) at `off`.
 fn mem_desc(b: &[u8], off: usize) -> Option<Target> {
     let base = rd64(b, off + v::MEM_DESC_BASE);
+    // No physical address is wider; the offsets added to it later cannot wrap then.
+    if base >> 52 != 0 {
+        return None;
+    }
     match rd32(b, off + v::MEM_DESC_ADDRESS_SPACE) {
         ADDR_FBMEM => Some(Target::Fb(base)),
         ADDR_SYSMEM => Some(Target::Sys(base)),
@@ -2562,7 +2566,7 @@ impl Registry {
         while ch.gp_get != gp_put % entries && guard < entries {
             guard += 1;
             let mut e = [0u8; 8];
-            let entry_va = ch.gpfifo_va + 8 * ch.gp_get as u64;
+            let entry_va = ch.gpfifo_va.wrapping_add(8 * ch.gp_get as u64);
             let fetched = {
                 let _spent = crate::dlock::Spend::new(crate::dlock::Part::Fetch);
                 mem.read_va(root, entry_va, &mut e)

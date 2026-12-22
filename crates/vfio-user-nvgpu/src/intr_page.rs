@@ -953,6 +953,9 @@ impl IntrPage {
         }
         for (i, &b) in data.iter().enumerate() {
             let o = off + i as u64;
+            if !self.covers(o) {
+                break; // Past the page's end (KVM splits an access there, other clients may not).
+            }
             let shift = (o & 3) * 8;
             let w = self.word_at(o);
             let mut cur = w.load(Ordering::Acquire);

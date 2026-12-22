@@ -2136,7 +2136,7 @@ impl FakeFb {
 
     fn check(&self, kind: char, pa: u64, len: usize) {
         if let Some((base, end)) = self.bounds {
-            if pa < base || pa + len as u64 > end {
+            if pa < base || pa.checked_add(len as u64).is_none_or(|e| e > end) {
                 let c = if kind == 'w' {
                     &self.outside.writes
                 } else {
@@ -2506,6 +2506,11 @@ impl FakeFb {
         len: u64,
     ) -> Vec<(Target, usize)> {
         let mut out = Vec::new();
+        // A range past the end of the address space (the guest names a GPFIFO's VA with 64
+        // bits) maps nothing; the loops below count up to its end.
+        if va.checked_add(len).is_none() {
+            return vec![(Target::Unmapped { level: 3 }, len as usize)];
+        }
         let page_piece = |a: u64, done: u64| (0x1000 - (a & 0xFFF)).min(len - done);
         let at = |t: Target, off: u64| match t {
             Target::Fb(pa) => Target::Fb(pa + off),

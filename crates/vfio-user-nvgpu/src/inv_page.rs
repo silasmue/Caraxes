@@ -302,7 +302,8 @@ impl InvPage {
 
     /// A trapped write: stored as the guest would store it, found by the next scan.
     pub fn write(&self, off: u64, data: &[u8]) {
-        for (i, &b) in data.iter().enumerate() {
+        // Past the page's end nothing is stored.
+        for (i, &b) in data.iter().take((PAGE - off % PAGE) as usize).enumerate() {
             let o = off + i as u64;
             let shift = (o & 3) * 8;
             let w = self.word(o);
