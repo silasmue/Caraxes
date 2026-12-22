@@ -197,8 +197,8 @@ pub struct Bar0 {
     um_page: Option<std::sync::Arc<crate::um_page::UmPage>>,
     /// The display kick page (`CARAXES_DISPLAY_KICK_PAGE=1`, display/chan_page.rs).
     chan_page: Option<std::sync::Arc<crate::display::chan_page::ChanPage>>,
-    /// An optional exact read-only window USERD page. Unlike `chan_page`, every
-    /// guest write to this page stays on the ordinary trapped BAR0 path.
+    /// The optional exact read-only window USERD pages. Unlike `chan_page`, every
+    /// guest write to them stays on the ordinary trapped BAR0 path.
     ro_chan_page: Option<std::sync::Arc<crate::display::ro_chan_page::RoChanPage>>,
 }
 

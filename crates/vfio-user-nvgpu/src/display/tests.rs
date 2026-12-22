@@ -793,6 +793,62 @@ fn core_pio_blanking_and_scan_line() {
     assert!(n[0].contains("read-only"), "{n:?}");
 }
 
+/// With the exact display page the guest's status reads do not trap, so a scan line past a
+/// tick comes with that tick's status already in the page, however late the display clock is.
+/// Without the page the status read catches up itself, and the scan line read does not.
+#[test]
+fn scan_line_never_runs_ahead_of_the_exact_display_page() {
+    use fe_page::{FePage, Mode};
+    let intr = crate::intr_page::IntrPage::create(
+        16 << 20, 0xb8_1000, crate::fixture::rtx2070().chip.data().identity,
+        crate::intr::IntrShared::new(), crate::intr_page::Config::default(),
+    ).unwrap();
+    let page = FePage::create_with_mode(&intr, Mode::ReadOnlyDisplay, Box::new(|| {})).unwrap();
+    let mut fb = FakeFb::new(1 << 20);
+    let mem = GuestMemory::new();
+    let scan = CORE_USERD + CORE_GET_RG_SCAN_LINE;
+    for paged in [true, false] {
+        let mut disp = display();
+        if paged {
+            disp.eng().attach_page(page.clone());
+        }
+        let mut armed = BTreeMap::new();
+        armed.insert(0x300, 0x1 | (8 << 8));
+        armed.insert(0x2000 + 0x64, 2200 | (1125 << 16));
+        armed.insert(0x2000 + 0x0C, 148_500_000);
+        armed.insert(0x2000 + 0x4C, 1920 | (1080 << 16));
+        disp.eng().core_update(&armed, engine::now_ns(), &mut fb, &mem);
+        let en = engine::FE_RM_INTR_EN_HEAD_TIMING;
+        if paged {
+            assert!(disp.eng().write_exact_page(&page, en, &engine::LAST_DATA.to_le_bytes()));
+        } else {
+            disp.write32(en, engine::LAST_DATA, &mem, &mut fb).unwrap();
+        }
+        assert_eq!(disp.eng().irq().dispatch(), 0);
+        // The head's last tick lies two and a half periods back: the clock is late.
+        {
+            let mut e = disp.eng();
+            let period = e.heads[0].period_ns;
+            e.heads[0].t0_ns = engine::now_ns() - 5 * period / 2;
+        }
+        // Another core register and a head the chip has not are no scan lines.
+        for off in [CORE_USERD + 0x200, scan + 16, scan + 1] {
+            assert!(!disp.scan_line_ahead_of_page(off), "{off:#x}");
+        }
+        assert!(!disp.scan_line_ahead_of_page(0) && !disp.scan_line_ahead_of_page(WIN_USERD + CORE_GET_RG_SCAN_LINE));
+        disp.read32_io(CORE_USERD + 0x200, &mut fb, &mem).unwrap();
+        assert_eq!(disp.eng().irq().dispatch(), 0, "no other core register advances the engine");
+        disp.read32_io(scan, &mut fb, &mem).unwrap();
+        if paged {
+            assert_eq!(page.read32(engine::FE_RM_INTR_DISPATCH), 1);
+            assert_eq!(page.read32(engine::FE_EVT_STAT_HEAD_TIMING) & engine::LAST_DATA, engine::LAST_DATA);
+        } else {
+            assert_eq!(disp.eng().irq().dispatch(), 0);
+            assert_eq!(disp.read32_io(engine::FE_RM_INTR_DISPATCH, &mut fb, &mem), Some(1));
+        }
+    }
+}
+
 /// `dump auto`: window 0's scanout is written after a new latch, not again before the period,
 /// and the pixels come out of the pitch layout in the right order.
 #[test]

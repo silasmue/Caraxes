@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! An exact read-only BAR0 view of one emulated window-channel USERD page.
+//! An exact read-only BAR0 view of the emulated window-channel USERD pages: all of them
+//! with `CARAXES_DISPLAY_PAGE=ro`, one with `CARAXES_DISPLAY_WINDOW_RO`.
 //!
-//! Opt-in through `CARAXES_DISPLAY_WINDOW_RO`. A caller must offer `area()` as a read-only
+//! A caller must offer `area()` as a read-only
 //! sparse mapping and leave *every* store trapped. `Display` publishes changed
 //! PUT/GET, method, and latch dwords as it applies trapped writes; a full
 //! `refresh` is for initial publication and reset. The production caller must
 //! serialize display writes and publication with the device mutex. Reset must drain old
 //! operations and refresh the new display before the guest resumes. The page is
-//! guest-owned emulated state in the interrupt memfd, never a host BAR mapping.
+//! guest-owned emulated state, never a host BAR mapping, in the file of the read-only
+//! pages, which nobody can map writable (intr_page.rs `map_ro_page`).
 //! It must not overlap the writable legacy kick-page area.
 //!
 //! The whole page is eligible: `Display::read32` owns all 1024 dwords, including
@@ -16,7 +18,7 @@
 //! have no clock, interrupt acknowledgement, or read-to-clear registers. The core
 //! page is excluded because its scan-line register advances with time.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::{Display, WIN_USERD};
@@ -24,9 +26,10 @@ use crate::intr_page::{IntrPage, Mapping, PAGE};
 
 const WINDOW_PAGES: u64 = 32;
 
+/// One window's page or the consecutive pages of all windows.
 pub struct RoChanPage {
     base: u64,
-    map: Mapping,
+    maps: Vec<Mapping>,
     owner: Weak<IntrPage>,
 }
 
@@ -40,11 +43,32 @@ impl RoChanPage {
         {
             return Err(format!("BAR0 {base:#x}: not a window-channel USERD page"));
         }
+        Self::map(intr, base, 1)
+    }
+
+    /// The pages of all window instances.
+    pub fn create_all(intr: &Arc<IntrPage>) -> Result<Self, String> {
+        Self::map(intr, WIN_USERD, WINDOW_PAGES)
+    }
+
+    fn map(intr: &Arc<IntrPage>, base: u64, pages: u64) -> Result<Self, String> {
         Ok(Self {
             base,
-            map: intr.map_page(base)?,
+            maps: (0..pages)
+                .map(|i| intr.map_ro_page(base + i * PAGE))
+                .collect::<Result<_, _>>()?,
             owner: Arc::downgrade(intr),
         })
+    }
+
+    fn len(&self) -> u64 {
+        self.maps.len() as u64 * PAGE
+    }
+
+    /// The word at the dword-aligned `off`, inside the pages.
+    fn word(&self, off: u64) -> &AtomicU32 {
+        let rel = off - self.base;
+        self.maps[(rel / PAGE) as usize].word(rel % PAGE)
     }
 
     /// Attachment must use the same VM's interrupt memfd; a weak identity does
@@ -56,7 +80,7 @@ impl RoChanPage {
     }
 
     pub fn area(&self) -> (u64, u64) {
-        (self.base, PAGE)
+        (self.base, self.len())
     }
 
     pub fn covers_range(&self, off: u64, len: usize) -> bool {
@@ -64,7 +88,7 @@ impl RoChanPage {
             && off >= self.base
             && off
                 .checked_add(len as u64)
-                .is_some_and(|end| end <= self.base + PAGE)
+                .is_some_and(|end| end <= self.base + self.len())
     }
 
     /// Publish every dword from the ordinary BAR0 display model. Initial
@@ -75,15 +99,9 @@ impl RoChanPage {
         if !display.enabled {
             return Err("read-only window page needs an enabled display".into());
         }
-        let mut words = [0u32; (PAGE / 4) as usize];
-        for (i, value) in words.iter_mut().enumerate() {
-            let off = self.base + (i as u64) * 4;
-            *value = display.window_word(off);
-        }
-        for (i, value) in words.into_iter().enumerate() {
-            self.map
-                .word((i as u64) * 4)
-                .store(value, Ordering::Release);
+        for off in (self.base..self.base + self.len()).step_by(4) {
+            self.word(off)
+                .store(display.window_word(off), Ordering::Release);
         }
         Ok(())
     }
@@ -91,8 +109,8 @@ impl RoChanPage {
     /// Erase the previous client's image before model replacement. A failed
     /// attachment then cannot expose any of that client's register values.
     pub fn clear(&self) {
-        for rel in (0..PAGE).step_by(4) {
-            self.map.word(rel).store(0, Ordering::Release);
+        for off in (self.base..self.base + self.len()).step_by(4) {
+            self.word(off).store(0, Ordering::Release);
         }
     }
 
@@ -109,10 +127,8 @@ impl RoChanPage {
         if !display.enabled {
             return Err("read-only window page needs an enabled display".into());
         }
-        let value = display.window_word(off);
-        self.map
-            .word(off - self.base)
-            .store(value, Ordering::Release);
+        self.word(off)
+            .store(display.window_word(off), Ordering::Release);
         Ok(())
     }
 
@@ -120,8 +136,7 @@ impl RoChanPage {
     /// expected; an in-page dword uses the same infallible decoder as read32.
     pub(crate) fn publish_if_covered(&self, display: &Display, off: u64) {
         if off % 4 == 0 && self.covers_range(off, 4) {
-            self.map
-                .word(off - self.base)
+            self.word(off)
                 .store(display.window_word(off), Ordering::Release);
         }
     }
@@ -133,9 +148,9 @@ impl RoChanPage {
             return false;
         }
         for (i, byte) in data.iter_mut().enumerate() {
-            let rel = off - self.base + i as u64;
-            let value = self.map.word(rel & !3).load(Ordering::Acquire);
-            *byte = (value >> ((rel & 3) * 8)) as u8;
+            let off = off + i as u64;
+            let value = self.word(off & !3).load(Ordering::Acquire);
+            *byte = (value >> ((off & 3) * 8)) as u8;
         }
         true
     }
@@ -164,7 +179,7 @@ mod tests {
         let f = memfd(base + PAGE);
         RoChanPage {
             base,
-            map: Mapping::new(f.as_raw_fd(), base).unwrap(),
+            maps: vec![Mapping::new(f.as_raw_fd(), base).unwrap()],
             owner: Weak::new(),
         }
     }
@@ -182,14 +197,13 @@ mod tests {
     }
 
     fn equal_full_page(page: &RoChanPage, display: &mut Display) {
-        for rel in (0..PAGE).step_by(4) {
+        for off in (page.base..page.base + page.len()).step_by(4) {
             let mut actual = [0u8; 4];
-            assert!(page.read(page.base + rel, &mut actual));
+            assert!(page.read(off, &mut actual));
             assert_eq!(
                 u32::from_le_bytes(actual),
-                display.read32(page.base + rel).unwrap(),
-                "BAR0 {:#x}",
-                page.base + rel
+                display.read32(off).unwrap(),
+                "BAR0 {off:#x}"
             );
         }
     }
@@ -332,6 +346,66 @@ mod tests {
         equal_full_page(&page, &mut fresh);
         assert!(page.read(base + CHN_ARMED + 0x22c, &mut armed));
         assert_eq!(u32::from_le_bytes(armed), 0);
+    }
+
+    /// `CARAXES_DISPLAY_PAGE=ro`: one image of all windows. Kicks and trapped stores of
+    /// several windows change their own page only, and every dword stays the model's.
+    #[test]
+    fn pages_of_all_windows_follow_the_model() {
+        let intr = IntrPage::create(
+            16 << 20,
+            0xb8_1000,
+            crate::fixture::rtx2070().chip.data().identity,
+            crate::intr::IntrShared::new(),
+            crate::intr_page::Config::default(),
+        )
+        .unwrap();
+        let page = Arc::new(RoChanPage::create_all(&intr).unwrap());
+        assert_eq!(page.area(), (0x69_0000, 0x2_0000));
+        assert!(page.belongs_to(&intr));
+        assert!(page.covers_range(0x6a_fffc, 4) && !page.covers_range(0x6a_fffd, 4));
+        assert!(!page.covers_range(0x68_ffff, 1) && !page.covers_range(0x6b_0000, 1));
+        let mut display = display();
+        display.attach_ro_chan_page(page.clone()).unwrap();
+        intr.seal_ro().unwrap();
+        equal_full_page(&page, &mut display);
+
+        let mut mem = GuestMemory::new();
+        let f = memfd(PAGE);
+        mem.map(0x10_0000, PAGE, 0, &f).unwrap();
+        let mut fb = FakeFb::new(1 << 20);
+        for (window, value) in [(0u32, 0x11u32), (5, 0x22), (31, 0x33)] {
+            let base = WIN_USERD + u64::from(window) * PAGE;
+            for (i, word) in [1u32 << 18 | 0x22c, value, 1 << 18 | 0x200, 0].iter().enumerate() {
+                assert!(mem.write(0x10_0000 + (i as u64) * 4, &word.to_le_bytes()));
+            }
+            let mut push = vec![0; d::PUSHBUFFER_SIZE];
+            super::super::put32(&mut push, d::PUSHBUFFER_HCLASS, d::NVC57E_WINDOW_CHANNEL_DMA);
+            super::super::put32(&mut push, d::PUSHBUFFER_CHANNEL_INSTANCE, window);
+            super::super::put32(&mut push, d::PUSHBUFFER_ADDRESS_SPACE, 1);
+            push[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+            push[16..24].copy_from_slice(&0xfffu64.to_le_bytes());
+            push[d::PUSHBUFFER_VALID] = 1;
+            display.control(d::CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER, &push).unwrap();
+            let mut alloc = vec![0; d::CHANNELDMA_ALLOC_SIZE];
+            super::super::put32(&mut alloc, d::CHANNEL_ALLOC_INSTANCE, window);
+            display.alloc(d::NVC57E_WINDOW_CHANNEL_DMA, &alloc).unwrap();
+            display.write32(base, 16, &mem, &mut fb).unwrap();
+            display.write32(base + 0x230, !value, &mem, &mut fb).unwrap();
+            equal_full_page(&page, &mut display);
+            let word = |off| {
+                let mut b = [0; 4];
+                assert!(page.read(base + off, &mut b));
+                u32::from_le_bytes(b)
+            };
+            assert_eq!((word(0), word(4)), (16, 16), "GET follows PUT");
+            assert_eq!(word(CHN_ARMED + 0x22c), value, "window {window}");
+            assert_eq!(word(0x230), !value);
+        }
+        page.clear();
+        assert!((page.base..page.base + page.len()).step_by(4).all(|off| {
+            page.word(off).load(Ordering::Relaxed) == 0
+        }));
     }
 
     #[test]

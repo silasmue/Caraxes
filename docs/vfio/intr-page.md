@@ -408,7 +408,7 @@ Pass criteria:
 | `CARAXES_INTR_PAGE` | off | `1`: offer page 0 and the VF interrupt tree page as memory (needs `CARAXES_DOORBELL_POLL=spin\|hybrid`) |
 | `CARAXES_INTR_PAGE_SLEEP_MS` | 1 | hybrid: the longest blocking wait of the reactor while the page is on |
 | `CARAXES_INTR_PAGE_RETRIGGER_MS` | 10 | the watchdog period; 0 turns the watchdog off (also for the display page's markers) |
-| `CARAXES_DISPLAY_PAGE` | off | `1`: offer the display front-end page 0x611000 as memory too (needs `CARAXES_INTR_PAGE=1` and `--display`, §10) |
+| `CARAXES_DISPLAY_PAGE` | off | `1`: offer the display front-end page 0x611000 as memory too (needs `CARAXES_INTR_PAGE=1` and `--display`, §10); `ro`: that page and every window channel's page as memory the guest only reads (§10.8); `exact-ro`: the first page alone |
 | `CARAXES_MSI_REARM_IOEVENTFD` | off | `1`: the MSI re-arm write (`NV_XVE_CYA_2`, BAR0 0x88704) as an ioeventfd read by the token pool's reactor (needs `CARAXES_DOORBELL_TOKENS=N`, §4) |
 | `CARAXES_BAR2_FLUSH_DEFER_US` | off | microseconds (2 to 5000, `on` = 2000): a BAR2 flush read owes its memfd sync instead of running it; paid by the next consumer or by the reactor at the bound (needs `CARAXES_BAR2_MEMFD=1` and `CARAXES_INTR_PAGE=1`, §11.2) |
 | `CARAXES_INVALIDATE_PAGE` | off | `1`: offer the VF MMU invalidate page 0xb83000 as memory; the reactor runs each `TRIGGER` (needs `CARAXES_INTR_PAGE=1` and the boot model, §11.3) |
@@ -744,6 +744,42 @@ latency measurements. The global default remains 200 us. See
 `docs/research/linux-graphics-optimization-2026-09-27.md` for the workload,
 separate backend and VMM CPU figures, native-Wayland limitations, and raw
 artifact paths. NVENC was not exercised in this validation.
+### 10.8 The whole display status read-only (`CARAXES_DISPLAY_PAGE=ro`, 2026-12-22)
+
+One setting for Windows and Linux: the page 0x611000 as in `exact-ro` (ordinary register
+values, no tag, no marker) and the USERD pages of all 32 window channels, 0x690000 to
+0x6affff (display/ro_chan_page.rs), as memory the guest only reads. Every store still traps.
+
+- What it removes. The access traces of a Windows desktop with DWM flips (runs `no9-wa` and
+  `no9-wb`, driver 617, display page off) hold per flip of window 0: about 1.0 and 0.8 reads of
+  `GET` 0x690004, 0.9 and 0.7 of `PUT` 0x690000, 1.0 and 1.0 of the ARMED `SET_PARAMS`
+  0x690a2c; the reads of 0x611000 beside them (`DISPATCH`, `STAT_CTRL_DISP`,
+  `STAT_HEAD_TIMING`, `EVT_STAT`) are 40 to 60 per vblank.
+- What stays trapped. `GET_RG_SCAN_LINE` 0x680220, once per flip: a clock, which memory could
+  only show with a thread that writes it all the time. The `PUT` writes (three of window 0, one
+  of its immediate channel per flip) and the ack of the head event: writes. The window-immediate
+  and cursor pages: under ten reads in a whole run.
+- Read-only by construction. The pages lie in a memfd of their own (`IntrPage::map_ro_page`),
+  which leaves the device sealed with `F_SEAL_FUTURE_WRITE` (`IntrPage::seal_ro`): the
+  device's mappings, made before, still write; any later writable shared mapping fails. A VMM
+  that forgets to map the pages read-only cannot start, instead of giving the guest a page
+  whose stores nobody sees. The interrupt tree stays in the writable file, so the display
+  does not force the tree's exact mode.
+- The descriptor of the second file reaches the VMM with the vfio-user capability
+  `VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS` (vendor/vfio-user-rs). A VMM that does not announce
+  `sparse_mmap_fds` is not told of the pages and they stay trapped: correct, without the gain.
+  `x_readonly_mmap_areas` is not needed for them.
+- Order. The status is in the page before the interrupt is raised (§10.3), a kick's ARMED
+  words before its `UPDATE` can complete. A scan line comes from the clock at the moment of its
+  read, while the status waits for the display clock's thread, which can be late; so a read of
+  the scan line lets the engine catch up first (`Display::scan_line_ahead_of_page`), and no line
+  past a tick is seen before that tick's notifiers, timestamps and status.
+- Start-up refusals: without `--host-exec`, `--boot-model` or `--display`; with
+  `CARAXES_DISPLAY_WINDOW_RO`; and if the seal fails. `1` with its writable kick page is
+  another value of the same variable.
+
+Not measured yet: the gain on a GPU guest.
+
 ## 11. The desktop with the recommended configuration, and the next windows (2026-09-25)
 
 Written 2026-09-25 for the operator's direction "optimise the desktop". Runs:

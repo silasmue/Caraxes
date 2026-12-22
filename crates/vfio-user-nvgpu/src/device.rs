@@ -30,7 +30,7 @@ use vfio_bindings::bindings::vfio::{
 };
 use vfio_user::{
     DmaMapFlags, DmaUnmapFlags, IoEventFdSubRegion, IrqInfo, ServerBackend, ServerRegion,
-    SparseArea,
+    SparseArea, SparseAreaFd,
 };
 
 use crate::bar0::{Bar0, WriteEffect};
@@ -909,6 +909,10 @@ pub struct Bar0Areas {
     pub fd: std::os::fd::RawFd,
     /// (offset, size): the interrupt page's two pages, and the display page when on.
     pub areas: Vec<(u64, u64)>,
+    /// The pages the guest may only read: their file, sealed against writable mappings
+    /// (`IntrPage::seal_ro`), and their areas, each at its BAR0 offset in that file too. A
+    /// client that takes one file for all areas is not told of them; they stay trapped.
+    pub read_only: Option<(std::os::fd::RawFd, Vec<(u64, u64)>)>,
 }
 
 /// The region table with the P21 BAR1 area and the interrupt page's BAR0 areas, each when
@@ -923,21 +927,19 @@ pub fn regions_with_pages(
     let mut r = regions_with_bar2(board, bar1, bar2);
     if let Some(a) = bar0 {
         let size = region_size(board, VFIO_PCI_BAR0_REGION_INDEX);
-        if a.areas.iter().all(|&(o, l)| l > 0 && o + l <= size) {
+        let (ro_fd, ro_areas) = a.read_only.unwrap_or_default();
+        if a.areas.iter().chain(&ro_areas).all(|&(o, l)| l > 0 && o + l <= size) {
+            let area = |(offset, size), fd| SparseArea {
+                area: vfio_bindings::bindings::vfio::vfio_region_sparse_mmap_area { offset, size },
+                fd,
+            };
             let b0 = &mut r[VFIO_PCI_BAR0_REGION_INDEX as usize];
             b0.region_info.flags |= VFIO_REGION_INFO_FLAG_MMAP;
             b0.region_info.offset = 0;
-            b0.sparse_areas = a
-                .areas
-                .iter()
-                .map(|&(offset, size)| SparseArea {
-                    area: vfio_bindings::bindings::vfio::vfio_region_sparse_mmap_area {
-                        offset,
-                        size,
-                    },
-                    fd: None,
-                })
-                .collect();
+            b0.sparse_areas = a.areas.into_iter().map(|a| area(a, None)).collect();
+            b0.sparse_areas.extend(ro_areas.into_iter().map(|a| {
+                area(a, Some(SparseAreaFd { fd: ro_fd, offset: a.0 }))
+            }));
             b0.mmap_fd = Some(a.fd);
         }
     }
@@ -4323,6 +4325,7 @@ mod tests {
         let areas = Bar0Areas {
             fd: 9,
             areas: vec![(0, 0x1000), (0xb8_1000, 0x1000)],
+            read_only: None,
         };
         let r = regions_with_pages(&board, None, None, Some(areas.clone()));
         let b0 = &r[VFIO_PCI_BAR0_REGION_INDEX as usize];
@@ -4345,9 +4348,16 @@ mod tests {
         let bad = Bar0Areas {
             fd: 9,
             areas: vec![(0, 0x1000), (16 << 20, 0x1000)],
+            read_only: None,
         };
         let r = regions_with_pages(&board, None, None, Some(bad));
         assert!(r[0].mmap_fd.is_none());
+        let bad = Bar0Areas {
+            read_only: Some((8, vec![(16 << 20, 0x1000)])),
+            ..areas.clone()
+        };
+        let r = regions_with_pages(&board, None, None, Some(bad));
+        assert!(r[0].mmap_fd.is_none() && r[0].sparse_areas.is_empty());
         // The doorbell's sub-regions still declare next to the areas.
         let path = std::env::temp_dir().join(format!("nvgpu-intrpage-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -4358,6 +4368,61 @@ mod tests {
         }
         drop(server);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The read-only pages reach a client over the socket: their areas come with a file of
+    /// their own that maps read-only only, the writable pages with the interrupt page's.
+    #[test]
+    fn read_only_pages_reach_the_client_in_a_file_it_cannot_map_writable() {
+        use crate::display::fe_page::{FePage, Mode, FE_PAGE};
+        use crate::display::ro_chan_page::RoChanPage;
+        let intr = crate::intr_page::IntrPage::create(
+            16 << 20, 0xb8_1000, crate::fixture::rtx2070().chip.data().identity,
+            crate::intr::IntrShared::new(), crate::intr_page::Config::default(),
+        ).unwrap();
+        let fe = FePage::create_with_mode(&intr, Mode::ReadOnlyDisplay, Box::new(|| {})).unwrap();
+        let windows = RoChanPage::create_all(&intr).unwrap();
+        let board = crate::board::Board::load("rtx2070").unwrap();
+        let path = std::env::temp_dir().join(format!("nvgpu-ropages-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let areas = Bar0Areas {
+            fd: intr.raw_fd(),
+            areas: intr.areas().to_vec(),
+            read_only: Some((intr.seal_ro().unwrap(), vec![fe.area(), windows.area()])),
+        };
+        let r = regions_with_pages(&board, None, None, Some(areas));
+        let server = vfio_user::Server::new(&path, false, irqs(), r).unwrap();
+        let mut device = rtx2070_device();
+        let thread = std::thread::spawn(move || server.run(&mut device).map_err(|e| e.to_string()));
+        let client = vfio_user::Client::new(&path).unwrap();
+        let bar0 = client.region(VFIO_PCI_BAR0_REGION_INDEX).unwrap();
+        let expected = [
+            (0, 0x1000, true),
+            (0xb8_1000, 0x1000, true),
+            (FE_PAGE, 0x1000, false),
+            (crate::display::WIN_USERD, 0x2_0000, false),
+        ];
+        assert_eq!(bar0.sparse_areas.len(), expected.len());
+        for (i, (offset, size, writable)) in expected.into_iter().enumerate() {
+            assert_eq!((bar0.sparse_areas[i].offset, bar0.sparse_areas[i].size), (offset, size));
+            let file = bar0.sparse_area_file(i).unwrap();
+            assert_eq!(file.start(), offset);
+            for (prot, works) in [(libc::PROT_READ, true), (libc::PROT_READ | libc::PROT_WRITE, writable)] {
+                // SAFETY: a fresh shared mapping of `size` bytes, released below.
+                unsafe {
+                    let m = libc::mmap(
+                        std::ptr::null_mut(), size as usize, prot, libc::MAP_SHARED,
+                        std::os::fd::AsRawFd::as_raw_fd(file.file()), offset as libc::off_t,
+                    );
+                    assert_eq!(m != libc::MAP_FAILED, works, "{offset:#x} prot {prot}");
+                    if works {
+                        libc::munmap(m, size as usize);
+                    }
+                }
+            }
+        }
+        client.shutdown().unwrap();
+        thread.join().unwrap().unwrap();
     }
 
     #[test]

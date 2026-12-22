@@ -15,8 +15,10 @@
 //!
 //! `exact-ro` instead publishes ordinary register values and applies every guest write
 //! synchronously through a read-only VMM slot. It never scans shared bytes, inserts
-//! tags/markers, or retriggers a watchdog; current-engine ownership protects reset.
-//! The tagged mode below remains the behavior of `1`/`on`.
+//! tags/markers, or retriggers a watchdog; current-engine ownership protects reset. Its
+//! page lies in a file that cannot be mapped writable (intr_page.rs `map_ro_page`).
+//! `ro` is the whole read-only display: that page and every window channel's page
+//! (ro_chan_page.rs). The tagged mode below remains the behavior of `1`/`on`.
 //!
 //! What a memory word cannot report: a store of the value it already holds. So
 //! - `FE_EVT_STAT_HEAD_TIMING(h)` shows `TAG` (bit 31, no field) beside the pending bits;
@@ -62,6 +64,8 @@ pub const MARKER_SPIN: Duration = Duration::from_millis(20);
 pub enum Mode {
     LegacyTagged,
     ExactReadOnly,
+    /// `ExactReadOnly` with the window channels' pages (ro_chan_page.rs).
+    ReadOnlyDisplay,
 }
 
 impl Mode {
@@ -69,7 +73,18 @@ impl Mode {
         match self {
             Self::LegacyTagged => "1",
             Self::ExactReadOnly => "exact-ro",
+            Self::ReadOnlyDisplay => "ro",
         }
+    }
+
+    /// Ordinary register values in a page the guest only reads.
+    pub fn exact(self) -> bool {
+        self != Self::LegacyTagged
+    }
+
+    /// Whether every window channel's page is read-only memory too.
+    pub fn window_pages(self) -> bool {
+        self == Self::ReadOnlyDisplay
     }
 
     pub fn automatic_kicks(self) -> bool {
@@ -95,7 +110,8 @@ pub fn parse_mode(v: Option<&str>, intr_page: bool, display: bool) -> Result<Opt
         "1" | "on" => Some(Mode::LegacyTagged),
         "exact-ro" if v == Some("exact-ro") => Some(Mode::ExactReadOnly),
         "exact-ro" => return Err(format!("{DISPLAY_PAGE_ENV}: exact-ro requires canonical spelling without whitespace")),
-        v => return Err(format!("{DISPLAY_PAGE_ENV}={v:?}: 0, 1 or exact-ro")),
+        "ro" => Some(Mode::ReadOnlyDisplay),
+        v => return Err(format!("{DISPLAY_PAGE_ENV}={v:?}: 0, 1, ro or exact-ro")),
     };
     if mode.is_some() && !intr_page {
         return Err(format!("{DISPLAY_PAGE_ENV} needs the interrupt page (host execution)"));
@@ -258,8 +274,9 @@ pub struct FePage {
 }
 
 impl FePage {
-    /// Map [`FE_PAGE`] from the interrupt page's memfd; raises go through the display
-    /// clock (engine.rs `Ticker::raise`).
+    /// Map [`FE_PAGE`] from the interrupt page's memfd (the exact modes: from the file of
+    /// its read-only pages); raises go through the display clock (engine.rs
+    /// `Ticker::raise`).
     pub fn create(intr: &IntrPage) -> Result<Arc<Self>, String> {
         Self::create_mode(intr, Mode::LegacyTagged)
     }
@@ -273,7 +290,11 @@ impl FePage {
     }
 
     pub fn create_with_mode(intr: &IntrPage, mode: Mode, raise: Raise) -> Result<Arc<Self>, String> {
-        let map = intr.map_page(FE_PAGE)?;
+        let map = if mode.exact() {
+            intr.map_ro_page(FE_PAGE)?
+        } else {
+            intr.map_page(FE_PAGE)?
+        };
         let page = FePage {
             mode,
             map,
@@ -301,7 +322,7 @@ impl FePage {
     }
 
     pub fn exact_readonly(&self) -> bool {
-        self.mode == Mode::ExactReadOnly
+        self.mode.exact()
     }
 
     pub fn covers_range(&self, off: u64, len: usize) -> bool {
@@ -878,6 +899,18 @@ mod tests {
         assert_eq!(parse_mode(None, false, false).unwrap(), None);
         assert_eq!(parse_mode(Some("off"), true, true).unwrap(), None);
         assert_eq!(parse_mode(Some("exact-ro"), true, true).unwrap(), Some(Mode::ExactReadOnly));
+        assert_eq!(parse_mode(Some("ro"), true, true).unwrap(), Some(Mode::ReadOnlyDisplay));
+        assert!(parse_mode(Some("ro"), false, true).is_err());
+        assert!(parse_mode(Some("ro"), true, false).is_err());
+        assert!(parse_mode(Some("read-only"), true, true).is_err());
+        for (mode, exact, windows, kicks) in [
+            (Mode::LegacyTagged, false, false, true),
+            (Mode::ExactReadOnly, true, false, false),
+            (Mode::ReadOnlyDisplay, true, true, false),
+        ] {
+            assert_eq!((mode.exact(), mode.window_pages(), mode.automatic_kicks()), (exact, windows, kicks));
+            assert_eq!(parse_mode(Some(mode.name()), true, true).unwrap(), Some(mode));
+        }
         assert!(parse_mode(Some(" exact-ro "), true, true).is_err());
         assert!(parse_mode(Some("\u{a0}exact-ro\u{a0}"), true, true).is_err());
         assert!(parse_mode(Some("exact-ro"), false, true).is_err());

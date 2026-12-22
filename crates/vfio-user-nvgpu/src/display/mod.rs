@@ -347,7 +347,7 @@ pub struct Display {
     pub chan_state: BTreeMap<u64, ChanState>,
     /// Latched writes to display pages without a model.
     latched: BTreeMap<u64, u32>,
-    /// Optional exact read-only view of one window USERD page. Its memfd belongs
+    /// Optional exact read-only view of one or all window USERD pages. Its memfd belongs
     /// to this VM. Production callers serialize publication with the device lock.
     ro_chan_page: Option<std::sync::Arc<ro_chan_page::RoChanPage>>,
     /// Legacy writable USERD image owned by this device, reattached after reset.
@@ -1817,11 +1817,25 @@ impl Display {
     /// A guest read through BAR0: the clock advances first (engine.rs), so the
     /// interrupt handler sees the state of now, with the notifiers already written.
     pub fn read32_io(&mut self, off: u64, fb: &mut FakeFb, mem: &GuestMemory) -> Option<u32> {
-        if self.enabled && engine::Engine::handles(off) {
+        if self.enabled && (engine::Engine::handles(off) || self.scan_line_ahead_of_page(off)) {
             self.eng().catch_up(engine::now_ns(), fb, mem);
             self.maybe_auto_dump(fb, mem);
         }
         self.read32(off)
+    }
+
+    /// Whether a read of `off` shows the guest a scan line that may lie past a tick the
+    /// exact display page (fe_page.rs) does not show yet: the guest reads the status there
+    /// without a trap, so nothing but the display clock, which may run late, would bring
+    /// it up to the line. The caller lets the engine catch up first; a line in the blank is
+    /// then never seen before the tick's completions, timestamps and status.
+    fn scan_line_ahead_of_page(&self, off: u64) -> bool {
+        if !(CORE_USERD..WIN_USERD).contains(&off) {
+            return false;
+        }
+        let e = self.eng();
+        let head = core_pio_head(off - CORE_USERD, CORE_GET_RG_SCAN_LINE, e.heads.len());
+        e.exact_page() && head.is_some()
     }
 
     /// Whether the display interrupt line is asserted (the FE's status, engine.rs).
