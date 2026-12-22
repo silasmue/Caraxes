@@ -204,6 +204,9 @@ struct CeKey {
     dst: u64,
     lines: u64,
     bytes_per_line: u64,
+    /// The remap components: the progress is whole elements of them, and the guest may
+    /// change the push between two slices.
+    components: u32,
 }
 
 /// Where a sliced transfer continues: the row and the byte offset in it.
@@ -782,6 +785,10 @@ fn rd64(b: &[u8], off: usize) -> u64 {
 /// (`alloc_channel.h:51-56`) at `off`.
 fn mem_desc(b: &[u8], off: usize) -> Option<Target> {
     let base = rd64(b, off + v::MEM_DESC_BASE);
+    // No physical address is wider; the offsets added to it later cannot wrap then.
+    if base >> 52 != 0 {
+        return None;
+    }
     match rd32(b, off + v::MEM_DESC_ADDRESS_SPACE) {
         ADDR_FBMEM => Some(Target::Fb(base)),
         ADDR_SYSMEM => Some(Target::Sys(base)),
@@ -2676,7 +2683,7 @@ impl Registry {
         while ch.gp_get != gp_put % entries && guard < entries {
             guard += 1;
             let mut e = [0u8; 8];
-            let entry_va = ch.gpfifo_va + 8 * ch.gp_get as u64;
+            let entry_va = ch.gpfifo_va.wrapping_add(8 * ch.gp_get as u64);
             let fetched = {
                 let _spent = crate::dlock::Spend::new(crate::dlock::Part::Fetch);
                 mem.read_va(root, entry_va, &mut e)
@@ -2960,8 +2967,8 @@ impl Registry {
                     )))
                 };
                 match r {
-                    Ok(Some(n)) => notes.push(n),
-                    Ok(None) => {}
+                    Ok(Some(n)) if notes.len() < MAX_SEGMENT_NOTES => notes.push(n),
+                    Ok(_) => {}
                     Err(MethodError::Blocked(n)) => {
                         notes.push(n);
                         if diagnose && a == 0x1C {
@@ -3876,6 +3883,7 @@ impl Registry {
                 dst,
                 lines,
                 bytes_per_line,
+                components: c.remap_components,
             };
             let row_at = |base: u64, pitch: u32, line: u64| {
                 base.checked_add(if multi { line * pitch as u64 } else { 0 })
@@ -4407,6 +4415,9 @@ enum Stop {
 /// invalidates to (the page directory each names, `None`: all); returns the trace notes.
 pub type OnInvalidates<'a> = dyn FnMut(&Registry, &mut GpuMem, &[Option<Target>]) -> Vec<String> + 'a;
 
+/// The notes one pushbuffer segment leaves: a segment may hold two million methods.
+const MAX_SEGMENT_NOTES: usize = 4096;
+
 /// Rounds of invalidate, shadow apply and continue per doorbell; a channel still stopped
 /// after them continues through the held-doorbell replay (its invalidates are handed over).
 const MAX_INVALIDATE_ROUNDS: usize = 256;
@@ -4690,6 +4701,8 @@ fn reduce(op: u32, unsigned: bool, old: u32, p: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod hostile;
 
     const TURING_CHANNEL_GPFIFO_A: u32 = 0xC46F;
     const TURING_DMA_COPY_A: u32 = 0xC5B5;

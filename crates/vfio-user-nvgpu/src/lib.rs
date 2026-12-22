@@ -98,3 +98,5 @@ pub mod ver;
 mod costume;
 #[cfg(test)]
 pub(crate) mod fixture;
+#[cfg(test)]
+pub(crate) mod hostile;

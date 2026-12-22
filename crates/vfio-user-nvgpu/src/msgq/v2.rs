@@ -203,7 +203,8 @@ impl QueueArgs {
             || count > 4096
             || a.cmd_queue_offset == 0
             || a.stat_queue_offset <= a.cmd_queue_offset
-            || a.stat_queue_offset >= count * 4096
+            // The status queue holds its header page and at least one slot.
+            || a.stat_queue_offset.saturating_add(2 * ELEMENT_SIZE_MIN as u64) > count * 4096
         {
             return Err(format!("implausible queue arguments: {a:?}"));
         }
@@ -293,7 +294,7 @@ impl TxHeaderV2 {
                 self.size, self.msg_size
             ));
         }
-        if self.entry_off < TX_HEADER_SIZE as u32 || size < self.entry_off + msg_size {
+        if self.entry_off < TX_HEADER_SIZE as u32 || self.entry_off.checked_add(msg_size).is_none_or(|e| size < e) {
             return Err(format!("entryOff {:#x} does not fit", self.entry_off));
         }
         if self.msg_count != (size - self.entry_off) / msg_size {

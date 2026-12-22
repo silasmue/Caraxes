@@ -40,6 +40,7 @@ use crate::guestmem::GuestMemory;
 // NV_STATUS values (src/common/sdk/nvidia/inc/nvstatuscodes.h).
 pub const NV_OK: u32 = 0x00;
 pub const NV_ERR_INSERT_DUPLICATE_NAME: u32 = 0x19;
+pub const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1A;
 pub const NV_ERR_INVALID_ADDRESS: u32 = 0x1E;
 pub const NV_ERR_INVALID_ARGUMENT: u32 = 0x1F;
 pub const NV_ERR_INVALID_CLASS: u32 = 0x22;
@@ -158,9 +159,23 @@ pub struct Registered {
 impl Registered {
     /// Bytes the registration covers from its first page (the page offset included).
     pub fn span(&self) -> u64 {
-        self.pte_adjust as u64 + self.length
+        self.length.saturating_add(self.pte_adjust as u64)
+    }
+
+    /// What the record costs the host, in page entries.
+    fn cost(&self) -> usize {
+        self.pages.len() + 16
     }
 }
+
+/// The page entries all registrations of a guest may take together (32 MiB of the host's
+/// memory, 16 GiB of 4 KiB pages): the guest picks the handles, so nothing else ends them.
+const MAX_REGISTERED: usize = 4 << 20;
+/// The event buffers, and the binds, a guest may hold: its kernel makes one or two of each.
+const MAX_EVENT_OBJECTS: usize = 1024;
+/// The largest record of an event buffer. The device builds one per event and bind; the
+/// kernel's have 104 bytes.
+const MAX_RECORD_SIZE: u32 = 0x1000;
 
 /// An `NV_EVENT_BUFFER` the device produces into.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -501,6 +516,8 @@ pub struct GspMemory {
     pub buffers: BTreeMap<(u32, u32), EventBuffer>,
     pub binds: BTreeMap<(u32, u32), Bind>,
     next_bind_id: u8,
+    /// The sum of the memories' [`Registered::cost`].
+    registered: usize,
     /// `CARAXES_GOE_SELFTEST=<seconds>`: a SIMULATED debug event every so often once a
     /// GOE bind exists, for the guest probe (caraxes/tools/goe-probe.sh). Off by default.
     pub selftest: Option<SelfTest>,
@@ -629,7 +646,11 @@ impl GspMemory {
         if self.memories.contains_key(&(h_client, h_memory)) {
             return refuse(NV_ERR_INSERT_DUPLICATE_NAME, "handle already registered".into());
         }
+        if self.registered + r.cost() > MAX_REGISTERED {
+            return refuse(NV_ERR_INSUFFICIENT_RESOURCES, "too many registered pages".into());
+        }
         let first = r.pages[0];
+        self.registered += r.cost();
         self.memories.insert((h_client, h_memory), r);
         (
             NV_OK,
@@ -701,8 +722,14 @@ impl GspMemory {
                 if b.record_size == 0 || b.record_count == 0 {
                     return reply(NV_ERR_INVALID_ARGUMENT, params.to_vec(), format!("{what}: empty record ring"));
                 }
+                if b.record_size > MAX_RECORD_SIZE {
+                    return reply(NV_ERR_INVALID_ARGUMENT, params.to_vec(), format!("{what}: records of {:#x} bytes", b.record_size));
+                }
                 if self.buffers.contains_key(&(h_client, h_object)) {
                     return reply(NV_ERR_INSERT_DUPLICATE_NAME, params.to_vec(), format!("{what}: handle in use"));
+                }
+                if self.buffers.len() >= MAX_EVENT_OBJECTS {
+                    return reply(NV_ERR_INSUFFICIENT_RESOURCES, params.to_vec(), format!("{what}: too many event buffers"));
                 }
                 let note = format!(
                     "{what}: {} records of {} bytes, vardata {:#x}, memories {:#x}/{:#x}/{:#x}; the device is the producer of the operational events it raises [guest, recorded]",
@@ -729,6 +756,9 @@ impl GspMemory {
                 }
                 if self.binds.contains_key(&(h_client, h_object)) {
                     return reply(NV_ERR_INSERT_DUPLICATE_NAME, params.to_vec(), format!("{what}: handle in use"));
+                }
+                if self.binds.len() >= MAX_EVENT_OBJECTS {
+                    return reply(NV_ERR_INSUFFICIENT_RESOURCES, params.to_vec(), format!("{what}: too many binds"));
                 }
                 // bindId [OUT]: an 8-bit identifier the producer assigns (cl90d0.h:150-151).
                 self.next_bind_id = self.next_bind_id.wrapping_add(1).max(1);
@@ -924,6 +954,7 @@ impl GspMemory {
         if h_client == h_object {
             let before = self.memories.len() + self.buffers.len() + self.binds.len();
             self.memories.retain(|(c, _), _| *c != h_client);
+            self.registered = self.memories.values().map(Registered::cost).sum();
             self.buffers.retain(|(c, _), _| *c != h_client);
             self.binds.retain(|(c, _), _| *c != h_client);
             let n = before - (self.memories.len() + self.buffers.len() + self.binds.len());
@@ -932,6 +963,7 @@ impl GspMemory {
             }
         } else {
             if let Some(m) = self.memories.remove(&(h_client, h_object)) {
+                self.registered -= m.cost();
                 dropped.push(format!("registered memory ({:#x} bytes)", m.length));
             }
             if self.buffers.remove(&(h_client, h_object)).is_some() {
@@ -991,6 +1023,61 @@ mod tests {
         p
     }
 
+    /// The registrations of one guest take a bounded part of the host's memory, and a freed
+    /// one gives its part back.
+    #[test]
+    fn the_registered_page_lists_are_bounded() {
+        let (mem, path) = guest("cap");
+        let mut g = GspMemory::new();
+        let pages = vec![0x10_0000u64; 0xFFFF];
+        let mut n = 0;
+        while g.alloc_memory(&request(n, NV01_MEMORY_LIST_SYSTEM, 32, &pages), &mem, 1 << 30).0 == NV_OK {
+            n += 1;
+        }
+        assert_eq!(n as usize, MAX_REGISTERED / (0xFFFF + 16));
+        let again = request(n, NV01_MEMORY_LIST_SYSTEM, 32, &pages);
+        assert_eq!(g.alloc_memory(&again, &mem, 1 << 30).0, NV_ERR_INSUFFICIENT_RESOURCES);
+        assert!(g.free(0xc1e0_0007, 0).is_some());
+        assert_eq!(g.alloc_memory(&again, &mem, 1 << 30).0, NV_OK);
+        assert!(g.free(0xc1e0_0007, 0xc1e0_0007).is_some());
+        assert_eq!(g.registered, 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// So are the event buffers, their records and the binds.
+    #[test]
+    fn event_buffers_and_binds_are_bounded() {
+        let (mem, path) = guest("events");
+        let mut g = GspMemory::new();
+        let c = 0xc1e0_0007;
+        for (h, pfn) in [(1u32, 0x10_0000u64), (2, 0x10_0004)] {
+            assert_eq!(g.alloc_memory(&request(h, NV01_MEMORY_LIST_SYSTEM, 0x4000, &[pfn]), &mem, 1 << 30).0, NV_OK);
+        }
+        let buffer = |record_size: u32| {
+            let mut p = vec![0u8; EB_PARAMS_SIZE];
+            for (o, v) in [(EB_RECORD_SIZE, record_size), (EB_RECORD_COUNT, 2), (EB_H_HEADER, 1), (EB_H_RECORDS, 2), (EB_H_VARDATA, 2)] {
+                p[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            p
+        };
+        let mut bind = vec![0u8; BIND_PARAMS_SIZE];
+        bind[..4].copy_from_slice(&0x1000u32.to_le_bytes());
+        bind[BIND_RECORD_FORMAT] = RECORD_FORMAT_GOE;
+        let alloc = |g: &mut GspMemory, h: u32, class: u32, p: &[u8]| g.alloc(c, c, h, class, p).unwrap().status;
+        assert_eq!(alloc(&mut g, 0x1000, NV_EVENT_BUFFER, &buffer(MAX_RECORD_SIZE + 1)), NV_ERR_INVALID_ARGUMENT);
+        let max = MAX_EVENT_OBJECTS as u32;
+        for (class, first, p) in [(NV_EVENT_BUFFER, 0x1000, buffer(MAX_RECORD_SIZE)), (NV_OPERATIONAL_EVENT_BUFFER_BIND, 0x2000, bind)] {
+            for i in 0..max {
+                assert_eq!(alloc(&mut g, first + i, class, &p), NV_OK);
+            }
+            assert_eq!(alloc(&mut g, first + max, class, &p), NV_ERR_INSUFFICIENT_RESOURCES);
+            // A freed one makes room.
+            assert!(g.free(c, first + max - 1).is_some());
+            assert_eq!(alloc(&mut g, first + max, class, &p), NV_OK);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn registrations_are_checked_and_recorded() {
         let (mem, path) = guest("reg");
@@ -1002,6 +1089,10 @@ mod tests {
         assert_eq!(g.memories[&(0xc1e0_0007, 0xcaf0_0002)].pages, vec![0x1_0000_0000]);
         // Again under the same handle: the resource server's duplicate error.
         assert_eq!(g.alloc_memory(&r, &mem, 1 << 30).0, NV_ERR_INSERT_DUPLICATE_NAME);
+        // A length whose end wraps is no small one.
+        let mut wide = request(0xcaf0_0003, NV01_MEMORY_LIST_SYSTEM, u64::MAX - 15, &[0x10_0000]);
+        wide[AM_PTE_ADJUST..][..4].copy_from_slice(&0x20u32.to_le_bytes());
+        assert_eq!(g.alloc_memory(&wide, &mem, 1 << 30).0, NV_ERR_INVALID_ADDRESS);
         // A page outside the guest's RAM (a host address, say) is never accepted.
         let bad = request(0xcaf0_0003, NV01_MEMORY_LIST_SYSTEM, 32, &[0x20_0000]);
         assert_eq!(g.alloc_memory(&bad, &mem, 1 << 30).0, NV_ERR_INVALID_ADDRESS);

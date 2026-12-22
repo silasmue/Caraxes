@@ -1328,7 +1328,7 @@ impl Dispatcher {
             let idx = (put + entries - k) % entries;
             let mut e = [0u8; 8];
             if gm
-                .read_va(root, ch.gpfifo_va + 8 * idx as u64, &mut e)
+                .read_va(root, ch.gpfifo_va.wrapping_add(8 * idx as u64), &mut e)
                 .is_err()
             {
                 continue;
@@ -1472,7 +1472,7 @@ impl Dispatcher {
         type Entry = (u64, usize, bool, Vec<(usize, u32, u32)>);
         let entry = |idx: u32| -> Option<Entry> {
             let mut e = [0u8; 8];
-            gm.read_va(root, ch.gpfifo_va + 8 * idx as u64, &mut e)
+            gm.read_va(root, ch.gpfifo_va.wrapping_add(8 * idx as u64), &mut e)
                 .ok()?;
             let (e0, e1) = (
                 u32::from_le_bytes(e[0..4].try_into().unwrap()),
@@ -1667,7 +1667,7 @@ impl Dispatcher {
             let idx = (start + step) % entries;
             let mut e = [0u8; 8];
             if gm
-                .read_va(root, ch.gpfifo_va + 8 * idx as u64, &mut e)
+                .read_va(root, ch.gpfifo_va.wrapping_add(8 * idx as u64), &mut e)
                 .is_err()
             {
                 unreadable += 1;
@@ -1979,7 +1979,7 @@ impl Dispatcher {
         };
         let entries = ch.gpfifo_entries.max(1);
         let idx = (put + entries - 1) % entries;
-        let entry_va = ch.gpfifo_va + 8 * idx as u64;
+        let entry_va = ch.gpfifo_va.wrapping_add(8 * idx as u64);
         let mut e = [0u8; 8];
         if let Err(err) = gm.read_va(root, entry_va, &mut e) {
             notes.push(format!(
