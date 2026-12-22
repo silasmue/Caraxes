@@ -1849,27 +1849,23 @@ impl Display {
         e.exact_page() && head.is_some()
     }
 
-    /// Whether the display interrupt line is asserted (the FE's status, engine.rs).
-    pub fn line(&self) -> bool {
-        self.enabled && self.eng().pending()
-    }
-
     /// The display clock's tick with the display page (engine.rs `Ticker::set_driver`):
     /// the guest's reads of the status no longer trap, so the clock advances the engine
-    /// (latches, notifiers, `LAST_DATA`, AWAKEN, the raise) and returns the trace's notes.
-    pub fn tick(&mut self, fb: &mut FakeFb, mem: &GuestMemory) -> Vec<String> {
+    /// (latches, notifiers, `LAST_DATA`, AWAKEN) and returns whether the clock raises the
+    /// interrupt (engine.rs `tick_io`), with the trace's notes.
+    pub fn tick(&mut self, fb: &mut FakeFb, mem: &GuestMemory) -> (bool, Vec<String>) {
         if !self.enabled {
-            return Vec::new();
+            return (false, Vec::new());
         }
         let t0 = engine::now_ns();
-        self.eng().catch_up(t0, fb, mem);
+        let raise = self.eng().tick_io(t0, &mut engine::DeviceIo { fb: &mut *fb, mem });
         engine::ticker().note_catch_up(engine::now_ns().saturating_sub(t0) / 1000);
         self.maybe_auto_dump(fb, mem);
         let mut n = self.take_engine_notes();
         if let Some(p) = fe_page() {
             n.extend(p.take_notes());
         }
-        n
+        (raise, n)
     }
 
     /// Window `w`'s latched surface as a PNG at `path` (dump.rs): read through the FB store

@@ -447,13 +447,13 @@ impl BootModel {
 
     /// The display clock's tick with the display page (display/mod.rs `Display::tick`):
     /// a waiting connector command first, as a trapped display read would do.
-    pub fn display_tick(&mut self, mem: &GuestMemory) -> Vec<String> {
+    pub fn display_tick(&mut self, mem: &GuestMemory) -> (bool, Vec<String>) {
         if crate::display::engine::ticker().command_pending() {
             self.post_display_command(mem);
         }
-        let mut notes = self.ctrl.display.tick(&mut self.fb, mem);
+        let (raise, mut notes) = self.ctrl.display.tick(&mut self.fb, mem);
         notes.extend(self.scan_channel_errors(mem, true));
-        notes
+        (raise, notes)
     }
 
     /// The next slice of every sliced software CE transfer: the channels it holds are

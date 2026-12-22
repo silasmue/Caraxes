@@ -99,6 +99,8 @@ pub struct Device {
     guest_token_writes: u64,
     /// MSI re-arm ioeventfd (`CARAXES_MSI_REARM_IOEVENTFD=1`): wakeups and guest writes.
     rearm_wakeups: u64,
+    /// The display clock takes the kicks of the kick page ([`Device::set_clock_kicks`]).
+    clock_kicks: bool,
     /// Posted doorbells are being rung (`ring_posted`): a guest-signal handler reached from
     /// one of them does not ring the newer ones before the older ones left.
     ringing_posted: bool,
@@ -386,8 +388,8 @@ impl DisplayRoute {
         Some(f(engine, &mem))
     }
 
-    /// Exact clock fallback: any normal catch-up raise and the level re-raise finish
-    /// before releasing current ownership. Ticker::fire must return Delivered.
+    /// Exact clock fallback: the tick's one raise finishes before releasing current
+    /// ownership. Ticker::fire must return Delivered.
     pub fn tick_exact_and_raise(&self) {
         let _ = self.with_current(|engine, mem| {
             if crate::display::core_path::tick(engine, mem) {
@@ -397,7 +399,7 @@ impl DisplayRoute {
     }
 
     /// The display clock's tick when the device mutex is taken: advance the engine
-    /// without it. Returns whether the display interrupt line is asserted.
+    /// without it. Returns whether the clock raises the display interrupt for it.
     pub fn tick(&self) -> bool {
         match self.engine() {
             Some(e) => crate::display::core_path::tick(&e, &self.mem()),
@@ -1092,6 +1094,7 @@ impl Device {
             guest_token_rings: 0,
             guest_token_writes: 0,
             rearm_wakeups: 0,
+            clock_kicks: false,
             ringing_posted: false,
             rearm_writes: 0,
             mirror_writes_unsynced: 0,
@@ -2181,6 +2184,12 @@ impl Device {
                 return Err(error);
             }
         }
+        // A raise the display clock decided on for the old model may still be on its way: its
+        // vector would pend in the fresh tree without a cause (C64). It carries the generation
+        // it was decided in; the new model's sources start in the next one.
+        if let Some(s) = self.intr.as_ref().filter(|_| remote.is_none()) {
+            s.advance_producer_generation();
+        }
         // The model first (its old interrupt sources stop with it: the mirror's host event
         // thread is joined when the old mirror drops), then what they raised goes.
         if let Err(error) = self.bar0.reset() {
@@ -2231,17 +2240,17 @@ impl Device {
     }
 
     /// The display clock's tick (engine.rs `Ticker::set_driver`, display/fe_page.rs):
-    /// advance the display engine, trace its notes. Returns whether the display interrupt
-    /// line is asserted afterwards (the clock raises the vector only then).
+    /// advance the display engine, trace its notes. Returns whether the clock raises the
+    /// display interrupt for this tick (engine.rs `Engine::tick_io`).
     pub fn display_tick(&mut self) -> bool {
-        let notes = match self.bar0.boot_mut() {
+        let (raise, notes) = match self.bar0.boot_mut() {
             Some(b) => b.display_tick(&self.mem),
             None => return false,
         };
         for n in notes {
             self.trace.event(&format!("boot: {n}"));
         }
-        self.bar0.boot().is_some_and(|b| b.ctrl.display.line())
+        raise
     }
 
     /// Look for hung graphics work of the guest (mirror.rs `guard_graphics`).
@@ -2406,6 +2415,20 @@ impl Device {
             return false;
         }
         crate::display::chan_page::poll(&page, |base, put| self.display_kick_from_page(base, put))
+    }
+
+    /// The display clock takes the kicks from now on (engine.rs `KICKS_ENV`).
+    pub fn set_clock_kicks(&mut self) {
+        self.clock_kicks = true;
+    }
+
+    /// Before a trapped BAR0 write: the flips the guest wrote to memory before it. With the
+    /// reactor they waited at most a millisecond, with the display clock up to a frame, and
+    /// a core UPDATE or a control request must find them done.
+    fn take_display_kicks(&mut self) {
+        if self.clock_kicks && self.bar0.chan_page().is_some_and(|p| p.waiting()) {
+            self.poll_display_kicks();
+        }
     }
 
     /// The display kick page's reactor found a `PUT` change (display/chan_page.rs,
@@ -2677,6 +2700,7 @@ impl ServerBackend for Device {
                 None
             }
             VFIO_PCI_BAR0_REGION_INDEX => {
+                self.take_display_kicks();
                 self.poll_rpc_ioeventfd(offset);
                 match self.bar0.write(&mut self.cfg, &self.mem, offset, data) {
                     WriteEffect::Mirror => {
@@ -3216,6 +3240,25 @@ mod tests {
         }
     }
 
+    /// With the display clock taking the kicks, a trapped BAR0 write finds the flips the
+    /// guest wrote before it done; without, they wait for the reactor as before.
+    #[test]
+    fn a_trapped_write_takes_the_flips_before_it() {
+        use crate::display::WIN_USERD;
+        let f = LegacyKickFixture::new("ordered");
+        f.page.write(WIN_USERD, &8u32.to_le_bytes());
+        let mut d = f.device.lock().unwrap();
+        d.region_write(VFIO_PCI_BAR0_REGION_INDEX, 0x70_0000, &[0; 4]).unwrap();
+        assert_eq!(f.page.read32(WIN_USERD + 4), 0, "the reactor's");
+        d.set_clock_kicks();
+        d.region_write(VFIO_PCI_BAR0_REGION_INDEX, 0x70_0000, &[0; 4]).unwrap();
+        assert_eq!(f.page.read32(WIN_USERD + 4), 8);
+        assert!(!f.page.waiting());
+        d.region_write(VFIO_PCI_BAR0_REGION_INDEX, 0x70_0000, &[0; 4]).unwrap();
+        assert_eq!(d.bar0.boot().unwrap().ctrl.display.channels[&WIN_USERD].kicks, 1, "once");
+        drop(d);
+    }
+
     #[test]
     fn legacy_kick_disconnect_refuses_reuse_of_a_retained_writable_mapping() {
         use crate::display::WIN_USERD;
@@ -3595,6 +3638,36 @@ mod tests {
         let f = unsafe { File::from_raw_fd(fd) };
         f.set_len(32 << 20).unwrap();
         f
+    }
+
+    /// A raise decided on before a reset and delivered after it (the display clock's) leaves
+    /// the fresh interrupt tree alone (C64); the next one arrives.
+    #[test]
+    fn a_raise_decided_before_a_reset_does_not_reach_the_fresh_tree() {
+        const VECTOR: u32 = 76;
+        let f = crate::fixture::rtx2070();
+        let shared = crate::intr::IntrShared::new();
+        let page = crate::intr_page::IntrPage::create(
+            16 << 20,
+            0xb8_1000,
+            f.chip.data().identity,
+            shared.clone(),
+            crate::intr_page::Config::default(),
+        )
+        .unwrap();
+        let (_hook, wake) = crate::intr_page::PageHook::new(page.clone()).unwrap();
+        shared.attach_page(wake);
+        assert!(shared.attach_direct(&page));
+        let mut d = rtx2070_device().with_intr_shared(shared.clone());
+        d.bar0 = Bar0::new(f.chip, Vec::new(), None).with_intr_page(page.clone());
+        for _ in 0..2 {
+            let decided = shared.producer_generation();
+            assert!(shared.raise_in_generation(decided, VECTOR));
+            assert_ne!(page.model().leaf, [0; crate::intr::LEAVES]);
+            d.reset_model().unwrap();
+            assert!(!shared.raise_in_generation(decided, VECTOR));
+            assert_eq!(page.model().leaf, [0; crate::intr::LEAVES]);
+        }
     }
 
     #[test]

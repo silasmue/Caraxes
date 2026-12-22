@@ -89,8 +89,10 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
   the Linux emu-boot. Both, `WIN_ACKS` and `LPWR_2806_OK` answer from the chip's recorded
   data, so they act only on TU106 and the ladder chips on top of it.
 - Built, off, set by no wrapper: `USERMODE_PAGE`, `SYSMEM_GPU_CACHE`, `INVALIDATE_PAGE`, `BAR2_FLUSH_PAGE=memory`,
-  `INTR_DIRECT`, `INTR_GATE_MS`, `INTR_TAGGED_REARM`, `DISPLAY_SINGLE_ACK`, `RPC_IOEVENTFD`,
-  `LEGACY_CACHEABLE`, `EXT_CONFIG`.
+  `CLOCK_KICKS`, `CLOCK_SLICE_US`, `INTR_GATE_MS`, `INTR_TAGGED_REARM`, `DISPLAY_SINGLE_ACK`,
+  `RPC_IOEVENTFD`, `LEGACY_CACHEABLE`, `EXT_CONFIG`.
+- `INTR_DIRECT` is on with the interrupt page (host execution); `0` gives the interrupts back to
+  the reactor.
 - Interrupt tree mode is a launcher choice: the Windows wrappers map the tree page read-only in Cloud
   Hypervisor (exact mode), Linux keeps it read-write (tagged mode).
 - The nova gate runs pure emulation (`--boot-model`) with the guest ABI pinned to 570.

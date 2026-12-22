@@ -198,11 +198,11 @@ total count stops covering doorbells without plans. The forward record (GPPut af
 and the flush) is still read at every ring, so the next pending doorbell compares against a fresh
 value. Test: `launch::lean_evidence_reads_whenever_plans_are_pending`.
 
-### 3b. The direct completion (`CARAXES_INTR_DIRECT=1`)
+### 3b. The direct completion (`CARAXES_INTR_DIRECT`, on with the interrupt page)
 
 §2 measured the raise-to-MSI step at 11 to 18 us p50 (83 us in B's PPO lives): the event thread
 set the pending bit, wrote the interrupt page reactor's wake eventfd, and the reactor, often
-blocked after its hybrid window, woke, scanned the page and wrote the MSI. With the switch the
+blocked after its hybrid window, woke, scanned the page and wrote the MSI. Since 2026-12-22 the
 raise runs that same scan on the event thread (intr.rs:94, `IntrShared::attach_direct`): the
 vector is folded into the page, the page stores are fenced, then the MSI eventfd is written, as
 the reactor does it (intr_page.rs `scan_racing`). The page's mutex orders the two scanners;
@@ -214,8 +214,19 @@ Rules and tests:
   pending costs no second MSI (`intr_page::direct_completion_orders_the_page_before_the_msi`);
 - racing the reactor's scan, every raise ends with exactly one MSI and the vector in the page
   (`intr_page::direct_completion_racing_the_reactor_loses_nothing`, 2000 rounds);
-- refused without `CARAXES_INTR_PAGE=1` (intr_page.rs:129 `direct_requested`); a dropped page
-  falls back to the wake.
+- four raising threads against the reactor's scan, in every delivery mode (tagged tree, exact
+  read-only tree, VMM-owned tree): each raise is served once
+  (`intr_page::direct_completions_of_many_threads_are_served_once_each`);
+- after its MSI a raise still wakes the reactor when the guest answers with stores that do not
+  trap (a tagged tree, or another polled page: `IntrPage::polled`). Without that wake the ack was
+  seen up to 1 ms late. With an exact or VMM-owned tree and no polled page nothing wakes;
+- the display clock raises once per tick (engine.rs `Engine::tick_io`). It used to raise in the
+  catch-up and again after it. The reactor merged the two; the direct completion folded the first
+  at once, so the guest's ack pended the second again, with a second MSI for almost every tick
+  (848 to 894 for 919 flips, three runs of 2026-12-22, against 54 to 102 without the direct
+  completion). `engine::a_tick_raises_once_for_all_its_causes`;
+- `0` turns it off; `1` is refused without the page (`direct_requested`); a dropped page falls
+  back to the wake.
 
 This is also the MSI coalescing the brief asked for: while the guest has not acked a vector, the
 page already drops the second MSI (intr-page.md §3), so a guest that is polling its semaphore
@@ -284,7 +295,7 @@ releases; MSIs for raises per launch life 774 to 1547 (A) against 620 to 757 (B)
 | `CARAXES_LAUNCH_FAST` | off | `1`: the cuts of §3; the exit summary adds `launch fast: BAR1 flushes N done, M skipped`. Recommended on |
 | `CARAXES_INTR_GATE_MS` | off | a hold of 1 to 1000 ms: the gate of §4, hot for ten holds after a host doorbell; the device log gets `intr gate:` at the end |
 | `CARAXES_LAUNCH_FAST=2` | off | `1` plus the lean evidence of §3a; the `launch fast:` line adds the skipped ran-ahead reads |
-| `CARAXES_INTR_DIRECT` | off | `1` (needs `CARAXES_INTR_PAGE=1`): the direct completion of §3b; the `intr page` summary adds `intr page direct: N raise(s)` |
+| `CARAXES_INTR_DIRECT` | on with the interrupt page | the direct completion of §3b, `0` off; the `intr page` summary adds `intr page direct: N raise(s)` |
 | `CARAXES_DOORBELL_POLL_ADAPT_US` | off | hybrid only, at least the idle time: the adaptive spin window's cap (§5); `doorbell poll` shows the last window |
 
 Records: `before/` (the first series, per metric, stopped after rlprobe's second rep when the load

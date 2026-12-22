@@ -1100,6 +1100,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         intr_page_config.is_some(),
     )
     .map_err(anyhow::Error::msg)?;
+    let clock_kicks = vfio_user_nvgpu::display::engine::clock_kicks_requested(
+        std::env::var(vfio_user_nvgpu::display::engine::KICKS_ENV).ok().as_deref(),
+        intr_page_config.is_some(),
+    )
+    .map_err(anyhow::Error::msg)?;
     // The display front-end page (display/fe_page.rs): a third area of the same memfd.
     let display_page_mode =
         fe_page::requested_mode(intr_page_config.is_some(), a.display).map_err(anyhow::Error::msg)?;
@@ -1401,6 +1406,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         board: a.board_data.display.clone(),
     });
     if a.display {
+        use vfio_user_nvgpu::display::engine;
+        let slice = engine::clock_slice_requested(std::env::var(engine::SLICE_ENV).ok().as_deref());
+        engine::ticker().set_slice(slice.map_err(anyhow::Error::msg)?);
         vfio_user_nvgpu::display::set_intr_shared(intr_shared.clone());
         // Connector commands for the display (hotplug with a new EDID, unplug, plug):
         // `echo edid-alt > <state dir>/display-ctl` (docs/caraxes/display-cd.md).
@@ -1782,7 +1790,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             intr_shared.attach_page(wake);
             if intr_direct && intr_shared.attach_direct(p) {
                 eprintln!(
-                    "vfio-user-nvgpu: intr page: direct completion on ({}=1): a host event's raise writes the page and then the MSI on the event thread",
+                    "vfio-user-nvgpu: intr page: direct completion on ({}): a raise writes the page and then the MSI on the raising thread",
                     intr_page::DIRECT_ENV
                 );
             }
@@ -2093,6 +2101,12 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             }
             None => h,
         };
+        let h = if clock_kicks {
+            use vfio_user_nvgpu::display::engine::{ticker, RELAXED_WAIT_MS};
+            h.with_relaxed_wait(RELAXED_WAIT_MS, Box::new(|| ticker().paced()))
+        } else {
+            h
+        };
         let h = match &um {
             Some(u) => {
                 let d = device.clone();
@@ -2127,6 +2141,20 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         // without it, through guest memory and the pinned FB record windows
         // (display/core_path.rs, docs/caraxes/display-own-clock.md §2.5); what those cannot
         // reach waits for the next tick that gets the mutex.
+        if let Some(k) = kicks.as_ref().filter(|_| clock_kicks) {
+            use vfio_user_nvgpu::display::engine::{ticker, Kicks, KICKS_ENV};
+            vfio_user_nvgpu::dlock::lock(&device, "clock kicks").set_clock_kicks();
+            let (page, d) = (k.clone(), device.clone());
+            ticker().set_kicks(Kicks {
+                waiting: Box::new(move || page.waiting()),
+                take: Box::new(move || {
+                    vfio_user_nvgpu::dlock::try_lock(&d, "display clock kicks")
+                        .map(|mut g| g.poll_display_kicks())
+                        .is_some()
+                }),
+            });
+            eprintln!("vfio-user-nvgpu: display kick page: the display clock takes the flips before its tick ({KICKS_ENV}=1)");
+        }
         let d = device.clone();
         let route = display_route.clone();
         if fe.as_ref().is_some_and(|page| page.exact_readonly()) {
@@ -2134,8 +2162,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             ticker().set_scoped_driver(Arc::new(move || {
                 match vfio_user_nvgpu::dlock::try_lock(&d, "display clock tick") {
                     Some(mut g) => {
-                        // catch_up already signals changed causes; keep the ordinary
-                        // level re-raise, but complete it while Device owns the engine.
+                        // The tick's one raise, completed while Device owns the engine.
                         if g.display_tick() { ticker().raise(); }
                     }
                     None => { if let Some(route) = route.as_ref() { route.tick_exact_and_raise(); } }

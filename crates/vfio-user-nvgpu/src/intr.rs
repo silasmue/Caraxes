@@ -53,9 +53,9 @@ pub struct IntrShared {
     pub(crate) page_raised: AtomicBool,
     /// A raise asked for an MSI (the trapped path would have written one).
     pub(crate) page_msi: AtomicBool,
-    /// The direct completion (`CARAXES_INTR_DIRECT=1`, intr_page.rs `DIRECT_ENV`): the
-    /// raising thread folds the vector into the page and writes the MSI itself, in the
-    /// page's order (page stores, then the eventfd), instead of waking the reactor.
+    /// The direct completion (intr_page.rs `DIRECT_ENV`): the raising thread folds the
+    /// vector into the page and writes the MSI itself, in the page's order (page stores,
+    /// then the eventfd), instead of waking the reactor to do it.
     direct: OnceLock<Weak<crate::intr_page::IntrPage>>,
     /// Raises the direct completion folded on the raising thread.
     pub direct_scans: AtomicU64,
@@ -173,7 +173,6 @@ impl IntrShared {
     }
 
     pub fn raise_in_generation(&self, generation: u64, vector: u32) -> bool {
-        use std::io::Write;
         let delivery = self.delivery.lock().unwrap();
         if generation != self.producer_generation.load(Ordering::Acquire) {
             return false;
@@ -204,14 +203,25 @@ impl IntrShared {
                 drop(delivery);
                 p.scan();
                 self.direct_scans.fetch_add(1, Ordering::Relaxed);
+                // The guest answers a tagged page with stores that do not trap (its ack):
+                // only an awake reactor sees them, so it wakes after the MSI.
+                if p.polled() {
+                    self.wake_reactor();
+                }
                 return true;
             }
-            if let Some(w) = self.page.lock().unwrap().as_mut() {
-                let _ = w.write_all(&1u64.to_ne_bytes());
-            }
+            self.wake_reactor();
             return true;
         }
         self.signal_msi_locked()
+    }
+
+    /// Wake the interrupt page's reactor from a blocking wait.
+    pub fn wake_reactor(&self) {
+        use std::io::Write;
+        if let Some(w) = self.page.lock().unwrap().as_mut() {
+            let _ = w.write_all(&1u64.to_ne_bytes());
+        }
     }
 
     fn now_ns(&self) -> u64 {

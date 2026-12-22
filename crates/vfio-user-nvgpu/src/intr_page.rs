@@ -89,13 +89,16 @@ pub fn requested(host_exec: bool) -> Option<Config> {
 /// The direct completion (docs/caraxes/launch-path.md): a raise from the host's event
 /// thread folds the vector into the page and writes the MSI on that thread, instead of
 /// waking the reactor to do it (one hop and, for a blocked reactor, one scheduler wake-up
-/// less). Needs the page.
+/// less). Needs the page, and is on with it unless `0`.
 pub const DIRECT_ENV: &str = "CARAXES_INTR_DIRECT";
 
-/// `CARAXES_INTR_DIRECT`: whether the direct completion is asked for; refused without the
-/// page (`page_on`) rather than ignored.
+/// `CARAXES_INTR_DIRECT`: whether raises complete directly, by default with the page
+/// (`page_on`); an explicit `1` without the page is refused rather than ignored.
 pub fn direct_requested(v: Option<&str>, page_on: bool) -> Result<bool, String> {
-    switch_requested(DIRECT_ENV, v, page_on)
+    match v.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(page_on),
+        v => switch_requested(DIRECT_ENV, v, page_on),
+    }
 }
 
 /// The MSI re-arm with the tagged display (docs/vfio/intr-page.md §4): the device sends the
@@ -501,6 +504,8 @@ pub struct IntrPage {
     expected: [AtomicU32; WATCHED],
     /// The guest's stores to the tree page trap: exact mode (module doc).
     exact: AtomicBool,
+    /// The reactor polls another page the guest stores to without a trap ([`PageHook`]).
+    others_polled: AtomicBool,
     remote_phase: AtomicU8,
     /// One serialization point for full pending-bitset drains and controls.
     remote: Mutex<RemoteExport>,
@@ -564,6 +569,7 @@ impl IntrPage {
             }),
             expected: std::array::from_fn(|_| AtomicU32::new(0)),
             exact: AtomicBool::new(false),
+            others_polled: AtomicBool::new(false),
             remote_phase: AtomicU8::new(REMOTE_GENERIC),
             remote: Mutex::new(RemoteExport { phase: REMOTE_GENERIC, producer: None, epoch: 0, msi_enabled: false }),
             stats: Stats::default(),
@@ -980,6 +986,13 @@ impl IntrPage {
     /// Exact mode (module doc): the guest's stores to the tree page trap.
     pub fn exact(&self) -> bool {
         self.exact.load(Ordering::Acquire)
+    }
+
+    /// Whether the guest's answer to an interrupt can be a store that does not trap: into
+    /// the tagged tree or another page the reactor polls. A direct completion then wakes the
+    /// reactor after the MSI (intr.rs `raise_in_generation`).
+    pub fn polled(&self) -> bool {
+        !self.exact() || self.others_polled.load(Ordering::Relaxed)
     }
 
     pub fn tree_base(&self) -> u64 {
@@ -1742,6 +1755,9 @@ pub struct PageHook {
         Arc<crate::display::chan_page::ChanPage>,
         Arc<crate::display::chan_page::Driver>,
     )>,
+    /// The longest blocking wait while no store of the guest is expected, and whether the
+    /// display lets it (`CARAXES_CLOCK_KICKS=1`, display/engine.rs `Ticker::paced`).
+    relaxed: Option<(i32, Box<dyn Fn() -> bool + Send>)>,
     /// From a display raise to the reactor's wake-up for it (a blocked reactor only).
     pub raise_wake: Arc<Mutex<crate::display::engine::Hist>>,
     wake: File,
@@ -1768,6 +1784,7 @@ impl PageHook {
                 inv: None,
                 um: None,
                 kicks: None,
+                relaxed: None,
                 raise_wake: Arc::new(Mutex::new(Default::default())),
                 wake,
                 iterations: 0,
@@ -1782,6 +1799,9 @@ impl PageHook {
     /// Scan the display page too, before the tree: a raise it makes after an ack is folded
     /// into the tree in the same iteration.
     pub fn with_display(mut self, fe: Arc<crate::display::fe_page::FePage>) -> Self {
+        if !fe.exact_readonly() {
+            self.page.others_polled.store(true, Ordering::Relaxed);
+        }
         self.fe = Some(fe);
         self
     }
@@ -1792,6 +1812,7 @@ impl PageHook {
         page: Arc<crate::inv_page::InvPage>,
         driver: Arc<crate::inv_page::Driver>,
     ) -> Self {
+        self.page.others_polled.store(true, Ordering::Relaxed);
         self.inv = Some((page, driver));
         self
     }
@@ -1802,8 +1823,26 @@ impl PageHook {
         page: Arc<crate::display::chan_page::ChanPage>,
         driver: Arc<crate::display::chan_page::Driver>,
     ) -> Self {
+        self.page.others_polled.store(true, Ordering::Relaxed);
         self.kicks = Some((page, driver));
         self
+    }
+
+    /// Block up to `ms` while no store of the guest is expected and `paced` holds: the
+    /// display clock takes the kicks then.
+    pub fn with_relaxed_wait(mut self, ms: i32, paced: Box<dyn Fn() -> bool + Send>) -> Self {
+        self.relaxed = Some((ms, paced));
+        self
+    }
+
+    /// Whether the guest may be about to store what must be seen within a millisecond: the
+    /// ack or re-enable of a pending vector, a trigger or doorbell in a page, an enable in a
+    /// display page whose stores do not trap.
+    fn expects_a_store(&self) -> bool {
+        self.inv.is_some()
+            || self.um.is_some()
+            || self.page.lock().model.leaf.iter().any(|&l| l != 0)
+            || self.fe.as_ref().is_some_and(|f| f.expects_a_store())
     }
 
     /// Own the usermode page: publish its clock every iteration, scan the channels for
@@ -1813,6 +1852,7 @@ impl PageHook {
         page: Arc<crate::um_page::UmPage>,
         driver: Arc<crate::um_page::Driver>,
     ) -> Self {
+        self.page.others_polled.store(true, Ordering::Relaxed);
         self.um = Some((page, driver));
         self
     }
@@ -1841,9 +1881,12 @@ impl crate::poll::Hook for PageHook {
         if let Some((p, d)) = &self.um {
             work |= crate::um_page::poll(p, d.as_ref());
         }
-        if let Some((_, d)) = &self.kicks {
-            // The driver locks the device before sampling any guest PUT.
-            work |= d();
+        if let Some((p, d)) = &self.kicks {
+            // The driver locks the device before sampling any guest PUT. Relaxed, only for
+            // one that waits, so that a spinning reactor leaves the device to the vCPUs.
+            if self.relaxed.is_none() || p.waiting() {
+                work |= d();
+            }
         }
         self.iterations = self.iterations.wrapping_add(1);
         if woken || self.iterations % TICK_ITERATIONS == 0 {
@@ -1863,7 +1906,10 @@ impl crate::poll::Hook for PageHook {
     }
 
     fn max_block_ms(&self) -> i32 {
-        self.page.config.sleep_ms
+        match &self.relaxed {
+            Some((ms, paced)) if paced() && !self.expects_a_store() => *ms,
+            _ => self.page.config.sleep_ms,
+        }
     }
 
     fn wake_fd(&self) -> Option<RawFd> {
@@ -2496,12 +2542,17 @@ mod tests {
     }
 
     /// The direct completion: a raise writes the page and then the MSI on the raising
-    /// thread, with no wake of the reactor; a scan without a raise writes no MSI (nothing is
-    /// reported before the host reported it); a raise while pending costs no second MSI;
-    /// the switch is refused without the page; a dropped page falls back to the wake.
+    /// thread, then wakes the reactor for the guest's ack, a store into the tagged page; a
+    /// scan without a raise writes no MSI (nothing is reported before the host reported it);
+    /// a raise while pending costs no second MSI; the switch follows the page, is refused
+    /// without it and can be turned off; a dropped page falls back to the wake.
     #[test]
     fn direct_completion_orders_the_page_before_the_msi() {
         assert_eq!(direct_requested(None, false), Ok(false));
+        assert_eq!(direct_requested(None, true), Ok(true), "on with the page");
+        assert_eq!(direct_requested(Some(""), true), Ok(true));
+        assert_eq!(direct_requested(Some("0"), true), Ok(false));
+        assert_eq!(direct_requested(Some("off"), true), Ok(false));
         assert_eq!(direct_requested(Some("1"), true), Ok(true));
         assert!(direct_requested(Some("1"), false).unwrap_err().contains("needs"));
         assert!(direct_requested(Some("2"), true).is_err());
@@ -2514,7 +2565,7 @@ mod tests {
         assert!(shared.raise(4));
         assert_eq!(load(&p, LEAF), 0x10 | TAG, "the page shows the vector");
         assert_eq!(count(&mut msi), 1, "and the MSI is written, on this thread");
-        assert_eq!(count(&mut wake), 0, "the reactor is not woken");
+        assert_eq!(count(&mut wake), 1, "the reactor wakes to see the guest's ack");
         assert!(shared.raise(4));
         assert_eq!(count(&mut msi), 0, "pending in the page: no second MSI");
         assert_eq!(shared.direct_scans.load(Ordering::Relaxed), 2);
@@ -2544,7 +2595,7 @@ mod tests {
         assert!(shared.raise(4));
         assert_eq!(count(&mut msi), 1);
         assert_eq!(load(&p, LEAF), 0x10, "exact value visible before MSI");
-        assert_eq!(count(&mut wake), 0);
+        assert_eq!(count(&mut wake), 0, "the ack traps: the reactor sleeps on");
         assert!(shared.raise(4));
         assert_eq!(count(&mut msi), 0, "pending vector coalesces");
         // A trapped ack re-pends the coalesced raise and publishes before its MSI.
@@ -2613,6 +2664,204 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         reactor.join().unwrap();
         assert_eq!(count(&mut msi), 0, "no MSI without a raise");
+    }
+
+    /// How the guest gets its interrupts (module doc).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Delivery {
+        /// The tree is guest-writable memory; the reactor applies the acks.
+        Tagged,
+        /// The tree is mapped read-only; the acks trap.
+        Exact,
+        /// The VMM owns the tree; the device exports folds (`CARAXES_LOCAL_IRQ=1`).
+        Local,
+    }
+
+    /// Four threads complete their raises directly while the reactor scans too: in every
+    /// delivery mode the guest serves each raise once, none is lost and none comes twice.
+    #[test]
+    fn direct_completions_of_many_threads_are_served_once_each() {
+        for mode in [Delivery::Tagged, Delivery::Exact, Delivery::Local] {
+            direct_completions_served_once(mode);
+        }
+    }
+
+    fn direct_completions_served_once(mode: Delivery) {
+        use std::os::fd::AsRawFd;
+        use vfio_user::local_irq::{Metadata, Prepared, QueueConsumer, QueueProducer, RecordKind};
+        const ROUNDS: u64 = 500;
+        // One vector per leaf: two acks of one tagged leaf before a scan are one store.
+        const VECTORS: [u32; 4] = [4, 36, 76, 228];
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !done() {
+                assert!(t.elapsed() < Duration::from_secs(10), "{mode:?}: {what}");
+                std::thread::yield_now();
+            }
+        };
+        let (p, shared, mut msi, wake) = page(Config::default());
+        if mode == Delivery::Exact {
+            p.write(BASE + TOP_EN_SET, &SUBTREES.to_le_bytes());
+        }
+        assert!(shared.attach_direct(&p));
+        let mut consumer = (mode == Delivery::Local).then(|| {
+            let m = Metadata::fresh(0, BASE, 0x880704, p.hint_masks(), 10_000, true).unwrap();
+            let producer = QueueProducer::create(&m).unwrap();
+            let prepared = Prepared {
+                metadata: m.clone(),
+                queue_fd: producer.queue_fd().unwrap(),
+                event_fd: producer.event_fd().unwrap(),
+            };
+            let consumer = QueueConsumer::map(&prepared).unwrap();
+            p.prepare_remote(producer).unwrap();
+            p.commit_remote(m.token, m.epoch, 0).unwrap();
+            consumer
+        });
+        assert_eq!(p.polled(), mode == Delivery::Tagged);
+        let stop = AtomicBool::new(false);
+        let served: [AtomicU64; 4] = Default::default();
+        let msis = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            // The reactor: asleep until a raise wakes it, 1 ms at most.
+            s.spawn(|| {
+                let mut wake = wake;
+                while !stop.load(Ordering::Relaxed) {
+                    let mut fd =
+                        libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    // SAFETY: one valid pollfd.
+                    unsafe { libc::poll(&mut fd, 1, 1) };
+                    count(&mut wake);
+                    p.scan();
+                }
+            });
+            // The guest's interrupt handler, or the VMM that owns the tree.
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(c) = &mut consumer {
+                        let tail = c.published_tail().unwrap();
+                        for r in c.drain_through(tail).unwrap() {
+                            let RecordKind::Fold(leaf) = r.kind else { continue };
+                            for (v, n) in VECTORS.iter().zip(&served) {
+                                n.fetch_add(
+                                    u64::from(leaf[*v as usize / 32] >> (v % 32) & 1),
+                                    Ordering::SeqCst,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    let n = count(&mut msi);
+                    if n == 0 {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    msis.fetch_add(n, Ordering::SeqCst);
+                    for (v, n) in VECTORS.iter().zip(&served) {
+                        let (reg, bit) = (LEAF + 4 * u64::from(v / 32), 1 << (v % 32));
+                        if load(&p, reg) & bit == 0 {
+                            continue;
+                        }
+                        if mode == Delivery::Exact {
+                            p.write(BASE + reg, &bit.to_le_bytes());
+                        } else {
+                            store(&p, reg, bit);
+                            wait("the ack was not folded", &|| load(&p, reg) & TAG != 0);
+                        }
+                        n.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            let raisers: Vec<_> = VECTORS
+                .iter()
+                .zip(&served)
+                .map(|(&v, n)| {
+                    let (shared, wait) = (&shared, &wait);
+                    s.spawn(move || {
+                        for round in 1..=ROUNDS {
+                            assert!(shared.raise(v));
+                            wait("a raise was lost", &|| n.load(Ordering::SeqCst) >= round);
+                        }
+                    })
+                })
+                .collect();
+            let ok = raisers.into_iter().map(|r| r.join().is_ok()).fold(true, |a, b| a & b);
+            // A duplicate of a last raise would come now.
+            std::thread::sleep(Duration::from_millis(5));
+            stop.store(true, Ordering::Relaxed);
+            assert!(ok, "{mode:?}: a raise was lost");
+        });
+        assert_eq!(served.map(AtomicU64::into_inner), [ROUNDS; 4], "{mode:?}: a duplicate");
+        assert_eq!(p.stats.again.load(Ordering::Relaxed), 0, "{mode:?}");
+        assert_eq!(p.stats.msi_watchdog.load(Ordering::Relaxed), 0, "{mode:?}");
+        let n = msis.into_inner();
+        assert!(n <= 4 * ROUNDS, "{mode:?}: {n} MSIs for {} raises", 4 * ROUNDS);
+        assert_eq!(shared.direct_scans.load(Ordering::Relaxed), 4 * ROUNDS);
+    }
+
+    /// The relaxed wait (`CARAXES_CLOCK_KICKS=1`): long only while the display clock paces
+    /// the flips, no vector waits for the guest's ack and the display page's stores trap;
+    /// without the switch it is the page's own millisecond.
+    #[test]
+    fn the_reactor_sleeps_longer_while_it_expects_no_store() {
+        use crate::display::fe_page::FePage;
+        use crate::poll::Hook;
+        let (p, shared, _msi, _wake) = page(Config::default());
+        let fe = FePage::create_with(&p, Box::new(|| {})).unwrap();
+        let paced = Arc::new(AtomicBool::new(true));
+        let hook = PageHook::new(p.clone()).unwrap().0;
+        assert_eq!(hook.max_block_ms(), 1, "the switch is off");
+        let on = paced.clone();
+        let hook = hook.with_relaxed_wait(10, Box::new(move || on.load(Ordering::Relaxed)));
+        assert_eq!(hook.max_block_ms(), 10);
+        paced.store(false, Ordering::Relaxed);
+        assert_eq!(hook.max_block_ms(), 1, "no active head, or immediate flips");
+        paced.store(true, Ordering::Relaxed);
+        // A pending vector: its ack is a store nobody signals.
+        shared.raise(4);
+        p.scan();
+        assert_eq!(hook.max_block_ms(), 1);
+        store(&p, LEAF, 0x10);
+        p.scan();
+        assert_eq!(hook.max_block_ms(), 10);
+        // A writable display page: the guest's vblank enable is a store too.
+        let hook = hook.with_display(fe.clone());
+        assert_eq!(hook.max_block_ms(), 1);
+        fe.stats.routed.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(hook.max_block_ms(), 10, "its stores trap");
+        fe.update(|i| i.awaken_win = 1);
+        assert_eq!(hook.max_block_ms(), 1, "a marker waits for its CORE_RESET");
+    }
+
+    /// The relaxed reactor calls the kick driver, which locks the device, only for a flip
+    /// that waits; without the switch at every iteration, as before.
+    #[test]
+    fn a_relaxed_reactor_leaves_the_device_lock_alone_without_a_flip() {
+        use crate::display::chan_page::{ChanPage, BASE as WINDOW};
+        use crate::poll::Hook;
+        let (p, _shared, _msi, _wake) = page(Config::default());
+        let kicks = ChanPage::create(&p).unwrap();
+        for relaxed in [false, true] {
+            let calls = Arc::new(AtomicU64::new(0));
+            let (c, k) = (calls.clone(), kicks.clone());
+            let mut hook = PageHook::new(p.clone()).unwrap().0.with_kicks(
+                kicks.clone(),
+                Arc::new(move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    crate::display::chan_page::poll(&k, |_, put| Some(put))
+                }),
+            );
+            if relaxed {
+                hook = hook.with_relaxed_wait(10, Box::new(|| true));
+            }
+            assert!(!hook.poll(false));
+            assert!(!hook.poll(false));
+            assert_eq!(calls.load(Ordering::Relaxed), if relaxed { 0 } else { 2 });
+            let put = 0x40 + 0x40 * u32::from(relaxed);
+            kicks.write(WINDOW, &put.to_le_bytes());
+            assert!(hook.poll(false));
+            assert_eq!(kicks.read32(WINDOW + 4), put);
+            assert!(!hook.poll(false));
+        }
     }
 
     /// The leaf enables are reported, not modelled: the guest's per-vector enable loop
