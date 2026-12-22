@@ -1664,7 +1664,7 @@ impl Device {
 
     /// Log to the trace and to the device log (gpu.log).
     fn note(&mut self, s: &str) {
-        eprintln!("vfio-user-nvgpu: {s}");
+        crate::guest_log!("{s}");
         self.trace.event(s);
     }
 

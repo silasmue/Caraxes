@@ -1701,7 +1701,7 @@ impl ShadowVas {
                 "ERROR shadow: DMA_INVALIDATE_TLB of shadow VAS {:#x} refused {st:#x}; deferred TLB invalidation is off for this VAS from now on (every map and unmap invalidates the VAS itself) [host]",
                 self.vas
             );
-            eprintln!("vfio-user-nvgpu: {line}");
+            crate::guest_log!("{line}");
             self.settle_notes.push(line);
         }
     }
@@ -2861,7 +2861,7 @@ impl ShadowVas {
                                 "ERROR shadow: the device's mapping budget of {} live RM mappings is reached; set-A leaves from va {:#x} on are refused and never mapped (the guest's access faults on its own channel) [host protection, CARAXES_MAP_BUDGET]",
                                 self.budget.limit, piece[0].va
                             );
-                            eprintln!("vfio-user-nvgpu: {line}");
+                            crate::guest_log!("{line}");
                             notes.push(line);
                         }
                         continue;
@@ -3182,7 +3182,7 @@ impl ShadowVas {
                 let line = p.violation(&what).unwrap_or_else(|| {
                     format!("ERROR compression: host PTE audit violation: {what} [D16b invariant (a)]")
                 });
-                eprintln!("vfio-user-nvgpu: {line}");
+                crate::guest_log!("{line}");
                 notes.push(line);
             }
         }

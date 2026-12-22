@@ -46,6 +46,7 @@ pub mod gpuclock;
 pub mod gsprpc;
 pub mod grcapture;
 pub mod gmmu_v3;
+pub mod guestlog;
 pub mod guestmem;
 pub mod hostabi;
 pub mod hostboost;

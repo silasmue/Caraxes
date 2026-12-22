@@ -85,6 +85,26 @@ pub struct Trace {
     /// The free-space guard ([`TRACE_MIN_FREE`]): when the trace's filesystem was last
     /// checked.
     last_space_check: Instant,
+    /// Bytes written so far, and the size the trace ends at ([`MAX_ENV`]).
+    written: u64,
+    max: u64,
+}
+
+/// The trace's largest size in MiB (0: no limit): every line of it is caused by the guest.
+/// The largest trace of the real runs has 126 MiB.
+pub const MAX_ENV: &str = "CARAXES_TRACE_MAX_MIB";
+const MAX_MIB: u64 = 8192;
+
+/// The size limit in bytes from [`MAX_ENV`]'s value.
+fn max_bytes(v: Option<&str>) -> Result<u64> {
+    match v.map(str::trim) {
+        None => Ok(MAX_MIB << 20),
+        Some("0") => Ok(u64::MAX),
+        Some(n) => match n.parse::<u64>() {
+            Ok(n) if n < 1 << 40 => Ok(n << 20),
+            _ => anyhow::bail!("{MAX_ENV}={n:?}: a number of MiB, 0 for no limit"),
+        },
+    }
 }
 
 /// The trace stops below this much free space on its filesystem (said once, on stderr and as
@@ -137,6 +157,8 @@ impl Trace {
             accesses: Accesses::parse(std::env::var("CARAXES_TRACE_ACCESSES").ok().as_deref())?,
             last_flush: Instant::now(),
             last_space_check: Instant::now(),
+            written: 0,
+            max: max_bytes(std::env::var(MAX_ENV).ok().as_deref())?,
         })
     }
 
@@ -152,21 +174,31 @@ impl Trace {
         if free >= TRACE_MIN_FREE {
             return;
         }
-        let m = format!(
+        self.stop(&format!(
             "trace stopped: {} MiB free on its filesystem, below {} MiB (the guest's disk and the VM state share it)",
             free >> 20,
             TRACE_MIN_FREE >> 20
-        );
-        let _ = writeln!(out, "{:>12} E {m}", self.start.elapsed().as_micros());
-        let _ = out.flush();
-        eprintln!("vfio-user-nvgpu: {m}");
-        self.out = None;
+        ));
+    }
+
+    /// End the trace with the line `m`, said on stderr too.
+    fn stop(&mut self, m: &str) {
+        if let Some(mut out) = self.out.take() {
+            let _ = writeln!(out, "{:>12} E {m}", self.start.elapsed().as_micros());
+            let _ = out.flush();
+            eprintln!("vfio-user-nvgpu: {m}");
+        }
     }
 
     fn line(&mut self, text: &str) {
         let t = self.start.elapsed().as_micros();
         self.space_guard();
+        if self.written >= self.max && self.out.is_some() {
+            self.stop(&format!("trace stopped: it has {} MiB ({MAX_ENV})", self.max >> 20));
+        }
         if let Some(out) = &mut self.out {
+            // The time takes 12 columns, a space and the line's end two more.
+            self.written += text.len() as u64 + 14;
             let _ = writeln!(out, "{t:>12} {text}");
             // Flushed at event lines and at most every 100 ms, not after every line (one
             // write syscall per trapped access; CARAXES_TRACE_FLUSH=0 until 2026-09-30).
@@ -328,6 +360,29 @@ mod tests {
         t.last_space_check = std::time::Instant::now() - std::time::Duration::from_secs(2);
         t.event("one");
         assert_eq!(t.out.is_some(), free.unwrap() >= super::TRACE_MIN_FREE);
+        std::fs::remove_file(p).ok();
+    }
+
+    /// Below, at and above the size limit: the trace ends with one line that says so.
+    #[test]
+    fn the_trace_ends_at_its_size_limit() {
+        assert_eq!(super::max_bytes(None).unwrap(), 8 << 30);
+        assert_eq!(super::max_bytes(Some("16")).unwrap(), 16 << 20);
+        assert_eq!(super::max_bytes(Some("0")).unwrap(), u64::MAX);
+        assert!(super::max_bytes(Some("8G")).is_err() && super::max_bytes(Some("")).is_err());
+
+        let p = std::env::temp_dir().join(format!("caraxes-trace-size-{}", std::process::id()));
+        let mut t = super::Trace::new(Some(&p)).unwrap();
+        t.max = 100;
+        t.line(&"a".repeat(36));
+        t.line(&"b".repeat(36));
+        assert_eq!((t.written, t.records_events()), (100, true));
+        t.line("c");
+        t.line("d");
+        assert!(!t.records_events());
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.lines().last().unwrap().contains("trace stopped"));
         std::fs::remove_file(p).ok();
     }
 

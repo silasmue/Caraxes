@@ -942,7 +942,7 @@ impl Dispatcher {
             "ERROR: chid {chid}: VAS {:#x}/{:#x} is walked from root {:?}, but the guest's TLB invalidates name its former root {:?} ({} since the change); the host doorbell is held until the guest names the walked root (pdbwatch.rs) [host protection]",
             vas.0, vas.1, mm.walked, mm.named, mm.count
         );
-        eprintln!("vfio-user-nvgpu: {text}");
+        crate::guest_log!("{text}");
         Some(vec![text])
     }
 

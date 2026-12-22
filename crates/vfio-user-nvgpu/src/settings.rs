@@ -91,6 +91,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_VFIO_IDLE_POLL", Diag, "0", "0, hybrid:1..1000 us, or spin: opt-in vfio-user server wait diagnostic; busy CPU trades for latency"),
     var("CARAXES_PROFILE_OUT", Diag, "beside the trace", "the profile's dump prefix"),
     var("CARAXES_TRACE_ACCESSES", Diag, "1", "0, 1 or bar0:<lo>-<hi>: which trapped accesses the trace lists"),
+    var("CARAXES_TRACE_MAX_MIB", Diag, "8192", "the trace ends at this many MiB, 0 for no limit"),
     var("CARAXES_LAUNCH_TIMING", Diag, "off", "1: per-step histograms of the ring path"),
     var("CARAXES_SOAK_SECS", Diag, "60", "the soak line's interval, 0 for none"),
     var("CARAXES_MIRROR_DIAG", Diag, "off", "1: the mirror's push diagnostic"),

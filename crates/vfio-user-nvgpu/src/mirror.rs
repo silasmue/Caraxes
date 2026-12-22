@@ -2219,7 +2219,7 @@ impl GlobalExtents {
                 ),
                 GlobalClip::Full => unreachable!(),
             };
-            eprintln!("vfio-user-nvgpu: {line}");
+            crate::guest_log!("{line}");
             self.clip_notes.borrow_mut().push(line);
         }
         Some(end - va)
@@ -4506,7 +4506,7 @@ impl Mirror {
             Some(Err((kept, why))) => {
                 let state = if kept.is_some() { "cleanup quarantined; no scheduling" } else { "stays in graphics WFI" };
                 let line = format!("WARNING gfxp: tsg {key} (guest chid {chid}) {state}: {why}");
-                eprintln!("vfio-user-nvgpu: {line}");
+                crate::guest_log!("{line}");
                 notes.push(line);
                 self.gfxp_no_slot += 1;
                 if let (Some(set), Some(t)) = (kept, self.tsgs.get_mut(&key)) {
@@ -5271,10 +5271,10 @@ impl Mirror {
             request.map_or("no guest SET".into(), |r| r.describe()),
             a.describe()
         );
-        eprintln!("vfio-user-nvgpu: {line}");
+        crate::guest_log!("{line}");
         if a.refused() {
-            eprintln!(
-                "vfio-user-nvgpu: WARN preemption: tsg {key}: {}; the guest's SET was answered NV_OK [host]",
+            crate::guest_log!(
+                "WARN preemption: tsg {key}: {}; the guest's SET was answered NV_OK [host]",
                 a.outcome.describe()
             );
         }
@@ -5312,7 +5312,7 @@ impl Mirror {
             m.describe(),
             outcome.map_or(String::new(), |o| format!("; earlier: {}", o.describe()))
         );
-        eprintln!("vfio-user-nvgpu: {line}");
+        crate::guest_log!("{line}");
         notes.push(line);
     }
 
@@ -5379,11 +5379,11 @@ impl Mirror {
             a.outcome,
             crate::preempt::Outcome::NoRequest | crate::preempt::Outcome::Already(_)
         ) {
-            eprintln!("vfio-user-nvgpu: {line}");
+            crate::guest_log!("{line}");
         }
         if a.refused() {
-            eprintln!(
-                "vfio-user-nvgpu: WARN preemption: tsg {key}: {}; the guest's SET was answered NV_OK [host]",
+            crate::guest_log!(
+                "WARN preemption: tsg {key}: {}; the guest's SET was answered NV_OK [host]",
                 a.outcome.describe()
             );
         }
@@ -5671,7 +5671,7 @@ impl Mirror {
             }
         }
         for l in &lines {
-            eprintln!("vfio-user-nvgpu: mirror: {l}");
+            crate::guest_log!("mirror: {l}");
         }
         notes.extend(lines);
         let stop = Arc::new(AtomicBool::new(false));
@@ -6421,7 +6421,7 @@ impl Mirror {
         match built {
             Ok((ce, notes)) => {
                 for n in notes {
-                    eprintln!("vfio-user-nvgpu: {n}");
+                    crate::guest_log!("{n}");
                     self.intr.note(n);
                 }
                 let ce = Arc::new(Mutex::new(ce));
@@ -6431,7 +6431,7 @@ impl Mirror {
             }
             Err(e) => {
                 let line = format!("device CE: not built ({e}); the software CE stays on the CPU");
-                eprintln!("vfio-user-nvgpu: {line}");
+                crate::guest_log!("{line}");
                 self.intr.note(line);
             }
         }
@@ -7884,7 +7884,7 @@ impl Drop for Mirror {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(id, _, _)| *id != self.watch_id);
         for n in self.reset() {
-            eprintln!("vfio-user-nvgpu: mirror: {n}");
+            crate::guest_log!("mirror: {n}");
         }
     }
 }
@@ -7985,7 +7985,7 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
                             what.join("; ")
                         }
                     );
-                    eprintln!("vfio-user-nvgpu: mirror: {line}");
+                    crate::guest_log!("mirror: {line}");
                     intr.note(line);
                 }
             }

@@ -902,7 +902,7 @@ impl BootModel {
                     .unwrap_or(1);
                 if eng == gr0 {
                     if let Some(line) = self.ctrl.gr_rc_push_note(&gm, chid, xid) {
-                        eprintln!("vfio-user-nvgpu: {line}");
+                        crate::guest_log!("{line}");
                         notes.push(line);
                     }
                     // GPGet-1 is often the trailing semaphore rather than the work that
@@ -910,12 +910,12 @@ impl BootModel {
                     // and MME draws; this runs only after the host has already RC'd the TSG.
                     if xid == crate::gspmem::XID_MMU_FAULT {
                         for line in self.ctrl.gr_rc_history_notes(&gm, chid, xid) {
-                            eprintln!("vfio-user-nvgpu: {line}");
+                            crate::guest_log!("{line}");
                             notes.push(line);
                         }
                         if let Some(mirror) = self.ctrl.mirror.as_ref() {
                             for line in mirror.gr_capture_notes(&gm, chid) {
-                                eprintln!("vfio-user-nvgpu: {line}");
+                                crate::guest_log!("{line}");
                                 notes.push(line);
                             }
                         }
@@ -2048,7 +2048,7 @@ impl BootModel {
                 let m = format!(
                     "l2 {op:?}: FB_FLUSH_GPU_CACHE flags {flags:#x} failed: status {st:#x}; reported complete"
                 );
-                eprintln!("vfio-user-nvgpu: {m}");
+                crate::guest_log!("{m}");
                 m
             }
             None => format!("l2 {op:?}: complete (no host RM connection)"),
@@ -3754,7 +3754,7 @@ impl BootModel {
         if !keep {
             let before = crate::ver::set_guest(abi);
             if before != abi || self.transport != transport {
-                eprintln!("vfio-user-nvgpu: guest ABI {abi}: {why}");
+                crate::guest_log!("guest ABI {abi}: {why}");
             }
         }
         self.transport = transport;
@@ -3790,7 +3790,7 @@ impl BootModel {
         };
         // Once per link, in the device log too (the gates grep it).
         crate::ver::set_guest(abi);
-        eprintln!("vfio-user-nvgpu: guest ABI {abi}: the first queue element is framed {frame:?}");
+        crate::guest_log!("guest ABI {abi}: the first queue element is framed {frame:?}");
         notes.push(format!("guest ABI {abi}: the first command element is framed {frame:?}"));
     }
 
@@ -3802,7 +3802,7 @@ impl BootModel {
             return;
         };
         if self.auto_guest && abi.transport() == self.transport && crate::ver::set_guest(abi) != abi {
-            eprintln!("vfio-user-nvgpu: guest ABI {abi}: the guest announces driver {}", driver.unwrap_or("-"));
+            crate::guest_log!("guest ABI {abi}: the guest announces driver {}", driver.unwrap_or("-"));
             notes.push(format!("guest ABI {abi}: the guest announces driver {driver:?}"));
         }
     }
@@ -4170,7 +4170,7 @@ impl BootModel {
             .filter(|w| !(slice && w.contains("RMDisableScrubOnFree")))
             .chain(compression)
         {
-            eprintln!("vfio-user-nvgpu: {w}");
+            crate::guest_log!("{w}");
             notes.push(w);
         }
     }
