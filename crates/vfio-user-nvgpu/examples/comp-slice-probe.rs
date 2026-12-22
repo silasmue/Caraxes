@@ -160,7 +160,7 @@ fn main() -> anyhow::Result<()> {
     }
     let mut live = Vec::new();
     for &(d, off, len, va, ps, kind) in &maps {
-        let st = hm.map_dma_fixed(d, h, off, len, va, ps, false, Some(kind), false);
+        let st = hm.map_dma_fixed(d, h, off, len, va, ps, false, Some(kind), false, false);
         println!(
             "probe: RM_MAP_MEMORY_DMA object +{off:#x} (+{len:#x}) at VA {va:#x}, kind override {kind:#x}: status {st:#x}"
         );
