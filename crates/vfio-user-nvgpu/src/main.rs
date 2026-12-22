@@ -1037,7 +1037,15 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     }
     // The interrupt page (docs/caraxes/intr-page.md), on with host execution: the guest's
     // acks and enable writes land in memory and are seen only by a polling reactor.
-    let intr_page_config = intr_page::requested(a.host_exec);
+    let mut intr_page_config = intr_page::requested(a.host_exec);
+    let tagged_rearm = intr_page::tagged_rearm_requested(
+        std::env::var(intr_page::TAGGED_REARM_ENV).ok().as_deref(),
+        intr_page_config.is_some(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    if let Some(c) = intr_page_config.as_mut() {
+        c.tagged_rearm = tagged_rearm;
+    }
     let intr_direct = intr_page::direct_requested(
         std::env::var(intr_page::DIRECT_ENV).ok().as_deref(),
         intr_page_config.is_some(),
@@ -1536,17 +1544,19 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                         ("intr page: MSI re-arms (set store while pending)", s.msi_edge.load(Relaxed)),
                         ("intr page: SET re-arms suppressed by top mask", s.msi_edge_top_masked.load(Relaxed)),
                         ("intr page: MSIs by the watchdog", s.msi_watchdog.load(Relaxed)),
+                        ("intr page: MSIs at an MSI re-arm", s.msi_rearm.load(Relaxed)),
                     ]
                 }));
             }
             bar0 = bar0.with_intr_page(page.clone());
             eprintln!(
-                "vfio-user-nvgpu: intr page: BAR0 [0x0, 0x1000) and the interrupt tree [{:#x}, {:#x}) offered as sparse mmap areas of region 0 from a memfd; the reactor applies the guest's stores (sleep bound {} ms, retrigger watchdog {}) (host execution, docs/caraxes/intr-page.md)",
+                "vfio-user-nvgpu: intr page: BAR0 [0x0, 0x1000) and the interrupt tree [{:#x}, {:#x}) offered as sparse mmap areas of region 0 from a memfd; the reactor applies the guest's stores (sleep bound {} ms, retrigger watchdog {}, tagged re-arm {}) (host execution, docs/caraxes/intr-page.md)",
                 d.registers.intr_tree,
                 d.registers.intr_tree + intr_page::PAGE,
                 cfg.sleep_ms,
                 cfg.retrigger
                     .map_or("off".into(), |p| format!("{} ms", p.as_millis())),
+                if cfg.tagged_rearm { "on" } else { "off" },
             );
             Some(page)
         }

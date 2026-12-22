@@ -77,6 +77,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_INVALIDATE_PAGE", Open, "off", "1: the MMU invalidate page as memory (fixed since, not GPU-validated)"),
     var("CARAXES_BAR2_FLUSH_PAGE", Open, "trap", "memory: the BAR2 flush page untrapped (needs a GPU run)"),
     var("CARAXES_INTR_DIRECT", Open, "off", "1: the event thread completes interrupts itself (no A/B verdict)"),
+    var("CARAXES_INTR_TAGGED_REARM", Open, "off", "1: the tagged interrupt page answers the guest's MSI re-arm at once instead of by the 10 ms watchdog (A/B open)"),
     var("CARAXES_INTR_GATE_MS", Open, "off", "ms: foreign non-stall events held while idle (no measured change)"),
     var("CARAXES_RPC_IOEVENTFD", Open, "off", "1: the GSP queue head as an ioeventfd (no verdict)"),
     var("CARAXES_HOST_CONTROL_OFFLOCK", Open, "0", "1: experimental ordered A612/A613 host controls outside Device; 615 MsgqV2 trapped head only"),

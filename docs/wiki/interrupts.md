@@ -35,6 +35,8 @@ page: a Linux guest stores to it as memory (tagged mode), a Windows guest's stor
   eventfd.
 - Level semantics: while an enabled vector is pending, every re-arm sends the MSI again, as on
   the card. A handler that re-arms without an ack therefore loops.
+- The tagged page answers the re-arm only with `CARAXES_INTR_TAGGED_REARM=1` (opt-in), with a
+  growing pause after the first MSI; else its 10 ms watchdog does ([intr-page.md](../vfio/intr-page.md) §4).
 - `CARAXES_MSI_REARM_IOEVENTFD=1` (opt-in) makes the re-arm write an ioeventfd without
   datamatch, read by the token reactor; it needs the token pool or the guest tokens.
 
