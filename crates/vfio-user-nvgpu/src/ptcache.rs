@@ -409,6 +409,8 @@ pub struct WalkCache {
     /// BAR1 windows, the loading screen for 20 minutes).
     sys_uses: BTreeSet<Use>,
     leaves: usize,
+    /// The units' sparse runs, for the cap.
+    runs: usize,
     /// Malformed entries in the cached tree (the module docs).
     malformed: usize,
     /// Sparse entries in the cached tree ([`Sparse`]).
@@ -417,8 +419,10 @@ pub struct WalkCache {
     /// and whether the running update met such a change.
     sparse_generation: u64,
     sparse_touched: bool,
-    /// Leaves cached at most (a guest cannot make the device hold unbounded state);
-    /// units past the cap are not cached and `truncated` is set.
+    /// Leaves cached at most (a guest cannot make the device hold unbounded state), sparse
+    /// runs counted with them; units past the cap are not cached and `truncated` is set. The
+    /// units and directories have caps of their own ([`Self::max_units`], [`Self::max_dirs`]):
+    /// tables that name each other in a loop reach 2^28 units without a single leaf.
     pub max_leaves: usize,
     pub truncated: bool,
     reads: usize,
@@ -486,6 +490,7 @@ impl WalkCache {
             sys_tables: false,
             sys_uses: BTreeSet::new(),
             leaves: 0,
+            runs: 0,
             malformed: 0,
             sparse: Sparse::default(),
             sparse_generation: fresh_generation(),
@@ -552,6 +557,16 @@ impl WalkCache {
     /// Whether the next update has work (never built, a dirty page, or unwatchable).
     pub fn is_dirty(&self) -> bool {
         !self.built || self.sys_tables || !self.dirty.is_empty()
+    }
+
+    /// 2 MiB units cached at most: 512 GiB of VA with the shadow's leaf cap.
+    fn max_units(&self) -> usize {
+        self.max_leaves / 16
+    }
+
+    /// Directory tables cached at most (4 KiB each): 8 TiB of VA with the shadow's leaf cap.
+    fn max_dirs(&self) -> usize {
+        self.max_leaves / 256
     }
 
     pub fn leaf_count(&self) -> usize {
@@ -759,6 +774,7 @@ impl WalkCache {
             self.dirty.clear();
             self.raw.clear();
             self.leaves = 0;
+            self.runs = 0;
             self.malformed = 0;
             self.sparse = Sparse::default();
             self.truncated = false;
@@ -855,6 +871,10 @@ impl WalkCache {
         at: Target,
         changed: &mut BTreeSet<u64>,
     ) {
+        if self.dirs.len() >= self.max_dirs() {
+            self.truncated = true;
+            return;
+        }
         let Some(entries) = self.read(r, at, entries_of(level)) else {
             return;
         };
@@ -917,6 +937,10 @@ impl WalkCache {
         hi: u64,
         changed: &mut BTreeSet<u64>,
     ) {
+        if self.units.len() >= self.max_units() {
+            self.truncated |= lo & 1 == 1 || big_table(lo).is_some() || next_table(hi).is_some();
+            return;
+        }
         let mut leaves = Vec::new();
         let mut pages = Vec::new();
         let mut bad = 0;
@@ -977,9 +1001,10 @@ impl WalkCache {
             }
             sparse_runs = unit_sparse_runs(va, big.as_deref(), small.as_deref());
         }
-        if self.leaves + leaves.len() > self.max_leaves {
+        if self.leaves + self.runs + leaves.len() + sparse_runs.len() > self.max_leaves {
             self.truncated = true;
             leaves.clear();
+            sparse_runs.clear();
         }
         pages.sort_unstable();
         pages.dedup();
@@ -995,6 +1020,7 @@ impl WalkCache {
             changed.insert(va);
         }
         self.leaves += leaves.len();
+        self.runs += sparse_runs.len();
         self.malformed += bad;
         for (total, n) in self.sparse.ptes.iter_mut().zip(sparse) {
             *total += n as usize;
@@ -1035,6 +1061,7 @@ impl WalkCache {
                 changed.insert(va);
             }
             self.leaves -= u.leaves.len();
+            self.runs -= u.sparse_runs.len();
             self.malformed -= u.bad;
             for (total, n) in self.sparse.ptes.iter_mut().zip(u.sparse) {
                 *total -= n as usize;
@@ -1720,5 +1747,40 @@ mod tests {
         small.update(&m, false);
         assert!(small.truncated);
         assert_eq!(small.leaf_count(), 0);
+    }
+
+    /// Tables a guest reuses all over the tree: the walk ends at the caps on directories,
+    /// units and sparse runs, none of which a leaf counts against.
+    #[test]
+    fn a_tree_of_shared_tables_is_cut_at_the_caps() {
+        // One page that is its own next table at every level.
+        let m = Mem::new();
+        for i in 0..512 {
+            m.w(0x10000 + 8 * i, vid(0x10000));
+        }
+        let mut c = WalkCache::new(Target::Fb(0x10000), 1 << 14);
+        let u = c.update(&m, false);
+        assert!(c.truncated && u.reads < 10, "{u:?}");
+        assert!(c.dirs.len() <= 64 && c.units.len() <= 1024, "{} {}", c.dirs.len(), c.units.len());
+        // 256 units on one page table of 256 sparse runs.
+        let m = tree();
+        for i in 0..512 {
+            m.w(0x14000 + 8 * i, if i % 2 == 0 { 0x8 } else { 0 });
+        }
+        for i in 0..256 {
+            m.w(0x13000 + 16 * i, 0);
+            m.w(0x13008 + 16 * i, vid(0x14000));
+        }
+        let mut c = WalkCache::new(Target::Fb(0x10000), 1 << 14);
+        c.update(&m, false);
+        assert!(c.truncated);
+        assert_eq!((c.sparse_ranges().len(), c.runs), (1 << 14, 1 << 14));
+        // The table goes: so do the runs.
+        for i in 0..256 {
+            m.w(0x13008 + 16 * i, 0);
+        }
+        c.mark_dirty(0x13);
+        c.update(&m, false);
+        assert_eq!((c.sparse_ranges().len(), c.runs), (0, 0));
     }
 }
