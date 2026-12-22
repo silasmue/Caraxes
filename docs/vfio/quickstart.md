@@ -14,7 +14,7 @@
 
 | What | Where |
 |---|---|
-| Cloud Hypervisor v53.0 with patches 0005 to 0008 | built from `vendor/cloud-hypervisor` ([patches](../../patches/README.md)); the launcher expects `$LEA_CH` (default `/mnt/vmstore/leandro/cloud-hypervisor/bin/cloud-hypervisor`) |
+| Cloud Hypervisor v55.0 with patches 0005, 0007 and 0009 | built from `vendor/cloud-hypervisor` ([patches](../../patches/README.md)); the launcher expects `$LEA_CH` (default `/mnt/vmstore/leandro/cloud-hypervisor/bin/cloud-hypervisor`) |
 | Config space and ROM of the physical card | `caraxes/reference/rtx2070/config-space.txt` (tracked) and `rom.bin` (a sysfs capture, git-ignored) |
 | Synthetic VBIOS | `python3 caraxes/tools/synth-vbios.py caraxes/reference/rtx2070/rom.bin caraxes/reference/rtx2070/synth-vbios.bin` once (decision D8: the missing FWSEC image is constructed, nothing in it executes) |
 | Tap device | `caraxes0`, owned by the user, `192.168.100.1/24`; once per host boot |

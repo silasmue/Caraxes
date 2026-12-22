@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Leandro v1 VM for the P13 benchmark (docs/caraxes/benchmark.md): vhost-user-nvrm plus the
-# patched Cloud Hypervisor (v53.0 + patches/0001-0004) with --generic-vhost-user, guest modules
+# patched Cloud Hypervisor (CH_VERSION + patches/) with --generic-vhost-user, guest modules
 # nvrm_nodes and virtio_nvrm built in the guest. Same command lines as
 # caraxes/runs/vhost-user-check-2026-09-23/vm.sh (patches/README.md "Manual VM check") without
 # -v and LEA_DEBUG, 8 vCPUs, 4 GiB shared memory. v1's material (guest module sources, host
@@ -174,8 +174,8 @@ up)
          --kernel "$IMG/vmlinuz" --initramfs "$IMG/initrd"
          --cmdline 'root=/dev/vda1 rw console=ttyS0 net.ifnames=0'
          --disk path="$V/rootfs.qcow2",image_type=qcow2,backing_files=on
-                path="$V/seed.img",readonly=on
-         --net tap="$TAP",mac="$MAC"
+                path="$V/seed.img",image_type=raw,readonly=on
+         --net tap="$TAP",mac="$MAC",offload_csum=on,offload_tso=on,offload_ufo=on
          --generic-vhost-user "device_type=60,socket=$V/nvrm.sock,queue_sizes=[256,256]"
          --serial file="$V/serial.log" --console off)
     if [[ $DRY == 1 ]]; then

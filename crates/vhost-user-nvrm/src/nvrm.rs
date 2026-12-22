@@ -1832,7 +1832,7 @@ mod device_tests {
 }
 
 /// The vhost-user side as the patched Cloud Hypervisor frontend
-/// (patches/0001-0003) speaks it: feature bits, message layouts and the
+/// (patches/0001 and 0003) speaks it: feature bits, message layouts and the
 /// handshake, checked against the vhost-user specification.
 #[cfg(test)]
 mod vhost_user_tests {

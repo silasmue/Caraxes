@@ -67,13 +67,14 @@ VGA = 8. IRQ indices: INTX = 0, MSI = 1, MSIX = 2, ERR = 3, REQ = 4.
   when the server advertised `write_multiple`, and DEVICE_FEATURE for migration.
 - The server is single-threaded per connection (`run` loops on one stream). Long
   emulation work (polling the host RM) must not run inside a region callback; queue it.
-- Cloud Hypervisor v53 depends on the same crate (`vfio_user = 0.1.3`) for its
+- Cloud Hypervisor v55.0 depends on the same crate (`vfio_user` 0.1.7) for its
   `--user-device` client, so the server also works there.
 
 ## Cloud Hypervisor as the client (preferred)
 
-Cloud Hypervisor v53 ships a vfio-user client (`vendor/cloud-hypervisor/pci/src/vfio_user.rs`,
-`vfio_user` crate 0.1.3 from the same rust-vmm repository) behind `--user-device socket=<path>`
+Cloud Hypervisor ships a vfio-user client (`vendor/cloud-hypervisor/pci/src/vfio_user.rs`,
+`vfio_user` crate from the same rust-vmm repository: 0.1.7 in the pinned v55.0, 0.1.3 in v53.0,
+whose line numbers this section cites) behind `--user-device socket=<path>`
 (`vmm/src/vm_config.rs:830-834`; hotplug via `ch-remote add-user-device`). Its
 documentation (`docs/vfio-user.md`) calls it experimental and lists two limits: no
 virtio-mem and no vIOMMU with such devices. What it does:
@@ -91,7 +92,7 @@ virtio-mem and no vIOMMU with such devices. What it does:
   (`enable_irq`, `vfio_user.rs:310-345`). Config-space capability parsing is the same
   code as for kernel VFIO (`vfio.rs:985-1200`).
 - DMA: every guest memory zone is sent as `DMA_MAP` with the memory file's fd and
-  offset (`VfioUserDmaMapping::map`, `vfio_user.rs:538-576`; `device_manager.rs:4460-4480`),
+  offset (`VfioUserDmaMapping::map`, `vfio_user.rs:538-576`; `device_manager.rs:4381-4396`),
   so guest RAM must be file-backed: `--memory size=…,shared=on`. Without a vIOMMU the
   DMA address is the guest physical address.
 - Not supported by the client: server-initiated `DMA_READ/WRITE` (not needed with

@@ -29,9 +29,9 @@ dp-sink = { path = "../dp-sink" }
 log = "0.4"
 env_logger = "0.11"
 # Same rust-vmm lineage as the vfio-user client in the pinned Cloud Hypervisor
-# (vfio_user 0.1.3); the git-ignored vendor/vfio checkout is for reading.
-vfio_user = "0.1.6"
-vfio-bindings = { version = "0.6", features = ["fam-wrappers"] }
+# (vfio_user 0.1.7 in v55.0); the git-ignored vendor/vfio checkout is for reading.
+vfio_user = "0.1.7"
+vfio-bindings = { version = "0.7", features = ["fam-wrappers"] }
 # The per-chip and per-board data files (chips/<chip>/*.toml, boards/*.toml).
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

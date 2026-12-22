@@ -77,7 +77,7 @@ under [docs/vfio](vfio/README.md). Driver references name the open kernel module
 | What breaks | a driver whose ioctl layouts changed needs a new ABI entry; refused controls stop debugging, P2P, MIG, profiling paths | a change in the stable transport layer (a baseline break); user space that stops on a refused control; a chip identity outside the Turing family for execution |
 | What scales | VMs up to the host's pin budget and VRAM ledger | VMs up to the VRAM slots (2 GiB slots on an 8 GiB card beside the desktop), the 256 MiB host BAR1 and one device process per VM; one GPU VM at a time in the gates until host VRAM pressure is budgeted |
 | Host driver changes | none | none |
-| Hypervisor | Cloud Hypervisor with patches 0001 to 0003 (vhost-user shared memory) | Cloud Hypervisor with patches 0005 to 0008 (vfio-user region I/O fds, read-only mmap areas) |
+| Hypervisor | Cloud Hypervisor with patches 0001 and 0003 (vhost-user shared memory) | Cloud Hypervisor with patches 0005, 0007 and 0009 (vfio-user region I/O fds, read-only mmap areas, NVIDIA configuration space mirror) |
 
 ## 3. The NVIDIA driver as seen from a virtual GPU
 
@@ -341,7 +341,7 @@ Wiki: [channels-and-submission](wiki/channels-and-submission.md),
   device hands out its own tokens from a pool outside every RM encoding (64 by default) and
   registers the guest's own tokens for ChIDs below 48 on the hot runlists (144 on Linux, 240
   on Windows); each token is one KVM datamatch ioeventfd on the doorbell register (Cloud
-  Hypervisor patches 0005 and 0006, 253 fds per reply). A ring is then one KVM exit ending in
+  Hypervisor patch 0005, 253 fds per reply). A ring is then one KVM exit ending in
   an eventfd (1.3 to 1.9 us) with no VMM and no vfio-user message. A reactor thread polls the
   eventfds (hybrid mode by default) and rings the host doorbell after the pending shadow
   plans are applied. Linux glmark2 rings 8674 times per second this way with about 0 trapped

@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "vfio_user"
-version = "0.1.6"
+version = "0.1.7"
 authors = ["The Cloud Hypervisor Authors"]
 build = false
 autolib = false
@@ -59,11 +59,7 @@ version = "1.0.93"
 version = "2.0.16"
 
 [dependencies.vfio-bindings]
-# Caraxes: upstream 0.1.6 pins "=0.6.3". The range also admits 0.6.2, which
-# Cloud Hypervisor v53.0 needs (vfio-ioctls 0.7.0 pins "=0.6.2") when patch 0005
-# builds it against this copy. 0.6.3 only adds PASID fields to the iommufd
-# attach/detach structures, which this crate does not use. See README.caraxes.md.
-version = ">=0.6.2, <=0.6.3"
+version = "=0.7.0"
 features = ["fam-wrappers"]
 
 [dependencies.vm-memory]

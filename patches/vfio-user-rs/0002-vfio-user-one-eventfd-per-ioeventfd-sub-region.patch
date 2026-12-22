@@ -1,4 +1,4 @@
-From 33a1fbbdac02cd5490f1a570a10f1dd2df1303e8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Silas=20M=C3=BCller?= <dev@silasmueller.de>
 Date: Thu, 24 Sep 2026 12:12:47 +0200
 Subject: [PATCH] vfio-user: one eventfd per ioeventfd sub-region, datamatch at
@@ -42,7 +42,7 @@ Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
  2 files changed, 292 insertions(+), 9 deletions(-)
 
 diff --git a/vfio-user/CHANGELOG.md b/vfio-user/CHANGELOG.md
-index 9a6dbc7..8e2df7e 100644
+index 615b477..0f311d9 100644
 --- a/vfio-user/CHANGELOG.md
 +++ b/vfio-user/CHANGELOG.md
 @@ -2,8 +2,18 @@
@@ -65,7 +65,7 @@ index 9a6dbc7..8e2df7e 100644
    `Client::get_region_io_fds()` requests and parses the reply in the
    specification's layout, `Server::add_ioeventfd()` declares sub-regions and
 diff --git a/vfio-user/src/lib.rs b/vfio-user/src/lib.rs
-index baab79e..65388b9 100644
+index b1a91c4..ee387d5 100644
 --- a/vfio-user/src/lib.rs
 +++ b/vfio-user/src/lib.rs
 @@ -295,8 +295,23 @@ const REGION_IO_FDS_MAX_ARGSZ: u32 = 0xffff;
@@ -94,7 +94,7 @@ index baab79e..65388b9 100644
  
  /// Reply payload the client reads and drops to stay in step when a server sends
  /// more than it asked for (the default max_data_xfer_size, vfio-user.rst,
-@@ -643,7 +658,14 @@ impl Client {
+@@ -687,7 +702,14 @@ impl Client {
      }
  
      fn negotiate_version(&mut self) -> Result<(), Error> {
@@ -110,7 +110,7 @@ index baab79e..65388b9 100644
  
          let version_data = serde_json::to_string(&caps).map_err(Error::SerializeCapabilites)?;
  
-@@ -1382,6 +1404,20 @@ pub struct ServerRegion {
+@@ -1427,6 +1449,20 @@ pub struct ServerRegion {
      pub mmap_fd: Option<RawFd>,
  }
  
@@ -131,7 +131,7 @@ index baab79e..65388b9 100644
  pub struct Server {
      listener: UnixListener,
      path: Option<PathBuf>,
-@@ -1449,6 +1485,16 @@ impl Server {
+@@ -1494,6 +1530,16 @@ impl Server {
      /// The sub-region must lie within the region ("offset is the offset of the
      /// start of the sub-region within the region") and `flags` must be a
      /// combination of the `IOEVENTFD_FLAG_*` values ("flags is any of").
@@ -148,7 +148,7 @@ index baab79e..65388b9 100644
      pub fn add_ioeventfd(
          &mut self,
          index: u32,
-@@ -1465,6 +1511,23 @@ impl Server {
+@@ -1510,6 +1556,23 @@ impl Server {
          if end > region.region_info.size || sub_region.flags & !IOEVENTFD_FLAGS != 0 {
              return Err(Error::InvalidInput);
          }
@@ -172,7 +172,7 @@ index baab79e..65388b9 100644
          self.io_fds.push((index, sub_region));
          Ok(())
      }
-@@ -1477,7 +1540,12 @@ impl Server {
+@@ -1522,7 +1585,12 @@ impl Server {
      /// only the fixed part is sent, with the argsz needed ("Message sizes").
      /// Only ioeventfd entries (type 0) are ever sent.
      fn region_io_fds_reply(&self, index: u32, argsz: u32) -> (Vec<u8>, Vec<RawFd>) {
@@ -186,7 +186,7 @@ index baab79e..65388b9 100644
          let mut fds: Vec<RawFd> = Vec::new();
          let mut entries = Vec::new();
          for (_, sub_region) in self.io_fds.iter().filter(|(i, _)| *i == index) {
-@@ -2462,7 +2530,7 @@ mod tests {
+@@ -2557,7 +2625,7 @@ mod tests {
  
          // 20 sub-regions on one eventfd (more than the client's first argsz
          // holds), then one on a second eventfd, which the client's max_msg_fds
@@ -195,7 +195,7 @@ index baab79e..65388b9 100644
          let shared = Arc::new(eventfd());
          let observer = File::from(shared.try_clone().unwrap());
          for i in 0..20u64 {
-@@ -2497,9 +2565,19 @@ mod tests {
+@@ -2592,9 +2660,19 @@ mod tests {
  
          let r = client.get_region_io_fds(0).unwrap();
          assert_eq!(r.index, 0);
@@ -218,7 +218,7 @@ index baab79e..65388b9 100644
              assert_eq!(
                  *s,
                  SubRegionIoFd::IoEventFd {
-@@ -2526,12 +2604,207 @@ mod tests {
+@@ -2621,12 +2699,207 @@ mod tests {
              client.get_region_io_fds(7),
              Err(Error::ErrorReply { command: Command::GetRegionIoFds, errno }) if errno == EINVAL as u32
          ));
@@ -427,6 +427,3 @@ index baab79e..65388b9 100644
      /// A server that does not implement the request (vfio_user up to 0.1.6):
      /// it answers before reading the payload, then answers the payload as if
      /// it were a message header.
--- 
-2.55.0
-

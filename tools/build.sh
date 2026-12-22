@@ -174,7 +174,7 @@ do_ch() {
             GIT_INDEX_FILE="$idx" git -C "$dir" apply --cached "$i" 2>/dev/null \
                 || { rm -f "$idx"; return 1; }
         done
-        [[ "$(git -C "$dir" diff --name-only | sort -u)" \
+        [[ "$(git -C "$dir" diff HEAD --name-only | sort -u)" \
            == "$(git -C "$dir" apply --numstat "${pre[@]}" | cut -f3 | sort -u)" ]] || rc=1
         while read -r f; do
             [[ -n $f ]] || continue
@@ -185,10 +185,12 @@ do_ch() {
         rm -f "$idx"
         return $rc
     }
+    # --intent-to-add: a file a patch creates has to show up in "git diff HEAD",
+    # or the comparison above would miss it and a reset would leave it behind.
     apply_series() {
         local i
         for i in "${!abs[@]}"; do
-            git -C "$dir" apply "${abs[$i]}" \
+            git -C "$dir" apply --intent-to-add "${abs[$i]}" \
                 || { error "$(basename "${patches[$i]}") does not apply to $want."; return 1; }
             echo "applied: $(basename "${patches[$i]}")"
         done
@@ -204,7 +206,7 @@ do_ch() {
         for (( k=${#abs[@]}-1; k>=1; k-- )); do
             if series_applied "$k"; then
                 echo "tree carries the first $k of ${#abs[@]} patches -- reapplying the series."
-                git -C "$dir" checkout -- . || return 1
+                git -C "$dir" reset -q --hard || return 1
                 apply_series || return 1
                 found=1
                 break
@@ -214,7 +216,7 @@ do_ch() {
             error "$dir is modified, and the changes are not this patch series
 (neither the whole of it nor any earlier part of it), so they are somebody's
 own work and this will not throw them away. Either save them, or discard:
-  git -C $dir checkout -- . && $0 ch"
+  git -C $dir reset --hard && $0 ch"
             return 1
         fi
     fi

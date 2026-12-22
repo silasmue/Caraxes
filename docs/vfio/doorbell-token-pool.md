@@ -219,20 +219,20 @@ client can usefully announce more. That bounds N at 253 for the one doorbell reg
     refuses a sub-region that KVM would refuse as a duplicate of an earlier one
     (`ioeventfds_collide`, `:1412`, `:1498-1535`).
   - Tests: 14 pass, 4 of them new.
-- Cloud Hypervisor, [patches/0006](../../patches/0006-vfio-user-region-io-fds-summary.patch):
+- Cloud Hypervisor, patch 0006 (since v55.0 part of [patches/0005](../../patches/0005-vfio-user-region-io-fds.patch)):
   - one INFO line per region after registration: registered of offered, descriptors received,
-    datamatch range (`region_io_fds_summary`, `vfio_user.rs:228`);
+    datamatch range (`region_io_fds_summary`, now in `pci/src/vfio_user/ioevents.rs`);
   - a test with a hand-built 253-entry datamatch reply in the specification's bytes through the
     crate's parser and `check_sub_region`.
   - No check changes: none was needed.
 
-**0006, not an amendment of 0005.**
+**0006, not an amendment of 0005** (up to v53.0; folded into 0005 on 2026-12-22).
 - 0005 is verified and recorded as it stands (patches/README.md "Verification (2026-09-24)").
 - The coordinator's P21 runs use its binary (`/mnt/vmstore/caraxes/vm3/cloud-hypervisor-0005`).
 - The functional change is in the crate, which 0005 builds against by path, so 0006 is only the
   log line and a test.
-- Neither patch is upstreamed. Before upstreaming, 0006 folds into 0005, and the crate patches
-  0001 and 0002 into one rust-vmm/vfio change: an upstream reviewer should see one feature, not
+- Neither patch is upstreamed. Before upstreaming, the crate patches 0001 and 0002 fold
+  into one rust-vmm/vfio change: an upstream reviewer should see one feature, not
   its history.
 
 ## (d) The device side
@@ -484,7 +484,7 @@ python3 "$R/caraxes/tools/bench-summary.py" "$O/A-p21-trapped/v2" "$O/C-p21-toke
 | `crates/vfio-user-nvgpu/src/boot.rs` | `with_doorbell_tokens`, `doorbell_token`, reset carries the pool, exit summary |
 | `crates/vfio-user-nvgpu/src/main.rs` | switch, refusals, declaration, reader; the P21 refusal limited to the token-less path |
 | `vendor/vfio-user-rs/src/lib.rs`, `CHANGELOG.md` | client `max_msg_fds` 253, server cap and declaration rules; tests |
-| `patches/vfio-user-rs/0002-...patch`, `patches/0006-...patch` | the crate change for rust-vmm/vfio, the Cloud Hypervisor change |
+| `patches/vfio-user-rs/0002-...patch`, `patches/0006-...patch` (now in 0005) | the crate change for rust-vmm/vfio, the Cloud Hypervisor change |
 | `caraxes/tools/bench-trap.c` | optional fifth argument: a fixed write value |
 | `caraxes/tools/kvm-ioeventfd-probe.c` (new) | the KVM measurement of (b) |
 

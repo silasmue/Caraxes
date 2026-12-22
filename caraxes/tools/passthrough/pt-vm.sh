@@ -212,7 +212,7 @@ build_cmd() {  # build_cmd VM PASS RUN -> the array CMD
         CMD=("$CH" -v --api-socket "$run/ch.sock" --cpus "boot=${PT_CPUS:-4},kvm_hyperv=on"
              --memory "size=$MEM" --kernel "$CH_FW"
              --disk "path=$R4/win/r4.qcow2,image_type=qcow2,backing_files=on"
-             --net "tap=caraxes7,mac=02:00:00:00:00:47" --rng src=/dev/urandom
+             --net "tap=caraxes7,mac=02:00:00:00:00:47,offload_csum=on,offload_tso=on,offload_ufo=on" --rng src=/dev/urandom
              --tpm "socket=$R4/win/swtpm/sock" --serial "file=$run/serial.log" --console off
              --device "path=$SYS/${FUNCS[0]}/" --device "path=$SYS/${FUNCS[1]}/"
              --device "path=$SYS/${FUNCS[2]}/" --device "path=$SYS/${FUNCS[3]}/")

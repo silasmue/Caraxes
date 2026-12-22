@@ -44,7 +44,7 @@ export CH="$LEANDRO_SRC/vendor/cloud-hypervisor/target/release/cloud-hypervisor"
 nix build .#guest-deb -o "$VM_WORK/guest-deb"
 ```
 
-- Rustup selects `rust-toolchain.toml` automatically. The patch series is required for shared mappings and device features; stock Cloud Hypervisor is insufficient.
+- Rustup selects `rust-toolchain.toml` automatically. The patch series is required for shared mappings; stock Cloud Hypervisor is insufficient.
 - `guest-deb` builds a DKMS source package for the Ubuntu guests, not a host driver. Nix applies no changes to the running host kernel.
 
 ## Driver files for the guests

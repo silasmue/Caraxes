@@ -1,13 +1,13 @@
-From ba20497bce4961cf9709ce41d94b50a0eecf2acf Mon Sep 17 00:00:00 2001
-From: =?UTF-8?q?Silas=20M=C3=BCller?= <dev@silasmueller.de>
-Date: Thu, 24 Sep 2026 09:56:02 +0200
-Subject: [PATCH] pci: vfio-user: register the server's region I/O fds as
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Tue, 22 Dec 2026 11:17:11 +0100
+Subject: [PATCH] pci: vfio-user: Register the server's region I/O fds as
  ioeventfds
 
 The vfio-user protocol lets a server name sub-regions of a region whose
 accesses the client should deliver through file descriptors instead of
-VFIO_USER_REGION_WRITE messages (vfio-user specification, "Region I/O via
-file descriptors" and VFIO_USER_DEVICE_GET_REGION_IO_FDS). For an
+VFIO_USER_REGION_WRITE messages (vfio-user specification, "Region I/O
+via file descriptors" and VFIO_USER_DEVICE_GET_REGION_IO_FDS). For an
 ioeventfd sub-region the client registers the descriptor with
 KVM_IOEVENTFD, so that a guest write there signals the server without an
 exit to the VMM. Cloud Hypervisor never asked, so every BAR write of a
@@ -20,22 +20,28 @@ checks the specification leaves to the client ("it is the client's
 responsibility to verify the requested values"):
 
 - type ioeventfd; ioregionfd sub-regions are skipped (KVM has no
-  ioregionfd), as are types the specification does not define;
+  ioregionfd);
 - flags from KVM_IOEVENTFD_FLAG_DATAMATCH and _PIO; _VIRTIO_CCW_NOTIFY
   (s390) is skipped; _PIO must match the BAR type;
 - size 0, 1, 2, 4 or 8 (KVM_IOEVENTFD's len); with DATAMATCH a non-zero
   size that holds the datamatch value;
 - fd_index within the descriptors received;
-- the sub-region inside the BAR, and clear of mmap()ed areas and of the
-  MSI-X table and PBA, which the VMM has to keep seeing.
+- the sub-region inside both the device region and the guest BAR, and
+  clear of mmap()ed areas and of the MSI-X table and PBA, which the VMM
+  has to keep seeing. An entry of size 0 matches an access of any width,
+  so it has to be clear for the widest one.
 
-The ioeventfd is registered at the BAR's guest address plus the
-sub-region offset, with the length and datamatch as given, moved when
-the guest moves the BAR, and unregistered when the device goes away. A
-skipped sub-region or a failed registration is logged and the range
-stays trapped. A server that answers the request with an error, such as
-one that does not implement it, is logged once and the device works as
-before.
+A registration is removed before the BAR moves and made again at the new
+base, or at the old one if the move fails, and removed when the device
+goes away. A skipped sub-region or a failed registration is logged and
+the range stays trapped. A reply that is not in the specification's
+form, for example with an undefined type or libvfio-user's 48-byte
+entries, is refused as a whole and the region stays trapped. A server
+that answers the request for a region with an error, such as one that
+does not implement it, is logged once per region and the device works as
+before. One line per region with sub-regions says how many of those
+offered were registered, how many descriptors came with the reply, and
+the range of datamatch values.
 
 The hypervisor Vm trait gains register_ioevent_exact() and
 unregister_ioevent_exact(), which pass KVM_IOEVENTFD's len and datamatch
@@ -45,95 +51,89 @@ datamatch. KVM implements the new calls; other hypervisors refuse them,
 which leaves the ranges trapped.
 
 The request and the reply's wire format are the vfio_user crate's.
-Client::get_region_io_fds() is in no release yet (proposed to
-rust-vmm/vfio), so the workspace takes vfio_user from a path beside this
-tree through [patch.crates-io]: 0.1.6 with the change, locked to the
-vm-memory 0.17.1 and vfio-bindings 0.6.2 the rest of the tree uses.
+Client::get_region_io_fds() is in no release yet, so the workspace takes
+vfio_user from a path beside this tree through [patch.crates-io]: 0.1.7,
+the version v55.0 locks, with the change.
 
-The crate accepts a reply only in the specification's layout (40-byte
-entries, datamatch at offset 32, types ioeventfd and ioregionfd). A reply
-in another form, such as libvfio-user's 48-byte ioeventfd entries with
-datamatch at offset 40, is logged and leaves that region trapped; no
-ioeventfd is registered from it.
-
-Tests: the sub-region checks, accepted and refused cases; a reply built
-byte by byte in the specification's layout, and one in libvfio-user's,
-through the crate's parser.
-
-SPDX-License-Identifier: Apache-2.0
-Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+Assisted-by: Claude:Opus-5.5
+Assisted-by: Claude:Opus-5.6
+Assisted-by: Codex:GPT-6
 ---
- Cargo.lock                |  16 +-
- Cargo.toml                |   6 +
- hypervisor/src/kvm/mod.rs |  83 ++++++-
- hypervisor/src/vm.rs      |  27 ++
- pci/src/vfio.rs           |  10 +
- pci/src/vfio_user.rs      | 506 +++++++++++++++++++++++++++++++++++++-
- 6 files changed, 638 insertions(+), 10 deletions(-)
+ Cargo.lock                          |   2 -
+ Cargo.toml                          |   6 +
+ fuzz/Cargo.lock                     |   2 -
+ fuzz/Cargo.toml                     |   4 +
+ hypervisor/src/kvm/mod.rs           | 106 ++++++-
+ hypervisor/src/vm.rs                |  28 ++
+ pci/src/vfio.rs                     |  10 +
+ pci/src/vfio_user.rs                |  76 ++++-
+ pci/src/vfio_user/ioevents.rs       | 341 ++++++++++++++++++++++
+ pci/src/vfio_user/ioevents/tests.rs | 419 ++++++++++++++++++++++++++++
+ vmm/src/device_manager.rs           |   2 +-
+ 11 files changed, 985 insertions(+), 11 deletions(-)
+ create mode 100644 pci/src/vfio_user/ioevents.rs
+ create mode 100644 pci/src/vfio_user/ioevents/tests.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index d67f3382f..873d877c4 100644
+index 3de37a5b8..d6c611719 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -756,6 +756,17 @@ dependencies = [
-  "syn",
- ]
- 
-+[[package]]
-+name = "enumn"
-+version = "0.1.14"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "2f9ed6b3789237c8a0c1c505af1c7eb2c560df6186f01b098c3a1064ea532f38"
-+dependencies = [
-+ "proc-macro2",
-+ "quote",
-+ "syn",
-+]
-+
- [[package]]
- name = "env_filter"
- version = "2.0.0"
-@@ -2576,11 +2587,10 @@ dependencies = [
- 
+@@ -2359,8 +2359,6 @@ dependencies = [
  [[package]]
  name = "vfio_user"
--version = "0.1.3"
+ version = "0.1.7"
 -source = "registry+https://github.com/rust-lang/crates.io-index"
--checksum = "731c2582dd43f4f174ab47b4c933a1a9bb872d9d1b7f54c5867e12dbc1491b75"
-+version = "0.1.6"
+-checksum = "7a64e7c1e41fd8574ace87ded52ff64752e821e2769077d150a0a60399b6733e"
  dependencies = [
-  "bitflags 2.13.0",
-+ "enumn",
-  "libc",
-  "log",
-  "serde",
+  "bitflags 2.13.2",
+  "enumn",
 diff --git a/Cargo.toml b/Cargo.toml
-index 51d05f9e3..2ad3faf3d 100644
+index 44c5e1eaf..06502c18e 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -143,3 +143,9 @@ unnecessary_semicolon = "deny"
- [workspace.lints.rust]
- # `level = warn` is irrelevant here but mandatory for rustc/cargo
- unexpected_cfgs = { level = "warn", check-cfg = ['cfg(devcli_testenv)'] }
+@@ -183,3 +183,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
+   'cfg(fuzzing)',
+ ] }
+ unreachable_pub = "deny"
 +
-+# vfio_user with VFIO_USER_DEVICE_GET_REGION_IO_FDS, which no release has yet
-+# (proposed to rust-vmm/vfio). The path is the Caraxes vendored copy next to
-+# this tree: vendor/vfio-user-rs beside vendor/cloud-hypervisor.
++# vfio_user with VFIO_USER_DEVICE_GET_REGION_IO_FDS, which no release has yet.
++# The path is the Caraxes vendored copy next to this tree:
++# vendor/vfio-user-rs beside vendor/cloud-hypervisor.
 +[patch.crates-io]
 +vfio_user = { path = "../vfio-user-rs" }
+diff --git a/fuzz/Cargo.lock b/fuzz/Cargo.lock
+index f7b8209e5..928d857c0 100644
+--- a/fuzz/Cargo.lock
++++ b/fuzz/Cargo.lock
+@@ -1064,8 +1064,6 @@ dependencies = [
+ [[package]]
+ name = "vfio_user"
+ version = "0.1.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7a64e7c1e41fd8574ace87ded52ff64752e821e2769077d150a0a60399b6733e"
+ dependencies = [
+  "bitflags 2.13.2",
+  "enumn",
+diff --git a/fuzz/Cargo.toml b/fuzz/Cargo.toml
+index 3454c9011..6ba9778ec 100644
+--- a/fuzz/Cargo.toml
++++ b/fuzz/Cargo.toml
+@@ -45,6 +45,10 @@ vmm-sys-util = "0.15.0"
+ [workspace]
+ members = ["."]
+ 
++# As in ../Cargo.toml.
++[patch.crates-io]
++vfio_user = { path = "../../vfio-user-rs" }
++
+ [[bin]]
+ doc = false
+ name = "balloon"
 diff --git a/hypervisor/src/kvm/mod.rs b/hypervisor/src/kvm/mod.rs
-index 5c66aba2f..8703d5d0a 100644
+index d908480af..9817dfb2b 100644
 --- a/hypervisor/src/kvm/mod.rs
 +++ b/hypervisor/src/kvm/mod.rs
-@@ -16,6 +16,7 @@ use std::collections::HashMap;
- use std::mem::offset_of;
- #[cfg(feature = "sev_snp")]
- use std::num;
-+use std::os::fd::AsRawFd as _;
- #[cfg(feature = "sev_snp")]
- use std::os::fd::FromRawFd;
- use std::os::fd::OwnedFd;
-@@ -148,7 +149,6 @@ pub use kvm_ioctls::{self, Cap, Kvm, VcpuExit};
+@@ -139,7 +139,6 @@
  use log::error;
  use thiserror::Error;
  use vfio_ioctls::VfioDeviceFd;
@@ -141,13 +141,13 @@ index 5c66aba2f..8703d5d0a 100644
  use vmm_sys_util::ioctl::ioctl_with_ref;
  #[cfg(target_arch = "x86_64")]
  use vmm_sys_util::{fam::FamStruct, ioctl_io_nr, ioctl_iow_nr};
-@@ -207,6 +207,16 @@ ioctl_iow_nr!(
-     kvm_bindings::kvm_device_attr
- );
+@@ -480,7 +479,59 @@ pub struct KvmVm {
+     memory_conversion_handler: Arc<OnceLock<Arc<dyn vm::MemoryConversionHandler>>>,
+ }
  
 +// kvm-ioctls derives the length of an ioeventfd from its datamatch type (0, 4 or
-+// 8 bytes) and deassigns without datamatch only; register_ioevent_exact() needs
-+// every length KVM accepts.
++// 8 bytes). A vfio-user device can also request a fixed width without a match or
++// a match on a single byte.
 +vmm_sys_util::ioctl_iow_nr!(
 +    KVM_IOEVENTFD,
 +    kvm_bindings::KVMIO,
@@ -155,12 +155,6 @@ index 5c66aba2f..8703d5d0a 100644
 +    kvm_bindings::kvm_ioeventfd
 +);
 +
- #[cfg(feature = "sev_snp")]
- use igvm_defs::PAGE_SIZE_4K;
- #[cfg(feature = "sev_snp")]
-@@ -644,6 +654,48 @@ pub struct KvmVm {
- }
- 
  impl KvmVm {
 +    /// KVM_IOEVENTFD with `len` and `datamatch` as given (Documentation/virt/kvm/api.rst,
 +    /// "KVM_IOEVENTFD"). A deassign must repeat the arguments of the assign.
@@ -195,7 +189,7 @@ index 5c66aba2f..8703d5d0a 100644
 +            ..Default::default()
 +        };
 +        // SAFETY: the fd is a VM fd and `ioeventfd` a valid kvm_ioeventfd, which the
-+        // kernel only reads; the result is checked.
++        // kernel only reads. The result is checked.
 +        let ret = unsafe { ioctl_with_ref(&*self.fd, KVM_IOEVENTFD(), &ioeventfd) };
 +        if ret == 0 {
 +            Ok(())
@@ -204,17 +198,15 @@ index 5c66aba2f..8703d5d0a 100644
 +        }
 +    }
 +
-     ///
      /// Creates an emulated device in the kernel.
      ///
-@@ -1003,6 +1055,35 @@ impl vm::Vm for KvmVm {
+     /// See the documentation for `KVM_CREATE_DEVICE`.
+@@ -825,6 +876,31 @@ fn unregister_ioevent(&self, fd: &EventFd, addr: &IoEventAddress) -> vm::Result<
              .map_err(|e| vm::HypervisorVmError::UnregisterIoEvent(e.into()))
      }
  
-+    ///
 +    /// Registers an event for writes of exactly `len` bytes at `addr`, optionally
 +    /// only for writes of `datamatch`.
-+    ///
 +    fn register_ioevent_exact(
 +        &self,
 +        fd: &EventFd,
@@ -226,9 +218,7 @@ index 5c66aba2f..8703d5d0a 100644
 +            .map_err(|e| vm::HypervisorVmError::RegisterIoEvent(e.into()))
 +    }
 +
-+    ///
 +    /// Unregisters an event registered with `register_ioevent_exact`.
-+    ///
 +    fn unregister_ioevent_exact(
 +        &self,
 +        fd: &EventFd,
@@ -240,17 +230,55 @@ index 5c66aba2f..8703d5d0a 100644
 +            .map_err(|e| vm::HypervisorVmError::UnregisterIoEvent(e.into()))
 +    }
 +
-     ///
      /// Constructs a routing entry
-     ///
+     fn make_routing_entry(&self, gsi: u32, config: &InterruptSourceConfig) -> IrqRoutingEntry {
+         match &config {
+@@ -3671,9 +3747,35 @@ fn set_nested_state(&self, state: &KvmNestedStateBuffer) -> cpu::Result<()> {
+ 
+ #[cfg(test)]
+ mod tests {
+-    #[cfg(target_arch = "x86_64")]
+     use super::*;
+ 
++    #[test]
++    fn exact_ioeventfd_registration_and_deassignment() {
++        let vm = KvmHypervisor::new()
++            .unwrap()
++            .create_vm(HypervisorVmConfig::default())
++            .unwrap();
++        let event = EventFd::new(libc::EFD_NONBLOCK).unwrap();
++        let addr = IoEventAddress::Mmio(0x1000);
++        for len in [1, 2, 4, 8] {
++            for value in [None, Some(0), Some(42)] {
++                vm.register_ioevent_exact(&event, &addr, len, value)
++                    .unwrap();
++                // A duplicate registration must collide until deassignment.
++                vm.register_ioevent_exact(&event, &addr, len, value)
++                    .unwrap_err();
++                vm.unregister_ioevent_exact(&event, &addr, len, value)
++                    .unwrap();
++                vm.register_ioevent_exact(&event, &addr, len, value)
++                    .unwrap();
++                vm.unregister_ioevent_exact(&event, &addr, len, value)
++                    .unwrap();
++            }
++        }
++        vm.register_ioevent_exact(&event, &addr, 3, None)
++            .unwrap_err();
++    }
++
+     #[cfg(target_arch = "x86_64")]
+     struct TscDeadlineVm {
+         vm: Arc<dyn vm::Vm>,
 diff --git a/hypervisor/src/vm.rs b/hypervisor/src/vm.rs
-index 9c78c3b00..8b6f23ccd 100644
+index b6b458733..d41889e6d 100644
 --- a/hypervisor/src/vm.rs
 +++ b/hypervisor/src/vm.rs
-@@ -362,6 +362,33 @@ pub trait Vm: Send + Sync + Any {
+@@ -266,6 +266,34 @@ fn register_ioevent(
      ) -> Result<()>;
      /// Unregister an event from a certain address it has been previously registered to.
      fn unregister_ioevent(&self, fd: &EventFd, addr: &IoEventAddress) -> Result<()>;
++
 +    /// Registers an event for writes of exactly `len` bytes at `addr` (0: any
 +    /// length), and with `datamatch` only for writes of that value: the fields of
 +    /// KVM_IOEVENTFD as given. `register_ioevent` derives the length from the
@@ -263,7 +291,7 @@ index 9c78c3b00..8b6f23ccd 100644
 +        _datamatch: Option<u64>,
 +    ) -> Result<()> {
 +        Err(HypervisorVmError::RegisterIoEvent(anyhow::anyhow!(
-+            "ioeventfds of a given length are not supported"
++            "Exact ioeventfd lengths are unsupported"
 +        )))
 +    }
 +    /// Unregister an event registered with `register_ioevent_exact`, with the same arguments.
@@ -275,17 +303,17 @@ index 9c78c3b00..8b6f23ccd 100644
 +        _datamatch: Option<u64>,
 +    ) -> Result<()> {
 +        Err(HypervisorVmError::UnregisterIoEvent(anyhow::anyhow!(
-+            "ioeventfds of a given length are not supported"
++            "Exact ioeventfd lengths are unsupported"
 +        )))
 +    }
      /// Construct a routing entry
      fn make_routing_entry(&self, gsi: u32, config: &InterruptSourceConfig) -> IrqRoutingEntry;
      /// Sets the GSI routing table entries, overwriting any previously set
 diff --git a/pci/src/vfio.rs b/pci/src/vfio.rs
-index 365f4bd08..425e4569b 100644
+index 7ba415b0c..c58bde736 100644
 --- a/pci/src/vfio.rs
 +++ b/pci/src/vfio.rs
-@@ -203,6 +203,16 @@ impl VfioMsix {
+@@ -259,6 +259,16 @@ fn table_accessed(&self, bar_index: u32, offset: u64) -> bool {
  
          bar_index == table_bir && offset >= table_offset && offset < table_offset + table_size
      }
@@ -303,51 +331,154 @@ index 365f4bd08..425e4569b 100644
  
  pub(crate) struct Interrupt {
 diff --git a/pci/src/vfio_user.rs b/pci/src/vfio_user.rs
-index df0f65458..a61baa1c4 100644
+index bb862c65d..12c7d4133 100644
 --- a/pci/src/vfio_user.rs
 +++ b/pci/src/vfio_user.rs
-@@ -4,17 +4,20 @@
+@@ -3,6 +3,8 @@
+ // SPDX-License-Identifier: Apache-2.0
  //
  
++mod ioevents;
++
  use std::any::Any;
--use std::os::fd::AsFd;
-+use std::os::fd::{AsFd, FromRawFd, IntoRawFd};
  use std::os::unix::prelude::AsRawFd;
  use std::sync::{Arc, Barrier, Mutex};
- use std::{io, result};
+@@ -37,6 +39,7 @@ pub struct VfioUserPciDevice {
+     vm: Arc<dyn hypervisor::Vm>,
+     client: Arc<Mutex<Client>>,
+     common: VfioCommon,
++    io_events: Vec<ioevents::RegionEvents>,
+     memory_slot_allocator: Arc<MemorySlotAllocator>,
+     bdf: PciBdf,
+ }
+@@ -115,13 +118,18 @@ pub fn new(
+             vm,
+             client,
+             common,
++            io_events: Vec::new(),
+             memory_slot_allocator,
+             bdf,
+         })
+     }
  
--use hypervisor::HypervisorVmError;
--use log::{error, info};
-+use hypervisor::{HypervisorVmError, IoEventAddress};
+-    /// Map all of the MMIO regions.
+-    pub fn map_mmio_regions(&mut self) -> Result<(), VfioUserPciDeviceError> {
++    /// Map all of the MMIO regions and register the region I/O fds the server
++    /// offers for the ranges of `bars` that stay trapped.
++    pub fn map_mmio_regions(
++        &mut self,
++        bars: &[PciBarConfiguration],
++    ) -> Result<(), VfioUserPciDeviceError> {
+         for mmio_region in &mut self.common.bars {
+             let (region_flags, region_size, file_offset, sparse_areas) = {
+                 let client = self.client.lock().unwrap();
+@@ -206,6 +214,47 @@ pub fn map_mmio_regions(&mut self) -> Result<(), VfioUserPciDeviceError> {
+             }
+         }
+ 
++        // Resolve descriptors only after the mappable areas are known.
++        for bar in bars {
++            if bar.idx() >= VFIO_PCI_ROM_REGION_INDEX as usize {
++                continue;
++            }
++            let index = bar.idx() as u32;
++            let Some(region) = self.common.bars.iter().find(|r| r.index == index) else {
++                continue;
++            };
++            let mapped: Vec<_> = region
++                .bar_memory_regions
++                .iter()
++                .map(|r| (r.offset, r.region.lock().unwrap().len()))
++                .collect();
++            let msix = self.common.interrupt.msix.as_ref();
++            let mut client = self.client.lock().unwrap();
++            let size = client
++                .region(index)
++                .ok_or(VfioUserPciDeviceError::MissingRegion(index))?
++                .size;
++            if let Some(mut events) = ioevents::RegionEvents::query(
++                &self.id,
++                Arc::clone(&self.vm),
++                &mut client,
++                bar,
++                size,
++                |offset, len| {
++                    mapped
++                        .iter()
++                        .any(|&(start, size)| offset < start + size && start < offset + len)
++                        || msix.is_some_and(|m| m.overlaps(index, offset, len))
++                },
++            )
++            .map_err(VfioUserPciDeviceError::Client)?
++            {
++                events.assign(bar.addr());
++                events.log_summary();
++                self.io_events.push(events);
++            }
++        }
++
+         Ok(())
+     }
+ 
+@@ -385,9 +434,27 @@ fn write_bar(&mut self, base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barri
+ 
+     fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> Result<(), io::Error> {
+         info!("Moving BAR {bar_idx} -> 0x{new_base:x}");
+-        self.common
++        let events = self.io_events.iter_mut().find(|e| e.index == bar_idx);
++        let Some(events) = events else {
++            return self
++                .common
++                .move_bar(bar_idx, new_base)
++                .map_err(io::Error::other);
++        };
++        let previous = events.unassign()?;
++        let result = self
++            .common
+             .move_bar(bar_idx, new_base)
+-            .map_err(io::Error::other)
++            .map_err(io::Error::other);
++        let base = if result.is_ok() {
++            Some(new_base)
++        } else {
++            previous
++        };
++        if let Some(base) = base {
++            events.assign(base);
++        }
++        result
+     }
+ 
+     fn id(&self) -> Option<String> {
+@@ -401,6 +468,7 @@ fn bdf(&self) -> PciBdf {
+ 
+ impl Drop for VfioUserPciDevice {
+     fn drop(&mut self) {
++        self.io_events.clear();
+         self.unmap_mmio_regions();
+ 
+         if let Some(msix) = &self.common.interrupt.msix
+diff --git a/pci/src/vfio_user/ioevents.rs b/pci/src/vfio_user/ioevents.rs
+new file mode 100644
+index 000000000..8fb369f9b
+--- /dev/null
++++ b/pci/src/vfio_user/ioevents.rs
+@@ -0,0 +1,341 @@
++// SPDX-License-Identifier: Apache-2.0
++
++use std::io;
++use std::os::fd::{FromRawFd, IntoRawFd};
++use std::sync::Arc;
++
++use hypervisor::{IoEventAddress, Vm};
 +use log::{error, info, warn};
- use thiserror::Error;
- use vfio_bindings::bindings::vfio::*;
- use vfio_ioctls::VfioIrq;
--use vfio_user::{Client, Error as VfioUserError};
 +use vfio_user::{
 +    Client, Error as VfioUserError, IOEVENTFD_FLAG_DATAMATCH, IOEVENTFD_FLAG_PIO,
 +    IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY, RegionIoFds, SubRegionIoFd,
 +};
- use vm_allocator::{AddressAllocator, MemorySlotAllocator, SystemAllocator};
- use vm_device::dma_mapping::ExternalDmaMapping;
- use vm_device::interrupt::{InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig};
-@@ -31,8 +34,8 @@ use crate::vfio::{
-     UserMemoryRegion, VFIO_COMMON_ID, Vfio, VfioCommon, VfioCommonConfig, VfioError,
- };
- use crate::{
--    BarReprogrammingParams, PciBarConfiguration, PciBdf, PciDevice, PciDeviceError, PciSubclass,
--    VfioPciError,
-+    BarReprogrammingParams, PciBarConfiguration, PciBarRegionType, PciBdf, PciDevice,
-+    PciDeviceError, PciSubclass, VfioPciError,
- };
- 
- pub struct VfioUserPciDevice {
-@@ -41,6 +44,178 @@ pub struct VfioUserPciDevice {
-     client: Arc<Mutex<Client>>,
-     common: VfioCommon,
-     memory_slot_allocator: MemorySlotAllocator,
-+    region_io_eventfds: Vec<RegionIoEventFd>,
-+}
++use vmm_sys_util::eventfd::EventFd;
++
++use crate::{PciBarConfiguration, PciBarRegionType};
 +
 +/// An ioeventfd sub-region that passed [`check_sub_region`]. The fields come from
 +/// the vfio-user specification (vfio-user.rst, QEMU docs/interop/vfio-user.rst),
@@ -368,46 +499,6 @@ index df0f65458..a61baa1c4 100644
 +    fd_index: u32,
 +}
 +
-+/// An ioeventfd the server offered with VFIO_USER_DEVICE_GET_REGION_IO_FDS, as
-+/// registered with the hypervisor.
-+struct RegionIoEventFd {
-+    /// Region (BAR) index.
-+    index: u32,
-+    spec: IoEventFdSpec,
-+    /// The eventfd; sub-regions that name the same fd_index share it.
-+    event: Arc<EventFd>,
-+    /// Guest address of the sub-region.
-+    addr: u64,
-+}
-+
-+impl RegionIoEventFd {
-+    fn io_addr(&self) -> IoEventAddress {
-+        if self.spec.pio {
-+            IoEventAddress::Pio(self.addr)
-+        } else {
-+            IoEventAddress::Mmio(self.addr)
-+        }
-+    }
-+
-+    fn register(&self, vm: &dyn hypervisor::Vm) -> Result<(), HypervisorVmError> {
-+        vm.register_ioevent_exact(
-+            &self.event,
-+            &self.io_addr(),
-+            self.spec.len,
-+            self.spec.datamatch,
-+        )
-+    }
-+
-+    fn unregister(&self, vm: &dyn hypervisor::Vm) -> Result<(), HypervisorVmError> {
-+        vm.unregister_ioevent_exact(
-+            &self.event,
-+            &self.io_addr(),
-+            self.spec.len,
-+            self.spec.datamatch,
-+        )
-+    }
-+}
-+
 +/// What a VFIO_USER_DEVICE_GET_REGION_IO_FDS request for one region gave.
 +#[derive(Debug)]
 +enum RegionIoFdsOutcome {
@@ -416,7 +507,7 @@ index df0f65458..a61baa1c4 100644
 +    /// A reply not in the specification's form (for example libvfio-user's
 +    /// 48-byte ioeventfd entries): the region stays trapped.
 +    Refused(&'static str),
-+    /// An error reply: the server does not provide region I/O fds.
++    /// An error reply: the server provides no I/O fds for this region.
 +    Unsupported(u32),
 +}
 +
@@ -499,16 +590,26 @@ index df0f65458..a61baa1c4 100644
 +    if fd_index as usize >= fds {
 +        return Err(format!("fd_index {fd_index} with {fds} descriptor(s)"));
 +    }
-+    // "the requested offset does not exceed the region's bounds".
-+    let end = offset
++    // "the requested offset does not exceed the region's bounds". Size 0 names
++    // the offset alone.
++    if offset
 +        .checked_add(size.max(1))
-+        .filter(|&end| end <= region_size)
-+        .ok_or_else(|| {
-+            format!("{offset:#x}+{size:#x} outside the region of {region_size:#x} bytes")
-+        })?;
-+    if must_trap(offset, end - offset) {
++        .is_none_or(|end| end > region_size)
++    {
 +        return Err(format!(
-+            "{offset:#x}+{size:#x} overlaps a mapped area or the MSI-X table or PBA"
++            "{offset:#x}+{size:#x} outside the region of {region_size:#x} bytes"
++        ));
++    }
++    // KVM matches size 0 on the address of an access of any width, so such an
++    // entry must keep the widest one clear of what the VMM emulates.
++    let span = if size == 0 {
++        (region_size - offset).min(8)
++    } else {
++        size
++    };
++    if must_trap(offset, span) {
++        return Err(format!(
++            "{offset:#x}+{span:#x} overlaps a mapped area or the MSI-X table or PBA"
 +        ));
 +    }
 +    Ok(IoEventFdSpec {
@@ -518,370 +619,630 @@ index df0f65458..a61baa1c4 100644
 +        pio,
 +        fd_index,
 +    })
- }
- 
- #[derive(Error, Debug)]
-@@ -59,6 +234,8 @@ pub enum VfioUserPciDeviceError {
-     CreateVfioCommon(#[source] VfioPciError),
-     #[error("Other OS error")]
-     Other(#[source] io::Error),
-+    #[error("Failed to get the region I/O fds")]
-+    RegionIoFds(#[source] VfioUserError),
- }
- 
- #[derive(Copy, Clone)]
-@@ -114,6 +291,7 @@ impl VfioUserPciDevice {
-             client,
-             common,
-             memory_slot_allocator,
-+            region_io_eventfds: Vec::new(),
-         })
-     }
- 
-@@ -207,9 +385,114 @@ impl VfioUserPciDevice {
-             }
-         }
- 
-+        self.map_region_io_fds()
++}
++
++/// One line per region for its ioeventfds: how many of the `offered` sub-regions
++/// were registered, how many descriptors the reply carried (at most the
++/// client's max_msg_fds, vfio-user.rst "VFIO_USER_VERSION"), and the range of
++/// datamatch values. A server that tells writes to one register apart by value
++/// offers one sub-region and one eventfd per value at the same offset
++/// ("Sub-Region IO FD info format (ioeventfd)", datamatch; "more than one
++/// sub-region may share the same file descriptor", so sharing is optional).
++fn region_io_fds_summary<'a>(
++    offered: usize,
++    fds: usize,
++    registered: impl Iterator<Item = &'a IoEventFdSpec>,
++) -> String {
++    let registered: Vec<&IoEventFdSpec> = registered.collect();
++    let datamatch: Vec<u64> = registered.iter().filter_map(|s| s.datamatch).collect();
++    let mut line = format!(
++        "{} of {offered} sub-region(s) registered as ioeventfds, {fds} descriptor(s) received",
++        registered.len()
++    );
++    if let (Some(lo), Some(hi)) = (datamatch.iter().min(), datamatch.iter().max()) {
++        line.push_str(&format!(
++            ", {} with datamatch in [{lo:#x}, {hi:#x}]",
++            datamatch.len()
++        ));
 +    }
++    line
++}
 +
-+    /// Ask the server for each BAR's region I/O fds
-+    /// (VFIO_USER_DEVICE_GET_REGION_IO_FDS) and register the ioeventfds it
-+    /// offers, so that guest writes there signal the server without exiting to
-+    /// the VMM. A server that refuses the request keeps every access trapped.
-+    fn map_region_io_fds(&mut self) -> Result<(), VfioUserPciDeviceError> {
-+        for i in 0..self.common.mmio_regions.len() {
-+            let region = &self.common.mmio_regions[i];
-+            let index = region.index;
-+            let start = region.start.raw_value();
-+            let length = region.length;
-+            let io_region = region.type_ == PciBarRegionType::IoRegion;
-+            let mapped: Vec<(u64, u64)> = region
-+                .user_memory_regions
-+                .iter()
-+                .map(|r| (r.start - start, r.mapping.len() as u64))
-+                .collect();
++struct Registration {
++    spec: IoEventFdSpec,
++    event: Arc<EventFd>,
++    active: Option<IoEventAddress>,
++}
 +
-+            let result = self.client.lock().unwrap().get_region_io_fds(index);
-+            let reply = match region_io_fds_outcome(result)
-+                .map_err(VfioUserPciDeviceError::RegionIoFds)?
-+            {
-+                RegionIoFdsOutcome::Reply(reply) => reply,
-+                RegionIoFdsOutcome::Refused(why) => {
-+                    warn!(
-+                        "{}: region {index}: region I/O fds reply not in the vfio-user specification's form ({why}); the region stays trapped",
-+                        self.id
-+                    );
++pub(super) struct RegionEvents {
++    device: String,
++    pub(super) index: usize,
++    vm: Arc<dyn Vm>,
++    entries: Vec<Registration>,
++    offered: usize,
++    fds: usize,
++    base: Option<u64>,
++}
++
++impl RegionEvents {
++    /// Ask the server for the I/O fds of `bar`'s region. `None`: it offers none,
++    /// or not in the specification's form, and the whole region stays trapped.
++    pub(super) fn query(
++        device: &str,
++        vm: Arc<dyn Vm>,
++        client: &mut Client,
++        bar: &PciBarConfiguration,
++        size: u64,
++        must_trap: impl Fn(u64, u64) -> bool,
++    ) -> Result<Option<Self>, VfioUserError> {
++        let index = bar.idx();
++        let reply = match region_io_fds_outcome(client.get_region_io_fds(index as u32))? {
++            RegionIoFdsOutcome::Reply(reply) => reply,
++            RegionIoFdsOutcome::Unsupported(errno) => {
++                info!("{device}: region {index} provides no I/O fds (errno {errno})");
++                return Ok(None);
++            }
++            RegionIoFdsOutcome::Refused(why) => {
++                warn!("{device}: ignoring region {index} I/O fds: {why}");
++                return Ok(None);
++            }
++        };
++        if reply.sub_regions.is_empty() {
++            return Ok(None);
++        }
++        let events: Vec<_> = reply
++            .fds
++            .into_iter()
++            .map(|file| {
++                // SAFETY: File transfers its sole ownership of a valid descriptor.
++                // KVM checks that it is an eventfd when registering it.
++                Arc::new(unsafe { EventFd::from_raw_fd(file.into_raw_fd()) })
++            })
++            .collect();
++        let mut entries = Vec::new();
++        for sub in &reply.sub_regions {
++            let spec = match check_sub_region(
++                sub,
++                events.len(),
++                size.min(bar.size()),
++                bar.region_type() == PciBarRegionType::IoRegion,
++                &must_trap,
++            ) {
++                Ok(spec) => spec,
++                Err(reason) => {
++                    warn!("{device}: skipping region {index} ioeventfd: {reason}");
 +                    continue;
 +                }
-+                RegionIoFdsOutcome::Unsupported(errno) => {
-+                    info!(
-+                        "{}: the server provides no region I/O fds (error reply for region {index}, errno {errno}); BAR writes stay trapped",
-+                        self.id
-+                    );
-+                    return Ok(());
-+                }
 +            };
++            entries.push(Registration {
++                event: Arc::clone(&events[spec.fd_index as usize]),
++                spec,
++                active: None,
++            });
++        }
++        Ok(Some(Self {
++            device: device.to_owned(),
++            index,
++            vm,
++            entries,
++            offered: reply.sub_regions.len(),
++            fds: events.len(),
++            base: None,
++        }))
++    }
 +
-+            let events: Vec<Arc<EventFd>> = reply
-+                .fds
-+                .into_iter()
-+                // SAFETY: into_raw_fd() hands over the descriptor the File owned
-+                .map(|f| Arc::new(unsafe { EventFd::from_raw_fd(f.into_raw_fd()) }))
-+                .collect();
-+            let msix = self.common.interrupt.msix.as_ref();
-+            let must_trap = |offset: u64, len: u64| {
-+                mapped
-+                    .iter()
-+                    .any(|&(s, l)| offset < s + l && s < offset + len)
-+                    || msix.is_some_and(|m| m.overlaps(index, offset, len))
-+            };
-+            for sub_region in &reply.sub_regions {
-+                let spec = match check_sub_region(
-+                    sub_region,
-+                    events.len(),
-+                    length,
-+                    io_region,
-+                    must_trap,
-+                ) {
-+                    Ok(spec) => spec,
-+                    Err(why) => {
-+                        warn!("{}: region {index}: sub-region not used: {why}", self.id);
-+                        continue;
-+                    }
-+                };
-+                let io_eventfd = RegionIoEventFd {
-+                    index,
-+                    addr: start + spec.offset,
-+                    event: events[spec.fd_index as usize].clone(),
-+                    spec,
-+                };
-+                match io_eventfd.register(self.vm.as_ref()) {
-+                    Ok(()) => {
-+                        info!(
-+                            "{}: region {index} offset {:#x}: ioeventfd at {:#x}, len {}, datamatch {:?}",
-+                            self.id,
-+                            io_eventfd.spec.offset,
-+                            io_eventfd.addr,
-+                            io_eventfd.spec.len,
-+                            io_eventfd.spec.datamatch
-+                        );
-+                        self.region_io_eventfds.push(io_eventfd);
-+                    }
-+                    Err(e) => warn!(
-+                        "{}: region {index} offset {:#x}: ioeventfd not registered: {e}",
-+                        self.id, io_eventfd.spec.offset
-+                    ),
-+                }
++    pub(super) fn unassign(&mut self) -> io::Result<Option<u64>> {
++        for entry in &mut self.entries {
++            if let Some(addr) = &entry.active {
++                self.vm
++                    .unregister_ioevent_exact(
++                        &entry.event,
++                        addr,
++                        entry.spec.len,
++                        entry.spec.datamatch,
++                    )
++                    .map_err(io::Error::other)?;
++                entry.active = None;
 +            }
 +        }
++        Ok(self.base.take())
++    }
 +
-         Ok(())
-     }
- 
-+    fn unmap_region_io_fds(&mut self) {
-+        for io_eventfd in self.region_io_eventfds.drain(..) {
-+            if let Err(e) = io_eventfd.unregister(self.vm.as_ref()) {
-+                error!(
-+                    "Could not unregister the ioeventfd at 0x{:x}: {e}",
-+                    io_eventfd.addr
-+                );
++    pub(super) fn assign(&mut self, base: u64) {
++        debug_assert!(self.base.is_none());
++        self.base = Some(base);
++        for entry in &mut self.entries {
++            let spec = &entry.spec;
++            let Some(addr) = base.checked_add(spec.offset) else {
++                continue;
++            };
++            let address = if spec.pio {
++                IoEventAddress::Pio(addr)
++            } else {
++                IoEventAddress::Mmio(addr)
++            };
++            // A refused registration leaves the existing trapped path intact.
++            match self
++                .vm
++                .register_ioevent_exact(&entry.event, &address, spec.len, spec.datamatch)
++            {
++                Ok(()) => entry.active = Some(address),
++                Err(e) => warn!(
++                    "{}: region {} ioeventfd at {addr:#x} remains trapped: {e:?}",
++                    self.device, self.index
++                ),
 +            }
 +        }
 +    }
 +
-     fn unmap_mmio_regions(&mut self) {
-         for mmio_region in self.common.mmio_regions.iter_mut() {
-             for user_memory_region in mmio_region.user_memory_regions.drain(..) {
-@@ -472,6 +755,20 @@ impl PciDevice for VfioUserPciDevice {
-                     }
-                     .map_err(io::Error::other)?;
-                 }
++    pub(super) fn log_summary(&self) {
++        info!(
++            "{}: region {}: {}",
++            self.device,
++            self.index,
++            region_io_fds_summary(
++                self.offered,
++                self.fds,
++                self.entries
++                    .iter()
++                    .filter(|e| e.active.is_some())
++                    .map(|e| &e.spec)
++            )
++        );
++    }
++}
 +
-+                for io_eventfd in self
-+                    .region_io_eventfds
-+                    .iter_mut()
-+                    .filter(|e| e.index == mmio_region.index)
-+                {
-+                    io_eventfd
-+                        .unregister(self.vm.as_ref())
-+                        .map_err(io::Error::other)?;
-+                    io_eventfd.addr = new_base + io_eventfd.spec.offset;
-+                    io_eventfd
-+                        .register(self.vm.as_ref())
-+                        .map_err(io::Error::other)?;
-+                }
-                 info!("Moved bar 0x{old_base:x} -> 0x{new_base:x}");
-             }
-         }
-@@ -486,6 +783,7 @@ impl PciDevice for VfioUserPciDevice {
- 
- impl Drop for VfioUserPciDevice {
-     fn drop(&mut self) {
-+        self.unmap_region_io_fds();
-         self.unmap_mmio_regions();
- 
-         if let Some(msix) = &self.common.interrupt.msix
-@@ -583,3 +881,199 @@ impl<M: GuestAddressSpace + Sync + Send> ExternalDmaMapping for VfioUserDmaMappi
-             .map_err(|e| io::Error::other(format!("Error unmapping region: {e}")))
-     }
- }
++impl Drop for RegionEvents {
++    fn drop(&mut self) {
++        if let Err(e) = self.unassign() {
++            error!(
++                "{}: failed to unregister region {} ioeventfds: {e:?}",
++                self.device, self.index
++            );
++        }
++    }
++}
 +
 +#[cfg(test)]
-+mod tests {
-+    use super::*;
++mod tests;
+diff --git a/pci/src/vfio_user/ioevents/tests.rs b/pci/src/vfio_user/ioevents/tests.rs
+new file mode 100644
+index 000000000..4bbd1c637
+--- /dev/null
++++ b/pci/src/vfio_user/ioevents/tests.rs
+@@ -0,0 +1,419 @@
++// SPDX-License-Identifier: Apache-2.0
 +
-+    fn ioeventfd(
-+        offset: u64,
-+        size: u64,
-+        fd_index: u32,
-+        flags: u32,
-+        datamatch: u64,
-+    ) -> SubRegionIoFd {
-+        SubRegionIoFd::IoEventFd {
-+            offset,
-+            size,
-+            fd_index,
-+            flags,
-+            datamatch,
-+        }
++use super::*;
++
++fn ioeventfd(offset: u64, size: u64, fd_index: u32, flags: u32, datamatch: u64) -> SubRegionIoFd {
++    SubRegionIoFd::IoEventFd {
++        offset,
++        size,
++        fd_index,
++        flags,
++        datamatch,
 +    }
++}
 +
-+    // A 16 MiB memory BAR, one descriptor received, nothing mapped.
-+    fn check(sub_region: &SubRegionIoFd) -> Result<IoEventFdSpec, String> {
-+        check_sub_region(sub_region, 1, 0x100_0000, false, |_, _| false)
-+    }
++// A 16 MiB memory BAR, one descriptor received, nothing mapped.
++fn check(sub_region: &SubRegionIoFd) -> Result<IoEventFdSpec, String> {
++    check_sub_region(sub_region, 1, 0x100_0000, false, |_, _| false)
++}
 +
-+    #[test]
-+    fn sub_region_is_used_as_offered() {
-+        assert_eq!(
-+            check(&ioeventfd(0xbb_0090, 4, 0, 0, 0)),
-+            Ok(IoEventFdSpec {
-+                offset: 0xbb_0090,
-+                len: 4,
-+                datamatch: None,
-+                pio: false,
++#[test]
++fn sub_region_is_used_as_offered() {
++    assert_eq!(
++        check(&ioeventfd(0xbb_0090, 4, 0, 0, 0)),
++        Ok(IoEventFdSpec {
++            offset: 0xbb_0090,
++            len: 4,
++            datamatch: None,
++            pio: false,
++            fd_index: 0,
++        })
++    );
++    assert_eq!(
++        check(&ioeventfd(0x90, 2, 0, IOEVENTFD_FLAG_DATAMATCH, 0xffff)),
++        Ok(IoEventFdSpec {
++            offset: 0x90,
++            len: 2,
++            datamatch: Some(0xffff),
++            pio: false,
++            fd_index: 0,
++        })
++    );
++    // Without the flag the datamatch field is not used; size 0 is any size.
++    assert_eq!(
++        check(&ioeventfd(0x90, 0, 0, 0, 0x1234)).unwrap().datamatch,
++        None
++    );
++    assert_eq!(
++        check(&ioeventfd(
++            0xff_fff8,
++            8,
++            0,
++            IOEVENTFD_FLAG_DATAMATCH,
++            u64::MAX
++        ))
++        .unwrap()
++        .len,
++        8
++    );
++    // Size 0 names one address, up to the last byte of the region.
++    assert_eq!(check(&ioeventfd(0xff_ffff, 0, 0, 0, 0)).unwrap().len, 0);
++    // PIO on an I/O port BAR.
++    assert!(
++        check_sub_region(
++            &ioeventfd(4, 1, 0, IOEVENTFD_FLAG_PIO, 0),
++            1,
++            0x100,
++            true,
++            |_, _| false
++        )
++        .unwrap()
++        .pio
++    );
++}
++
++#[test]
++fn sub_region_is_refused() {
++    let refused = [
++        (
++            SubRegionIoFd::IoRegionFd {
++                offset: 0,
++                size: 4,
 +                fd_index: 0,
-+            })
-+        );
-+        assert_eq!(
-+            check(&ioeventfd(0x90, 2, 0, IOEVENTFD_FLAG_DATAMATCH, 0xffff)),
-+            Ok(IoEventFdSpec {
-+                offset: 0x90,
-+                len: 2,
-+                datamatch: Some(0xffff),
-+                pio: false,
-+                fd_index: 0,
-+            })
-+        );
-+        // Without the flag the datamatch field is not used; size 0 is any size.
-+        assert_eq!(
-+            check(&ioeventfd(0x90, 0, 0, 0, 0x1234)).unwrap().datamatch,
-+            None
-+        );
-+        assert_eq!(
-+            check(&ioeventfd(
-+                0xff_fff8,
-+                8,
-+                0,
-+                IOEVENTFD_FLAG_DATAMATCH,
-+                u64::MAX
-+            ))
-+            .unwrap()
-+            .len,
-+            8
-+        );
-+        // PIO on an I/O port BAR.
-+        assert!(
-+            check_sub_region(
-+                &ioeventfd(4, 1, 0, IOEVENTFD_FLAG_PIO, 0),
-+                1,
-+                0x100,
-+                true,
-+                |_, _| false
-+            )
-+            .unwrap()
-+            .pio
-+        );
++                flags: 0,
++                user_data: 0,
++            },
++            "ioregionfd",
++        ),
++        // KVM_IOEVENTFD_FLAG_DEASSIGN is not a sub-region flag.
++        (ioeventfd(0, 4, 0, 1 << 2, 0), "flags 0x4"),
++        (
++            ioeventfd(0, 4, 0, IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY, 0),
++            "VIRTIO_CCW_NOTIFY",
++        ),
++        (ioeventfd(0, 4, 0, IOEVENTFD_FLAG_PIO, 0), "PIO flag set"),
++        (ioeventfd(0, 3, 0, 0, 0), "size 3"),
++        (ioeventfd(0, 0x1000, 0, 0, 0), "size 4096"),
++        (
++            ioeventfd(0, 0, 0, IOEVENTFD_FLAG_DATAMATCH, 0),
++            "datamatch with size 0",
++        ),
++        (
++            ioeventfd(0, 2, 0, IOEVENTFD_FLAG_DATAMATCH, 0x1_0000),
++            "wider than 2 bytes",
++        ),
++        (ioeventfd(0, 4, 1, 0, 0), "fd_index 1"),
++        // libvfio-user's index for a sub-region without a descriptor.
++        (ioeventfd(0, 4, u32::MAX, 0, 0), "fd_index 4294967295"),
++        (ioeventfd(0xff_fffe, 4, 0, 0, 0), "outside"),
++        (ioeventfd(0x100_0000, 0, 0, 0, 0), "outside"),
++        (ioeventfd(u64::MAX, 8, 0, 0, 0), "outside"),
++    ];
++    for (sub_region, why) in refused {
++        let e = check(&sub_region).unwrap_err();
++        assert!(e.contains(why), "{e:?} does not say {why:?}");
 +    }
 +
-+    #[test]
-+    fn sub_region_is_refused() {
-+        let refused = [
-+            (
-+                SubRegionIoFd::IoRegionFd {
-+                    offset: 0,
-+                    size: 4,
-+                    fd_index: 0,
-+                    flags: 0,
-+                    user_data: 0,
-+                },
-+                "ioregionfd",
-+            ),
-+            // KVM_IOEVENTFD_FLAG_DEASSIGN is not a sub-region flag.
-+            (ioeventfd(0, 4, 0, 1 << 2, 0), "flags 0x4"),
-+            (
-+                ioeventfd(0, 4, 0, IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY, 0),
-+                "VIRTIO_CCW_NOTIFY",
-+            ),
-+            (ioeventfd(0, 4, 0, IOEVENTFD_FLAG_PIO, 0), "PIO flag set"),
-+            (ioeventfd(0, 3, 0, 0, 0), "size 3"),
-+            (ioeventfd(0, 0x1000, 0, 0, 0), "size 4096"),
-+            (
-+                ioeventfd(0, 0, 0, IOEVENTFD_FLAG_DATAMATCH, 0),
-+                "datamatch with size 0",
-+            ),
-+            (
-+                ioeventfd(0, 2, 0, IOEVENTFD_FLAG_DATAMATCH, 0x1_0000),
-+                "wider than 2 bytes",
-+            ),
-+            (ioeventfd(0, 4, 1, 0, 0), "fd_index 1"),
-+            // libvfio-user's index for a sub-region without a descriptor.
-+            (ioeventfd(0, 4, u32::MAX, 0, 0), "fd_index 4294967295"),
-+            (ioeventfd(0xff_fffe, 4, 0, 0, 0), "outside"),
-+            (ioeventfd(0x100_0000, 0, 0, 0, 0), "outside"),
-+            (ioeventfd(u64::MAX, 8, 0, 0, 0), "outside"),
-+        ];
-+        for (sub_region, why) in refused {
-+            let e = check(&sub_region).unwrap_err();
-+            assert!(e.contains(why), "{e:?} does not say {why:?}");
-+        }
++    // A range the VMM must keep trapping (mapped, or MSI-X).
++    let trapped = |offset: u64, len: u64| offset < 0x3000 && 0x2000 < offset + len;
++    let at = |offset, size| {
++        check_sub_region(
++            &ioeventfd(offset, size, 0, 0, 0),
++            1,
++            0x1_0000,
++            false,
++            trapped,
++        )
++    };
++    assert!(at(0x1ffe, 4).unwrap_err().contains("overlaps"));
++    assert!(at(0x2ffc, 4).unwrap_err().contains("overlaps"));
++    at(0x1ffc, 4).unwrap();
++    at(0x3000, 4).unwrap();
++    // Size 0 also takes an 8-byte access that reaches into the range.
++    assert!(at(0x1ffc, 0).unwrap_err().contains("overlaps"));
++    at(0x1ff8, 0).unwrap();
++}
 +
-+        // A range the VMM must keep trapping (mapped, or MSI-X).
-+        let trapped = |offset: u64, len: u64| offset < 0x3000 && 0x2000 < offset + len;
-+        let at =
-+            |offset| check_sub_region(&ioeventfd(offset, 4, 0, 0, 0), 1, 0x1_0000, false, trapped);
-+        assert!(at(0x1ffe).unwrap_err().contains("overlaps"));
-+        assert!(at(0x2ffc).unwrap_err().contains("overlaps"));
-+        at(0x1ffc).unwrap();
-+        at(0x3000).unwrap();
++/// A reply payload, byte by byte per vfio-user.rst,
++/// "VFIO_USER_DEVICE_GET_REGION_IO_FDS", "Reply": argsz 0, flags 4, index 8,
++/// count 12, sub-regions from 16.
++fn reply(argsz: u32, count: u32, entries: &[u8]) -> Vec<u8> {
++    let mut payload = Vec::new();
++    for field in [argsz, 0, 0, count] {
++        payload.extend_from_slice(&field.to_ne_bytes());
 +    }
++    payload.extend_from_slice(entries);
++    payload
++}
 +
-+    /// A reply payload, byte by byte per vfio-user.rst,
-+    /// "VFIO_USER_DEVICE_GET_REGION_IO_FDS", "Reply": argsz 0, flags 4, index 8,
-+    /// count 12, sub-regions from 16.
-+    fn reply(argsz: u32, count: u32, entries: &[u8]) -> Vec<u8> {
-+        let mut payload = Vec::new();
-+        for field in [argsz, 0, 0, count] {
-+            payload.extend_from_slice(&field.to_ne_bytes());
-+        }
-+        payload.extend_from_slice(entries);
-+        payload
-+    }
++#[test]
++fn reply_in_the_specification_layout_is_used() {
++    // "Sub-Region IO FD info format (ioeventfd)": offset 0, size 8, fd_index
++    // 16, type 20, flags 24, padding 28, datamatch 32; 40 bytes.
++    let mut entry = [0u8; 40];
++    entry[0..8].copy_from_slice(&0xbb_0090u64.to_ne_bytes());
++    entry[8..16].copy_from_slice(&4u64.to_ne_bytes());
++    entry[24..28].copy_from_slice(&IOEVENTFD_FLAG_DATAMATCH.to_ne_bytes());
++    entry[32..40].copy_from_slice(&7u64.to_ne_bytes());
++    let parsed = vfio_user::parse_region_io_fds_reply(656, 0, &reply(56, 1, &entry));
++    let Ok(vfio_user::RegionIoFdsReply::Complete { sub_regions }) = parsed else {
++        panic!("{parsed:?}");
++    };
++    assert_eq!(
++        check(&sub_regions[0]),
++        Ok(IoEventFdSpec {
++            offset: 0xbb_0090,
++            len: 4,
++            datamatch: Some(7),
++            pio: false,
++            fd_index: 0,
++        })
++    );
++}
 +
-+    #[test]
-+    fn reply_in_the_specification_layout_is_used() {
-+        // "Sub-Region IO FD info format (ioeventfd)": offset 0, size 8, fd_index
-+        // 16, type 20, flags 24, padding 28, datamatch 32; 40 bytes.
++/// libvfio-user (include/vfio-user.h:178-187 at 803924493a7c) sends 48-byte
++/// ioeventfd entries: gpa_offset 0, size 8, fd_index 16, type 20, flags 24,
++/// shadow_mem_fd_index 28, shadow_offset 32, datamatch 40. The reply is
++/// refused and the region stays trapped; no ioeventfd is registered.
++#[test]
++fn libvfio_user_reply_keeps_the_region_trapped() {
++    let mut entry = [0u8; 48];
++    entry[0..8].copy_from_slice(&0xbb_0090u64.to_ne_bytes());
++    entry[8..16].copy_from_slice(&4u64.to_ne_bytes());
++    entry[24..28].copy_from_slice(&IOEVENTFD_FLAG_DATAMATCH.to_ne_bytes());
++    entry[40..48].copy_from_slice(&7u64.to_ne_bytes());
++    let parsed = vfio_user::parse_region_io_fds_reply(656, 0, &reply(64, 1, &entry));
++    let result = parsed.map(|_| -> RegionIoFds { panic!("accepted a 48-byte entry") });
++    assert!(matches!(
++        region_io_fds_outcome(result),
++        Ok(RegionIoFdsOutcome::Refused(_))
++    ));
++
++    // An error reply means the server has none for this region.
++    assert!(matches!(
++        region_io_fds_outcome(Err(VfioUserError::ErrorReply {
++            command: vfio_user::Command::GetRegionIoFds,
++            errno: 0,
++        })),
++        Ok(RegionIoFdsOutcome::Unsupported(0))
++    ));
++}
++
++/// A server that tells the values written to one register apart: as many
++/// ioeventfd entries at one offset as the reply may carry descriptors
++/// (SCM_MAX_FD, the client's max_msg_fds), each with DATAMATCH, its own
++/// datamatch and its own fd_index. Every entry passes the checks with the
++/// descriptors received; an fd_index beyond them does not.
++#[test]
++fn datamatch_entries_at_one_offset_are_used() {
++    let n = vfio_user::CLIENT_MAX_MSG_FDS;
++    assert_eq!(n, vfio_user::SCM_MAX_FD);
++    let mut entries = Vec::new();
++    for i in 0..n {
++        // "Sub-Region IO FD info format (ioeventfd)": offset 0, size 8,
++        // fd_index 16, type 20 (0), flags 24, padding 28, datamatch 32.
 +        let mut entry = [0u8; 40];
 +        entry[0..8].copy_from_slice(&0xbb_0090u64.to_ne_bytes());
 +        entry[8..16].copy_from_slice(&4u64.to_ne_bytes());
++        entry[16..20].copy_from_slice(&i.to_ne_bytes());
 +        entry[24..28].copy_from_slice(&IOEVENTFD_FLAG_DATAMATCH.to_ne_bytes());
-+        entry[32..40].copy_from_slice(&7u64.to_ne_bytes());
-+        let parsed = vfio_user::parse_region_io_fds_reply(656, 0, &reply(56, 1, &entry));
-+        let Ok(vfio_user::RegionIoFdsReply::Complete { sub_regions }) = parsed else {
-+            panic!("{parsed:?}");
-+        };
++        entry[32..40].copy_from_slice(&(0xca70_0000 + u64::from(i)).to_ne_bytes());
++        entries.extend_from_slice(&entry);
++    }
++    let argsz = 16 + 40 * n;
++    let parsed = vfio_user::parse_region_io_fds_reply(argsz, 0, &reply(argsz, n, &entries));
++    let Ok(vfio_user::RegionIoFdsReply::Complete { sub_regions }) = parsed else {
++        panic!("{parsed:?}");
++    };
++    let specs: Vec<IoEventFdSpec> = sub_regions
++        .iter()
++        .map(|s| check_sub_region(s, n as usize, 0x100_0000, false, |_, _| false).unwrap())
++        .collect();
++    for (i, spec) in specs.iter().enumerate() {
 +        assert_eq!(
-+            check(&sub_regions[0]),
-+            Ok(IoEventFdSpec {
++            *spec,
++            IoEventFdSpec {
 +                offset: 0xbb_0090,
 +                len: 4,
-+                datamatch: Some(7),
++                datamatch: Some(0xca70_0000 + i as u64),
 +                pio: false,
-+                fd_index: 0,
-+            })
++                fd_index: i as u32,
++            }
 +        );
 +    }
-+
-+    /// libvfio-user (include/vfio-user.h:178-187 at 803924493a7c) sends 48-byte
-+    /// ioeventfd entries: gpa_offset 0, size 8, fd_index 16, type 20, flags 24,
-+    /// shadow_mem_fd_index 28, shadow_offset 32, datamatch 40. The reply is
-+    /// refused and the region stays trapped; no ioeventfd is registered.
-+    #[test]
-+    fn libvfio_user_reply_keeps_the_region_trapped() {
-+        let mut entry = [0u8; 48];
-+        entry[0..8].copy_from_slice(&0xbb_0090u64.to_ne_bytes());
-+        entry[8..16].copy_from_slice(&4u64.to_ne_bytes());
-+        entry[24..28].copy_from_slice(&IOEVENTFD_FLAG_DATAMATCH.to_ne_bytes());
-+        entry[40..48].copy_from_slice(&7u64.to_ne_bytes());
-+        let parsed = vfio_user::parse_region_io_fds_reply(656, 0, &reply(64, 1, &entry));
-+        let result = parsed.map(|_| -> RegionIoFds { panic!("accepted a 48-byte entry") });
-+        assert!(matches!(
-+            region_io_fds_outcome(result),
-+            Ok(RegionIoFdsOutcome::Refused(_))
-+        ));
-+
-+        // An error reply means the server has none: stop asking.
-+        assert!(matches!(
-+            region_io_fds_outcome(Err(VfioUserError::ErrorReply {
-+                command: vfio_user::Command::GetRegionIoFds,
-+                errno: 0,
-+            })),
-+            Ok(RegionIoFdsOutcome::Unsupported(0))
-+        ));
-+    }
++    assert_eq!(
++        region_io_fds_summary(n as usize, n as usize, specs.iter()),
++        "253 of 253 sub-region(s) registered as ioeventfds, 253 descriptor(s) received, 253 with datamatch in [0xca700000, 0xca7000fc]"
++    );
++    // One descriptor fewer than the entries name: the last entry is not used.
++    let e = check_sub_region(&sub_regions[252], 252, 0x100_0000, false, |_, _| false).unwrap_err();
++    assert!(e.contains("fd_index 252 with 252 descriptor(s)"), "{e}");
++    // Without datamatch the summary says nothing about it.
++    let wildcard = check(&ioeventfd(0xbb_0090, 4, 0, 0, 0)).unwrap();
++    assert_eq!(
++        region_io_fds_summary(1, 1, [&wildcard].into_iter()),
++        "1 of 1 sub-region(s) registered as ioeventfds, 1 descriptor(s) received"
++    );
 +}
++
++#[cfg(feature = "kvm")]
++#[test]
++fn region_io_fds_over_socket_follow_bar() {
++    use std::sync::mpsc;
++    use std::thread;
++    use std::time::Duration;
++
++    // The test client owns its socket and exposes no read timeout.
++    let (done, wait) = mpsc::channel();
++    let test = thread::spawn(move || {
++        exercise_region_io_fds();
++        done.send(()).unwrap();
++    });
++    wait.recv_timeout(Duration::from_secs(10)).unwrap();
++    test.join().unwrap();
++}
++
++#[cfg(feature = "kvm")]
++fn exercise_region_io_fds() {
++    use std::fs::File;
++    use std::os::fd::OwnedFd;
++    use std::thread;
++
++    use vfio_bindings::bindings::vfio::{
++        VFIO_REGION_INFO_FLAG_READ, VFIO_REGION_INFO_FLAG_WRITE, vfio_region_info,
++    };
++    use vfio_user::{
++        DmaMapFlags, DmaUnmapFlags, IoEventFdSubRegion, Server, ServerBackend, ServerRegion,
++    };
++    use vmm_sys_util::tempdir::TempDir;
++
++    struct NullBackend;
++
++    impl ServerBackend for NullBackend {
++        fn region_read(&mut self, _: u32, _: u64, _: &mut [u8]) -> Result<(), io::Error> {
++            Ok(())
++        }
++        fn region_write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<(), io::Error> {
++            Ok(())
++        }
++        fn dma_map(
++            &mut self,
++            _: DmaMapFlags,
++            _: u64,
++            _: u64,
++            _: u64,
++            _: Option<File>,
++        ) -> Result<(), io::Error> {
++            Ok(())
++        }
++        fn dma_unmap(&mut self, _: DmaUnmapFlags, _: u64, _: u64) -> Result<(), io::Error> {
++            Ok(())
++        }
++        fn reset(&mut self) -> Result<(), io::Error> {
++            Ok(())
++        }
++        fn set_irqs(
++            &mut self,
++            _: u32,
++            _: u32,
++            _: u32,
++            _: u32,
++            _: Vec<File>,
++        ) -> Result<(), io::Error> {
++            Ok(())
++        }
++    }
++
++    fn region(index: u32, size: u64) -> ServerRegion {
++        ServerRegion {
++            region_info: vfio_region_info {
++                argsz: size_of::<vfio_region_info>() as u32,
++                flags: VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE,
++                index,
++                size,
++                ..Default::default()
++            },
++            sparse_areas: Vec::new(),
++            mmap_fd: None,
++        }
++    }
++
++    let dir = TempDir::new_with_prefix("/tmp/vfio-event-").unwrap();
++    let path = dir.as_path().join("socket");
++    let mut server = Server::new(
++        &path,
++        false,
++        Vec::new(),
++        vec![region(0, 0x1000), region(1, 0x1000)],
++    )
++    .unwrap();
++    for token in 0..253 {
++        let event = EventFd::new(libc::EFD_NONBLOCK).unwrap();
++        // SAFETY: into_raw_fd transfers the live eventfd into OwnedFd.
++        let fd = unsafe { OwnedFd::from_raw_fd(event.into_raw_fd()) };
++        server
++            .add_ioeventfd(
++                0,
++                IoEventFdSubRegion {
++                    offset: 0x90,
++                    size: 4,
++                    flags: IOEVENTFD_FLAG_DATAMATCH,
++                    datamatch: token,
++                    fd: Arc::new(fd),
++                },
++            )
++            .unwrap();
++    }
++    let worker = thread::spawn(move || server.run(&mut NullBackend));
++    let mut client = Client::new(&path).unwrap();
++    let vm = hypervisor::new()
++        .unwrap()
++        .create_vm(hypervisor::HypervisorVmConfig::default())
++        .unwrap();
++    let bar = PciBarConfiguration::default().set_index(0).set_size(0x1000);
++    let query = |client: &mut Client, bar: &_, must_trap: &dyn Fn(u64, u64) -> bool| {
++        RegionEvents::query("test", Arc::clone(&vm), client, bar, 0x1000, must_trap).unwrap()
++    };
++    // A region without sub-regions, and an index the server refuses.
++    for index in [1, 2] {
++        let bar = PciBarConfiguration::default()
++            .set_index(index)
++            .set_size(0x1000);
++        assert!(query(&mut client, &bar, &|_, _| false).is_none());
++    }
++    let trapped = query(&mut client, &bar, &|offset, len| {
++        assert_eq!((offset, len), (0x90, 4));
++        true
++    })
++    .unwrap();
++    assert!(trapped.entries.is_empty());
++    let mut events = query(&mut client, &bar, &|_, _| false).unwrap();
++    assert_eq!(
++        (events.offered, events.fds, events.entries.len()),
++        (253, 253, 253)
++    );
++    assert!(events.entries.iter().all(|entry| entry.active.is_none()));
++    let probe = EventFd::new(libc::EFD_NONBLOCK).unwrap();
++    let check_free = |base: u64| {
++        let addr = IoEventAddress::Mmio(base + 0x90);
++        vm.register_ioevent_exact(&probe, &addr, 4, Some(252))
++            .unwrap();
++        vm.unregister_ioevent_exact(&probe, &addr, 4, Some(252))
++            .unwrap();
++    };
++    for base in [0x10000, 0x20000] {
++        check_free(base);
++        events.assign(base);
++        assert!(events.entries.iter().all(|e| e.active.is_some()));
++        vm.register_ioevent_exact(&probe, &IoEventAddress::Mmio(base + 0x90), 4, Some(252))
++            .unwrap_err();
++        if base == 0x10000 {
++            assert_eq!(events.unassign().unwrap(), Some(base));
++            check_free(base);
++        }
++    }
++    drop(events);
++    check_free(0x20000);
++    client.shutdown().unwrap();
++    worker.join().unwrap().unwrap();
++}
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index 31c2cb143..c89d85554 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -5032,7 +5032,7 @@ fn add_vfio_user_device(
+         vfio_user_pci_device
+             .lock()
+             .unwrap()
+-            .map_mmio_regions()
++            .map_mmio_regions(&bars)
+             .map_err(DeviceManagerError::VfioUserMapRegion)?;
+ 
+         let mut node = device_node!(vfio_user_name, vfio_user_pci_device);
 -- 
-2.55.0
+2.56.1
 

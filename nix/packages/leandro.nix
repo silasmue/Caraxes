@@ -20,6 +20,8 @@ rustPlatform.buildRustPackage {
     root = src;
     fileset = lib.fileset.unions [
       (src + "/Cargo.toml") (src + "/Cargo.lock") (src + "/DRIVER_VERSION")
+      # [patch.crates-io] in Cargo.toml points here.
+      (src + "/vendor/vfio-user-rs")
       # The fuzz target is a separate cargo project (nightly, sanitizers)
       # and stays out of the store build.
       (lib.fileset.difference (src + "/crates") (src + "/crates/vhost-user-nvrm/fuzz"))

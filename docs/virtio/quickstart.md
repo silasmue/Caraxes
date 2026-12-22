@@ -32,8 +32,8 @@ done
   --kernel "$VM_WORK/ubuntu/vmlinuz" --initramfs "$VM_WORK/ubuntu/initrd" \
   --cmdline 'root=/dev/vda1 rw console=ttyS0 net.ifnames=0' \
   --disk path="$VM_WORK/vm0/rootfs.qcow2",image_type=qcow2,backing_files=on \
-         path="$VM_WORK/vm0/seed.img",readonly=on \
-  --net tap=lea-tap0,mac=02:00:00:00:00:10 \
+         path="$VM_WORK/vm0/seed.img",image_type=raw,readonly=on \
+  --net tap=lea-tap0,mac=02:00:00:00:00:10,offload_csum=on,offload_tso=on,offload_ufo=on \
   --generic-vhost-user "device_type=60,socket=$VM_WORK/vm0/nvrm.sock,queue_sizes=[256,256]" \
   --serial file="$VM_WORK/vm0/serial.log" --console off \
   > "$VM_WORK/vm0/hypervisor.log" 2>&1 &
@@ -43,8 +43,8 @@ echo $! > "$VM_WORK/vm0/hypervisor.pid"
   --kernel "$VM_WORK/ubuntu/vmlinuz" --initramfs "$VM_WORK/ubuntu/initrd" \
   --cmdline 'root=/dev/vda1 rw console=ttyS0 net.ifnames=0' \
   --disk path="$VM_WORK/vm1/rootfs.qcow2",image_type=qcow2,backing_files=on \
-         path="$VM_WORK/vm1/seed.img",readonly=on \
-  --net tap=lea-tap1,mac=02:00:00:00:00:11 \
+         path="$VM_WORK/vm1/seed.img",image_type=raw,readonly=on \
+  --net tap=lea-tap1,mac=02:00:00:00:00:11,offload_csum=on,offload_tso=on,offload_ufo=on \
   --generic-vhost-user "device_type=60,socket=$VM_WORK/vm1/nvrm.sock,queue_sizes=[256,256]" \
   --serial file="$VM_WORK/vm1/serial.log" --console off \
   > "$VM_WORK/vm1/hypervisor.log" 2>&1 &
@@ -102,7 +102,7 @@ Wait for both backend sockets, then launch:
   --kernel "$VM_WORK/nixos/kernel" --initramfs "$VM_WORK/nixos/initrd" \
   --cmdline "init=$LEA_NIXOS_INIT $LEA_NIXOS_CMDLINE_BASE lea_user=$LEA_NIXOS_USER lea_host=compute0 lea_ip=192.168.100.12 lea_prefix=24 lea_gw=192.168.100.1 lea_sshkey=$LEA_SSHKEY" \
   --disk path="$VM_WORK/vm2/rootfs.qcow2",image_type=qcow2,backing_files=on \
-  --net tap=lea-tap2,mac=02:00:00:00:00:12 \
+  --net tap=lea-tap2,mac=02:00:00:00:00:12,offload_csum=on,offload_tso=on,offload_ufo=on \
   --generic-vhost-user "device_type=60,socket=$VM_WORK/vm2/nvrm.sock,queue_sizes=[256,256]" \
   --serial file="$VM_WORK/vm2/serial.log" --console off \
   > "$VM_WORK/vm2/hypervisor.log" 2>&1 &
@@ -112,7 +112,7 @@ echo $! > "$VM_WORK/vm2/hypervisor.pid"
   --kernel "$VM_WORK/nixos/kernel" --initramfs "$VM_WORK/nixos/initrd" \
   --cmdline "init=$LEA_NIXOS_INIT $LEA_NIXOS_CMDLINE_BASE lea_user=$LEA_NIXOS_USER lea_host=compute1 lea_ip=192.168.100.13 lea_prefix=24 lea_gw=192.168.100.1 lea_sshkey=$LEA_SSHKEY" \
   --disk path="$VM_WORK/vm3/rootfs.qcow2",image_type=qcow2,backing_files=on \
-  --net tap=lea-tap3,mac=02:00:00:00:00:13 \
+  --net tap=lea-tap3,mac=02:00:00:00:00:13,offload_csum=on,offload_tso=on,offload_ufo=on \
   --generic-vhost-user "device_type=60,socket=$VM_WORK/vm3/nvrm.sock,queue_sizes=[256,256]" \
   --serial file="$VM_WORK/vm3/serial.log" --console off \
   > "$VM_WORK/vm3/hypervisor.log" 2>&1 &

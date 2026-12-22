@@ -1,4 +1,4 @@
-From 3aecef67562161ef894ed600c61d509a594d5bcf Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Silas=20M=C3=BCller?= <dev@silasmueller.de>
 Date: Thu, 24 Sep 2026 09:54:29 +0200
 Subject: [PATCH] vfio-user: support VFIO_USER_DEVICE_GET_REGION_IO_FDS
@@ -23,7 +23,7 @@ type 1) at 32. Anything else is Error::InvalidReply, after which the
 stream is still in step. A reply whose argsz exceeds the request's
 ("Message sizes") is asked for again with that argsz. A refused request
 returns Error::ErrorReply and leaves the stream in step: servers up to
-0.1.6 answer the request before reading its payload, then parse the
+0.1.8 answer the request before reading its payload, then parse the
 payload as a header of command 0 and answer that too, so the client
 follows an error reply with a DEVICE_GET_INFO round trip and drops one
 stray header-only error reply ahead of it.
@@ -60,7 +60,7 @@ Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
  2 files changed, 1084 insertions(+), 6 deletions(-)
 
 diff --git a/vfio-user/CHANGELOG.md b/vfio-user/CHANGELOG.md
-index dc67065..9a6dbc7 100644
+index 826dda1..615b477 100644
 --- a/vfio-user/CHANGELOG.md
 +++ b/vfio-user/CHANGELOG.md
 @@ -4,6 +4,12 @@
@@ -75,9 +75,9 @@ index dc67065..9a6dbc7 100644
 +
  ## Fixed
  
- # [v0.1.6]
+ # [v0.1.7]
 diff --git a/vfio-user/src/lib.rs b/vfio-user/src/lib.rs
-index aab99d8..baab79e 100644
+index 68e60de..b1a91c4 100644
 --- a/vfio-user/src/lib.rs
 +++ b/vfio-user/src/lib.rs
 @@ -11,12 +11,14 @@ use std::fs::File;
@@ -418,7 +418,7 @@ index aab99d8..baab79e 100644
      #[error("Invalid input")]
      InvalidInput,
      #[error("No_reply bit unexpectedly set for command: {0:?}")]
-@@ -808,6 +1118,203 @@ impl Client {
+@@ -853,6 +1163,203 @@ impl Client {
          Ok(())
      }
  
@@ -622,7 +622,7 @@ index aab99d8..baab79e 100644
      pub fn region(&self, region_index: u32) -> Option<&Region> {
          self.regions
              .iter()
-@@ -881,6 +1388,12 @@ pub struct Server {
+@@ -926,6 +1433,12 @@ pub struct Server {
      resettable: bool,
      irqs: Vec<IrqInfo>,
      regions: Vec<ServerRegion>,
@@ -635,7 +635,7 @@ index aab99d8..baab79e 100644
  }
  
  impl Server {
-@@ -902,6 +1415,8 @@ impl Server {
+@@ -947,6 +1460,8 @@ impl Server {
              resettable,
              irqs,
              regions,
@@ -644,15 +644,15 @@ index aab99d8..baab79e 100644
          })
      }
  
-@@ -919,7 +1434,75 @@ impl Server {
+@@ -964,9 +1479,77 @@ impl Server {
              resettable,
              irqs,
              regions,
 +            io_fds: Vec::new(),
 +            client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
-+        }
-+    }
-+
+         }
+     }
+ 
 +    /// Offer an ioeventfd sub-region of region `index` through
 +    /// `VFIO_USER_DEVICE_GET_REGION_IO_FDS` (vfio-user.rst, "Sub-Region IO FD info
 +    /// format (ioeventfd)"). A client that configures it, for example with
@@ -711,16 +711,18 @@ index aab99d8..baab79e 100644
 +                }
 +            };
 +            entries.push((sub_region, fd_index as u32));
-         }
++        }
 +        let argsz_needed =
 +            REGION_IO_FDS_INFO_SIZE + entries.len() as u32 * SUB_REGION_IO_FD_INFO_SIZE;
 +        let complete = argsz >= argsz_needed;
 +        let payload = encode_region_io_fds_reply(index, &entries, complete);
 +        (payload, if complete { fds } else { Vec::new() })
-     }
- 
++    }
++
      fn handle_command(
-@@ -931,11 +1514,7 @@ impl Server {
+         &self,
+         backend: &mut dyn ServerBackend,
+@@ -976,11 +1559,7 @@ impl Server {
      ) -> Result<(), Error> {
          let command = Command::n(header.command).ok_or(Error::UnknownCommand(header.command))?;
          match command {
@@ -733,7 +735,7 @@ index aab99d8..baab79e 100644
                  return Err(Error::UnsupportedCommand(command));
              }
              Command::Version => {
-@@ -969,6 +1548,10 @@ impl Server {
+@@ -1014,6 +1593,10 @@ impl Server {
                      "Received client version: major = {} minor = {} capabilities = {:?}",
                      client_version.major, client_version.minor, client_capabilities.capabilities,
                  );
@@ -744,7 +746,7 @@ index aab99d8..baab79e 100644
  
                  let server_capabilities = CapabilitiesData::default();
                  let server_version_data = serde_json::to_string(&server_capabilities)
-@@ -1213,6 +1796,51 @@ impl Server {
+@@ -1251,6 +1834,51 @@ impl Server {
                          .map_err(Error::StreamWrite)?;
                  }
              }
@@ -796,10 +798,11 @@ index aab99d8..baab79e 100644
              Command::GetIrqInfo => {
                  if header.no_reply() {
                      return Err(Error::UnexpectedNoReply(Command::GetIrqInfo));
-@@ -1535,6 +2163,450 @@ mod tests {
-         assert!(parsed.is_empty());
+@@ -1629,4 +2257,448 @@ mod tests {
+             }
+         }
      }
- 
++
 +    /// One Sub-Region IO FD info entry, byte by byte as vfio-user.rst, "Sub-Region
 +    /// IO FD info format (ioeventfd)" and "(ioregionfd)" lay it out: offset 0 (8),
 +    /// size 8 (8), fd_index 16 (4), type 20 (4), flags 24 (4), padding 28 (4),
@@ -1243,10 +1246,4 @@ index aab99d8..baab79e 100644
 +        client.reset().unwrap();
 +        fake.join().unwrap();
 +    }
-+
-     #[test]
-     fn test_no_caps_returns_empty() {
-         let region_info = vfio_region_info {
--- 
-2.55.0
-
+ }

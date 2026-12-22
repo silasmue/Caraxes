@@ -19,7 +19,7 @@
       lib = nixpkgs.lib;
       pkgs = import nixpkgs { inherit system; overlays = [ self.overlays.default ]; };
       driverVersion = lib.fileContents ./DRIVER_VERSION;   # "610.57.04"
-      chVersion = lib.fileContents ./CH_VERSION;           # "v53.0"
+      chVersion = lib.fileContents ./CH_VERSION;           # "v55.0"
 
       # The GUEST side, declared once and built two ways. Kept in the `let`
       # rather than under `packages` because the flake's output set is not
@@ -63,7 +63,7 @@
           nvidiaHeaders = final.leandro-nvidia-headers; src = ./.;
         };
         leandro-cloud-hypervisor = final.callPackage ./nix/packages/cloud-hypervisor.nix {
-          inherit chVersion; patchDir = ./patches;
+          inherit chVersion; patchDir = ./patches; vfioUserRs = ./vendor/vfio-user-rs;
         };
         # The GUEST modules, built against ONE kernel. The default is
         # nixpkgs' default kernel; a guest configuration gets its own

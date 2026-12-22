@@ -54,7 +54,7 @@ Which channels run on a host channel and which in the device is on
   the notifier entry, from a namespace outside every RM encoding, one per channel, assigned
   at the channel's first doorbell, which traps. Each token is one KVM datamatch ioeventfd on
   the doorbell register, declared to the VMM through `VFIO_USER_DEVICE_GET_REGION_IO_FDS`
-  (Cloud Hypervisor patches 0005 and 0006, [patches/README.md](../../patches/README.md)).
+  (Cloud Hypervisor patch 0005, [patches/README.md](../../patches/README.md)).
 - Guest-token ioeventfds, automatic with the boot model: one datamatch per guest token of the
   busiest runlists (240 values on TU106: runlists 0 and 1 interleaved, then 7 (NVENC), 2 and
   3; only 0, 1 and 7 beside a pool of 64). They cover drivers that never read the pool token:

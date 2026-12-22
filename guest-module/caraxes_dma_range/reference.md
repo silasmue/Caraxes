@@ -11,12 +11,13 @@ The detail behind the [README](README.md).
   tested on the guest's Ubuntu 6.8.0-136. Results:
   [caraxes/runs/dma-range-2026-09-23](../../caraxes/runs/dma-range-2026-09-23).
 
-> **Status (2026-09-23): deprecated as the long-term mechanism.** The replacement is the
-> ACPI `_DMA` route: Cloud Hypervisor patch `patches/0004-acpi-dma-host-bridge.patch` plus the
-> x86 Linux change `patches/linux/0001-x86-acpi-honour-dma-ranges.patch`, described in
-> [patches/ACPI-DMA.md](../../patches/ACPI-DMA.md). This module stays in the tree as the working
-> aid until that route has passed its VM tests, and as a small self-contained example of Linux
-> kernel programming (see `WALKTHROUGH.md`). Do not build new features on it.
+> **Status (2026-12-22): not loaded in normal use.** With host execution the device
+> translates guest physical addresses itself. The planned replacement for the other modes,
+> the ACPI `_DMA` route ([patches/ACPI-DMA.md](../../patches/ACPI-DMA.md)), needed a Cloud
+> Hypervisor patch and an x86 Linux change; both were removed on 2026-12-22, so this module
+> is the remaining way to use `CARAXES_DMA` without host execution. It also stays as a
+> small self-contained example of Linux kernel programming (see `WALKTHROUGH.md`). Do not
+> build new features on it.
 
 ## Why it exists, and why it is temporary
 

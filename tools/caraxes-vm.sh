@@ -207,7 +207,8 @@ up() {
     [[ -f $W/rootfs.qcow2 && -f $W/seed.img ]] || error "$W needs rootfs.qcow2 and seed.img"
     if [[ -n $CARAXES_DRIVER_EXPLICIT || $CARAXES_DRIVER != 610 ]]; then check_base; fi
     [[ -f $REF/rom.bin ]] || error "$REF/rom.bin missing (git-ignored capture of the card's ROM)"
-    local net=(--net tap="$TAP",mac="$MAC")
+    # Cloud Hypervisor leaves the virtio-net offloads off by default since v54.
+    local net=(--net tap="$TAP",mac="$MAC",offload_csum=on,offload_tso=on,offload_ufo=on)
     if [[ $TAP == none ]]; then
         net=()
     else
@@ -281,7 +282,7 @@ up() {
         --kernel "$KERNEL" "${initrd[@]}" \
         --cmdline "$cmdline" \
         --disk path="$W/rootfs.qcow2",image_type=qcow2,backing_files=on \
-               path="$W/seed.img",readonly=on "${games[@]}" \
+               path="$W/seed.img",image_type=raw,readonly=on "${games[@]}" \
         "${net[@]}" \
         --user-device "$user_device" "${input[@]}" \
         --serial file="$W/serial.log" --console off \

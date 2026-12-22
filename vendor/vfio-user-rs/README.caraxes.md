@@ -1,37 +1,27 @@
 <!-- SPDX-License-Identifier: MIT -->
-# vendor/vfio-user-rs: vfio_user 0.1.6 with VFIO_USER_DEVICE_GET_REGION_IO_FDS
+# vendor/vfio-user-rs: vfio_user 0.1.7 with VFIO_USER_DEVICE_GET_REGION_IO_FDS
 
-This directory is the `vfio_user` crate as published on crates.io, version 0.1.6
-(`vfio_user-0.1.6.crate`, sha256
-`ea835ab081b29468de55d5066532fc19c99a3ed04b57ea66dfea40559b651070`), built from
-rust-vmm/vfio at `a38ee7a3eeb542624dd007e6b005e0de4fc59582` ("vfio-user: Prepare the
-0.1.6 release", path `vfio-user`; the crate metadata names
-`https://github.com/rust-vmm/vfio-user` as the repository, the crate lives in
-`https://github.com/rust-vmm/vfio`). The licence files `LICENSE-APACHE` and
-`LICENSE-BSD-3-Clause`, `README.md`, `Cargo.toml.orig` and `examples/` are the
-package's, unchanged. The crate's own licence is Apache-2.0 (`Cargo.toml`), with the
-BSD-3-Clause file shipped by upstream.
+This directory is the `vfio_user` crate as published on crates.io, version 0.1.7
+(`vfio_user-0.1.7.crate`, sha256
+`7a64e7c1e41fd8574ace87ded52ff64752e821e2769077d150a0a60399b6733e`), built from
+rust-vmm/vfio at `2fda454749cdc71899ced30f6a9c774d25c2b858` (path `vfio-user`; the crate
+metadata names `https://github.com/rust-vmm/vfio-user` as the repository, the crate lives
+in `https://github.com/rust-vmm/vfio`). It is the version Cloud Hypervisor v55.0 locks.
+The licence files `LICENSE-APACHE` and `LICENSE-BSD-3-Clause`, `README.md`, `Cargo.toml`,
+`Cargo.toml.orig` and `examples/` are the package's, unchanged. The crate's own licence is
+Apache-2.0 (`Cargo.toml`), with the BSD-3-Clause file shipped by upstream.
 
-Three changes, each available as a patch:
+Two changes, each available as a patch:
 
 | Change | Files | Patch | Upstream |
 |---|---|---|---|
-| `VFIO_USER_DEVICE_GET_REGION_IO_FDS`: `Client::get_region_io_fds()`, `parse_region_io_fds_reply()`, `Server::add_ioeventfd()` and the server's reply; tests | `src/lib.rs`, `CHANGELOG.md` | [../../patches/vfio-user-rs/0001-vfio-user-support-VFIO_USER_DEVICE_GET_REGION_IO_FDS.patch](../../patches/vfio-user-rs/0001-vfio-user-support-VFIO_USER_DEVICE_GET_REGION_IO_FDS.patch), `git format-patch` against `a38ee7a3eeb5` (paths `vfio-user/...`) | candidate for rust-vmm/vfio |
+| `VFIO_USER_DEVICE_GET_REGION_IO_FDS`: `Client::get_region_io_fds()`, `parse_region_io_fds_reply()`, `Server::add_ioeventfd()` and the server's reply; tests | `src/lib.rs`, `CHANGELOG.md` | [../../patches/vfio-user-rs/0001-vfio-user-support-VFIO_USER_DEVICE_GET_REGION_IO_FDS.patch](../../patches/vfio-user-rs/0001-vfio-user-support-VFIO_USER_DEVICE_GET_REGION_IO_FDS.patch), `git format-patch` against the published 0.1.7 (paths `vfio-user/...`) | candidate for rust-vmm/vfio |
 | One eventfd per ioeventfd sub-region: the client announces `max_msg_fds` 253 (`SCM_MAX_FD`) and receives that many; the server sends at most 253; `add_ioeventfd()` accepts datamatch sub-regions at one offset and refuses what KVM would refuse as a duplicate; tests | `src/lib.rs`, `CHANGELOG.md` | [../../patches/vfio-user-rs/0002-vfio-user-one-eventfd-per-ioeventfd-sub-region.patch](../../patches/vfio-user-rs/0002-vfio-user-one-eventfd-per-ioeventfd-sub-region.patch), on top of 0001 | with 0001, as one change |
-| `vfio-bindings` requirement `=0.6.3` widened to `>=0.6.2, <=0.6.3` | `Cargo.toml` | the diff below | local only |
 
-```diff
- [dependencies.vfio-bindings]
--version = "=0.6.3"
-+version = ">=0.6.2, <=0.6.3"
-```
-
-Why the second change: Cloud Hypervisor v53.0 pins `vfio-ioctls` 0.7.0, which pins
-`vfio-bindings` `=0.6.2`, and passes `vfio_bindings` types between its own code and
-`vfio_user`. With `=0.6.3` the two would not unify. 0.6.3 differs from 0.6.2 only by
-a `pasid` field in `vfio_device_attach_iommufd_pt` and `vfio_device_detach_iommufd_pt`,
-which this crate does not use. The Leandro workspace resolves 0.6.3, Cloud Hypervisor
-0.6.2; both build.
+Until 2026-12-22 this was 0.1.6 with its `vfio-bindings` requirement widened for Cloud
+Hypervisor v53.0. v55.0 and 0.1.7 both use `vfio-bindings` 0.7.0, so that change is gone.
+0.1.7 differs from 0.1.6 by that requirement and by failing `VFIO_USER_DEVICE_GET_REGION_INFO`
+instead of reporting no sparse mmap areas (rust-vmm/vfio#172).
 
 ## Who uses it
 
@@ -55,7 +45,7 @@ are in [../../patches/README.md](../../patches/README.md), "Patch 0005". In shor
   or 1 (ioregionfd, user_data at 32). Anything else is `Error::InvalidReply` with the
   stream still in step. A libvfio-user reply (48-byte ioeventfd entries, datamatch at
   40) is refused, not misread.
-- An error reply is `Error::ErrorReply`. Servers of this crate up to 0.1.6 answer the
+- An error reply is `Error::ErrorReply`. Servers of this crate up to 0.1.8 answer the
   request before reading its 16-byte payload and then answer that payload as a
   message of command 0; the client drops that one stray header-only error reply
   behind a `VFIO_USER_DEVICE_GET_INFO` round trip, so the connection stays usable.
@@ -66,8 +56,6 @@ are in [../../patches/README.md](../../patches/README.md), "Patch 0005". In shor
 
 ## Tests
 
-`cargo test -p vfio_user` in a checkout of rust-vmm/vfio at `a38ee7a3eeb5` with the
-patch applied: 10 passed (7 new), `cargo clippy -p vfio_user --all-targets -D warnings`
-clean. With patch 0002 as well (`/mnt/vmstore/caraxes/vfio-rs-0006`): 14 passed (4 new),
-clippy and rustfmt clean. This directory is not a workspace member, so the tests are not run from the
-Leandro workspace; `src/lib.rs` here is byte-identical to the tested file.
+`cargo test -p vfio_user` on the published 0.1.7 with both patches: 20 passed (11 new).
+This directory is not a workspace member, so the tests are not run from the Leandro
+workspace; `src/lib.rs` here is byte-identical to the tested file.

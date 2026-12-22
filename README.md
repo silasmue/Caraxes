@@ -32,7 +32,7 @@ Every isolation run used a stock driver; no adversarial guest has been tested
 | What crosses the boundary | about 290 ioctl shapes; every RM call is a round trip; submissions through a shared window | PCI config space, BAR0/1/2 accesses (trapped or mapped), the GSP message queues in guest RAM; RM calls stay in the guest kernel |
 | Isolation | validated ioctl envelopes, pointers and FDs; a VRAM ledger; no partition of the card | a fixed VRAM slice, registered guest RAM only, shadow page tables that admit validated leaves, no guest compression state |
 | Display | NVIDIA's displayless class with a generated EDID and guest timers | an emulated DisplayPort monitor with vblank and flips on the device's clock |
-| Hypervisor | Cloud Hypervisor v53.0 with patches 0001 to 0003 | Cloud Hypervisor v53.0 with patches 0005 to 0008 |
+| Hypervisor | Cloud Hypervisor v55.0 with patches 0001 and 0003 | Cloud Hypervisor v55.0 with patches 0005, 0007 and 0009 |
 | Shared code | the RM translation tables and bindings (`nvrm-abi`, `nvrm-sys`), the host RM client (`nvrm-client`), the tracer, the naming model, the test gates and their verdict rules | |
 
 ## Status (2026-09-30)
@@ -128,9 +128,9 @@ on the branch `windows-3dmark-2026-10-04`.
   recorded host runs 615.71.09 on an RTX 2070; v2 selects the host ABI at run time and
   serves the guest's driver version independently of it. v1's guest user space must match a
   compiled host ABI entry ([abi-versions.md](docs/virtio/abi-versions.md)).
-- Cloud Hypervisor [v53.0](CH_VERSION) with the [patches](patches/README.md): 0001 to 0003
-  (vhost-user shared memory) for v1; 0005 to 0008 (vfio-user region I/O fds and read-only
-  mmap areas) for v2; 0004 (ACPI `_DMA`) is optional evidence.
+- Cloud Hypervisor [v55.0](CH_VERSION) with the [patches](patches/README.md): 0001 and 0003
+  (vhost-user shared memory) for v1; 0005, 0007 and 0009 (vfio-user region I/O fds, read-only
+  mmap areas, NVIDIA configuration space mirror) for v2.
 - The pinned [Rust toolchain](rust-toolchain.toml); Python 3, a C compiler and clang for the
   tools and the ABI checks. [DRIVER_VERSION](DRIVER_VERSION) names the build default of the
   shared crates.
@@ -166,7 +166,7 @@ CARAXES_CHECK_EMU_BOOT=1 ./tools/check.sh    # also boots the synthetic GPU with
 | `crates/vhost-user-nvrm`, `guest-module/virtio_nvrm`, `guest-module/nvrm_nodes` | v1: the host backend and the guest modules |
 | `crates/nvrm-abi`, `crates/nvrm-sys`, `crates/nvrm-client`, `crates/nvrm-trace`, `crates/nvrm-wire` | shared: translation tables and the naming model, generated driver bindings, the host RM client, the `LD_PRELOAD` tracer, the v1 wire schema |
 | `guest-module/caraxes_dma_range` | v2: the former guest DMA-range module (decision D13), no longer loaded |
-| `patches/` | Cloud Hypervisor patches for both, the ACPI `_DMA` draft, the vendored vfio-user crate change |
+| `patches/` | Cloud Hypervisor patches for both, the record of the ACPI `_DMA` route, the vendored vfio-user crate change |
 | `caraxes/abi/` | the GSP ABI snapshots of 615.71.09 and 610.57.04 and their delta |
 | `caraxes/reference/` | captures of the RTX 2070 and the RTX 5060 Ti |
 | `caraxes/runs/` | the run records every number in the documents refers to |

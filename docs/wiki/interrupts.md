@@ -54,8 +54,8 @@ page: a Linux guest stores to it as memory (tagged mode), a Windows guest's stor
    only the last in memory.
 4. A set store while a vector is pending re-sends the MSI, as a lock release does on the card.
    A 10 ms retrigger watchdog bounds what a scan can miss to a late interrupt, never a lost one.
-5. Exact mode (Windows): Cloud Hypervisor maps the tree page read-only (patches 0007 and 0008;
-   0008 keeps the flag when EDK2 moves the BAR). The first trapped store switches the page to
+5. Exact mode (Windows): Cloud Hypervisor maps the tree page read-only (patch 0007, which
+   also keeps the flag when EDK2 moves the BAR). The first trapped store switches the page to
    the registers' own values; each store is applied as it arrives, off the device lock. Page 0
    stays writable memory.
 

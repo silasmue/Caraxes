@@ -9,8 +9,8 @@
 # without it the device comes up and ioctls work, but there is no
 # host-visible window and hence no CUDA. Its own derivation rather than an
 # override of nixpkgs' cloud-hypervisor: that one is whatever version the
-# host's nixpkgs ships, and the SHMEM patch is written against exactly v53.0.
-{ lib, rustPlatform, fetchFromGitHub, pkg-config, openssl, zstd, chVersion, patchDir }:
+# host's nixpkgs ships, and the SHMEM patch is written against exactly v55.0.
+{ lib, rustPlatform, fetchFromGitHub, pkg-config, openssl, zstd, chVersion, patchDir, vfioUserRs }:
 rustPlatform.buildRustPackage {
   pname = "cloud-hypervisor";
   version = lib.removePrefix "v" chVersion;
@@ -18,18 +18,22 @@ rustPlatform.buildRustPackage {
     owner = "cloud-hypervisor";
     repo = "cloud-hypervisor";
     rev = chVersion;
-    hash = "sha256-fPTGf8bAITDA8QwllWbbGXA7tJ6p/SxRDfcBQVRvCTI=";
+    hash = "sha256-KqZkfyRfyujFsCOo8SGRsrHFfZR14DHi8b6Y6ZbMdck=";
   };
   # The whole series in numeric order -- the same rule build.sh ch follows.
-  # Patch 0001 changes Cargo.lock (vhost 0.17 for the vhost-user frontend),
-  # so the dependency vendoring sees the patched lock as well: cargoPatches
-  # reach the vendor derivation, patches only the build.
-  cargoPatches = lib.sort lib.lessThan (lib.filter (p: lib.hasSuffix ".patch" (toString p))
-    (lib.filesystem.listFilesRecursive patchDir));
-  cargoHash = "sha256-E6aBvXcFhmkhKE0xK70KZsgdgkpgfY2+FMx6cNSlwq8=";
+  # Patch 0005 changes Cargo.lock (vfio_user from a path), so the dependency
+  # vendoring sees the patched lock as well: cargoPatches reach the vendor
+  # derivation, patches only the build. Only the top level: the subdirectories
+  # hold patches for other projects.
+  cargoPatches = map (n: patchDir + "/${n}")
+    (lib.filter (n: builtins.match "[0-9]{4}-.*\\.patch" n != null)
+      (builtins.attrNames (builtins.readDir patchDir)));
+  cargoHash = "sha256-4q1MHorwZ70PYP9+ZjXDGmmlL/uRmgpORRCrSc1tsuQ=";
   # Counter-check on the patched tree, as build.sh ch does: the series brings
-  # exactly ONE capability, and without it there is no window.
+  # exactly ONE capability, and without it there is no window. Patch 0005 takes
+  # vfio_user from ../vfio-user-rs.
   postPatch = ''
+    cp -r --no-preserve=mode ${vfioUserRs} ../vfio-user-rs
     grep -q get_shmem_config virtio-devices/src/vhost_user/generic_vhost_user.rs \
       || { echo "patch marker (SHMEM) missing from the source"; exit 1; }
   '';

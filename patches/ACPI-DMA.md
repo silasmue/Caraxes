@@ -9,13 +9,17 @@
      run. -->
 # ACPI `_DMA` for the PCI host bridge
 
+> **State (2026-12-22): a record.** Both patches were removed with the move to Cloud
+> Hypervisor v55.0. The last commit that has them is `c1065733`. The text below describes
+> them against v53.0 and is unchanged.
+
 Two patches replace the guest module
 [`caraxes_dma_range`](../guest-module/caraxes_dma_range/) (decision D13) with the firmware path:
 
 | Patch | Project | State |
 |---|---|---|
-| [0004-acpi-dma-host-bridge.patch](0004-acpi-dma-host-bridge.patch) | Cloud Hypervisor v53.0 | Applies to pristine v53.0 and on top of 0001-0003; builds (release); unit tests pass |
-| [linux/0001-x86-acpi-honour-dma-ranges.patch](linux/0001-x86-acpi-honour-dma-ranges.patch) | Linux, guest kernel Ubuntu 6.8.0-136 | RFC draft; compile-tested, not booted |
+| `0004-acpi-dma-host-bridge.patch` | Cloud Hypervisor v53.0 | Applies to pristine v53.0 and on top of 0001-0003; builds (release); unit tests pass |
+| `linux/0001-x86-acpi-honour-dma-ranges.patch` | Linux, guest kernel Ubuntu 6.8.0-136 | RFC draft; compile-tested, not booted |
 
 With both patches, the guest kernel installs the device's `dma_range_map` itself, from a table
 that Cloud Hypervisor writes into the DSDT. For every DMA address it computes for the device, the
@@ -305,7 +309,7 @@ the option the built binary behaves as before.
 
 ## 4. Guest kernel requirement: Linux draft
 
-The change is [linux/0001-x86-acpi-honour-dma-ranges.patch](linux/0001-x86-acpi-honour-dma-ranges.patch),
+The change is `linux/0001-x86-acpi-honour-dma-ranges.patch`,
 `[RFC PATCH] ACPI: x86: honour _DMA translation for device DMA setup`:
 
 - a new file `drivers/acpi/x86/dma.c` with `acpi_arch_dma_setup()` for x86, modelled on the

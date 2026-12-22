@@ -30,7 +30,7 @@ registry key, kernel command line or launcher flag, which the stock-guest rule a
 | # | Route | Guest NVIDIA driver | Guest kernel | Extra guest module | Guest config | Cloud Hypervisor | Host NVIDIA driver | Host kernel / config | Device work | Isolation (P7) | Verdict |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 1 | Guest module installs `dma_range_map` (today, D13) | none | none | **yes** (`caraxes_dma_range`) | insmod before `nvidia` | none | none | none | done (E5b part 1) | no: the GPU walks guest-written IOVAs | works; deprecated; bring-up aid until 4 lands |
-| 2 | ACPI `_DMA`: CH patch 0004 + x86 Linux change | none | **patch** until upstream | none | own PCI segment | **small patch** | none | none | pre-registration flow (RAM as a file registered before CH starts) | no | weakest: the kernel half is the hard one; vm3 test is evidence only |
+| 2 | ACPI `_DMA`: CH patch 0004 (removed 2026-12-22, [ACPI-DMA.md](../../patches/ACPI-DMA.md)) + x86 Linux change | none | **patch** until upstream | none | own PCI segment | **small patch** | none | none | pre-registration flow (RAM as a file registered before CH starts) | no | weakest: the kernel half is the hard one; vm3 test is evidence only |
 | 3 | Same after the kernel change is upstream and in the distro kernel | none | none (distro ≥ N) | none | own PCI segment | small patch | none | none | pre-registration flow | no | vanilla in years, not now; keep the patch posted |
 | 4 | **Shadow page tables in the device** (what NVIDIA's pre-SR-IOV vGPU host does on Turing) | none | none | none | 2 options to keep page tables and instance memory in VRAM (`uvm_page_table_location=vid`, RM `RmInstLoc*`; names to verify) | none | none | none | **large**: PTE/PDE shadowing, invalidate hooks, method-stream rewrite, sysmem-table sync (§4) | **yes**: the device controls every address the GPU uses | the only vanilla route today; recommended target after CUDA runs |
 | 5 | CH places high RAM zones at the observed IOVAs (pre-registration + zone placement) | none | none | none | none | small patch | none | none | pre-registration + zone plan | no | covers only zones above 4 GiB; the low 3 GiB still need route 4, so not worth it alone; a later optimization of 4 at most |
@@ -106,7 +106,8 @@ gates; delete the module.
 
 ## What this changes for the current work
 
-- The guest module and the `_DMA` patches stay as they are (deprecated, evidence).
+- The guest module stays as it is (deprecated, evidence). The `_DMA` patches were removed on
+  2026-12-22 ([ACPI-DMA.md](../../patches/ACPI-DMA.md)).
 - E5b part 2 gets one design requirement: the VRAM-backed `FbStore` sits behind a write
   filter, and the guest view stays readable.
 - Q32: verify the registry key names for instance-memory location in

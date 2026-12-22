@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Tue, 22 Dec 2026 11:17:41 +0100
+Subject: [PATCH] pci: vfio-user: Leave the NVIDIA config space mirror to the
+ server
+
+Since v55.0 VfioCommon answers BAR0 offsets 0x88000 to 0x88fff of every
+NVIDIA device from the virtual configuration space, because a physical
+GPU mirrors its own configuration space there and that one knows nothing
+of the guest's BARs and capability patches.
+
+VfioCommon also serves vfio-user devices. There the server is the
+device: it emulates BAR0 and the mirror in it, and expects the accesses
+it does not map to arrive as region accesses. The redirection takes both
+directions from it:
+
+- A read of the mirror returns the virtual configuration space, so what
+  a server shows only in the mirror is lost. A server that hides the
+  extended configuration space from the guest, for example, then gives
+  its driver zeros at 0x88100 to 0x88fff.
+- A write reaches the server as a configuration space write. The NVIDIA
+  driver writes 0x88704 after each interrupt it services; a server that
+  re-evaluates pending interrupts at that BAR0 write no longer sees it.
+
+Make the redirection an option of VfioCommon and set it for physical
+VFIO devices only.
+
+Assisted-by: Claude:Opus-5.6
+---
+ pci/src/vfio.rs | 37 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/pci/src/vfio.rs b/pci/src/vfio.rs
+index c58bde736..6a707a9f8 100644
+--- a/pci/src/vfio.rs
++++ b/pci/src/vfio.rs
+@@ -921,6 +921,8 @@ pub(crate) struct VfioCommon {
+     pub(crate) vfio_wrapper: Arc<dyn Vfio>,
+     pub(crate) patches: HashMap<usize, ConfigPatch>,
+     pub(crate) vendor_id: u16,
++    // Whether BAR0 of an NVIDIA device mirrors the physical configuration space.
++    nvidia_bar0_config_mirror: bool,
+     x_nv_gpudirect_clique: Option<u8>,
+     x_exclude_mmap_bars: Vec<u8>,
+     pub(crate) migration_flags: Option<u64>,
+@@ -931,6 +933,10 @@ pub(crate) struct VfioCommon {
+ 
+ #[derive(Default)]
+ pub(crate) struct VfioCommonConfig {
++    /// Answer the configuration space mirror in BAR0 of an NVIDIA device from
++    /// the virtual configuration space. A physical GPU mirrors its own, which
++    /// knows nothing of the guest's BARs and capability patches.
++    pub(crate) nvidia_bar0_config_mirror: bool,
+     pub(crate) x_nv_gpudirect_clique: Option<u8>,
+     pub(crate) x_exclude_mmap_bars: Vec<u8>,
+     pub(crate) extended_caps: Vec<Arc<dyn PciExpressCapability + Send + Sync>>,
+@@ -1089,6 +1095,7 @@ pub(crate) fn new(
+             vfio_wrapper,
+             patches: HashMap::new(),
+             vendor_id,
++            nvidia_bar0_config_mirror: config.nvidia_bar0_config_mirror,
+             x_nv_gpudirect_clique: config.x_nv_gpudirect_clique,
+             x_exclude_mmap_bars: config.x_exclude_mmap_bars,
+             migration_flags,
+@@ -1899,7 +1906,8 @@ fn find_region(&self, addr: u64) -> Option<VfioBar> {
+     }
+ 
+     fn is_nvidia_bar0_config_mirror(&self, region_index: u32, offset: u64) -> bool {
+-        self.vendor_id == VENDOR_NVIDIA
++        self.nvidia_bar0_config_mirror
++            && self.vendor_id == VENDOR_NVIDIA
+             && region_index == VFIO_PCI_BAR0_REGION_INDEX
+             && (NVIDIA_BAR0_CONFIG_MIRROR_OFFSET
+                 ..NVIDIA_BAR0_CONFIG_MIRROR_OFFSET + NVIDIA_BAR0_CONFIG_MIRROR_SIZE)
+@@ -2455,6 +2463,7 @@ pub fn new(
+             bdf,
+             vm_migration::snapshot_from_id(snapshot, VFIO_COMMON_ID),
+             VfioCommonConfig {
++                nvidia_bar0_config_mirror: true,
+                 x_nv_gpudirect_clique,
+                 x_exclude_mmap_bars,
+                 extended_caps,
+@@ -3771,6 +3780,7 @@ fn test_vfio_common<V: Vfio + 'static>(
+             vfio_wrapper,
+             patches: HashMap::new(),
+             vendor_id: 0,
++            nvidia_bar0_config_mirror: true,
+             x_nv_gpudirect_clique: None,
+             x_exclude_mmap_bars: Vec::new(),
+             migration_flags,
+@@ -4378,6 +4388,31 @@ fn nvidia_bar0_config_mirror_mediates_reads_and_writes() {
+         assert_eq!(mock.bar0_dword(0x80000), 0x99aa_bbcc);
+     }
+ 
++    #[test]
++    fn emulated_nvidia_device_answers_its_config_mirror() {
++        let mock = MockNvidiaDevice::new();
++        let mut common = test_vfio_common(Arc::clone(&mock), None);
++        common.vendor_id = VENDOR_NVIDIA;
++        common.nvidia_bar0_config_mirror = false;
++
++        let bar0_gpa: u64 = 0xc000_0000;
++        common.bars.push(VfioBar {
++            start: GuestAddress(bar0_gpa),
++            length: 0x10_0000,
++            type_: PciBarRegionType::Memory32BitRegion,
++            index: VFIO_PCI_BAR0_REGION_INDEX,
++            bar_memory_regions: Vec::new(),
++        });
++
++        // Reads and writes reach the device's BAR0, not its configuration space.
++        let mut buf = [0u8; 4];
++        common.read_bar(bar0_gpa, 0x88010, &mut buf);
++        assert_eq!(u32::from_le_bytes(buf), mock.bar0_dword(0x88010));
++        common.write_bar(bar0_gpa, 0x88704, &0xffff_ffffu32.to_le_bytes());
++        assert_eq!(mock.bar0_dword(0x88704), 0xffff_ffff);
++        assert_eq!(mock.config_dword(0x704), 0);
++    }
++
+     #[test]
+     fn generate_sparse_areas_carves_out_nvidia_bar0_config_mirror() {
+         let region_size: u64 = 0x400_0000; // 64 MiB BAR0
+-- 
+2.56.1
+

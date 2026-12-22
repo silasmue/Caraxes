@@ -23,8 +23,8 @@ bindgen = "0.71"
 
 # The vhost-user device side. vhost 0.17 is the first release that places
 # VHOST_USER_PROTOCOL_F_SHMEM at the specified bit 22 (0.16 used bit 21, which the
-# specification assigns to GPA_ADDRESSES). The patched cloud-hypervisor frontend uses
-# vhost 0.17 as well (patches/0001); vhost-user-backend 0.23, virtio-queue 0.18 and
+# specification assigns to GPA_ADDRESSES). The cloud-hypervisor frontend uses vhost
+# 0.18.1 (v55.0), which has the same bit; vhost-user-backend 0.23, virtio-queue 0.18 and
 # vm-memory 0.18 are the versions vhost 0.17 requires.
 vhost = { version = "0.17", features = ["vhost-user-backend"] }
 vhost-user-backend = "0.23"
@@ -36,7 +36,7 @@ nvrm-sys   = { path = "crates/nvrm-sys" }
 nvrm-abi = { path = "crates/nvrm-abi" }
 nvrm-wire = { path = "crates/nvrm-wire" }
 
-# vfio_user 0.1.6 plus VFIO_USER_DEVICE_GET_REGION_IO_FDS (vendor/vfio-user-rs,
+# vfio_user 0.1.7 plus VFIO_USER_DEVICE_GET_REGION_IO_FDS (vendor/vfio-user-rs,
 # README.caraxes.md there; patches/vfio-user-rs/ holds the diff, an upstream
 # candidate for rust-vmm/vfio). Patched Cloud Hypervisor (patches/0005) builds
 # against the same copy.

@@ -1,7 +1,7 @@
-From 2d85e4f1f25afde2211bb7fa897f23e7f8241069 Mon Sep 17 00:00:00 2001
-From: =?UTF-8?q?Silas=20M=C3=BCller?= <dev@silasmueller.de>
-Date: Wed, 23 Sep 2026 15:16:24 +0200
-Subject: [PATCH 1/3] vhost_user: support VIRTIO Shared Memory Regions in the
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Tue, 22 Dec 2026 11:16:58 +0100
+Subject: [PATCH] vhost_user: Support VIRTIO Shared Memory Regions in the
  generic device
 
 The vhost-user specification lets a backend expose host memory to the
@@ -9,31 +9,29 @@ guest through VIRTIO Shared Memory Regions: the frontend asks for the
 region sizes with VHOST_USER_GET_SHMEM_CONFIG once
 VHOST_USER_PROTOCOL_F_SHMEM is negotiated, backs the regions, and maps
 file descriptors into them on VHOST_USER_BACKEND_SHMEM_MAP and
-VHOST_USER_BACKEND_SHMEM_UNMAP. v53.0 has the device plumbing (the cache,
-get_shm_regions, userspace_mappings) but never negotiates the feature,
-so the generic device never gets regions.
-
-vhost 0.16 cannot express the feature: it defines SHMEM as bit 21, which
-the specification assigns to VHOST_USER_PROTOCOL_F_GPA_ADDRESSES. SHMEM
-is bit 22. vhost 0.17 corrects this (rust-vmm/vhost#367), so the
-vhost-user frontend moves to vhost 0.17. vhost 0.17 uses vm-memory 0.18
-and the vhost-kern/vDPA code passes vm-memory 0.17 types, so vDPA stays
-on vhost 0.16 and the frontend takes 0.17 as `vhost-frontend`. The
-vhost-user backend binaries keep vhost 0.16 and vhost-user-backend 0.22.
+VHOST_USER_BACKEND_SHMEM_UNMAP. v55.0 has the device plumbing (the cache
+and get_shm_regions) but never negotiates the feature, so the generic
+device never gets regions.
 
 Negotiation (generic device only):
 - Offer VHOST_USER_PROTOCOL_F_SHMEM and
   VHOST_USER_PROTOCOL_F_BACKEND_SEND_FD. The latter is required for the
   backend to pass the file descriptor of a SHMEM_MAP request.
 - With SHMEM acked, send VHOST_USER_GET_SHMEM_CONFIG. The array index is
-  the shmid and nregions counts the non-zero sizes. Reject nregions above
-  256, a count that disagrees with the non-zero sizes, and sizes that are
-  not a multiple of the page size.
+  the shmid and nregions counts the non-zero sizes. Reject nregions
+  above 256, a count that disagrees with the non-zero sizes, sizes that
+  are not a multiple of the page size, and sizes whose total, rounded up
+  to a power of two, does not fit in 64 bits.
+- Reject more than one region: the PCI capability space has room for one
+  shared memory capability after the other ones of a virtio device.
 
 Regions:
 - device_manager backs all regions with one window, placed back to back
-  in shmid order and rounded up to a power of two for the BAR. The window
-  is an anonymous PROT_NONE mapping registered as a userspace mapping.
+  in shmid order and rounded up to a power of two for the BAR. The
+  window is an anonymous PROT_NONE mapping in one GuestRegion, so it
+  takes one memory slot however many mappings the backend makes, and a
+  request changes host mappings only. A window larger than the 64-bit
+  aperture of the PCI segment is refused before anything is allocated.
 - The region list is indexed by shmid; unused shmids are zero-length
   entries. pci_device emits no shared memory capability for them, so
   cap.id equals the shmid.
@@ -43,332 +41,41 @@ Backend requests:
   range must lie in that region on page boundaries, fd_offset must be
   page aligned, and the range must not overlap an existing mapping.
   flags bit 0 selects read-write, otherwise read-only.
-- SHMEM_UNMAP must name exactly one existing mapping. It lays a PROT_NONE
-  placeholder back over the range.
+- SHMEM_UNMAP must name exactly one existing mapping. It lays a
+  PROT_NONE placeholder back over the range.
 - A refused request returns an error, which FrontendReqHandler turns
   into a non-zero reply when REPLY_ACK is negotiated and the backend set
   NEED_REPLY. Success replies zero.
 - A device reset drops every mapping.
-- A device with regions refuses to be snapshotted: the mappings belong to
-  the backend and are not part of its migrated state.
+- A device with regions refuses to be snapshotted or migrated: the
+  mappings belong to the backend and are not part of its migrated state.
+  A migration is refused when it starts, before the VM is paused and
+  other vhost-user devices are shut down for it. With preserve_source=on
+  the snapshot is refused after the pause, and a running VM is resumed.
 
-Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Limits for a backend:
+- It must keep reading its vhost-user socket while it waits for the
+  reply to a mapping request. Since v54.0 the thread that answers these
+  requests also sends the SET_VRING_ENABLE messages of a resume.
+- It must not be restarted under a running VM. The mappings stay across
+  a reconnect, and a reply still queued on the backend channel would be
+  read by the new process.
+
+Assisted-by: Claude:Fable-5.1
+Assisted-by: Claude:Opus-5.6
 ---
- Cargo.lock                                    |  79 ++-
- Cargo.toml                                    |   4 +
- virtio-devices/Cargo.toml                     |   7 +
  virtio-devices/src/lib.rs                     |   2 +-
  virtio-devices/src/transport/pci_device.rs    |   4 +
- virtio-devices/src/vhost_user/blk.rs          |   6 +-
- virtio-devices/src/vhost_user/fs.rs           |   6 +-
- .../src/vhost_user/generic_vhost_user.rs      | 554 +++++++++++++++++-
- virtio-devices/src/vhost_user/mod.rs          |  15 +-
- virtio-devices/src/vhost_user/net.rs          |   6 +-
- .../src/vhost_user/vu_common_ctrl.rs          |   8 +-
- vmm/src/device_manager.rs                     | 103 +++-
- 12 files changed, 722 insertions(+), 72 deletions(-)
+ .../src/vhost_user/generic_vhost_user.rs      | 696 +++++++++++++++++-
+ virtio-devices/src/vhost_user/mod.rs          |   5 +
+ vmm/src/device_manager.rs                     | 114 ++-
+ 5 files changed, 798 insertions(+), 23 deletions(-)
 
-diff --git a/Cargo.lock b/Cargo.lock
-index 539337cdc..d67f3382f 100644
---- a/Cargo.lock
-+++ b/Cargo.lock
-@@ -125,7 +125,7 @@ dependencies = [
-  "thiserror",
-  "uuid",
-  "vm-fdt",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
- ]
- 
-@@ -361,7 +361,7 @@ dependencies = [
-  "uuid",
-  "virtio-bindings",
-  "virtio-queue",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vm-virtio",
-  "vmm-sys-util",
-  "zerocopy",
-@@ -669,7 +669,7 @@ dependencies = [
-  "tpm",
-  "vm-allocator",
-  "vm-device",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vm-migration",
-  "vmm-sys-util",
-  "zerocopy",
-@@ -1119,7 +1119,7 @@ dependencies = [
-  "serde_with",
-  "thiserror",
-  "vfio-ioctls",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
-  "zerocopy",
- ]
-@@ -1370,7 +1370,7 @@ version = "0.13.2"
- source = "registry+https://github.com/rust-lang/crates.io-index"
- checksum = "de72cb02c55ecffcf75fe78295926f872eb6eb0a58d629c58a8c324dc26380f6"
- dependencies = [
-- "vm-memory",
-+ "vm-memory 0.17.1",
- ]
- 
- [[package]]
-@@ -1482,7 +1482,7 @@ dependencies = [
-  "thiserror",
-  "virtio-bindings",
-  "virtio-queue",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vm-virtio",
-  "vmm-sys-util",
- ]
-@@ -1543,7 +1543,7 @@ dependencies = [
-  "log",
-  "serde_json",
-  "thiserror",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vm-migration",
-  "vmm",
-  "vmm-sys-util",
-@@ -1678,7 +1678,7 @@ dependencies = [
-  "vfio_user",
-  "vm-allocator",
-  "vm-device",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vm-migration",
-  "vmm-sys-util",
- ]
-@@ -1694,7 +1694,7 @@ dependencies = [
-  "serde_json",
-  "test_infra",
-  "thiserror",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
- ]
- 
-@@ -2570,7 +2570,7 @@ dependencies = [
-  "mshv-ioctls",
-  "thiserror",
-  "vfio-bindings",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
- ]
- 
-@@ -2588,7 +2588,7 @@ dependencies = [
-  "serde_json",
-  "thiserror",
-  "vfio-bindings",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
- ]
- 
-@@ -2601,7 +2601,20 @@ dependencies = [
-  "bitflags 2.13.0",
-  "libc",
-  "uuid",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-+ "vmm-sys-util",
-+]
-+
-+[[package]]
-+name = "vhost"
-+version = "0.17.0"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "1c63c14485260662b4257bd929d5fd4aaf96bbecbe61d2224bad8807849f5f8f"
-+dependencies = [
-+ "bitflags 2.13.0",
-+ "libc",
-+ "uuid",
-+ "vm-memory 0.18.0",
-  "vmm-sys-util",
- ]
- 
-@@ -2613,10 +2626,10 @@ checksum = "d5925983d8fb537752ad3e26604c0a17abfa5de77cb6773a096c8a959c9eca0f"
- dependencies = [
-  "libc",
-  "log",
-- "vhost",
-+ "vhost 0.16.0",
-  "virtio-bindings",
-  "virtio-queue",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
- ]
- 
-@@ -2631,11 +2644,11 @@ dependencies = [
-  "log",
-  "option_parser",
-  "thiserror",
-- "vhost",
-+ "vhost 0.16.0",
-  "vhost-user-backend",
-  "virtio-bindings",
-  "virtio-queue",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
- ]
- 
-@@ -2651,10 +2664,10 @@ dependencies = [
-  "net_util",
-  "option_parser",
-  "thiserror",
-- "vhost",
-+ "vhost 0.16.0",
-  "vhost-user-backend",
-  "virtio-bindings",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
- ]
- 
-@@ -2686,12 +2699,13 @@ dependencies = [
-  "serial_buffer",
-  "smallvec",
-  "thiserror",
-- "vhost",
-+ "vhost 0.16.0",
-+ "vhost 0.17.0",
-  "virtio-bindings",
-  "virtio-queue",
-  "vm-allocator",
-  "vm-device",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vm-migration",
-  "vm-virtio",
-  "vmm-sys-util",
-@@ -2706,7 +2720,7 @@ dependencies = [
-  "libc",
-  "log",
-  "virtio-bindings",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
- ]
- 
-@@ -2717,7 +2731,7 @@ dependencies = [
-  "arch",
-  "libc",
-  "thiserror",
-- "vm-memory",
-+ "vm-memory 0.17.1",
- ]
- 
- [[package]]
-@@ -2728,7 +2742,7 @@ dependencies = [
-  "serde",
-  "thiserror",
-  "vfio-ioctls",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vmm-sys-util",
- ]
- 
-@@ -2750,6 +2764,17 @@ dependencies = [
-  "winapi",
- ]
- 
-+[[package]]
-+name = "vm-memory"
-+version = "0.18.0"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "9b55e753c7725603745cb32b2287ef7ef3da05c03c7702cda3fa8abe25ae0465"
-+dependencies = [
-+ "libc",
-+ "thiserror",
-+ "winapi",
-+]
-+
- [[package]]
- name = "vm-migration"
- version = "0.1.0"
-@@ -2761,7 +2786,7 @@ dependencies = [
-  "serde",
-  "serde_json",
-  "thiserror",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "zerocopy",
- ]
- 
-@@ -2772,7 +2797,7 @@ dependencies = [
-  "log",
-  "virtio-bindings",
-  "virtio-queue",
-- "vm-memory",
-+ "vm-memory 0.17.1",
- ]
- 
- [[package]]
-@@ -2824,12 +2849,12 @@ dependencies = [
-  "uuid",
-  "vfio-ioctls",
-  "vfio_user",
-- "vhost",
-+ "vhost 0.16.0",
-  "virtio-bindings",
-  "virtio-devices",
-  "vm-allocator",
-  "vm-device",
-- "vm-memory",
-+ "vm-memory 0.17.1",
-  "vm-migration",
-  "vm-virtio",
-  "vmm-sys-util",
-diff --git a/Cargo.toml b/Cargo.toml
-index 38bb98818..51d05f9e3 100644
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -65,6 +65,10 @@ vfio-bindings = { version = "0.6.2", default-features = false }
- vfio-ioctls = { version = "0.7.0", default-features = false }
- vfio_user = { version = "0.1.3", default-features = false }
- vhost = { version = "0.16.0", default-features = false }
-+# The vhost-user frontend. vhost 0.16 places VHOST_USER_PROTOCOL_F_SHMEM at
-+# bit 21, which the vhost-user specification assigns to GPA_ADDRESSES; 0.17
-+# (rust-vmm/vhost#367) uses the specified bit 22.
-+vhost-frontend = { package = "vhost", version = "0.17.0", default-features = false }
- vhost-user-backend = { version = "0.22.0", default-features = false }
- virtio-bindings = "0.2.6"
- virtio-queue = "0.17.0"
-diff --git a/virtio-devices/Cargo.toml b/virtio-devices/Cargo.toml
-index 2ef499f8d..0e07c114d 100644
---- a/virtio-devices/Cargo.toml
-+++ b/virtio-devices/Cargo.toml
-@@ -38,6 +38,7 @@ vhost = { workspace = true, features = [
-   "vhost-user-frontend",
-   "vhost-vdpa",
- ] }
-+vhost-frontend = { workspace = true, features = ["vhost-user-frontend"] }
- virtio-bindings = { workspace = true }
- virtio-queue = { workspace = true }
- vm-allocator = { path = "../vm-allocator" }
-@@ -53,3 +54,9 @@ vmm-sys-util = { workspace = true }
- 
- [lints]
- workspace = true
-+
-+[dev-dependencies]
-+vhost-frontend = { workspace = true, features = [
-+  "vhost-user-backend",
-+  "vhost-user-frontend",
-+] }
 diff --git a/virtio-devices/src/lib.rs b/virtio-devices/src/lib.rs
-index c81f37087..ab62bad2d 100644
+index b7e7124a9..11e42fa0a 100644
 --- a/virtio-devices/src/lib.rs
 +++ b/virtio-devices/src/lib.rs
-@@ -46,7 +46,7 @@ pub use self::block::{Block, BlockState};
+@@ -47,7 +47,7 @@
  pub use self::console::{Console, ConsoleResizer, Endpoint};
  pub use self::device::{
      ActivationContext, DmaRemapping, VirtioCommon, VirtioDevice, VirtioInterrupt,
@@ -378,10 +85,10 @@ index c81f37087..ab62bad2d 100644
  pub use self::epoll_helper::{
      EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError, EpollHelperHandler,
 diff --git a/virtio-devices/src/transport/pci_device.rs b/virtio-devices/src/transport/pci_device.rs
-index 429a03fa4..821f9f935 100644
+index 360560f43..b66cbdca6 100644
 --- a/virtio-devices/src/transport/pci_device.rs
 +++ b/virtio-devices/src/transport/pci_device.rs
-@@ -1123,6 +1123,10 @@ impl PciDevice for VirtioPciDevice {
+@@ -1167,6 +1167,10 @@ fn allocate_bars(
                  })?;
  
                  for (idx, shm) in shm_list.region_list.iter().enumerate() {
@@ -392,80 +99,39 @@ index 429a03fa4..821f9f935 100644
                      let shm_cap = VirtioPciCap64::new(
                          PciCapabilityType::SharedMemory,
                          VIRTIO_SHM_BAR_INDEX as u8,
-diff --git a/virtio-devices/src/vhost_user/blk.rs b/virtio-devices/src/vhost_user/blk.rs
-index ba3622faf..2838d8228 100644
---- a/virtio-devices/src/vhost_user/blk.rs
-+++ b/virtio-devices/src/vhost_user/blk.rs
-@@ -8,10 +8,12 @@ use std::sync::{Arc, Barrier, Mutex};
- use block::VirtioBlockConfig;
- use log::{error, info};
- use seccompiler::SeccompAction;
--use vhost::vhost_user::message::{
-+use vhost_frontend::vhost_user::message::{
-     VhostUserConfigFlags, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
- };
--use vhost::vhost_user::{FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler};
-+use vhost_frontend::vhost_user::{
-+    FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler,
-+};
- use virtio_bindings::virtio_blk::{
-     VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_CONFIG_WCE, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH,
-     VIRTIO_BLK_F_GEOMETRY, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX,
-diff --git a/virtio-devices/src/vhost_user/fs.rs b/virtio-devices/src/vhost_user/fs.rs
-index 3a13d3f0f..c7158878f 100644
---- a/virtio-devices/src/vhost_user/fs.rs
-+++ b/virtio-devices/src/vhost_user/fs.rs
-@@ -10,8 +10,10 @@ use log::{error, info};
- use seccompiler::SeccompAction;
- use serde::{Deserialize, Serialize};
- use serde_with::{Bytes, serde_as};
--use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
--use vhost::vhost_user::{FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler};
-+use vhost_frontend::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
-+use vhost_frontend::vhost_user::{
-+    FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler,
-+};
- use vm_device::UserspaceMapping;
- use vm_memory::ByteValued;
- use vm_migration::protocol::MemoryRangeTable;
 diff --git a/virtio-devices/src/vhost_user/generic_vhost_user.rs b/virtio-devices/src/vhost_user/generic_vhost_user.rs
-index ae1b0f2e3..754ca5a2e 100644
+index f079ed006..3421c684b 100644
 --- a/virtio-devices/src/vhost_user/generic_vhost_user.rs
 +++ b/virtio-devices/src/vhost_user/generic_vhost_user.rs
-@@ -2,17 +2,23 @@
+@@ -2,15 +2,22 @@
  // Copyright 2025 Demi Marie Obenour.
  // SPDX-License-Identifier: Apache-2.0
  
 +use std::collections::BTreeMap;
 +use std::os::fd::{AsRawFd, RawFd};
  use std::sync::atomic::{AtomicBool, Ordering};
- use std::sync::{Arc, Barrier, Mutex};
+ use std::sync::{Arc, Mutex};
  use std::{io, result};
  
 +use anyhow::anyhow;
  use event_monitor::event;
  use log::{error, info, warn};
  use seccompiler::SeccompAction;
--use vhost::vhost_user::message::{
--    VhostUserConfigFlags, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
-+use vhost_frontend::vhost_user::message::{
+-use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserProtocolFeatures};
++use vhost::vhost_user::message::{
 +    VhostUserConfigFlags, VhostUserMMap, VhostUserMMapFlags, VhostUserProtocolFeatures,
-+    VhostUserShMemConfig, VhostUserVirtioFeatures,
++    VhostUserShMemConfig,
 +};
-+use vhost_frontend::vhost_user::{
-+    FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler,
- };
--use vhost::vhost_user::{FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler};
- use vm_device::UserspaceMapping;
+ use vhost::vhost_user::{FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler};
++use vm_allocator::page_size::get_page_size;
  use vm_migration::protocol::MemoryRangeTable;
  use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
-@@ -24,14 +30,223 @@ use crate::device::ActivationContext;
- use crate::seccomp_filters::Thread;
- use crate::vhost_user::{VhostUserCommon, VhostUserState};
+ use vmm_sys_util::eventfd::EventFd;
+@@ -22,13 +29,294 @@
+ use crate::vhost_user::{PostcopyHandler, VhostUserCommon, VhostUserState};
  use crate::{
--    ActivateResult, GuestRegionMmap, MmapRegion, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon,
--    VirtioDevice, VirtioInterrupt, VirtioInterruptType, VirtioSharedMemoryList,
-+    ActivateResult, GuestRegionMmap, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon, VirtioDevice,
+     ActivateResult, GuestRegion, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon, VirtioDevice,
+-    VirtioInterrupt, VirtioInterruptType, VirtioSharedMemoryList,
 +    VirtioInterrupt, VirtioInterruptType, VirtioSharedMemory, VirtioSharedMemoryList,
  };
  
@@ -474,10 +140,9 @@ index ae1b0f2e3..754ca5a2e 100644
 +/// Entries in the `memory_sizes` array of VHOST_USER_GET_SHMEM_CONFIG.
 +const MAX_SHMEM_REGIONS: usize = 256;
 +
-+fn page_size() -> u64 {
-+    // SAFETY: sysconf has no preconditions.
-+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
-+}
++/// Shared memory capabilities that fit into the PCI capability space (up to
++/// 0xc0, pci/src/configuration.rs) after the other ones of a virtio device.
++const MAX_SHMEM_CAPABILITIES: usize = 1;
 +
 +/// Validate a VHOST_USER_GET_SHMEM_CONFIG reply and return the region sizes
 +/// indexed by shmid, without trailing unused ids.
@@ -514,6 +179,63 @@ index ae1b0f2e3..754ca5a2e 100644
 +        .rposition(|size| *size != 0)
 +        .map_or(0, |i| i + 1);
 +    Ok(sizes[..end].to_vec())
++}
++
++/// Where the VIRTIO Shared Memory Regions sit in the window that backs them.
++#[derive(Clone)]
++pub struct ShmemLayout {
++    /// Window length in bytes, a power of two: the window is a PCI BAR.
++    pub window_len: u64,
++    /// Regions indexed by shmid, back to back from offset 0; a zero length
++    /// marks an unused shmid.
++    pub regions: Vec<VirtioSharedMemory>,
++}
++
++impl ShmemLayout {
++    /// Lay out regions of `sizes`, indexed by shmid. The backend picks the
++    /// sizes, so the running offset and the power of two above the total are
++    /// checked: a wrapped value would give a window smaller than its regions.
++    fn new(sizes: &[u64]) -> Result<Self> {
++        let mut regions = Vec::with_capacity(sizes.len());
++        let mut end: u64 = 0;
++        for &len in sizes {
++            regions.push(VirtioSharedMemory { offset: end, len });
++            end = end.checked_add(len).ok_or_else(|| {
++                Error::VhostUserInvalidShmemConfig(
++                    "the region sizes add up to more than 2^64 bytes".to_string(),
++                )
++            })?;
++        }
++        let window_len = end.checked_next_power_of_two().ok_or_else(|| {
++            Error::VhostUserInvalidShmemConfig(format!(
++                "a power-of-two window for {end:#x} bytes of regions exceeds 2^64 bytes"
++            ))
++        })?;
++        Ok(ShmemLayout {
++            window_len,
++            regions,
++        })
++    }
++}
++
++/// The layout for a VHOST_USER_GET_SHMEM_CONFIG reply, or `None` without regions.
++fn shmem_layout_from_config(
++    cfg: &VhostUserShMemConfig,
++    page_size: u64,
++) -> Result<Option<ShmemLayout>> {
++    let sizes = shmem_sizes_from_config(cfg, page_size)?;
++    if sizes.is_empty() {
++        return Ok(None);
++    }
++    // Refused here, where the reason can be named: laying out the capabilities
++    // would fail later without a word about the regions.
++    if cfg.nregions as usize > MAX_SHMEM_CAPABILITIES {
++        return Err(Error::VhostUserInvalidShmemConfig(format!(
++            "{} regions, but the PCI capability space holds {MAX_SHMEM_CAPABILITIES}",
++            { cfg.nregions }
++        )));
++    }
++    ShmemLayout::new(&sizes).map(Some)
 +}
 +
 +/// Lay an inaccessible anonymous mapping over `len` bytes at `addr`.
@@ -557,7 +279,7 @@ index ae1b0f2e3..754ca5a2e 100644
 +            window_len,
 +            regions,
 +            mappings: BTreeMap::new(),
-+            page_size: page_size(),
++            page_size: get_page_size(),
 +        }
 +    }
 +
@@ -587,7 +309,23 @@ index ae1b0f2e3..754ca5a2e 100644
 +            );
 +            return Err(io::Error::from_raw_os_error(libc::EINVAL));
 +        }
-+        Ok(self.host_addr + region.offset + offset)
++        // The region list comes from the VMM, not from this request; a region
++        // reaching past the window must still never yield an address outside it.
++        let Some(window_offset) = self.window_offset(region, offset, len) else {
++            let window_len = self.window_len;
++            error!(
++                "shared memory request {offset:#x}+{len:#x} in shmid {shmid} lies outside the window of {window_len:#x} bytes"
++            );
++            return Err(io::Error::from_raw_os_error(libc::EINVAL));
++        };
++        Ok(self.host_addr + window_offset)
++    }
++
++    /// Window offset of `offset..offset + len` in `region`, if the range lies
++    /// inside the window.
++    fn window_offset(&self, region: &VirtioSharedMemory, offset: u64, len: u64) -> Option<u64> {
++        let start = region.offset.checked_add(offset)?;
++        (start.checked_add(len)? <= self.window_len).then_some(start)
 +    }
 +
 +    /// VHOST_USER_BACKEND_SHMEM_MAP: map `fd` into a free range of a region.
@@ -685,7 +423,7 @@ index ae1b0f2e3..754ca5a2e 100644
  }
  
  impl VhostUserFrontendReqHandler for BackendReqHandler {
-@@ -44,6 +259,22 @@ impl VhostUserFrontendReqHandler for BackendReqHandler {
+@@ -41,6 +329,22 @@ fn handle_config_change(&self) -> io::Result<u64> {
              })?;
          Ok(0)
      }
@@ -708,43 +446,32 @@ index ae1b0f2e3..754ca5a2e 100644
  }
  
  pub struct GenericVhostUser {
-@@ -51,7 +282,9 @@ pub struct GenericVhostUser {
-     id: String,
+@@ -49,6 +353,8 @@ pub struct GenericVhostUser {
      // Hold ownership of the memory that is allocated for the device
      // which will be automatically dropped when the device is dropped
--    cache: Option<(VirtioSharedMemoryList, MmapRegion)>,
-+    cache: Option<VirtioSharedMemoryList>,
+     cache: Option<VirtioSharedMemoryList>,
 +    shmem: Option<Arc<Mutex<ShmemState>>>,
-+    shmem_sizes: Vec<u64>,
++    shmem_layout: Option<ShmemLayout>,
      seccomp_action: SeccompAction,
      exit_evt: EventFd,
-     access_platform_enabled: bool,
-@@ -66,7 +299,7 @@ impl GenericVhostUser {
-         path: &str,
-         request_queue_sizes: Vec<u16>,
-         device_type: u32,
--        cache: Option<(VirtioSharedMemoryList, MmapRegion)>,
-+        cache: Option<VirtioSharedMemoryList>,
-         seccomp_action: SeccompAction,
-         exit_evt: EventFd,
-         access_platform_enabled: bool,
-@@ -86,6 +319,7 @@ impl GenericVhostUser {
+     cfg_warning: AtomicBool,
+@@ -86,6 +392,7 @@ pub fn new(
              vu_num_queues,
              paused,
              vring_bases,
-+            shmem_sizes,
++            shmem_layout,
          ) = if let Some(state) = state {
              info!("Restoring generic vhost-user {id}");
              vu.set_protocol_features_vhost_user(
-@@ -102,6 +336,7 @@ impl GenericVhostUser {
+@@ -102,6 +409,7 @@ pub fn new(
                  state.vu_num_queues,
                  true,
                  state.vring_bases,
-+                Vec::new(),
++                None,
              )
          } else {
              let avail_protocol_features = VhostUserProtocolFeatures::CONFIG
-@@ -111,7 +346,9 @@ impl GenericVhostUser {
+@@ -111,7 +419,9 @@ pub fn new(
                  | VhostUserProtocolFeatures::INFLIGHT_SHMFD
                  | VhostUserProtocolFeatures::LOG_SHMFD
                  | VhostUserProtocolFeatures::DEVICE_STATE
@@ -755,56 +482,59 @@ index ae1b0f2e3..754ca5a2e 100644
  
              let avail_features = super::DEFAULT_VIRTIO_FEATURES;
  
-@@ -135,6 +372,18 @@ since the backend only supports {backend_num_queues}\n",
+@@ -138,6 +448,18 @@ pub fn new(
                  return Err(Error::BadQueueNum);
              }
  
-+            // The region sizes must be known before the PCI BAR is laid out.
-+            let shmem_sizes =
++            // The region layout must be known before the PCI BAR is laid out.
++            let shmem_layout =
 +                if acked_protocol_features & VhostUserProtocolFeatures::SHMEM.bits() != 0 {
 +                    let cfg = vu
 +                        .socket_handle()
 +                        .get_shmem_config()
 +                        .map_err(Error::VhostUserGetShmemConfig)?;
-+                    shmem_sizes_from_config(&cfg, page_size())?
++                    shmem_layout_from_config(&cfg, get_page_size())?
 +                } else {
-+                    Vec::new()
++                    None
 +                };
 +
-             (
-                 acked_features,
-                 // If part of the available features that have been acked, the
-@@ -146,9 +395,12 @@ since the backend only supports {backend_num_queues}\n",
+             let mut avail_features = acked_features;
+             if access_platform_enabled {
+                 avail_features |= 1u64 << VIRTIO_F_ACCESS_PLATFORM;
+@@ -150,6 +472,7 @@ pub fn new(
                  num_queues,
                  false,
                  None,
-+                shmem_sizes,
++                shmem_layout,
              )
+         };
+ 
+@@ -166,6 +489,8 @@ pub fn new(
+             ..VirtioCommon::new(paused).map_err(Error::CreateEventFd)?
          };
  
 +        let shmem = cache.as_ref().map(Self::shmem_state);
 +
          Ok(GenericVhostUser {
              vu_common: VhostUserCommon {
-                 virtio_common: VirtioCommon {
-@@ -170,6 +422,8 @@ since the backend only supports {backend_num_queues}\n",
+                 vu: Some(Arc::new(Mutex::new(vu))),
+@@ -177,12 +502,39 @@ pub fn new(
              },
              id,
              cache,
 +            shmem,
-+            shmem_sizes,
++            shmem_layout,
              seccomp_action,
              exit_evt,
-             access_platform_enabled,
-@@ -177,6 +431,28 @@ since the backend only supports {backend_num_queues}\n",
+             cfg_warning: AtomicBool::new(false),
          })
      }
  
-+    /// Region sizes from VHOST_USER_GET_SHMEM_CONFIG, indexed by shmid; 0
-+    /// marks an unused shmid. Empty when the backend has no regions. The VMM
-+    /// allocates them and calls [`Self::set_cache`] before activation.
-+    pub fn shmem_sizes(&self) -> &[u64] {
-+        &self.shmem_sizes
++    /// Layout of the regions from VHOST_USER_GET_SHMEM_CONFIG; None when the
++    /// backend has no regions. The VMM allocates a window of `window_len`
++    /// bytes and calls [`Self::set_cache`] with `regions` before activation.
++    pub fn shmem_layout(&self) -> Option<&ShmemLayout> {
++        self.shmem_layout.as_ref()
 +    }
 +
 +    /// Hand the device the window the VMM allocated for its regions.
@@ -815,9 +545,12 @@ index ae1b0f2e3..754ca5a2e 100644
 +    }
 +
 +    fn shmem_state(cache: &VirtioSharedMemoryList) -> Arc<Mutex<ShmemState>> {
++        // Moving the BAR changes the guest address of the window, never its
++        // host address.
++        let mapping = cache.mapping.lock().unwrap();
 +        Arc::new(Mutex::new(ShmemState::new(
-+            cache.mapping.as_ptr() as u64,
-+            cache.mapping.size() as u64,
++            mapping.as_ptr() as u64,
++            mapping.size() as u64,
 +            cache.region_list.clone(),
 +        )))
 +    }
@@ -825,10 +558,10 @@ index ae1b0f2e3..754ca5a2e 100644
      fn state(&self) -> result::Result<State, MigratableError> {
          self.vu_common.state(())
      }
-@@ -295,6 +571,10 @@ impl VirtioDevice for GenericVhostUser {
+@@ -300,6 +652,10 @@ fn activate(&mut self, context: ActivationContext) -> ActivateResult {
              .then(|| {
                  let mut handler = FrontendReqHandler::new(Arc::new(BackendReqHandler {
-                     interrupt_cb: interrupt_cb.clone(),
+                     interrupt_cb: Arc::clone(&interrupt_cb),
 +                    shmem: self.shmem.clone(),
 +                    backend_send_fd: self.vu_common.acked_protocol_features
 +                        & VhostUserProtocolFeatures::BACKEND_SEND_FD.bits()
@@ -836,7 +569,7 @@ index ae1b0f2e3..754ca5a2e 100644
                  }))
                  .map_err(|e| {
                      crate::ActivateError::VhostUserSetup(Error::FrontendReqHandlerCreation(e))
-@@ -345,6 +625,10 @@ impl VirtioDevice for GenericVhostUser {
+@@ -347,6 +703,10 @@ fn activate(&mut self, context: ActivationContext) -> ActivateResult {
  
      fn reset(&mut self) {
          self.vu_common.reset(&self.id);
@@ -847,38 +580,7 @@ index ae1b0f2e3..754ca5a2e 100644
      }
  
      fn shutdown(&mut self) {
-@@ -352,7 +636,7 @@ impl VirtioDevice for GenericVhostUser {
-     }
- 
-     fn get_shm_regions(&self) -> Option<VirtioSharedMemoryList> {
--        self.cache.as_ref().map(|cache| cache.0.clone())
-+        self.cache.clone()
-     }
- 
-     fn set_shm_regions(
-@@ -360,7 +644,7 @@ impl VirtioDevice for GenericVhostUser {
-         shm_regions: VirtioSharedMemoryList,
-     ) -> result::Result<(), crate::Error> {
-         if let Some(cache) = self.cache.as_mut() {
--            cache.0 = shm_regions;
-+            *cache = shm_regions;
-             Ok(())
-         } else {
-             Err(crate::Error::SetShmRegionsNotSupported)
-@@ -378,9 +662,9 @@ impl VirtioDevice for GenericVhostUser {
-         let mut mappings = Vec::new();
-         if let Some(cache) = self.cache.as_ref() {
-             mappings.push(UserspaceMapping {
--                mem_slot: cache.0.mem_slot,
--                addr: cache.0.addr,
--                mapping: cache.0.mapping.clone(),
-+                mem_slot: cache.mem_slot,
-+                addr: cache.addr,
-+                mapping: cache.mapping.clone(),
-                 mergeable: false,
-             });
-         }
-@@ -407,6 +691,13 @@ impl Snapshottable for GenericVhostUser {
+@@ -392,6 +752,13 @@ fn id(&self) -> String {
      }
  
      fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
@@ -892,8 +594,23 @@ index ae1b0f2e3..754ca5a2e 100644
          self.vu_common.snapshot(&self.state()?)
      }
  }
-@@ -433,3 +724,240 @@ impl Migratable for GenericVhostUser {
-         self.vu_common.complete_migration()
+@@ -411,6 +778,14 @@ fn dirty_log(&mut self) -> result::Result<MemoryRangeTable, MigratableError> {
+     }
+ 
+     fn notify_started_migration(&mut self) -> result::Result<(), MigratableError> {
++        // Refuse here, not only in snapshot(): by then the VM is paused and
++        // other vhost-user devices may have been shut down already.
++        if self.cache.is_some() {
++            return Err(MigratableError::MigrateSend(anyhow!(
++                "generic vhost-user {}: shared memory regions cannot be migrated",
++                self.id
++            )));
++        }
+         self.vu_common.notify_started_migration()
+     }
+ 
+@@ -422,3 +797,318 @@ fn notify_completed_migration(&mut self) -> result::Result<(), MigratableError>
+         self.vu_common.notify_completed_migration()
      }
  }
 +
@@ -905,7 +622,7 @@ index ae1b0f2e3..754ca5a2e 100644
 +    use std::os::unix::net::UnixStream;
 +    use std::{ptr, thread};
 +
-+    use vhost_frontend::vhost_user::Backend;
++    use vhost::vhost_user::Backend;
 +    use vmm_sys_util::eventfd::EventFd;
 +
 +    use super::*;
@@ -916,7 +633,7 @@ index ae1b0f2e3..754ca5a2e 100644
 +
 +    #[test]
 +    fn shmem_config_is_indexed_by_shmid() {
-+        let p = page_size();
++        let p = get_page_size();
 +        let cfg = |n, sizes: &[u64]| VhostUserShMemConfig::new(n, sizes);
 +        assert_eq!(
 +            shmem_sizes_from_config(&cfg(1, &[0, 4 * p]), p).unwrap(),
@@ -931,13 +648,53 @@ index ae1b0f2e3..754ca5a2e 100644
 +
 +    #[test]
 +    fn shmem_config_is_validated() {
-+        let p = page_size();
++        let p = get_page_size();
 +        let cfg = |n, sizes: &[u64]| VhostUserShMemConfig::new(n, sizes);
 +        // nregions counts the non-zero sizes; it is not a prefix length.
 +        shmem_sizes_from_config(&cfg(2, &[0, 4 * p]), p).unwrap_err();
 +        shmem_sizes_from_config(&cfg(1, &[p, p]), p).unwrap_err();
 +        shmem_sizes_from_config(&cfg(1, &[p + 1]), p).unwrap_err();
 +        shmem_sizes_from_config(&cfg(257, &[]), p).unwrap_err();
++    }
++
++    #[test]
++    fn shmem_config_with_more_regions_than_capabilities_is_refused() {
++        let mut cfg = VhostUserShMemConfig::default();
++        assert!(shmem_layout_from_config(&cfg, 4096).unwrap().is_none());
++        cfg.nregions = 1;
++        cfg.memory_sizes[5] = 0x3000;
++        let layout = shmem_layout_from_config(&cfg, 4096).unwrap().unwrap();
++        assert_eq!((layout.window_len, layout.regions.len()), (0x4000, 6));
++        cfg.nregions = 2;
++        cfg.memory_sizes[0] = 0x1000;
++        let Err(e) = shmem_layout_from_config(&cfg, 4096) else {
++            panic!("two regions were accepted");
++        };
++        assert!(e.to_string().contains("2 regions"), "{e}");
++    }
++
++    #[test]
++    fn shmem_layout_places_the_regions_back_to_back() {
++        let p = get_page_size();
++        let layout = ShmemLayout::new(&[0, 4 * p, p]).unwrap();
++        let regions: Vec<_> = layout.regions.iter().map(|r| (r.offset, r.len)).collect();
++        assert_eq!(regions, [(0, 0), (0, 4 * p), (4 * p, p)]);
++        assert_eq!(layout.window_len, 8 * p);
++    }
++
++    #[test]
++    fn shmem_layout_refuses_sizes_whose_window_overflows() {
++        let p = get_page_size();
++        let half = 1u64 << 63;
++        assert!(
++            ShmemLayout::new(&[half, half, p]).is_err(),
++            "unchecked, the total wrapped to one page and so did the window"
++        );
++        assert!(
++            ShmemLayout::new(&[half, p]).is_err(),
++            "the total fits, but no power of two at or above it does"
++        );
++        assert_eq!(ShmemLayout::new(&[half]).unwrap().window_len, half);
 +    }
 +
 +    /// Eight pages; shmid 0 unused, shmid 1 is four pages at window offset
@@ -949,7 +706,7 @@ index ae1b0f2e3..754ca5a2e 100644
 +
 +    impl Window {
 +        fn new() -> (Self, ShmemState) {
-+            let p = page_size();
++            let p = get_page_size();
 +            let len = 8 * p;
 +            // SAFETY: a fresh anonymous mapping, owned by the Window.
 +            let addr = unsafe {
@@ -992,6 +749,15 @@ index ae1b0f2e3..754ca5a2e 100644
 +        file
 +    }
 +
++    /// Whether the byte at `addr` can be read, asked of the kernel.
++    fn readable(addr: u64) -> bool {
++        let sink = memfd(0);
++        // SAFETY: write() reads one byte at `addr` and returns EFAULT if the
++        // process cannot.
++        let ret = unsafe { libc::write(sink.as_raw_fd(), addr as *const libc::c_void, 1) };
++        ret == 1
++    }
++
 +    fn req(shmid: u8, shm_offset: u64, len: u64) -> VhostUserMMap {
 +        VhostUserMMap {
 +            shmid,
@@ -1004,7 +770,7 @@ index ae1b0f2e3..754ca5a2e 100644
 +
 +    #[test]
 +    fn map_offsets_are_relative_to_the_region() {
-+        let p = page_size();
++        let p = get_page_size();
 +        let (w, mut state) = Window::new();
 +        let file = memfd(p);
 +        file.write_all_at(b"shmid1", 0).unwrap();
@@ -1017,7 +783,7 @@ index ae1b0f2e3..754ca5a2e 100644
 +
 +    #[test]
 +    fn map_refuses_what_the_specification_does_not_allow() {
-+        let p = page_size();
++        let p = get_page_size();
 +        let (_w, mut state) = Window::new();
 +        let fd = memfd(4 * p);
 +        let fd = fd.as_raw_fd();
@@ -1041,27 +807,56 @@ index ae1b0f2e3..754ca5a2e 100644
 +    }
 +
 +    #[test]
++    fn map_refuses_a_range_outside_the_window() {
++        let p = get_page_size();
++        // The window is the first half of the test mapping, so a range the
++        // check let through would still land in memory the test owns.
++        let (w, _) = Window::new();
++        let fd = memfd(4 * p);
++        let fd = fd.as_raw_fd();
++        let past_the_window = VirtioSharedMemory {
++            offset: 2 * p,
++            len: 4 * p,
++        };
++        let mut state = ShmemState::new(w.addr, 4 * p, vec![past_the_window]);
++        state.map(&req(0, 0, 2 * p), fd).unwrap();
++        assert!(einval(state.map(&req(0, 2 * p, p), fd)), "past the window");
++
++        let wrapping = VirtioSharedMemory {
++            offset: 0u64.wrapping_sub(p),
++            len: 4 * p,
++        };
++        let mut state = ShmemState::new(w.addr, 4 * p, vec![wrapping]);
++        assert!(einval(state.map(&req(0, 0, p), fd)), "wrapping offset");
++    }
++
++    #[test]
 +    fn unmap_needs_exactly_one_mapping() {
-+        let p = page_size();
-+        let (_w, mut state) = Window::new();
++        let p = get_page_size();
++        let (w, mut state) = Window::new();
 +        let fd = memfd(4 * p);
 +        state.map(&req(1, 0, 2 * p), fd.as_raw_fd()).unwrap();
++        assert!(readable(w.addr + p) && readable(w.addr + 2 * p));
 +        assert!(einval(state.unmap(&req(1, 0, p))), "part of a mapping");
 +        assert!(einval(state.unmap(&req(1, 2 * p, p))), "no mapping");
++        assert!(readable(w.addr + p) && readable(w.addr + 2 * p));
 +        state.unmap(&req(1, 0, 2 * p)).unwrap();
++        assert!(!readable(w.addr + p) && !readable(w.addr + 2 * p));
 +        assert!(einval(state.unmap(&req(1, 0, 2 * p))), "already unmapped");
 +        state.map(&req(1, 0, p), fd.as_raw_fd()).unwrap();
 +    }
 +
 +    #[test]
 +    fn reset_drops_every_mapping() {
-+        let p = page_size();
-+        let (_w, mut state) = Window::new();
++        let p = get_page_size();
++        let (w, mut state) = Window::new();
 +        let fd = memfd(4 * p);
 +        state.map(&req(1, 0, p), fd.as_raw_fd()).unwrap();
 +        state.map(&req(1, 2 * p, p), fd.as_raw_fd()).unwrap();
++        assert!(readable(w.addr + p) && readable(w.addr + 3 * p));
 +        state.unmap_all();
 +        assert!(state.mappings.is_empty());
++        assert!(!readable(w.addr + p) && !readable(w.addr + 3 * p));
 +        state.map(&req(1, 0, 4 * p), fd.as_raw_fd()).unwrap();
 +    }
 +
@@ -1104,7 +899,7 @@ index ae1b0f2e3..754ca5a2e 100644
 +
 +    #[test]
 +    fn backend_requests_get_a_zero_or_non_zero_reply() {
-+        let p = page_size();
++        let p = get_page_size();
 +        let (_w, state) = Window::new();
 +        let (mut frontend, backend) = channel(state, true);
 +        let file = memfd(p);
@@ -1124,7 +919,7 @@ index ae1b0f2e3..754ca5a2e 100644
 +
 +    #[test]
 +    fn map_needs_backend_send_fd() {
-+        let p = page_size();
++        let p = get_page_size();
 +        let (_w, state) = Window::new();
 +        let (mut frontend, backend) = channel(state, false);
 +        let file = memfd(p);
@@ -1134,102 +929,35 @@ index ae1b0f2e3..754ca5a2e 100644
 +    }
 +}
 diff --git a/virtio-devices/src/vhost_user/mod.rs b/virtio-devices/src/vhost_user/mod.rs
-index 22405ddbf..a007143fc 100644
+index 628521195..75ffc18d5 100644
 --- a/virtio-devices/src/vhost_user/mod.rs
 +++ b/virtio-devices/src/vhost_user/mod.rs
-@@ -15,11 +15,13 @@ use log::{error, info, warn};
- use seccompiler::SeccompAction;
- use serde::{Deserialize, Serialize};
- use thiserror::Error;
--use vhost::Error as VhostError;
--use vhost::vhost_user::message::{
-+use vhost_frontend::Error as VhostError;
-+use vhost_frontend::vhost_user::message::{
-     VhostUserInflight, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
- };
--use vhost::vhost_user::{Error as VhostUserError, FrontendReqHandler, VhostUserFrontendReqHandler};
-+use vhost_frontend::vhost_user::{
-+    Error as VhostUserError, FrontendReqHandler, VhostUserFrontendReqHandler,
-+};
- use virtio_queue::{Error as QueueError, Queue};
- use vm_memory::guest_memory::Error as MmapError;
- use vm_memory::mmap::MmapRegionError;
-@@ -85,6 +87,10 @@ pub enum Error {
-     VhostUserGetQueueMaxNum(#[source] VhostError),
-     #[error("Get protocol features failed")]
-     VhostUserGetProtocolFeatures(#[source] VhostError),
+@@ -102,6 +102,10 @@ pub enum Error {
+         "The backend does not support PAGEFAULT, which postcopy migration and on-demand restore require"
+     )]
+     VhostUserPageFaultUnsupported,
 +    #[error("Get shared memory config failed")]
 +    VhostUserGetShmemConfig(#[source] VhostError),
 +    #[error("Invalid shared memory config from the backend: {0}")]
 +    VhostUserInvalidShmemConfig(String),
      #[error("Get vring base failed")]
      VhostUserGetVringBase(#[source] VhostError),
-     #[error("Vhost-user Backend not support vhost-user protocol")]
-@@ -120,7 +126,7 @@ pub enum Error {
-     #[error("Failed to create the frontend request handler from backend")]
-     FrontendReqHandlerCreation(#[source] VhostUserError),
-     #[error("Set backend request fd failed")]
--    VhostUserSetBackendRequestFd(#[source] vhost::Error),
-+    VhostUserSetBackendRequestFd(#[source] vhost_frontend::Error),
-     #[error("Add memory region failed")]
-     VhostUserAddMemReg(#[source] VhostError),
-     #[error("Failed getting the configuration")]
-@@ -221,6 +227,7 @@ impl Error {
-             | Error::VhostUserGetFeatures(e)
+     #[error("Set owner failed")]
+@@ -244,6 +248,7 @@ fn is_transport_lost(&self) -> bool {
+             Error::VhostUserGetFeatures(e)
              | Error::VhostUserGetQueueMaxNum(e)
              | Error::VhostUserGetProtocolFeatures(e)
 +            | Error::VhostUserGetShmemConfig(e)
              | Error::VhostUserGetVringBase(e)
              | Error::VhostUserSetOwner(e)
-             | Error::VhostUserResetOwner(e)
-diff --git a/virtio-devices/src/vhost_user/net.rs b/virtio-devices/src/vhost_user/net.rs
-index 7076a33f8..d7b64d3d9 100644
---- a/virtio-devices/src/vhost_user/net.rs
-+++ b/virtio-devices/src/vhost_user/net.rs
-@@ -8,8 +8,10 @@ use std::sync::{Arc, Barrier, Mutex};
- use log::{error, info};
- use net_util::{CtrlQueue, MacAddr, VirtioNetConfig, build_net_config_space};
- use seccompiler::SeccompAction;
--use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
--use vhost::vhost_user::{FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler};
-+use vhost_frontend::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
-+use vhost_frontend::vhost_user::{
-+    FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler,
-+};
- use virtio_bindings::virtio_net::{
-     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_GUEST_ANNOUNCE, VIRTIO_NET_F_GUEST_CSUM,
-     VIRTIO_NET_F_GUEST_ECN, VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6,
-diff --git a/virtio-devices/src/vhost_user/vu_common_ctrl.rs b/virtio-devices/src/vhost_user/vu_common_ctrl.rs
-index 995f23fd5..887fe90fb 100644
---- a/virtio-devices/src/vhost_user/vu_common_ctrl.rs
-+++ b/virtio-devices/src/vhost_user/vu_common_ctrl.rs
-@@ -12,14 +12,16 @@ use std::{ffi, fs, io, slice};
- 
- use log::{error, info};
- use vhost::vhost_kern::vhost_binding::VHOST_VRING_F_LOG;
--use vhost::vhost_user::message::{
-+use vhost_frontend::vhost_user::message::{
-     VhostTransferStateDirection, VhostTransferStatePhase, VhostUserHeaderFlag, VhostUserInflight,
-     VhostUserProtocolFeatures, VhostUserVirtioFeatures,
- };
--use vhost::vhost_user::{
-+use vhost_frontend::vhost_user::{
-     Frontend, FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler,
- };
--use vhost::{VhostBackend, VhostUserDirtyLogRegion, VhostUserMemoryRegionInfo, VringConfigData};
-+use vhost_frontend::{
-+    VhostBackend, VhostUserDirtyLogRegion, VhostUserMemoryRegionInfo, VringConfigData,
-+};
- use virtio_queue::desc::RawDescriptor;
- use virtio_queue::{Queue, QueueT};
- use vm_memory::guest_memory::Error as MmapError;
+             | Error::VhostUserSetFeatures(e)
 diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
-index 416132e62..1bb24d399 100644
+index 126f3b454..31c2cb143 100644
 --- a/vmm/src/device_manager.rs
 +++ b/vmm/src/device_manager.rs
-@@ -77,8 +77,8 @@ use hypervisor::arch::aarch64::regs::AARCH64_PMU_IRQ;
- #[cfg(feature = "kvm")]
- use iommufd_ioctls::IommuFd;
+@@ -91,8 +91,8 @@
+ #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
+ use iommufd_ioctls::{AttachHwpt, IommufdVIommu};
  use libc::{
 -    MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, O_TMPFILE, PROT_READ, PROT_WRITE, TCSANOW, tcsetattr,
 -    termios,
@@ -1237,18 +965,17 @@ index 416132e62..1bb24d399 100644
 +    PROT_WRITE, TCSANOW, tcsetattr, termios,
  };
  use log::{debug, error, info, warn};
- use pci::{
-@@ -99,7 +99,8 @@ use virtio_devices::transport::{VirtioPciDevice, VirtioPciDeviceActivator, Virti
- use virtio_devices::vhost_user::VhostUserConfig;
+ use net_util::MacAddr;
+@@ -117,7 +117,7 @@
+ use virtio_devices::vhost_user::{PostcopyHandler, VhostUserConfig};
  use virtio_devices::{
      AccessPlatformMapping, Block, Endpoint, IommuMapping, VdpaDmaMapping, VirtioMemMappingSource,
 -    balloon, mem, net, transport, vdpa, vhost_user, vsock,
-+    VirtioSharedMemory, VirtioSharedMemoryList, balloon, mem, net, transport, vdpa, vhost_user,
-+    vsock,
++    VirtioSharedMemoryList, balloon, mem, net, transport, vdpa, vhost_user, vsock,
  };
- use vm_allocator::{AddressAllocator, InterruptAllocError, SystemAllocator};
- use vm_device::dma_mapping::ExternalDmaMapping;
-@@ -454,6 +455,10 @@ pub enum DeviceManagerError {
+ use vm_allocator::page_size::get_page_size;
+ use vm_allocator::{AddressAllocator, GuestRegionError, InterruptAllocError, SystemAllocator};
+@@ -449,6 +449,17 @@ pub enum DeviceManagerError {
      #[error("Failed to create a new MmapRegion instance")]
      NewMmapRegion(#[source] mmap::MmapRegionError),
  
@@ -1256,10 +983,46 @@ index 416132e62..1bb24d399 100644
 +    #[error("Failed to allocate generic vhost-user shared memory window")]
 +    GenericVhostUserShmemAllocation,
 +
++    /// The shared memory window of a generic vhost-user device is larger than
++    /// the 64-bit PCI aperture of its segment.
++    #[error(
++        "Generic vhost-user shared memory window of {window:#x} bytes exceeds the 64-bit PCI aperture of {aperture:#x} bytes"
++    )]
++    GenericVhostUserShmemWindowTooLarge { window: u64, aperture: u64 },
++
      /// Failed to clone a File.
      #[error("Failed to clone a File")]
      CloneFile(#[source] io::Error),
-@@ -3198,23 +3203,85 @@ impl DeviceManager {
+@@ -1208,6 +1219,28 @@ fn use_64bit_bar_for_virtio_device(
+     pci_segment_id > 0 || device_type != VirtioDeviceType::Block as u32 || is_hotplug
+ }
+ 
++/// Allocate a generic vhost-user shared memory window of `size` bytes, aligned
++/// to its size, from a 64-bit PCI aperture. The backend chose the size, so a
++/// window the whole aperture cannot hold is reported as such.
++fn allocate_shmem_window(
++    mem64_allocator: &Mutex<AddressAllocator>,
++    size: u64,
++) -> DeviceManagerResult<u64> {
++    let mut allocator = mem64_allocator.lock().unwrap();
++    // end() is inclusive; an aperture spanning all of u64 saturates.
++    let aperture = (allocator.end().0 - allocator.base().0).saturating_add(1);
++    if size > aperture {
++        return Err(DeviceManagerError::GenericVhostUserShmemWindowTooLarge {
++            window: size,
++            aperture,
++        });
++    }
++    allocator
++        .allocate(None, size as GuestUsize, Some(size as GuestUsize))
++        .map(|base| base.raw_value())
++        .ok_or(DeviceManagerError::GenericVhostUserShmemAllocation)
++}
++
+ impl DeviceManager {
+     #[expect(clippy::too_many_arguments)]
+     pub fn new(
+@@ -3422,24 +3455,67 @@ fn make_generic_vhost_user_device(
          let mut node = device_node!(id);
  
          if let Some(generic_vhost_user_socket) = generic_vhost_user_cfg.socket.to_str() {
@@ -1282,24 +1045,20 @@ index 416132e62..1bb24d399 100644
 +                self.force_access_platform,
 +                state_from_id(snapshot, id.as_str())
 +                    .map_err(DeviceManagerError::RestoreGetState)?,
++                self.postcopy_handler(),
 +            )
 +            .map_err(DeviceManagerError::CreateGenericVhostUser)?;
 +
 +            // Back the shared memory regions with one window, exposed to the
 +            // guest as the shared memory BAR. The backend fills it with
 +            // VHOST_USER_BACKEND_SHMEM_MAP.
-+            let shmem_sizes = generic_vhost_user_device.shmem_sizes().to_vec();
-+            if !shmem_sizes.is_empty() {
-+                // The regions sit back to back; a BAR size is a power of two.
-+                let window = shmem_sizes.iter().sum::<u64>().next_power_of_two();
-+                let base = self.pci_segments
-+                    [generic_vhost_user_cfg.pci_common.pci_segment as usize]
-+                    .mem64_allocator
-+                    .lock()
-+                    .unwrap()
-+                    .allocate(None, window as GuestUsize, Some(window))
-+                    .ok_or(DeviceManagerError::GenericVhostUserShmemAllocation)?
-+                    .raw_value();
++            if let Some(layout) = generic_vhost_user_device.shmem_layout().cloned() {
++                let window = layout.window_len;
++                let base = allocate_shmem_window(
++                    &self.pci_segments[generic_vhost_user_cfg.pci_common.pci_segment as usize]
++                        .mem64_allocator,
++                    window,
++                )?;
 +                node.resources
 +                    .push(Resource::MmioAddressRange { base, size: window });
 +
@@ -1313,6 +1072,7 @@ index 416132e62..1bb24d399 100644
 -                    self.force_access_platform,
 -                    state_from_id(snapshot, id.as_str())
 -                        .map_err(DeviceManagerError::RestoreGetState)?,
+-                    self.postcopy_handler(),
 +                    window as usize,
 +                    PROT_NONE,
 +                    MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE,
@@ -1320,38 +1080,24 @@ index 416132e62..1bb24d399 100644
 -                .map_err(DeviceManagerError::CreateGenericVhostUser)?,
 -            ));
 +                .map_err(DeviceManagerError::NewMmapRegion)?;
++                let mapping = GuestRegion::from_mmap(
++                    mmap_region,
++                    GuestAddress(base),
++                    Arc::clone(&self.address_manager.vm),
++                    Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator()),
++                    false,
++                    false,
++                    false,
++                    hypervisor::MemoryVisibility::Shared,
++                )
++                .map_err(DeviceManagerError::RegisterGuestRegion)?;
++                mapping
++                    .register()
++                    .map_err(DeviceManagerError::RegisterGuestRegion)?;
 +
-+                // SAFETY: the region was just created with this size and the
-+                // device keeps it alive as long as the mapping exists.
-+                let mem_slot = unsafe {
-+                    self.memory_manager
-+                        .lock()
-+                        .unwrap()
-+                        .create_userspace_mapping(
-+                            base,
-+                            window as usize,
-+                            mmap_region.as_ptr(),
-+                            false,
-+                            false,
-+                            false,
-+                        )
-+                        .map_err(DeviceManagerError::MemoryManager)?
-+                };
-+
-+                let mut offset = 0;
-+                let region_list = shmem_sizes
-+                    .iter()
-+                    .map(|&len| {
-+                        let region = VirtioSharedMemory { offset, len };
-+                        offset += len;
-+                        region
-+                    })
-+                    .collect();
 +                generic_vhost_user_device.set_cache(VirtioSharedMemoryList {
-+                    mem_slot,
-+                    addr: GuestAddress(base),
-+                    mapping: Arc::new(mmap_region),
-+                    region_list,
++                    mapping: Arc::new(Mutex::new(mapping)),
++                    region_list: layout.regions,
 +                });
 +                info!("generic vhost-user {id}: shared memory window {window:#x} at {base:#x}");
 +            }
@@ -1360,3 +1106,6 @@ index 416132e62..1bb24d399 100644
  
              // Update the device tree with the migratable device.
              node.migratable =
+-- 
+2.56.1
+

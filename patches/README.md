@@ -1,30 +1,40 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Cloud Hypervisor patches
 
-Apply patches 0001-0003, in order (0004 and 0005 are optional and independent: each applies before or after the others; 0006 needs 0005), to the tag in [CH_VERSION](../CH_VERSION),
-currently `v53.0`. `tools/build.sh ch` fetches, patches and builds it. The
+Apply the patches in numeric order to the tag in [CH_VERSION](../CH_VERSION),
+currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005, 0007 and 0009 for the
+Leandro VFIO device (v2); each group also applies without the other. 0007 needs 0005.
+`tools/build.sh ch` fetches, patches and builds it. The
 [manual setup](../docs/virtio/vm-preparation.md#build-and-patch-cloud-hypervisor)
 shows the equivalent commands. The patches are `git format-patch` output, so
 `git apply` and `git am` both accept them.
 
 The patches extend Cloud Hypervisor's generic vhost-user device
 (`--generic-vhost-user`) and the vhost-user backend channel; 0005 extends the
-vfio-user client (`--user-device`). None of them refers to NVIDIA or to Leandro;
-virtio-nvrm is one user, the Leandro VFIO device another.
+vfio-user client (`--user-device`), 0007 adds read-only mmap areas to it, and 0009 leaves
+BAR0 of an NVIDIA vfio-user device to its server. 0001 to 0007 do not refer to NVIDIA or
+to Leandro; virtio-nvrm is one user, the Leandro VFIO device another.
 
 | Patch | Change | Files |
 |---|---|---|
-| [0001](0001-generic-vhost-user-shmem.patch) | VIRTIO Shared Memory Regions: `SHMEM` negotiation, `GET_SHMEM_CONFIG`, `SHMEM_MAP`/`SHMEM_UNMAP`; vhost-user frontend on `vhost` 0.17 | `Cargo.toml`, `Cargo.lock`, `virtio-devices/Cargo.toml`, `virtio-devices/src/vhost_user/*.rs`, `virtio-devices/src/lib.rs`, `virtio-devices/src/transport/pci_device.rs`, `vmm/src/device_manager.rs` |
-| [0002](0002-generic-vhost-user-device-features.patch) | Offer the device-specific feature bits | `virtio-devices/src/vhost_user/generic_vhost_user.rs` |
-| [0003](0003-generic-vhost-user-refused-request.patch) | Keep serving the backend channel after a refused request | `virtio-devices/src/vhost_user/mod.rs` |
-| [0005](0005-vfio-user-region-io-fds.patch) | vfio-user region I/O fds: request `VFIO_USER_DEVICE_GET_REGION_IO_FDS` for each BAR and register the server's ioeventfd sub-regions with KVM (exact length and datamatch), moved with the BAR, removed with the device; a server that refuses keeps every BAR trapped. Builds against [../vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md) beside the tree ([Patch 0005](#patch-0005-vfio-user-region-io-fds)); tested in [../caraxes/runs/patch0005-2026-09-24](../caraxes/runs/patch0005-2026-09-24) | `Cargo.toml`, `Cargo.lock`, `hypervisor/src/vm.rs`, `hypervisor/src/kvm/mod.rs`, `pci/src/vfio.rs`, `pci/src/vfio_user.rs` |
-| [0006](0006-vfio-user-region-io-fds-summary.patch) | One INFO line per region for its ioeventfds (registered of offered, descriptors received, datamatch range) and a test of a reply with 253 datamatch sub-regions at one offset, one descriptor each; with the vendored crate's client now announcing `max_msg_fds` 253 ([../vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md), crate patch 0002) a server can tell the values written to one register apart ([Patch 0006](#patch-0006-datamatch-sub-regions-at-one-offset), [../docs/vfio/doorbell-token-pool.md](../docs/vfio/doorbell-token-pool.md)); tested in [../caraxes/runs/doorbell-tokens-2026-09-24](../caraxes/runs/doorbell-tokens-2026-09-24). To be folded into 0005 before upstreaming | `pci/src/vfio_user.rs` |
-| [0004](0004-acpi-dma-host-bridge.patch) | Emit an ACPI `_DMA` object on a PCI segment's host bridge from `--pci-segment pci_segment=<id>,dma_ranges=[<cpu>:<dma>:<size>,...]`; nothing changes without the option ([ACPI-DMA.md](ACPI-DMA.md)); Leandro VFIO only, tested in [../caraxes/runs/acpi-dma-2026-09-23](../caraxes/runs/acpi-dma-2026-09-23) | `vmm/src/api/openapi/cloud-hypervisor.yaml`, `vmm/src/config.rs`, `vmm/src/device_manager.rs`, `vmm/src/pci_segment.rs`, `vmm/src/vm_config.rs` |
-| [0007](0007-vfio-user-readonly-mmap-areas.patch) | Read-only vfio-user mmap areas: `--user-device ...,x_readonly_mmap_areas=[<region>:<offset>:<size>,...]` maps those parts of a region's sparse areas as read-only KVM slots, so reads stay direct and writes trap to the region protocol; areas are validated against the sparse areas | `pci/src/vfio.rs`, `pci/src/vfio_user.rs`, `vmm/src/config.rs`, `vmm/src/device_manager.rs`, `vmm/src/vm_config.rs` |
-| [0008](0008-vfio-user-readonly-mmap-bar-move.patch) | Keep read-only mmap areas read-only across BAR moves: `move_bar` re-created every slot writable, and EDK2 moves every BAR at boot, so a Windows guest's writes to a read-only area landed in the mapping (C62, 2026-09-29). To be folded into 0007 before upstreaming | `pci/src/vfio_user.rs` |
+| [0001](0001-generic-vhost-user-shmem.patch) | VIRTIO Shared Memory Regions: `SHMEM` negotiation, `GET_SHMEM_CONFIG`, `SHMEM_MAP`/`SHMEM_UNMAP` | `virtio-devices/src/vhost_user/{generic_vhost_user,mod}.rs`, `virtio-devices/src/lib.rs`, `virtio-devices/src/transport/pci_device.rs`, `vmm/src/device_manager.rs` |
+| [0003](0003-generic-vhost-user-refused-request.patch) | Keep serving the backend channel after a refused request. Upstream commit `4ba01039fd8d`, newer than v55.0; drop it once CH_VERSION contains it | `virtio-devices/src/vhost_user/mod.rs` |
+| [0005](0005-vfio-user-region-io-fds.patch) | vfio-user region I/O fds: request `VFIO_USER_DEVICE_GET_REGION_IO_FDS` for each BAR and register the server's ioeventfd sub-regions with KVM (exact length and datamatch), moved with the BAR, removed with the device; a region the server refuses stays trapped. One INFO line per region (registered of offered, descriptors received, datamatch range). Builds against [../vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md) beside the tree ([Patch 0005](#patch-0005-vfio-user-region-io-fds), [Datamatch sub-regions at one offset](#datamatch-sub-regions-at-one-offset)) | `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `hypervisor/src/vm.rs`, `hypervisor/src/kvm/mod.rs`, `pci/src/vfio.rs`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/ioevents.rs` and its tests, `vmm/src/device_manager.rs` |
+| [0007](0007-vfio-user-readonly-mmap-areas.patch) | Read-only vfio-user mmap areas: `--user-device ...,x_readonly_mmap_areas=[<region>:<offset>:<size>,...]` maps those parts of a region's sparse areas as read-only KVM slots, so reads stay direct and writes trap to the region protocol. An area outside one readable mmap area of its region, unaligned or overlapping another fails device creation. The areas stay read-only when firmware moves the BAR | `docs/vfio-user.md`, `pci/src/lib.rs`, `pci/src/vfio_user.rs`, `vm-allocator/src/guest_memory.rs`, `vmm/src/api/openapi/cloud-hypervisor.yaml`, `vmm/src/config.rs`, `vmm/src/device_manager.rs`, `vmm/src/vm_config.rs` |
+| [0009](0009-vfio-user-nvidia-config-mirror.patch) | Leave the configuration space mirror in BAR0 of an NVIDIA vfio-user device to the server ([Patch 0009](#patch-0009-nvidia-configuration-space-mirror)) | `pci/src/vfio.rs` |
 
-[REVIEW-vhost-user.md](REVIEW-vhost-user.md) lists what the previous version of
-this series got wrong and why each point changed.
+Dropped with the move from v53.0 to v55.0 (2026-12-22); the last commit that has them is
+`c1065733`:
+
+| Patch | Reason |
+|---|---|
+| 0002 device feature bits | Leandro's backend advertises no device-specific bits, so it changed nothing here |
+| 0004 ACPI `_DMA` and `linux/0001` | with host execution the VFIO device translates guest physical addresses itself; see [ACPI-DMA.md](ACPI-DMA.md) |
+| 0006 region I/O fds summary | folded into 0005 |
+| 0008 read-only areas and BAR moves | folded into 0007 |
+
+[REVIEW-vhost-user.md](REVIEW-vhost-user.md) lists what the first version of
+this series got wrong and why each point changed (written against v53.0).
 
 ## Specifications
 
@@ -51,34 +61,21 @@ command number (`protocol.h`) but never sends the request.
 
 ## Crate versions
 
-The `vhost` crate 0.16.0 that Cloud Hypervisor v53.0 pins defines
-`VhostUserProtocolFeatures::SHMEM` as bit 21. The specification assigns bit 21
-to `VHOST_USER_PROTOCOL_F_GPA_ADDRESSES` and bit 22 to SHMEM. `vhost` 0.17.0
-corrects this (rust-vmm/vhost#367). Therefore:
+Cloud Hypervisor v55.0 uses `vhost` 0.18.1 and `vm-memory` 0.18, Leandro's
+`vhost-user-nvrm` `vhost` 0.17, `vhost-user-backend` 0.23, `virtio-queue` 0.18 and
+`vm-memory` 0.18. Both `vhost` versions define `VhostUserProtocolFeatures::SHMEM` as bit
+22, as the specification does, and have the same message layouts, so 0001 needs no other
+crate version. `vhost` 0.16, which v53.0 used, defines SHMEM as bit 21, which the
+specification assigns to `VHOST_USER_PROTOCOL_F_GPA_ADDRESSES` (rust-vmm/vhost#367).
 
-- Patch 0001 adds a second `vhost` dependency, `vhost-frontend = { package =
-  "vhost", version = "0.17.0" }`, and moves the vhost-user frontend
-  (`virtio-devices/src/vhost_user/`: the block, fs, net and generic devices)
-  to it. Only the generic device's offered features change. vDPA and vhost-kern code stay on
-  `vhost` 0.16: they pass `vm-memory` 0.17 types, and `vhost` 0.17 uses
-  `vm-memory` 0.18. The standalone `vhost_user_block` and `vhost_user_net`
-  backends keep `vhost` 0.16 and `vhost-user-backend` 0.22. `Cargo.lock` gains
-  `vhost` 0.17.0 and `vm-memory` 0.18.0; the other lock changes are the
-  resulting version qualifiers.
-- Leandro's `vhost-user-nvrm` uses `vhost` 0.17, `vhost-user-backend` 0.23,
-  `virtio-queue` 0.18 and `vm-memory` 0.18.
-
-Both ends must be updated together: a 0.16 peer and a 0.17 peer never
-negotiate SHMEM (see [Compatibility](#compatibility)).
+A 0.16 peer and a later one never negotiate SHMEM (see [Compatibility](#compatibility)).
 
 Patch 0005 needs `vfio_user` with `Client::get_region_io_fds()`, which no release
 has. The patch adds `[patch.crates-io] vfio_user = { path = "../vfio-user-rs" }`:
-[vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md) is 0.1.6 plus the
-change ([vfio-user-rs/](vfio-user-rs/), an upstream candidate for rust-vmm/vfio),
-with its `vfio-bindings` requirement widened to admit the 0.6.2 that v53.0's
-`vfio-ioctls` 0.7.0 pins. `Cargo.lock` replaces `vfio_user` 0.1.3 by that path
-package, adds `enumn` 0.1.14, and keeps `vfio_user` on `vm-memory` 0.17.1 (the
-version v53.0's own `vfio_user` used; 0001 adds 0.18.0 for the vhost frontend).
+[vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md) is 0.1.7, the version
+v55.0 locks, plus the change ([vfio-user-rs/](vfio-user-rs/), an upstream candidate for
+rust-vmm/vfio). `Cargo.lock` only loses the registry source and checksum of `vfio_user`;
+`fuzz/` has the same entry, because it is a workspace of its own.
 `tools/build.sh ch` builds `vendor/cloud-hypervisor`, beside which the path
 resolves; another checkout needs a `../vfio-user-rs` link to it. The Leandro VFIO
 workspace uses the same copy for the device.
@@ -165,8 +162,8 @@ formats below give payload offsets, from the end of this header.
 
 Ancillary data: the descriptors the entries' `fd_index` values name, as
 `SCM_RIGHTS`, at most the client's `max_msg_fds` (`VFIO_USER_VERSION`; 1 when the
-client does not say, which is Cloud Hypervisor's case). Entries may share a
-descriptor.
+client does not say; Cloud Hypervisor announces 253 with crate patch 0002). Entries may
+share a descriptor.
 
 ### Sub-Region IO FD info, ioeventfd (type 0) and ioregionfd (type 1), 40 bytes
 
@@ -186,10 +183,10 @@ descriptor.
 
 | Bit | Mask | Name | Offered by the generic device | Why |
 |---:|---|---|---|---|
-| 3 | `0x8` | `REPLY_ACK` | yes (already in v53.0) | replies to backend requests |
-| 5 | `0x20` | `BACKEND_REQ` | yes (already in v53.0) | the backend channel |
+| 3 | `0x8` | `REPLY_ACK` | yes (already in v55.0) | replies to backend requests |
+| 5 | `0x20` | `BACKEND_REQ` | yes (already in v55.0) | the backend channel |
 | 10 | `0x400` | `BACKEND_SEND_FD` | **added** | "Back-end communication": fds on the backend channel require it; SHMEM_MAP carries one |
-| 21 | `0x20_0000` | `GPA_ADDRESSES` | no | not implemented. The previous series offered this bit under the name SHMEM |
+| 21 | `0x20_0000` | `GPA_ADDRESSES` | no | not implemented. The first version of this series offered this bit under the name SHMEM |
 | 22 | `0x40_0000` | `SHMEM` | **added** | GET_SHMEM_CONFIG, SHMEM_MAP, SHMEM_UNMAP |
 
 The existing offers (`CONFIG`, `MQ`, `CONFIGURE_MEM_SLOTS`, `INFLIGHT_SHMFD`,
@@ -202,15 +199,17 @@ Hypervisor. Numbers are message ids.
 
 1. `SET_OWNER` (3).
 2. `GET_FEATURES` (1). The backend must advertise
-   `VHOST_USER_F_PROTOCOL_FEATURES` (bit 30) for the next steps.
+   `VHOST_USER_F_PROTOCOL_FEATURES` (bit 30); v55.0 fails device creation otherwise.
 3. `GET_PROTOCOL_FEATURES` (15). acked = offered & advertised.
 4. `SET_PROTOCOL_FEATURES` (16) with the acked set. From here the frontend
    sets `NEED_REPLY` on its requests if `REPLY_ACK` was acked.
 5. `GET_QUEUE_NUM` (17), only if `MQ` was acked.
 6. `GET_SHMEM_CONFIG` (44), only if `SHMEM` was acked. The frontend validates
    the reply: `nregions <= 256`, `nregions` equal to the number of non-zero
-   sizes, every size a multiple of the page size. A violation fails device
-   creation with `Invalid shared memory config from the backend: ...`.
+   sizes, every size a multiple of the page size, at most one region (the PCI
+   capability space has no room for a second shared memory capability). A
+   violation fails device creation with `Invalid shared memory config from the
+   backend: ...`.
 7. `device_manager` backs the regions (below), before the PCI BARs are laid out.
 8. Guest driver activation: `SET_FEATURES` (2), memory table, vrings, then
    `SET_BACKEND_REQ_FD` (21) with a fresh backend channel if `BACKEND_REQ`
@@ -223,9 +222,9 @@ Hypervisor. Numbers are message ids.
 - One host window backs all regions. Regions sit back to back in shmid
   order; unused shmids take no space. The window is rounded up to a power of
   two (a BAR size) and allocated from the segment's 64-bit MMIO space with
-  natural alignment.
+  natural alignment. A window larger than that space fails device creation.
 - The window is an anonymous `PROT_NONE`, `MAP_NORESERVE` mapping registered
-  as a KVM userspace mapping. Unmapped window space is inaccessible.
+  as one KVM memory slot. Unmapped window space is inaccessible.
 - The device's region list is indexed by shmid; unused shmids are zero-length
   entries. `pci_device` emits one `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`
   capability per non-empty entry, with `cap.id = shmid`, `bar = 2`, and the
@@ -269,10 +268,17 @@ the window), forgets the mapping and replies 0.
   replaced by the placeholder and forgotten ("mappings are automatically
   unmapped by the front-end across device reset operation").
 - Snapshot and live migration: refused for a device with regions. The
-  mappings are backend state that no migration stream carries.
+  mappings are backend state that no migration stream carries. A migration is
+  refused when it starts, before the VM is paused; with `preserve_source=on`
+  the snapshot refuses it after the pause and the VM is resumed.
 - Backend reconnect: the window layout is kept and existing mappings are not
-  dropped. A new backend process that reuses offsets gets `EBUSY`. Leandro's
-  backend exits when the VMM hangs up, so this does not arise in its use.
+  dropped. A new backend process that reuses offsets gets `EBUSY`, and it would
+  read a reply still queued for the old one, so the backend must not be
+  restarted under a running VM. Leandro's backend exits when the VMM hangs up,
+  so this does not arise in its use.
+- The backend must keep reading its vhost-user socket while it waits for the
+  reply to a mapping request: since v54.0 the thread that answers these
+  requests also sends the `SET_VRING_ENABLE` messages of a resume.
 
 ### Replies
 
@@ -281,26 +287,6 @@ negated errno as u64 on failure, only when `REPLY_ACK` was negotiated and the
 request has `NEED_REPLY` set. Without a reply the backend cannot know the
 outcome; backends that map memory should negotiate `REPLY_ACK`.
 
-## Patch 0002: device feature bits
-
-`GET_FEATURES` returns a 64-bit mask. The generic device offers
-`DEFAULT_VIRTIO_FEATURES` (transport and vhost-user bits: 26, 28, 29, 30, 32,
-35, 36, 38) plus:
-
-| Bits | Mask | Reason |
-|---|---|---|
-| 0 to 23 | `0x0000_0000_00ff_ffff` | device specific (VIRTIO 1.4, 2.2) |
-| 50 to 63 | `0xfffc_0000_0000_0000` | device specific (50 to 127), limited to the 64-bit word |
-
-Bits 41 and 42 are not offered: VIRTIO 1.4 lists them as device specific only
-because legacy virtio-net features use them, and its reserved-bit list also
-defines bit 41 as `VIRTIO_F_ADMIN_VQ`, which this transport lacks.
-
-Negotiation keeps `offered & backend features`, so only bits the backend
-advertises reach the guest. `SET_FEATURES` at activation sends the bits the
-guest acked, plus `VHOST_USER_F_PROTOCOL_FEATURES`. A backend that advertises
-no device-specific bits negotiates exactly what it did before.
-
 ## Patch 0003: refused backend requests
 
 `FrontendReqHandler::handle_request` returns:
@@ -308,7 +294,7 @@ no device-specific bits negotiates exactly what it did before.
 | Result | Meaning | Worker |
 |---|---|---|
 | `Ok` | request handled, reply 0 sent if asked for | continues |
-| `Err(ReqHandlerError)` | the handler refused the request; the non-zero reply was sent if asked for, before returning | **continues** (was: ended) |
+| `Err(ReqHandlerError)` | the handler refused the request; the non-zero reply was sent if asked for, before returning | logs `Backend request handler returned error for socket ...` and **continues** (was: ended) |
 | any other `Err` | socket broken, stream out of step, malformed or unknown request | ends, device marked disconnected (unchanged) |
 
 The specification lets SHMEM_MAP fail ("requests shall fail" on overlap, "can
@@ -325,7 +311,7 @@ accesses the client should deliver through file descriptors instead of
 sub-region the client registers the descriptor with `KVM_IOEVENTFD` ("a client
 could configure KVM with the requested ioeventfd via a KVM_IOEVENTFD ioctl()"), so
 a guest write there signals the server without an exit to the VMM. Cloud
-Hypervisor v53.0 never sent the request. Citations below are to vfio-user.rst
+Hypervisor v55.0 never sends the request. Citations below are to vfio-user.rst
 (see [Specifications](#specifications)) unless another source is named.
 
 ### What the client does
@@ -339,8 +325,8 @@ Hypervisor v53.0 never sent the request. Citations below are to vfio-user.rst
    | Outcome | Meaning | What happens |
    |---|---|---|
    | reply in the specification's form | the crate's parser accepted it | each entry is checked (next table) and registered |
-   | `Error::InvalidReply` | a well-framed reply not in the specification's form: argsz other than 16 + count * 40 or than the payload size, flags not 0, another index, a type other than 0 or 1, more than the fixed part in a truncated reply, truncated twice or argsz above 65535 | logged (`region I/O fds reply not in the vfio-user specification's form`), this BAR stays trapped, the next BAR is asked |
-   | `Error::ErrorReply` | the Error bit is set | logged once (`the server provides no region I/O fds`), no further BAR is asked; every BAR stays trapped |
+   | `Error::InvalidReply` | a well-framed reply not in the specification's form: argsz other than 16 + count * 40 or than the payload size, flags not 0, another index, a type other than 0 or 1, more than the fixed part in a truncated reply, truncated twice or argsz above 65535 | logged (`ignoring region <i> I/O fds: ...`), this BAR stays trapped, the next BAR is asked |
+   | `Error::ErrorReply` | the Error bit is set | logged once per region (`region <i> provides no I/O fds (errno <e>)`), this BAR stays trapped, the next BAR is asked |
    | any other error | socket failure, or a message that is not the reply (the stream is out of step) | device creation fails (`VfioUserMapRegion`) |
 
 3. Each ioeventfd entry must pass these checks ("it is the client's responsibility
@@ -356,7 +342,7 @@ Hypervisor v53.0 never sent the request. Citations below are to vfio-user.rst
    | with `DATAMATCH`: size not 0, datamatch fits in size bytes | `KVM_IOEVENTFD` rejects datamatch with len 0 and compares the written value of len bytes |
    | fd_index below the number of descriptors received | "fd_index is the index in the ancillary data" |
    | offset + max(size, 1) within the BAR | "that the requested offset does not exceed the region's bounds" |
-   | not overlapping an mmap()ed area or the MSI-X table or PBA | an mmap()ed range never exits, so the ioeventfd would never fire; the VMM emulates MSI-X and must see those writes |
+   | not overlapping an mmap()ed area or the MSI-X table or PBA; an entry of size 0 counts as 8 bytes here | an mmap()ed range never exits, so the ioeventfd would never fire; the VMM emulates MSI-X and must see those writes. Size 0 matches an access of any width |
 
 4. Registration: `KVM_IOEVENTFD` with `addr` = BAR guest address + offset, `len` =
    size, `datamatch` and `KVM_IOEVENTFD_FLAG_DATAMATCH` when the entry's flags have
@@ -364,7 +350,7 @@ Hypervisor v53.0 never sent the request. Citations below are to vfio-user.rst
    share one `EventFd`. A failed registration (for example `EEXIST`) is logged; the
    range stays trapped.
 5. When the guest moves a BAR, its ioeventfds are deassigned and assigned at the new
-   address. When the device goes away (hot-unplug or VM shutdown, `Drop`), all are
+   address, or at the old one if the move fails. When the device goes away (hot-unplug or VM shutdown, `Drop`), all are
    deassigned with the arguments of the assign.
 6. `hypervisor::Vm` gains `register_ioevent_exact()` and `unregister_ioevent_exact()`
    with `len` and `datamatch` as given. The existing `register_ioevent()` takes the
@@ -393,7 +379,7 @@ marked **differs**.
 |---|---|---|---|---|
 | command number | "Commands": 6 | 6 | 6 | 6 (`vfio-user.h:63`) |
 | reply header | "Header": ID and command echoed, Type 1 | checked; a mismatch is out of step | echoed | echoed |
-| error reply | "Header": Error bit, errno may be 0; header only | `ErrorReply`, stop asking | errno `EINVAL` for bad input, 0 otherwise | errno |
+| error reply | "Header": Error bit, errno may be 0; header only | `ErrorReply`, the region stays trapped | errno `EINVAL` for bad input, 0 otherwise | errno |
 | request argsz | "Request": maximum reply payload; "Message sizes" | 656, then the argsz a truncated reply names, below 65536 | below 16 refused | below 16 or above its maximum transfer size refused |
 | request flags, count | "Request": zero | 0, 0 | not 0 refused | not 0 refused |
 | request index | "Request": region queried | BAR index | beyond the regions refused | beyond the regions refused; a region without flags refused |
@@ -461,7 +447,7 @@ marked **differs**.
   test `test_device_get_region_io_fds_invalid_fd`); not in the specification. The
   client skips the entry.
 - **libvfio-user and `max_msg_fds`:** parsed, not applied to this reply.
-- **rust-vmm `vfio_user` servers up to 0.1.6** answer `UnsupportedCommand` before
+- **rust-vmm `vfio_user` servers up to 0.1.8** answer `UnsupportedCommand` before
   reading the request's 16-byte payload, then parse that payload as the next header
   (command = argsz >> 16 = 0) and send a second error reply, to a command never sent.
   The crate's client keeps argsz below 65536 so that header is harmless, follows an
@@ -478,8 +464,8 @@ sub-region on BAR0: offset = the chip's `registers.usermode_doorbell` (0xbb0090 
 TU106, `NOTIFY_CHANNEL_PENDING`), size 4, no datamatch. With 0005 alone the crate's
 client announced no `max_msg_fds` (so 1), one eventfd per region was all a reply could
 carry, and per-token datamatch entries would have shared it without naming the token
-(the token pool, `CARAXES_DOORBELL_TOKENS=N`, needs crate patch 0002: [Patch
-0006](#patch-0006-datamatch-sub-regions-at-one-offset)). A reader thread reads the
+(the token pool, `CARAXES_DOORBELL_TOKENS=N`, needs crate patch 0002: [Datamatch
+sub-regions at one offset](#datamatch-sub-regions-at-one-offset)). A reader thread reads the
 eventfd; KVM drops the written token, so the thread rings every recorded channel
 through the BAR0 write path a trapped doorbell takes (a channel without new GPFIFO
 entries runs nothing). The flag is refused with `--host-exec`, where a first doorbell
@@ -487,7 +473,7 @@ creates a host mirror channel. `crates/vfio-user-nvgpu/src/{device.rs,main.rs}`.
 
 ### Compatibility
 
-- A server that does not implement the request: one log line, every BAR trapped, the
+- A server that does not implement the request: one log line per BAR, every BAR trapped, the
   device works as before (vm3 run S with a vfio_user 0.1.6 server).
 - A libvfio-user server with ioeventfd sub-regions: the region stays trapped (unit
   tests with its byte layout; not run against libvfio-user).
@@ -523,9 +509,9 @@ Functional check in vm3, pure emulation (`CARAXES_HOST_RM=1 CARAXES_BOOT_MODEL=1
 | B: new server, `CARAXES_DOORBELL_IOEVENTFD=1` | CH: `ioeventfd at 0xe6bb0090, len 4, datamatch None`; driver loads; bench-trap doorbell write p50 3.9 us (p99 10.3), scratch still 26.7 us; no doorbell write arrived as a region write, 20000 counted by the eventfd; UVM GPU registration (`uvm-register`) succeeds with its 7 doorbells through the eventfd |
 | B, removal and re-add | hot-remove: no unregister error, the server exits; re-add with a new server registers the same address, length and (no) datamatch again without `EEXIST`, so the first was deassigned; doorbell write p50 3.9 us on the re-added device |
 
-## Patch 0006: datamatch sub-regions at one offset
+## Datamatch sub-regions at one offset
 
-A server may offer several ioeventfd sub-regions at one offset that differ only in
+Part of 0005; it was patch 0006 up to v53.0. A server may offer several ioeventfd sub-regions at one offset that differ only in
 datamatch, each with its own eventfd. KVM then signals the eventfd of the value the
 guest wrote, and the server knows the value without a `VFIO_USER_REGION_WRITE`. The
 Leandro VFIO doorbell token pool uses this: one sub-region per device-chosen work-submit
@@ -558,19 +544,15 @@ The change:
   (`ioeventfds_collide`: same offset and I/O space, and a size of 0 on either side or the
   same size with a wildcard on either side or the same datamatch; measured on the host's
   KVM, [../caraxes/runs/doorbell-tokens-2026-09-24/kvm-ioeventfd-probe.txt](../caraxes/runs/doorbell-tokens-2026-09-24/kvm-ioeventfd-probe.txt) §2).
-- Cloud Hypervisor (0006, `pci/src/vfio_user.rs`): after a region's entries are
+- Cloud Hypervisor (0005, `pci/src/vfio_user/ioevents.rs`): after a region's entries are
   registered, one INFO line `<id>: region <i>: <r> of <n> sub-region(s) registered as
   ioeventfds, <d> descriptor(s) received, <m> with datamatch in [<lo>, <hi>]`
-  (`region_io_fds_summary`); per-entry lines as in 0005. Test
-  `vfio_user::tests::datamatch_entries_at_one_offset_are_used`: a hand-built reply of 253
+  (`region_io_fds_summary`). An entry that is skipped or that KVM refuses gets a WARN
+  line of its own, a registered one none. Test
+  `vfio_user::ioevents::tests::datamatch_entries_at_one_offset_are_used`: a hand-built reply of 253
   entries at one offset in the specification's bytes, each with DATAMATCH and its own
   fd_index, through the crate's parser and `check_sub_region`; an fd_index beyond the
   descriptors is refused; the summary line.
-
-Why 0006 and not an amended 0005: 0005 is verified and recorded as it stands and the
-coordinator's runs use its binary; the functional change is in the crate that 0005 builds
-against by path. Neither is upstreamed; before upstreaming 0006 folds into 0005, and crate
-patches 0001 and 0002 into one rust-vmm/vfio change.
 
 KVM facts the design relies on (probe on the host, Linux 7.2.4): ioeventfds do not count
 against `NR_IOBUS_DEVS` (4096 datamatch entries at one address registered); a write is
@@ -597,12 +579,27 @@ Functional check in vm1, pure emulation: see
 [../caraxes/runs/doorbell-tokens-2026-09-24](../caraxes/runs/doorbell-tokens-2026-09-24)
 (`commands.txt`) and [../docs/vfio/doorbell-token-pool.md](../docs/vfio/doorbell-token-pool.md), "Verification".
 
+## Patch 0009: NVIDIA configuration space mirror
+
+BAR0 offsets 0x88000 to 0x88fff of an NVIDIA GPU mirror its configuration space. Since
+v55.0 `VfioCommon` answers accesses there from the virtual configuration space, for every
+device with NVIDIA's vendor id. `VfioCommon` also serves vfio-user devices, whose server
+emulates BAR0 and the mirror in it.
+
+| Access by the guest | v55.0 | with 0009 |
+|---|---|---|
+| read in the mirror | virtual configuration space; zeros at 0x88100 to 0x88fff if the server hides the extended configuration space from the guest | `VFIO_USER_REGION_READ` of BAR0 |
+| write in the mirror, for example the driver's write to 0x88704 after an interrupt | `VFIO_USER_REGION_WRITE` of the configuration space | `VFIO_USER_REGION_WRITE` of BAR0 |
+
+0009 makes this an option of `VfioCommon` that only physical VFIO devices set. Unit test:
+`vfio::tests::emulated_nvidia_device_answers_its_config_mirror`.
+
 ## How Leandro uses the series
 
 | Item | virtio-nvrm |
 |---|---|
 | Device | `--generic-vhost-user "device_type=60,socket=...,queue_sizes=[256,256]"` |
-| Virtio features | `VERSION_1` (32), `RING_INDIRECT_DESC` (28), `VHOST_USER_F_PROTOCOL_FEATURES` (30); no device-specific bits, so 0002 changes nothing for it |
+| Virtio features | `VERSION_1` (32), `RING_INDIRECT_DESC` (28), `VHOST_USER_F_PROTOCOL_FEATURES` (30); no device-specific bits |
 | Protocol features | `REPLY_ACK`, `BACKEND_REQ`, `BACKEND_SEND_FD`, `SHMEM` |
 | GET_SHMEM_CONFIG | `nregions = 1`, `memory_sizes[1] = 8 GiB` (`HOST_VISIBLE_SIZE`); shmid 0 unused |
 | Guest | `virtio_get_shm_region(vdev, &shm, 1)`; the module allocates page slots in the region and sends their region-relative offset in `MAP_PREPARE` |
@@ -624,12 +621,12 @@ device comes up without a window. The guest module logs
 `virtio_nvrm: no host-visible window -- mmap will fail`. A new backend with an
 old Cloud Hypervisor build fails the same way. Rebuild both.
 
-A `vendor/cloud-hypervisor` tree that carries the previous series is modified
-in a way `tools/build.sh ch` does not recognise as a prefix of the new series;
-it stops and asks for a reset. Reset and rebuild:
+`tools/build.sh ch` stops at a `vendor/cloud-hypervisor` tree of another tag and names
+the command that replaces it. It also stops at a tree with changes that are neither this
+series nor an earlier part of it. To discard them and rebuild:
 
 ```sh
-git -C vendor/cloud-hypervisor checkout -- .
+git -C vendor/cloud-hypervisor reset --hard
 tools/build.sh ch
 ```
 
@@ -640,13 +637,16 @@ tools/build.sh ch
 ```sh
 git clone --depth 1 --branch "$(cat CH_VERSION)" \
   https://github.com/cloud-hypervisor/cloud-hypervisor.git /tmp/ch
-for patch in patches/[0-9][0-9][0-9][0-9]-*.patch; do git -C /tmp/ch apply "$patch" || exit 1; done
+ln -s "$PWD/vendor/vfio-user-rs" /tmp/vfio-user-rs
+for patch in "$PWD"/patches/[0-9][0-9][0-9][0-9]-*.patch; do git -C /tmp/ch apply "$patch" || exit 1; done
 cargo build --locked --release --manifest-path /tmp/ch/Cargo.toml --bin cloud-hypervisor
-cargo test --locked --manifest-path /tmp/ch/Cargo.toml -p virtio-devices
+cargo test --locked --manifest-path /tmp/ch/Cargo.toml --features kvm \
+  -p pci -p vm-allocator -p virtio-devices -p vmm -p hypervisor
 tools/check.sh
 ```
 
-Recorded 2026-09-23 on the rewritten series: the three patches apply to
+Results at v55.0: [Verification on v55.0](#verification-on-v550-2026-12-22). Recorded
+2026-09-23 on the rewritten series at v53.0: the three patches (0001 to 0003) apply to
 v53.0 with `git apply` and `git am`; the release build succeeds;
 `cargo test -p virtio-devices` passes 112 tests, 10 of them new (v53.0 has 102):
 
@@ -664,7 +664,7 @@ v53.0 with `git apply` and `git am`; the release build succeeds;
 | `vhost_user::tests::only_a_refused_backend_request_keeps_the_worker` | `ReqHandlerError` continues; `InvalidMessage` and `SocketBroken` end the worker |
 
 `nix build .#cloud-hypervisor` builds the patched tree (the package applies
-the series as `cargoPatches`, since 0001 changes `Cargo.lock`). `cargo clippy
+the series as `cargoPatches`, since 0001 at v53.0 and 0005 at v55.0 change `Cargo.lock`). `cargo clippy
 -p virtio-devices --all-targets -D warnings` is clean; clippy on the `vmm`
 crate reports one unfulfilled lint expectation at `vmm/src/lib.rs:775`, which
 unpatched v53.0 reports with the same toolchain (Rust 1.89).
@@ -696,8 +696,8 @@ new binaries, then:
 4. Refusal recovery: restart one backend with `LEA_TEST_SHMEM_MAP_OOB=1` and
    the VM. The backend log shows the injected request and
    `vhost-user-nvrm: SHMEM_MAP: ...`; the hypervisor log shows
-   `shared memory request 0x200000000+... exceeds shmid 1` and `vhost-user
-   backend request refused`; the guest's first mapping fails with `EIO`, and
+   `shared memory request 0x200000000+... exceeds shmid 1` and `Backend request
+   handler returned error`; the guest's first mapping fails with `EIO`, and
    `nvidia-smi` run again succeeds.
 5. Reset: in a guest with no NVIDIA client running, unload the guest module
    stack (`virtio_nvrm` last), which resets the device, load it again, and
@@ -708,11 +708,35 @@ new binaries, then:
 ## Upstreaming
 
 - The supported build target is the pinned tag. Before submission, rebase each
-  patch onto the intended upstream revision and retest; upstream may already
-  have moved to `vhost` 0.17, which removes the `vhost-frontend` alias.
-- Submit the three changes separately. Describe the generic device behaviour
-  and include a reproducer; GPU use is one application.
+  patch onto the intended upstream revision and retest.
+- 0003 is upstream. Submit each of the others separately. Describe the generic
+  device behaviour and include a reproducer; GPU use is one application.
 
+## Verification on v55.0 (2026-12-22)
+
+Tree: v55.0 plus the five patches, `cloud-hypervisor v55.0-5-g9d7051f5d`. Host: RTX 2070,
+driver 620.85.02, Linux 7.3.9, beside the host desktop and under load from other work, so
+no timings are given.
+
+| Check | Result |
+|---|---|
+| `git apply` and `git am` of the series on v55.0 | apply; the tree equals the tested one |
+| `tools/build.sh ch` with a stub `cargo`: clean tree, second run, trees with 1 to 4 patches, a staged and an unstaged edit | applies, recognises, completes the series, keeps the edits |
+| `cargo test --features kvm` for `pci`, `vm-allocator`, `virtio-devices`, `vmm`, `hypervisor` | 75, 27, 194, 173 and 4 passed, 0 failed |
+| `cargo clippy --all-targets --features kvm -- -D warnings` for the same crates, nightly rustfmt | clean |
+| `nix build .#cloud-hypervisor` | builds |
+| v1: `test.sh gpu` in the NixOS guest (tables, smi, memory, kernel, torch, robustness, own, encode) | 8 of 8 pass |
+| v2 with host execution: Linux 7.3.9 with the 620.85.02 open modules | CUDA, Vulkan and 1200 page flips on the emulated monitor pass |
+| v2 with host execution: Windows 11 with 621.47, `CARAXES_BAR2_MEMFD=1` | `nvidia-smi`, CUDA, D3D11 and D3D12 pass |
+| Host Xid during these runs | 0 |
+
+Not run on this tree: nova, nouveau with NVK, hypervisors other than KVM, aarch64.
+
+New unit tests in 0001 since the v53.0 series:
+`shmem_config_with_more_regions_than_capabilities_is_refused`,
+`shmem_layout_places_the_regions_back_to_back`,
+`shmem_layout_refuses_sizes_whose_window_overflows` and
+`map_refuses_a_range_outside_the_window`.
 ## Verification (2026-09-23)
 
 The [manual VM check](#manual-vm-check) on a v1 VM, plus the negative pairing
