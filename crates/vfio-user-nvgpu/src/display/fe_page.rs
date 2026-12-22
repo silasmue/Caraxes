@@ -35,6 +35,11 @@
 //!   The core channel has no awaken event of its own (NVKMS registers its
 //!   completion-notifier callbacks on the layer channels, nvkms-evo.c:5001-5049), so the
 //!   extra core awaken finds an empty event list (kern_disp_0300.c:686-694).
+//!
+//! The marker costs a guest whose stores trap (a VMM that maps the page read-only) a second
+//! trap per flip, for a `CORE_RESET` that says nothing the trapped `AWAKEN_WIN` store has not
+//! said. With `CARAXES_DISPLAY_SINGLE_ACK=1` the first trapped `AWAKEN_WIN` store ends the
+//! markers: the page then shows the awakens as they are and each is cleared by its own ack.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -89,6 +94,21 @@ impl Mode {
 
     pub fn automatic_kicks(self) -> bool {
         self == Self::LegacyTagged
+    }
+}
+
+/// One trapped ack per flip instead of two (module doc). Only for a VMM that maps the page
+/// read-only: in a writable page the ack of the window bits cannot be seen.
+pub const SINGLE_ACK_ENV: &str = "CARAXES_DISPLAY_SINGLE_ACK";
+
+/// `CARAXES_DISPLAY_SINGLE_ACK`: refused without the page it changes (`mode`; the exact mode
+/// has no marker) rather than ignored.
+pub fn single_ack_requested(v: Option<&str>, mode: Option<Mode>) -> Result<bool, String> {
+    match v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("0") {
+        "0" | "off" => Ok(false),
+        "1" | "on" if mode == Some(Mode::LegacyTagged) => Ok(true),
+        "1" | "on" => Err(format!("{SINGLE_ACK_ENV}=1 needs {DISPLAY_PAGE_ENV}=1")),
+        v => Err(format!("{SINGLE_ACK_ENV}={v:?}: 0 or 1")),
     }
 }
 
@@ -221,6 +241,8 @@ struct State {
     /// The window bits the page shows under the outstanding marker.
     shown: u32,
     marker: Option<Instant>,
+    /// A guest store to `AWAKEN_WIN` trapped, so with [`SINGLE_ACK_ENV`] no new marker opens.
+    acks_trap: bool,
     /// The watchdog's last raise for the outstanding marker.
     retriggered: Option<Instant>,
     logged: u32,
@@ -264,6 +286,8 @@ pub struct FePage {
     state: Mutex<State>,
     expected: [AtomicU32; WATCHED],
     retrigger: Option<Duration>,
+    /// [`SINGLE_ACK_ENV`].
+    single_ack: bool,
     /// When the outstanding marker opened (nanoseconds after `epoch`, plus one; 0: none),
     /// for the reactor's lock-free `busy` check.
     marker_ns: AtomicU64,
@@ -302,12 +326,14 @@ impl FePage {
                 irq: FeIrq::default(),
                 shown: 0,
                 marker: None,
+                acks_trap: false,
                 retriggered: None,
                 logged: 0,
                 notes: Vec::new(),
             }),
             expected: std::array::from_fn(|_| AtomicU32::new(0)),
             retrigger: intr.config().retrigger,
+            single_ack: intr.config().display_single_ack,
             marker_ns: AtomicU64::new(0),
             epoch: Instant::now(),
             raise,
@@ -387,6 +413,7 @@ impl FePage {
         st.irq = irq;
         st.shown = 0;
         st.marker = None;
+        st.acks_trap = false;
         st.retriggered = None;
         self.marker_ns.store(0, Ordering::Relaxed);
         for off in (0..PAGE).step_by(4) {
@@ -446,6 +473,7 @@ impl FePage {
                     Some(W_AWAKEN_WIN) => {
                         st.irq.awaken_win &= !value;
                         st.shown &= !value;
+                        st.acks_trap = self.single_ack;
                         signal = true;
                     }
                     Some(W_AWAKEN_OTHER) if value & AWAKEN_CORE != 0 => {
@@ -456,6 +484,9 @@ impl FePage {
                             st.shown = 0;
                             st.retriggered = None;
                             self.note_marker_ack(t);
+                            signal = true;
+                        } else if st.acks_trap {
+                            st.irq.awaken_other &= !AWAKEN_CORE;
                             signal = true;
                         }
                     }
@@ -654,6 +685,10 @@ impl FePage {
     fn sync(&self, st: &mut State) -> (bool, [u32; WATCHED]) {
         let w: [u32; WATCHED] = std::array::from_fn(|i| self.watched(i).load(Ordering::Acquire));
         let changed = |i: usize| w[i] != self.expected[i].load(Ordering::Relaxed);
+        if st.acks_trap && (0..WATCHED).any(changed) {
+            // A store that did not trap: the page is writable after all, markers again.
+            st.acks_trap = false;
+        }
         let mut acked = false;
         for h in 0..MAX_HEADS {
             if changed(W_EN + h) {
@@ -721,6 +756,9 @@ impl FePage {
         let marker = st.marker.is_some();
         match i {
             i if i < W_AWAKEN_WIN => st.irq.evt[i - W_EVT] | TAG,
+            W_AWAKEN_WIN if !marker && st.acks_trap => st.irq.awaken_win,
+            W_AWAKEN_OTHER if !marker && st.acks_trap => st.irq.awaken_other | TAG,
+            W_CTRL if !marker && st.acks_trap => st.irq.ctrl_disp(),
             W_AWAKEN_WIN => {
                 if marker {
                     st.shown
@@ -748,7 +786,7 @@ impl FePage {
     /// next scan.
     fn publish(&self, st: &mut State, seen: &[u32; WATCHED]) {
         if self.exact_readonly() { self.publish_exact(st); return; }
-        if st.marker.is_none() && (st.irq.awaken_win != 0 || st.irq.awaken_other != 0) {
+        if st.marker.is_none() && !st.acks_trap && (st.irq.awaken_win != 0 || st.irq.awaken_other != 0) {
             st.shown = st.irq.awaken_win;
             let now = Instant::now();
             st.marker = Some(now);
@@ -872,12 +910,16 @@ mod tests {
     }
 
     fn page_mode(mode: Mode) -> (Arc<IntrPage>, Arc<FePage>, Arc<AtomicU64>) {
+        page_config(mode, Config::default())
+    }
+
+    fn page_config(mode: Mode, config: Config) -> (Arc<IntrPage>, Arc<FePage>, Arc<AtomicU64>) {
         let intr = IntrPage::create(
             16 << 20,
             0x00B8_1000,
             crate::fixture::rtx2070().chip.data().identity,
             IntrShared::new(),
-            Config::default(),
+            config,
         )
         .unwrap();
         let n = Arc::new(AtomicU64::new(0));
@@ -1112,6 +1154,123 @@ mod tests {
         assert!(!fe.dirty());
         assert!(!fe.scan());
         assert!(fe.summary().contains("inconsistencies: none"));
+    }
+
+    /// The driver's awaken service (`kdispServiceAwakenIntr_v03_00`) against a page whose
+    /// stores trap; returns the number of trapped stores.
+    fn service_awaken(fe: &FePage) -> u32 {
+        let mut traps = 0;
+        if fe.read32(FE_RM_INTR_STAT_CTRL_DISP) & CTRL_DISP_AWAKEN == 0 {
+            return traps;
+        }
+        let win = fe.read32(FE_EVT_STAT_AWAKEN_WIN);
+        if win != 0 {
+            fe.write(FE_EVT_STAT_AWAKEN_WIN, &win.to_le_bytes());
+            traps += 1;
+        }
+        if fe.read32(FE_EVT_STAT_AWAKEN_OTHER) & AWAKEN_CORE != 0 {
+            fe.write(FE_EVT_STAT_AWAKEN_OTHER, &AWAKEN_CORE.to_le_bytes());
+            traps += 1;
+        }
+        traps
+    }
+
+    /// A flip costs two trapped acks with the marker and one with the switch, after the
+    /// first flip showed that the acks trap; the reactor has no marker to spin for. The core
+    /// channel's own awaken keeps its ack.
+    #[test]
+    fn single_ack_drops_the_marker_when_the_acks_trap() {
+        for on in [false, true] {
+            let cfg = Config { display_single_ack: on, ..Config::default() };
+            let (_intr, fe, raises) = page_config(Mode::LegacyTagged, cfg);
+            fe.update(|i| i.awaken_win |= 0x40);
+            assert!(fe.busy(Instant::now()));
+            assert_eq!(service_awaken(&fe), 2, "the first flip still has its marker");
+            for _ in 0..5 {
+                fe.update(|i| i.awaken_win |= 0x40);
+                assert_eq!(fe.busy(Instant::now()), !on);
+                assert_eq!(service_awaken(&fe), if on { 1 } else { 2 });
+                assert!(!fe.irq().pending());
+                assert_eq!(fe.read32(FE_RM_INTR_STAT_CTRL_DISP), 0);
+            }
+            fe.update(|i| i.awaken_other |= AWAKEN_CORE);
+            assert_eq!(service_awaken(&fe), 1);
+            assert!(!fe.irq().pending());
+            assert_eq!(raises.load(Ordering::Relaxed), 0, "nothing was left pending");
+            assert_eq!(fe.stats.markers.load(Ordering::Relaxed), if on { 1 } else { 7 });
+            assert_eq!(
+                fe.stats.marker_acks.load(Ordering::Relaxed),
+                fe.stats.markers.load(Ordering::Relaxed)
+            );
+            assert!(!fe.dirty());
+            assert!(fe.summary().contains("inconsistencies: none"));
+        }
+    }
+
+    /// Without the marker an awaken that comes between the guest's read and its ack is not
+    /// lost: another window's bit survives the ack and raises again; the same window's is
+    /// merged with the one being acknowledged, as on the card.
+    #[test]
+    fn single_ack_keeps_an_awaken_that_races_the_ack() {
+        let cfg = Config { display_single_ack: true, ..Config::default() };
+        let (_intr, fe, raises) = page_config(Mode::LegacyTagged, cfg);
+        fe.update(|i| i.awaken_win |= 0x40);
+        service_awaken(&fe);
+        fe.update(|i| i.awaken_win |= 0x40);
+        let read = fe.read32(FE_EVT_STAT_AWAKEN_WIN);
+        fe.update(|i| i.awaken_win |= 0x42);
+        assert_eq!(fe.read32(FE_EVT_STAT_AWAKEN_WIN), 0x42, "shown at once");
+        fe.write(FE_EVT_STAT_AWAKEN_WIN, &read.to_le_bytes());
+        assert_eq!(fe.irq().awaken_win, 2);
+        assert_eq!(fe.read32(FE_RM_INTR_STAT_CTRL_DISP), CTRL_DISP_AWAKEN);
+        assert_eq!(raises.load(Ordering::Relaxed), 1);
+        assert_eq!(service_awaken(&fe), 1);
+        assert!(!fe.irq().pending());
+        assert_eq!(raises.load(Ordering::Relaxed), 1);
+    }
+
+    /// The markers stay while no window ack has trapped, and come back after a reset and
+    /// after a store that did not trap (a writable page, where the echo cannot be seen).
+    #[test]
+    fn single_ack_falls_back_to_the_marker() {
+        assert_eq!(single_ack_requested(None, None), Ok(false));
+        assert_eq!(single_ack_requested(Some("1"), Some(Mode::LegacyTagged)), Ok(true));
+        assert!(single_ack_requested(Some("1"), Some(Mode::ExactReadOnly)).is_err());
+        assert!(single_ack_requested(Some("1"), None).unwrap_err().contains(DISPLAY_PAGE_ENV));
+        assert!(single_ack_requested(Some("2"), Some(Mode::LegacyTagged)).is_err());
+
+        let cfg = Config { display_single_ack: true, ..Config::default() };
+        let (_intr, fe, _) = page_config(Mode::LegacyTagged, cfg);
+        // A writable page: every flip keeps its marker.
+        for _ in 0..2 {
+            fe.update(|i| i.awaken_win |= 0x40);
+            assert_ne!(load(&fe, FE_EVT_STAT_AWAKEN_OTHER) & AWAKEN_CORE, 0);
+            store(&fe, FE_EVT_STAT_AWAKEN_OTHER, AWAKEN_CORE);
+            fe.scan();
+            assert!(!fe.irq().pending());
+        }
+        let trapped = || {
+            fe.update(|i| i.awaken_win |= 0x40);
+            service_awaken(&fe);
+            fe.update(|i| i.awaken_win |= 0x40);
+            assert_eq!(service_awaken(&fe), 1);
+        };
+        trapped();
+        fe.attach(FeIrq::new(4));
+        fe.update(|i| i.awaken_win |= 0x40);
+        assert_eq!(service_awaken(&fe), 2, "after a reset");
+        trapped();
+        // The vblank ack through memory with a window awaken pending: the scan applies it
+        // and shows the awaken under a marker.
+        fe.update(|i| {
+            i.evt[3] |= LAST_DATA;
+            i.awaken_win |= 0x40;
+        });
+        store(&fe, FE_EVT_STAT_HEAD_TIMING + H3, LAST_DATA);
+        assert!(fe.scan());
+        assert_eq!(fe.irq().evt[3], 0);
+        assert!(fe.busy(Instant::now()));
+        assert_ne!(load(&fe, FE_EVT_STAT_AWAKEN_OTHER) & AWAKEN_CORE, 0);
     }
 
     /// With the read-only page every ack is trapped: `write` counts them and feeds the

@@ -35,6 +35,8 @@ page: a Linux guest stores to it as memory (tagged mode), a Windows guest's stor
   eventfd.
 - Level semantics: while an enabled vector is pending, every re-arm sends the MSI again, as on
   the card. A handler that re-arms without an ack therefore loops.
+- The tagged page answers the re-arm only with `CARAXES_INTR_TAGGED_REARM=1` (opt-in), with a
+  growing pause after the first MSI; else its 10 ms watchdog does ([intr-page.md](../vfio/intr-page.md) §4).
 - `CARAXES_MSI_REARM_IOEVENTFD=1` (opt-in) makes the re-arm write an ioeventfd without
   datamatch, read by the token reactor; it needs the token pool or the guest tokens.
 
@@ -73,7 +75,8 @@ page: a Linux guest stores to it as memory (tagged mode), a Windows guest's stor
   the other acks trap to a route served off the device lock. They are no BAR1 pool sync point
   ([research: vblank-path-2026-09-29](../research/vblank-path-2026-09-29.md)).
 - The window AWAKEN, whose ack is an echo memory cannot see, is published with a CORE marker
-  whose `CORE_RESET` acknowledges exactly the bits shown.
+  whose `CORE_RESET` acknowledges exactly the bits shown. That is a second trap per flip on the
+  read-only page; `CARAXES_DISPLAY_SINGLE_ACK=1` (opt-in) drops the marker there.
 - The display vector is raised only while the front end's interrupt line is asserted after a
   tick: a raise with nothing pending made the KMD's handler leave the leaf, and exact mode then
   re-sent the MSI at every re-arm (windows-findings, Cloud Hypervisor step 11).

@@ -62,6 +62,11 @@ pub struct Config {
     pub sleep_ms: i32,
     /// The watchdog period; `None` turns it off.
     pub retrigger: Option<Duration>,
+    /// The tagged display answers the guest's MSI re-arm ([`TAGGED_REARM_ENV`]).
+    pub tagged_rearm: bool,
+    /// The display page drops its marker once the guest's window acks trap
+    /// (display/fe_page.rs `SINGLE_ACK_ENV`).
+    pub display_single_ack: bool,
 }
 
 impl Default for Config {
@@ -69,6 +74,8 @@ impl Default for Config {
         Config {
             sleep_ms: 1,
             retrigger: Some(Duration::from_millis(10)),
+            tagged_rearm: false,
+            display_single_ack: false,
         }
     }
 }
@@ -88,11 +95,25 @@ pub const DIRECT_ENV: &str = "CARAXES_INTR_DIRECT";
 /// `CARAXES_INTR_DIRECT`: whether the direct completion is asked for; refused without the
 /// page (`page_on`) rather than ignored.
 pub fn direct_requested(v: Option<&str>, page_on: bool) -> Result<bool, String> {
+    switch_requested(DIRECT_ENV, v, page_on)
+}
+
+/// The MSI re-arm with the tagged display (docs/vfio/intr-page.md §4): the device sends the
+/// MSI of a vector the guest left pending at the guest's re-arm, as the card and the exact
+/// display do, instead of up to one watchdog period later. Needs the page.
+pub const TAGGED_REARM_ENV: &str = "CARAXES_INTR_TAGGED_REARM";
+
+/// `CARAXES_INTR_TAGGED_REARM`, as [`direct_requested`].
+pub fn tagged_rearm_requested(v: Option<&str>, page_on: bool) -> Result<bool, String> {
+    switch_requested(TAGGED_REARM_ENV, v, page_on)
+}
+
+fn switch_requested(name: &str, v: Option<&str>, page_on: bool) -> Result<bool, String> {
     match v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("0") {
         "0" | "off" => Ok(false),
         "1" | "on" if page_on => Ok(true),
-        "1" | "on" => Err(format!("{DIRECT_ENV}=1 needs the interrupt page (--host-exec)")),
-        v => Err(format!("{DIRECT_ENV}={v:?}: 0 or 1")),
+        "1" | "on" => Err(format!("{name}=1 needs the interrupt page (--host-exec)")),
+        v => Err(format!("{name}={v:?}: 0 or 1")),
     }
 }
 
@@ -339,6 +360,16 @@ struct State {
     again: [u32; LEAVES],
     /// When an enabled vector was last seen pending with no ack or MSI since (watchdog).
     stale_since: Option<Instant>,
+    /// When the watchdog last wrote an MSI with no ack since ([`Stats::watchdog_served`]).
+    watchdog_at: Option<Instant>,
+    /// Tagged display: guest re-arms with an enabled vector pending and no ack or other MSI
+    /// since the first of them, and how long the next MSI waits ([`IntrPage::rearm_tagged`]).
+    unserviced: u32,
+    retry: Option<Duration>,
+    /// Tagged display: vectors the guest has cleared in `LEAF_EN_CLEAR` with no enabling
+    /// store seen since. The page shows them enabled all the same ([`IntrPage::scan`]); only
+    /// the re-arm and the watchdog's count ask ([`State::unmasked`]).
+    leaf_masked: [u32; LEAVES],
     logged: u32,
     /// Trapped stores traced since the last reset or the switch to exact mode (the first
     /// [`STORES_TRACED`] of each, for a driver's (re-)initialisation).
@@ -355,8 +386,26 @@ struct State {
     withdrawals_logged: u32,
 }
 
+impl State {
+    /// Whether a vector is pending that the guest has masked neither at its leaf nor at the
+    /// top, as far as the tagged display can tell.
+    fn unmasked(&self) -> bool {
+        let m = &self.model;
+        (0..LEAVES).any(|i| {
+            m.leaf[i] & m.leaf_en[i] & !self.leaf_masked[i] != 0 && m.top_en & (1 << (i / 2)) != 0
+        })
+    }
+}
+
 /// Trapped stores traced after each reset (and after the switch to exact mode).
 const STORES_TRACED: u32 = 256;
+
+/// The tagged display's wait after a re-arm that found the vector unserviced a second time,
+/// doubled at each further one up to the watchdog's period ([`IntrPage::rearm_tagged`]).
+const REARM_RETRY: Duration = Duration::from_millis(1);
+
+/// An ack this soon after a watchdog MSI counts as the interrupt the watchdog delivered late.
+const WATCHDOG_SERVED: Duration = Duration::from_millis(1);
 
 /// Re-arms of pending host hints without an ack after which the handler counts as not
 /// servicing them ([`IntrPage::rearm`]). A handler that services a vector acknowledges it
@@ -384,12 +433,21 @@ pub struct Stats {
     /// SET attempts with pending leaf bits but no top-enabled pending subtree.
     pub msi_edge_top_masked: AtomicU64,
     pub msi_watchdog: AtomicU64,
+    /// Watchdog MSIs the guest acknowledged a vector for within [`WATCHDOG_SERVED`]: it had
+    /// been waiting for them. The others found a guest that was busy or not servicing.
+    pub watchdog_served: AtomicU64,
+    /// Watchdog MSIs with the tagged display while the guest had masked every pending vector
+    /// ([`State::unmasked`]): repeats the card would not send, nothing was late.
+    pub watchdog_masked: AtomicU64,
     pub msi_refused: AtomicU64,
     pub cas_retries: AtomicU64,
     /// Guest MSI re-arm writes (`NV_XVE_CYA_2`) taken without the device mutex, and the
     /// MSIs they sent (at most one per coalesced eventfd wake).
     pub rearms: AtomicU64,
     pub msi_rearm: AtomicU64,
+    /// Tagged display: MSIs sent [`State::retry`] after a re-arm that found the vector
+    /// unserviced again.
+    pub msi_retry: AtomicU64,
     /// Host hints withdrawn at a re-arm, and their raises dropped while muted.
     pub withdrawn: AtomicU64,
     pub muted_raises: AtomicU64,
@@ -492,6 +550,10 @@ impl IntrPage {
                 table_en: [0; LEAVES],
                 again: [0; LEAVES],
                 stale_since: None,
+                watchdog_at: None,
+                unserviced: 0,
+                retry: None,
+                leaf_masked: [0; LEAVES],
                 logged: 0,
                 stores_traced: 0,
                 hint: [0; LEAVES],
@@ -600,8 +662,9 @@ impl IntrPage {
     /// The RM's MSI re-arm (`kbifRearmMSI_GM107`, kernel_bif_gm107.c:129-150: a write of
     /// `NV_PCFG` + `NV_XVE_CYA_2`, "HW only looks at the offset", at the end of every
     /// interrupt service): the card sends its MSI again while an enabled interrupt is still
-    /// pending. Exact mode does that; the tagged display leaves the retrigger to its watchdog
-    /// as before. Needs no device mutex (docs/caraxes/display-own-clock.md §2.4).
+    /// pending. Exact mode does that; the tagged display with [`TAGGED_REARM_ENV`]
+    /// ([`Self::rearm_tagged`]), else it leaves the retrigger to its watchdog. Needs no
+    /// device mutex (docs/caraxes/display-own-clock.md §2.4).
     ///
     /// Host hints ([`Self::set_hint_vectors`]): the card raises an engine's non-stall vector
     /// only for its own driver's work, while the host engines' non-stall events the device
@@ -630,7 +693,7 @@ impl IntrPage {
             Some(n.saturating_add(writes))
         });
         if !self.exact() {
-            return false;
+            return self.config.tagged_rearm && self.rearm_tagged(Instant::now());
         }
         let mut st = self.lock();
         if st.model.top() & st.model.top_en == 0 {
@@ -661,6 +724,66 @@ impl IntrPage {
             &self.stats.msi_refused
         });
         msi
+    }
+
+    /// Whether the page takes the guest's MSI re-arm in place of the device model. The
+    /// model's own tree (`IntrTree`) has no enables while the page is attached, so it never
+    /// has an MSI of its own to send at the re-arm.
+    pub fn takes_rearm(&self) -> bool {
+        self.exact() || self.config.tagged_rearm
+    }
+
+    /// The re-arm with the tagged display. The guest leaves an enabled vector pending when
+    /// its handler could not take the RM lock (the release enables the interrupts before it
+    /// frees the lock, locks.c `_rmGpuLocksRelease`, so the MSI of that store can come too
+    /// early), or when it acknowledged two vectors of one leaf between two scans (the page
+    /// keeps the last store). It services the vector at the next MSI, so the first re-arm
+    /// that finds one sends it at once.
+    ///
+    /// The guest's masks are seen late here, so unlike the card's a re-arm's MSI can reach
+    /// a handler that has them set and only re-arms again. Further re-arms without an ack
+    /// or another MSI in between therefore wait for [`Self::tick`]: [`REARM_RETRY`] doubled
+    /// each time up to the watchdog's period. That also bounds a handler that never
+    /// services the vector (the exact display's `withdraw`) to the watchdog's rate.
+    fn rearm_tagged(&self, now: Instant) -> bool {
+        // The acks the guest stored before the re-arm, and what they pend again.
+        if self.scan().msi {
+            return true;
+        }
+        let mut st = self.lock();
+        if !st.unmasked() {
+            return false;
+        }
+        st.unserviced = st.unserviced.saturating_add(1);
+        if st.unserviced > 1 {
+            if st.retry.is_none() {
+                let wait = REARM_RETRY * (1 << (st.unserviced - 2).min(8));
+                st.retry = Some(self.config.retrigger.map_or(wait, |p| wait.min(p)));
+                st.stale_since = Some(now);
+            }
+            return false;
+        }
+        st.stale_since = None;
+        drop(st);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let msi = self.shared.signal_msi();
+        bump(if msi {
+            &self.stats.msi_rearm
+        } else {
+            &self.stats.msi_refused
+        });
+        msi
+    }
+
+    /// The guest acknowledged a vector (`acked`) or an MSI went out for a raise or a store:
+    /// the watchdog and the re-arm's retries start over.
+    fn progress(&self, st: &mut State, acked: bool) {
+        st.stale_since = None;
+        st.unserviced = 0;
+        st.retry = None;
+        if acked && st.watchdog_at.take().is_some_and(|t| t.elapsed() < WATCHDOG_SERVED) {
+            bump(&self.stats.watchdog_served);
+        }
     }
 
     /// The host engines' non-stall vectors (mirror.rs `hint_vectors`): notifications the
@@ -834,6 +957,10 @@ impl IntrPage {
         st.muted_since = None;
         st.again = [0; LEAVES];
         st.stale_since = None;
+        st.watchdog_at = None;
+        st.unserviced = 0;
+        st.retry = None;
+        st.leaf_masked = [0; LEAVES];
         st.stores_traced = 0;
         if exact {
             self.shared
@@ -1194,7 +1321,7 @@ impl IntrPage {
             });
         }
         if acked || msi {
-            st.stale_since = None;
+            self.progress(&mut st, acked);
         }
     }
 
@@ -1291,6 +1418,7 @@ impl IntrPage {
             // intrEnableTopNonstall): a re-arm, as the edge of the trapped tree is.
             for i in 0..LEAVES {
                 if w[W_EN_CLEAR + i] != 0 {
+                    st.leaf_masked[i] |= w[W_EN_CLEAR + i] & !TAG;
                     bump(&self.stats.en_clear);
                 }
                 if changed(W_EN_SET + i) {
@@ -1299,8 +1427,13 @@ impl IntrPage {
                         self.odd(&mut st, Odd::TagInEnable);
                     }
                     st.model.leaf_en[i] |= v & !TAG;
+                    st.leaf_masked[i] &= !v;
                     rearm_by_set = true;
                     bump(&self.stats.en_set);
+                } else if changed(W_TOP_EN_SET) {
+                    // A lock release enables its leaves as well, and a store of the value
+                    // shown cannot be seen.
+                    st.leaf_masked[i] = 0;
                 }
             }
             if w[W_TOP_EN_CLEAR] != 0 {
@@ -1308,7 +1441,16 @@ impl IntrPage {
                 bump(&self.stats.top_en_clear);
             }
             if changed(W_TOP_EN_SET) {
-                st.model.top_en |= w[W_TOP_EN_SET] & SUBTREES;
+                // A lock release stores the stall subtrees and the non-stall one right after
+                // each other (docs/vfio/intr-page.md §4) and the word keeps the last store,
+                // so with the re-arm any store counts for every subtree. One too many costs
+                // an MSI the guest finds nothing for; one too few masks a vector until the
+                // watchdog.
+                st.model.top_en |= if self.config.tagged_rearm {
+                    SUBTREES
+                } else {
+                    w[W_TOP_EN_SET] & SUBTREES
+                };
                 rearm_by_set = true;
                 bump(&self.stats.top_en_set);
             }
@@ -1430,7 +1572,7 @@ impl IntrPage {
             }
         }
         if acked || msi {
-            st.stale_since = None;
+            self.progress(&mut st, acked);
         }
         let ns = t0.elapsed().as_nanos() as u64;
         if ns > self.stats.slow_ns_max.load(Ordering::Relaxed) {
@@ -1483,15 +1625,19 @@ impl IntrPage {
             st.stale_since = None;
             return false;
         }
+        // The retry of an unserviced re-arm comes sooner, unless the guest has masked the
+        // vector since; its unmasking store sends the MSI then.
+        let retry = st.retry.filter(|_| st.unmasked());
         match st.stale_since {
             None => {
                 st.stale_since = Some(now);
                 false
             }
-            Some(t) if now.saturating_duration_since(t) >= period => {
+            Some(t) if now.saturating_duration_since(t) >= retry.unwrap_or(period) => {
+                let masked = !exact && !st.unmasked();
                 // Late, not lost: every subtree enabled again (the tagged display's lost
-                // enables), the MSI again.
-                if !exact {
+                // enables; none are lost with the re-arm, see `scan`), the MSI again.
+                if !exact && !self.config.tagged_rearm {
                     st.model.top_en |= SUBTREES;
                 }
                 let d = st.model.display(W_TOP_EN_SET, self.exact());
@@ -1503,12 +1649,19 @@ impl IntrPage {
                     self.expected[W_TOP_EN_SET].store(d, Ordering::Relaxed);
                 }
                 st.stale_since = Some(now);
+                st.retry = None;
                 std::sync::atomic::fence(Ordering::SeqCst);
                 let msi = self.shared.signal_msi();
-                bump(if msi {
-                    &self.stats.msi_watchdog
-                } else {
+                bump(if !msi {
                     &self.stats.msi_refused
+                } else if retry.is_some() {
+                    &self.stats.msi_retry
+                } else {
+                    st.watchdog_at = Some(now);
+                    if masked {
+                        bump(&self.stats.watchdog_masked);
+                    }
+                    &self.stats.msi_watchdog
                 });
                 msi
             }
@@ -1527,7 +1680,7 @@ impl IntrPage {
             .map(|(what, n)| format!("{} x {what}", l(n)))
             .collect();
         format!(
-            "intr page: {} scan(s) with work (slowest {:.1} us); guest stores applied: {} ack(s), {} LEAF_EN_SET, {} LEAF_EN_CLEAR, {} TOP_EN_SET, {} TOP_EN_CLEAR, {} trigger(s); {} raise fold(s) ({} coalesced while pending, {} pended again at the ack); MSIs: {} for raises, {} re-arms (a set store while a vector is pending), {} SET re-arms suppressed by top mask, {} by the watchdog, {} at an MSI re-arm ({} re-arm(s)), {} not written (MSI off or no eventfd); host non-stall hints withdrawn from a handler that re-armed without servicing them: {} ({} raise(s) muted); {} trapped access(es) served without the device mutex; {} compare-and-swap(s) lost to a guest store; inconsistencies: {}\n",
+            "intr page: {} scan(s) with work (slowest {:.1} us); guest stores applied: {} ack(s), {} LEAF_EN_SET, {} LEAF_EN_CLEAR, {} TOP_EN_SET, {} TOP_EN_CLEAR, {} trigger(s); {} raise fold(s) ({} coalesced while pending, {} pended again at the ack); MSIs: {} for raises, {} re-arms (a set store while a vector is pending), {} SET re-arms suppressed by top mask, {} by the watchdog ({} of them acknowledged within 1 ms, {} with every pending vector masked by the guest), {} at an MSI re-arm ({} re-arm(s)), {} not written (MSI off or no eventfd); host non-stall hints withdrawn from a handler that re-armed without servicing them: {} ({} raise(s) muted); {} trapped access(es) served without the device mutex; {} compare-and-swap(s) lost to a guest store; inconsistencies: {}\n",
             l(&s.scans),
             l(&s.slow_ns_max) as f64 / 1000.0,
             l(&s.acks),
@@ -1543,6 +1696,8 @@ impl IntrPage {
             l(&s.msi_edge),
             l(&s.msi_edge_top_masked),
             l(&s.msi_watchdog),
+            l(&s.watchdog_served),
+            l(&s.watchdog_masked),
             l(&s.msi_rearm),
             l(&s.rearms),
             l(&s.msi_refused),
@@ -1555,6 +1710,13 @@ impl IntrPage {
             format!(
                 "intr page direct: {} raise(s) folded and signalled on the raising thread ({DIRECT_ENV}=1)\n",
                 l(&self.shared.direct_scans)
+            )
+        } else {
+            String::new()
+        } + &if self.config.tagged_rearm {
+            format!(
+                "intr page re-arm: {} MSI(s) sent 1 ms or more after a re-arm that found the vector unserviced again ({TAGGED_REARM_ENV}=1)\n",
+                l(&s.msi_retry)
             )
         } else {
             String::new()
@@ -2576,6 +2738,7 @@ mod tests {
         let cfg = Config {
             sleep_ms: 1,
             retrigger: Some(Duration::from_millis(10)),
+            ..Config::default()
         };
         let (p, shared, mut msi, _) = page(cfg);
         store(&p, LEAF_EN_SET + 24, 0x1);
@@ -2610,11 +2773,324 @@ mod tests {
         let (q, _, _, _) = page(Config {
             sleep_ms: 1,
             retrigger: None,
+            ..Config::default()
         });
         store(&q, LEAF_EN_SET, 1);
         store(&q, LEAF_TRIGGER, 0);
         q.scan();
         assert!(!q.tick(t0) && !q.tick(t0 + Duration::from_secs(1)));
+    }
+
+    fn tagged_rearm() -> Config {
+        Config { tagged_rearm: true, ..Config::default() }
+    }
+
+    /// Off by default and then without effect; refused without the page.
+    #[test]
+    fn the_tagged_rearm_is_a_switch() {
+        assert_eq!(tagged_rearm_requested(None, false), Ok(false));
+        assert_eq!(tagged_rearm_requested(Some("1"), true), Ok(true));
+        assert!(tagged_rearm_requested(Some("1"), false).unwrap_err().contains(TAGGED_REARM_ENV));
+        assert!(tagged_rearm_requested(Some("yes"), true).is_err());
+        assert!(!requested(true).unwrap().tagged_rearm);
+
+        let (p, shared, mut msi, _) = page(Config::default());
+        assert!(!p.takes_rearm());
+        store(&p, LEAF_EN_SET, 0x10);
+        store(&p, TOP_EN_SET, 1);
+        p.scan();
+        assert!(shared.raise(4));
+        p.scan();
+        assert_eq!(count(&mut msi), 1);
+        assert!(!p.rearm());
+        assert_eq!(count(&mut msi), 0);
+        assert!(!p.summary().contains(TAGGED_REARM_ENV));
+
+        let (p, _, _, _) = page(tagged_rearm());
+        assert!(p.takes_rearm());
+        assert!(p.summary().contains(TAGGED_REARM_ENV));
+    }
+
+    /// A stall vector (GSP, 192) raised under the RM lock. The lock's holder cleared the
+    /// stall subtree, the handler cannot take the lock and only re-arms: no MSI while
+    /// masked, as on the card. The release stores 0xfffffffe and 1 before a scan and frees
+    /// the lock last, so the MSI of these stores finds it still taken: the re-arm of that
+    /// handler sends the next one at once, without the watchdog.
+    #[test]
+    fn tagged_rearm_delivers_a_vector_raised_while_masked() {
+        let (p, shared, mut msi, _) = page(tagged_rearm());
+        store(&p, LEAF_EN_SET + 24, 1);
+        store(&p, TOP_EN_SET, 0xFFFF_FFFE);
+        p.scan();
+        store(&p, TOP_EN_CLEAR, 8);
+        p.scan();
+        assert_eq!(p.model().top_en, SUBTREES & !8);
+        assert!(shared.raise(192));
+        assert!(p.scan().msi, "the raise's own MSI, as without the re-arm");
+        assert_eq!(count(&mut msi), 1);
+        for _ in 0..3 {
+            assert!(!p.rearm(), "masked");
+        }
+        assert_eq!(count(&mut msi), 0);
+        store(&p, TOP_EN_SET, 0xFFFF_FFFE);
+        store(&p, TOP_EN_SET, 1);
+        assert!(p.scan().msi, "the release, though the page kept only its last store");
+        assert_eq!(count(&mut msi), 1);
+        assert!(p.rearm(), "the lock was not free yet: again");
+        assert_eq!(count(&mut msi), 1);
+        store(&p, LEAF + 24, 1);
+        assert!(!p.rearm(), "serviced");
+        assert_eq!(count(&mut msi), 0);
+        assert_eq!(p.stats.msi_rearm.load(Ordering::Relaxed), 1);
+        assert_eq!(p.stats.msi_edge_top_masked.load(Ordering::Relaxed), 0);
+    }
+
+    /// Windows' lock (LEAF_EN_CLEAR(2) = 3, LEAF_EN_CLEAR(4) = 0xffffffff, TOP_EN_CLEAR = 8)
+    /// masks the display vector (156) at its leaf only. While it is masked the re-arm sends
+    /// nothing for it, and the watchdog's repeats are counted as such. An enabling store
+    /// ends the mask, also one the page cannot show, by the release's TOP_EN_SET.
+    #[test]
+    fn tagged_rearm_respects_a_leaf_mask() {
+        let (p, shared, mut msi, _) = page(tagged_rearm());
+        store(&p, LEAF_EN_SET, 0x10);
+        store(&p, LEAF_EN_SET + 16, 0x3000_0000);
+        store(&p, TOP_EN_SET, 1);
+        p.scan();
+        let lock = || {
+            store(&p, LEAF_EN_CLEAR + 8, 3);
+            store(&p, LEAF_EN_CLEAR + 16, 0xFFFF_FFFF);
+            store(&p, TOP_EN_CLEAR, 8);
+            p.scan();
+        };
+        lock();
+        assert!(shared.raise(156));
+        assert!(p.scan().msi, "the raise's own MSI, as without the re-arm");
+        for _ in 0..3 {
+            assert!(!p.rearm(), "masked at the leaf");
+        }
+        // The re-arm after an engine vector's ack finds only the masked one.
+        assert!(shared.raise(4));
+        assert!(p.scan().msi);
+        assert!(p.rearm(), "vector 4 is not masked");
+        store(&p, LEAF, 0x10);
+        assert!(!p.rearm());
+        assert_eq!(count(&mut msi), 3);
+        let t0 = Instant::now();
+        assert!(!p.tick(t0) && !p.tick(t0 + Duration::from_millis(9)), "no retry");
+        assert!(p.tick(t0 + Duration::from_millis(10)), "the watchdog, as ever");
+        assert_eq!(p.stats.watchdog_masked.load(Ordering::Relaxed), 1);
+        count(&mut msi);
+
+        // The release with the display's bit in the store: seen in the word.
+        store(&p, LEAF_EN_SET + 16, 0x1000_0000);
+        assert!(p.scan().msi);
+        assert!(p.rearm() && !p.rearm(), "one at once, then the retry");
+        // A release that leaves it masked, then one that stores the value shown.
+        lock();
+        store(&p, LEAF_EN_SET + 16, 0x2000_0000);
+        store(&p, TOP_EN_SET, 8);
+        p.scan();
+        assert!(!p.rearm(), "still masked");
+        store(&p, LEAF_EN_SET + 16, 0x3000_0000);
+        assert!(!p.dirty(), "not visible");
+        assert!(!p.rearm());
+        store(&p, TOP_EN_SET, 8);
+        p.scan();
+        assert!(p.rearm(), "the TOP_EN_SET store ends the mask");
+        store(&p, LEAF + 16, 0x1000_0000);
+        assert!(!p.rearm());
+
+        lock();
+        assert!(shared.raise(156));
+        p.scan();
+        p.reset();
+        store(&p, LEAF_EN_SET + 16, 0x3000_0000);
+        store(&p, TOP_EN_SET, 4);
+        p.scan();
+        assert!(shared.raise(156));
+        p.scan();
+        assert!(p.rearm(), "no mask survives a reset");
+        assert_eq!(p.stats.watchdog_masked.load(Ordering::Relaxed), 1);
+    }
+
+    /// A raise between the handler's ack and its re-arm costs one MSI, whether the reactor
+    /// saw the raise before the ack or after it.
+    #[test]
+    fn tagged_rearm_with_a_raise_between_ack_and_rearm() {
+        for raise_seen_first in [true, false] {
+            let (p, shared, mut msi, _) = page(tagged_rearm());
+            store(&p, LEAF_EN_SET, 0x10);
+            store(&p, TOP_EN_SET, 1);
+            p.scan();
+            assert!(shared.raise(4));
+            p.scan();
+            assert_eq!(count(&mut msi), 1);
+            if raise_seen_first {
+                assert!(shared.raise(4));
+                assert!(!p.scan().msi, "still pending: coalesced");
+                store(&p, LEAF, 0x10);
+            } else {
+                store(&p, LEAF, 0x10);
+                assert!(shared.raise(4));
+            }
+            assert!(p.rearm());
+            assert_eq!(count(&mut msi), 1, "raise seen first: {raise_seen_first}");
+            assert_eq!(load(&p, LEAF), 0x10 | TAG);
+            store(&p, LEAF, 0x10);
+            assert!(!p.rearm());
+            assert_eq!((count(&mut msi), load(&p, LEAF)), (0, TAG));
+        }
+    }
+
+    /// Two vectors of one leaf acknowledged one by one between two scans: the word keeps
+    /// the second ack, the first vector stays pending and later raises of it coalesce. The
+    /// re-arm brings the guest back for it at once; without, the watchdog does.
+    #[test]
+    fn tagged_rearm_recovers_a_lost_ack() {
+        for on in [true, false] {
+            let (p, shared, mut msi, _) = page(Config { tagged_rearm: on, ..Config::default() });
+            store(&p, LEAF_EN_SET, 0x30);
+            store(&p, TOP_EN_SET, 1);
+            p.scan();
+            assert!(shared.raise(4) && shared.raise(5));
+            p.scan();
+            assert_eq!(count(&mut msi), 1);
+            store(&p, LEAF, 0x10);
+            store(&p, LEAF, 0x20);
+            assert_eq!(p.rearm(), on);
+            p.scan();
+            assert_eq!(count(&mut msi), u64::from(on));
+            assert_eq!(load(&p, LEAF), 0x10 | TAG);
+            assert!(shared.raise(4));
+            assert!(!p.scan().msi, "coalesced");
+            if !on {
+                let t0 = Instant::now();
+                assert!(!p.tick(t0) && !p.tick(t0 + Duration::from_millis(9)));
+                assert!(p.tick(t0 + Duration::from_millis(10)), "10 ms late");
+            }
+            // The next ack pends the coalesced raise, with its MSI.
+            count(&mut msi);
+            store(&p, LEAF, 0x10);
+            p.rearm();
+            p.scan();
+            assert_eq!(count(&mut msi), 1);
+            assert_eq!(p.stats.watchdog_served.load(Ordering::Relaxed), u64::from(!on));
+        }
+    }
+
+    /// A handler that re-arms before its deferred work acknowledges: one MSI more, and
+    /// none after the ack.
+    #[test]
+    fn tagged_rearm_before_the_ack() {
+        let (p, shared, mut msi, _) = page(tagged_rearm());
+        store(&p, LEAF_EN_SET, 0x10);
+        store(&p, TOP_EN_SET, 1);
+        p.scan();
+        for _ in 0..100 {
+            assert!(shared.raise(4));
+            p.scan();
+            assert!(p.rearm());
+            assert_eq!(count(&mut msi), 2);
+            assert!(!p.rearm(), "the second handler finds it pending too: a retry");
+            store(&p, LEAF, 0x10);
+            assert!(!p.rearm());
+            assert!(!p.tick(Instant::now() + Duration::from_secs(1)), "the retry ended with the ack");
+            assert_eq!(count(&mut msi), 0);
+        }
+        assert_eq!(p.stats.msi_retry.load(Ordering::Relaxed), 0);
+    }
+
+    /// A vector the guest never services, re-armed at every MSI (C74, C78): the MSIs back
+    /// off to the watchdog's rate and nothing is withdrawn; the first ack ends the backoff.
+    #[test]
+    fn tagged_rearm_does_not_storm() {
+        let (p, shared, mut msi, _) = page(tagged_rearm());
+        p.set_hint_vectors(&[4]);
+        store(&p, LEAF_EN_SET, 0x10);
+        store(&p, TOP_EN_SET, 1);
+        p.scan();
+        assert!(shared.raise(4));
+        p.scan();
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut at = Vec::new();
+        for n in 0..1000 {
+            p.tick(ms(n));
+            while count(&mut msi) != 0 {
+                at.push(n);
+                p.rearm_tagged(ms(n));
+            }
+        }
+        assert_eq!(at[..8], [0, 0, 1, 3, 7, 15, 25, 35], "the raise, the re-arm, the retries");
+        assert_eq!(at.len(), 104);
+        assert_eq!(p.stats.msi_rearm.load(Ordering::Relaxed), 1);
+        assert_eq!(p.stats.msi_retry.load(Ordering::Relaxed), 102);
+        assert_eq!(p.stats.withdrawn.load(Ordering::Relaxed), 0);
+        assert_eq!(load(&p, LEAF), 0x10 | TAG, "still pending");
+        // A guest that re-arms in a loop without an interrupt sends no MSI by it and does
+        // not put the retry (from 995 ms) off either.
+        for n in 1000..1005 {
+            for _ in 0..1000 {
+                assert!(!p.rearm_tagged(ms(n)));
+            }
+            assert!(!p.tick(ms(n)));
+        }
+        assert_eq!(count(&mut msi), 0);
+        assert!(p.tick(ms(1005)));
+        assert_eq!(count(&mut msi), 1);
+        store(&p, LEAF, 0x10);
+        assert!(!p.rearm());
+        assert!(shared.raise(4));
+        p.scan();
+        assert!(p.rearm(), "at once again");
+        assert_eq!(count(&mut msi), 2);
+    }
+
+    /// A pending retry respects a mask the guest has set since, keeps to the watchdog's
+    /// period then, and does not survive a reset. With MSI off nothing is sent.
+    #[test]
+    fn tagged_rearm_retry_ends_with_a_mask_or_a_reset() {
+        let (p, shared, mut msi, _) = page(tagged_rearm());
+        let raise_and_retry = || {
+            store(&p, LEAF_EN_SET + 24, 1);
+            store(&p, TOP_EN_SET, 0xFFFF_FFFE);
+            p.scan();
+            assert!(shared.raise(192));
+            p.scan();
+            let t0 = Instant::now();
+            assert!(p.rearm_tagged(t0) && !p.rearm_tagged(t0));
+            t0
+        };
+        let t0 = raise_and_retry();
+        assert_eq!(count(&mut msi), 2);
+        store(&p, TOP_EN_CLEAR, 8);
+        p.scan();
+        assert!(!p.tick(t0 + Duration::from_millis(9)), "masked");
+        assert!(p.tick(t0 + Duration::from_millis(10)), "the watchdog, as ever");
+        assert_eq!(count(&mut msi), 1);
+        assert!(!p.rearm(), "and the mask is still known");
+        store(&p, TOP_EN_SET, 0xFFFF_FFFE);
+        assert!(p.scan().msi, "the unmasking store");
+        assert!(!p.tick(t0 + Duration::from_millis(11)), "the retry ended with that MSI");
+        store(&p, LEAF + 24, 1);
+        p.scan();
+        count(&mut msi);
+
+        let t0 = raise_and_retry();
+        assert_eq!(count(&mut msi), 2);
+        p.reset();
+        assert!(!p.tick(t0 + Duration::from_millis(1)) && !p.tick(t0 + Duration::from_secs(1)));
+        assert!(!p.rearm(), "nothing pending after the reset");
+        assert_eq!(count(&mut msi), 0);
+
+        shared.set_msi_enabled(false);
+        store(&p, LEAF_EN_SET + 24, 1);
+        store(&p, TOP_EN_SET, 0xFFFF_FFFE);
+        p.scan();
+        assert!(shared.raise(192));
+        assert!(!p.scan().msi && !p.rearm());
+        assert_eq!(count(&mut msi), 0);
+        assert_eq!(p.stats.msi_refused.load(Ordering::Relaxed), 2);
     }
 
     /// A guest store that lands between the reactor's read and its write-back is kept

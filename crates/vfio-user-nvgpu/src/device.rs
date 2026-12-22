@@ -293,7 +293,7 @@ pub fn spawn_token_reader_hooked(
             // The MSI re-arm with the interrupt page: taken by the page, never waiting for
             // the device mutex (`Routes`).
             let routed_rearm = match (rearm_at, routes.intr_page.as_ref()) {
-                (Some((i, _)), Some(p)) if p.exact() => {
+                (Some((i, _)), Some(p)) if p.takes_rearm() => {
                     rings.iter().find(|r| r.0 == i).map(|r| {
                         p.note_routed();
                         p.rearm_count(r.1);
@@ -487,9 +487,9 @@ impl Routes {
         let Some(p) = self.intr_page.as_ref() else {
             return false;
         };
-        // The re-arm only in exact mode: with the tagged page the trapped re-arm is also
-        // where the boot model's own pending MSI goes out (`after_write`), as before.
-        if self.is_rearm(region, offset) && p.exact() {
+        // The tagged page's re-arm only with its switch: else it goes to the device model
+        // (`after_write`), as before.
+        if self.is_rearm(region, offset) && p.takes_rearm() {
             p.note_routed();
             p.rearm();
             return true;
@@ -4166,6 +4166,83 @@ mod tests {
         assert_eq!(page.model().leaf[0], 0);
         assert_eq!(msi_r.read(&mut c).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!((held.rearm_wakeups, held.rearm_writes), (0, 0), "exact mode bypasses the fallback");
+        drop(held);
+    }
+
+    /// The tagged page's re-arm with `CARAXES_INTR_TAGGED_REARM=1` is the page's on both of
+    /// its ways, the trapped write and the ioeventfd, while the device mutex is held
+    /// elsewhere: the MSI of the vector the guest left pending goes out again.
+    #[test]
+    fn tagged_rearm_does_not_need_the_device_mutex() {
+        use std::io::{Read, Write};
+        let device = Arc::new(Mutex::new(rtx2070_device()));
+        let shared = crate::intr::IntrShared::new();
+        // SAFETY: a plain syscall; the new descriptor is checked and owned below.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(raw >= 0);
+        // SAFETY: this is the newly created descriptor.
+        let mut msi_r = unsafe { File::from_raw_fd(raw) };
+        shared.set_msi_fd(Some(msi_r.try_clone().unwrap()));
+        shared.set_msi_enabled(true);
+        let page = crate::intr_page::IntrPage::create(
+            16 << 20,
+            0x00B8_1000,
+            crate::fixture::rtx2070().chip.data().identity,
+            shared.clone(),
+            crate::intr_page::Config { tagged_rearm: true, ..Default::default() },
+        )
+        .unwrap();
+        page.enable_vectors(&[4, 5]);
+        let (_hook, wake) = crate::intr_page::PageHook::new(page.clone()).unwrap();
+        shared.attach_page(wake);
+        let rearm = 0x88704;
+        let routes = Routes { intr_page: Some(page.clone()), rearm: Some(rearm), ..Routes::default() };
+        let held = lock(&device);
+        let mut c = [0u8; 8];
+        for (vector, region, offset) in
+            [(4, VFIO_PCI_BAR0_REGION_INDEX, rearm), (5, VFIO_PCI_CONFIG_REGION_INDEX, NV_XVE_CYA_2)]
+        {
+            assert!(shared.raise(vector));
+            page.scan();
+            // The guest enables the subtree by a plain store (no trap: still tagged).
+            // SAFETY: a mapping of the page's own memfd at the tree page, as the guest's.
+            let tree = unsafe {
+                libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, page.raw_fd(), 0x00B8_1000)
+            };
+            assert_ne!(tree, libc::MAP_FAILED);
+            // SAFETY: TOP_EN_SET (0x608) inside the page just mapped.
+            unsafe { tree.cast::<u32>().add(0x608 / 4).write_volatile(1) };
+            // SAFETY: the mapping made above.
+            unsafe { libc::munmap(tree, 4096) };
+            page.scan();
+            msi_r.read_exact(&mut c).unwrap();
+            assert!(routes.write(region, offset, &0u32.to_le_bytes()));
+            assert!(!page.exact());
+            msi_r.read_exact(&mut c).unwrap();
+        }
+        let (sub, reader) = msi_rearm_sub_region(rearm).unwrap();
+        File::from(sub.fd.try_clone().unwrap()).write_all(&3u64.to_ne_bytes()).unwrap();
+        let before = page.stats.rearms.load(std::sync::atomic::Ordering::Relaxed);
+        let reactor = crate::poll::Reactor::new("test", crate::poll::Config::default(), None).unwrap();
+        let stats = spawn_token_reader_hooked(
+            device.clone(),
+            0xbb_0090,
+            Vec::new(),
+            Vec::new(),
+            reactor,
+            None,
+            Some((rearm, reader)),
+            None,
+            routes,
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        while page.stats.rearms.load(std::sync::atomic::Ordering::Relaxed) != before + 3 {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the reactor waited for the device");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        stats.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((held.rearm_wakeups, held.rearm_writes), (0, 0));
         drop(held);
     }
 
