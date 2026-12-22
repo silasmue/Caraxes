@@ -129,7 +129,7 @@ impl<'a> QueueMemory<'a> {
     /// Read the page table itself: `count` physical page addresses at `shared_pa`.
     pub fn read_page_table(mem: &GuestMemory, shared_pa: u64, count: u32) -> Option<Vec<u64>> {
         (0..count as u64)
-            .map(|i| mem.read_u64(shared_pa + 8 * i))
+            .map(|i| mem.read_u64(shared_pa.checked_add(8 * i)?))
             .collect()
     }
 
@@ -142,7 +142,7 @@ impl<'a> QueueMemory<'a> {
             };
             let in_page = (o % PAGE) as usize;
             let n = (PAGE as usize - in_page).min(buf.len() - done);
-            if !self.mem.read(pa + in_page as u64, &mut buf[done..done + n]) {
+            if !self.mem.read(pa.wrapping_add(in_page as u64), &mut buf[done..done + n]) {
                 return false;
             }
             done += n;
@@ -159,7 +159,7 @@ impl<'a> QueueMemory<'a> {
             };
             let in_page = (o % PAGE) as usize;
             let n = (PAGE as usize - in_page).min(data.len() - done);
-            if !self.mem.write(pa + in_page as u64, &data[done..done + n]) {
+            if !self.mem.write(pa.wrapping_add(in_page as u64), &data[done..done + n]) {
                 return false;
             }
             done += n;
@@ -479,7 +479,7 @@ impl QueueState {
         if cmd.version != 0
             || cmd.msg_size != 0x1000
             || cmd.msg_count == 0
-            || cmd.entry_off < cmd.rx_hdr_off + 4
+            || cmd.rx_hdr_off.checked_add(4).is_none_or(|e| cmd.entry_off < e)
         {
             return Err(format!("command queue header rejected: {cmd:?}"));
         }

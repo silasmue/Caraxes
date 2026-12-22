@@ -89,6 +89,26 @@ enum L2Op {
 /// operation and polls both bits until they read 0 (kmemsysDoCacheOp_GM107).
 const L2_OP_BUSY: u32 = 0b11;
 
+/// Bytes of one request, fixed part and parameters, and so of its reply: what the status queue
+/// holds back at most (`MAX_HELD` elements). A control or allocation says the size of its
+/// parameters in a guest's dword; RM itself takes at most 2 MiB from an unprivileged caller
+/// (param_copy.h:65 of 615).
+pub(crate) const MAX_REQUEST: usize = crate::msgq::MAX_HELD * crate::msgq::MAX_ELEMENT_SIZE;
+
+/// Requests kept in [`BootModel::unanswered`] at most.
+const MAX_UNANSWERED: usize = 1024;
+
+/// The dword at `o` of an RPC payload; 0 past the end of a payload that is short of the
+/// function's fixed part.
+fn dword(p: &[u8], o: usize) -> u32 {
+    p.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// The same for a qword.
+fn qword(p: &[u8], o: usize) -> u64 {
+    p.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
 /// `NV_RAMUSERD` is 512 bytes (dev_ram.ref; 8 channels per 4 KiB page): what GSP-RM
 /// clears when it takes over a client-provided USERD.
 const USERD_SIZE: usize = 512;
@@ -123,7 +143,8 @@ pub struct BootModel {
     queues: Option<QueueState>,
     /// The `GspSystemInfo` the CPU sent (kept for E4).
     pub system_info: Option<Vec<u8>>,
-    /// Requests the device could not answer, for the trace summary.
+    /// Requests the device could not answer, for the trace summary (the first
+    /// [`MAX_UNANSWERED`]).
     pub unanswered: Vec<String>,
     /// The RM user shared data page GSP-RM keeps (rusd.rs, `CARAXES_RUSD=1`).
     rusd: crate::rusd::Rusd,
@@ -2838,6 +2859,19 @@ impl BootModel {
                         }
                         _ => 0,
                     };
+                    // The parameters' size sizes the reply too: a size no reply can carry is
+                    // refused before anything is allocated for it.
+                    if needed > MAX_REQUEST {
+                        notes.push(format!(
+                            "{}: {needed} bytes, more than a reply can carry ({MAX_REQUEST}): refused",
+                            rpc::function_name(msg.header.function)
+                        ));
+                        let refused = RpcHeader::reply(&msg.header, crate::msgq::NV_ERR_INVALID_PARAM_STRUCT, 0);
+                        if let Err(e) = queues.send(&qm, &refused, &[]) {
+                            notes.push(format!("send: {e}"));
+                        }
+                        continue;
+                    }
                     // Only a first record at the maxRpcSize cap can be split (rpc.c:2082-2092);
                     // client allocations legitimately carry fewer bytes than paramsSize.
                     if msg.header.length as usize >= crate::ver::element_layout().max_rpc_size()
@@ -2970,8 +3004,7 @@ impl BootModel {
                         // guest's frame: the params at 40, or at 24 for 570.144
                         // (crate::ver::RmControlFrame).
                         let p = &msg.payload;
-                        let w =
-                            |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap_or([0; 4]));
+                        let w = |o: usize| dword(p, o);
                         let (h_object, cmd, size) = (
                             w(v::RM_CONTROL_H_OBJECT),
                             w(v::RM_CONTROL_CMD),
@@ -3100,7 +3133,7 @@ impl BootModel {
                                 a.note, a.status, a.label
                             ));
                         }
-                        if a.label == "unanswered" {
+                        if a.label == "unanswered" && self.unanswered.len() < MAX_UNANSWERED {
                             self.unanswered.push(a.note.clone());
                         }
                         if cmd & v::CMD_GSS_LEGACY_BIT != 0 && frame.rmctrl_flags.is_some() {
@@ -3116,8 +3149,7 @@ impl BootModel {
                         // rpc_gsp_rm_alloc_v03_00 (docs/caraxes/gsp-abi-610.md). The alloc
                         // status goes into rpc_result as well (gsp-rpc-protocol.md §5).
                         let p = &msg.payload;
-                        let w =
-                            |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap_or([0; 4]));
+                        let w = |o: usize| dword(p, o);
                         let (h_parent, h_object, h_class, size) = (
                             w(v::RM_ALLOC_H_PARENT),
                             w(v::RM_ALLOC_H_OBJECT),
@@ -3266,8 +3298,7 @@ impl BootModel {
                     rpc::FN_FREE => {
                         let p = &msg.payload;
                         // rpc_free_v03_00: an NVOS00 {hRoot, hObjectParent, hObjectOld, status}.
-                        let w =
-                            |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap_or([0; 4]));
+                        let w = |o: usize| dword(p, o);
                         let (h_client, h_object) = (w(v::FREE_H_ROOT), w(v::FREE_H_OBJECT));
                         // Mirror builds in flight the free may concern are committed first,
                         // so the free finds them built (execution.md §9.2).
@@ -3424,8 +3455,7 @@ impl BootModel {
                     rpc::FN_INIT_GSP_TRACE_CRASH_BUFFER => {
                         let p = &msg.payload;
                         let (a, s) = (v::CRASH_BUFFER_PA, v::CRASH_BUFFER_SIZE);
-                        let pa = u64::from_le_bytes(p[a..a + 8].try_into().unwrap_or([0; 8]));
-                        let size = u32::from_le_bytes(p[s..s + 4].try_into().unwrap_or([0; 4]));
+                        let (pa, size) = (qword(p, a), dword(p, s));
                         self.ctrl.crash_buffer = Some((pa, size));
                         notes.push(format!("init gsp trace crash buffer: pa {pa:#x} size {size:#x} [guest, recorded]"));
                         Some((rpc::NV_OK, msg.payload.clone()))
@@ -3438,9 +3468,7 @@ impl BootModel {
                             v::BAR_PDE_ENTRY_VALUE,
                             v::BAR_PDE_LEVEL_SHIFT,
                         );
-                        let bar = u32::from_le_bytes(p[b..b + 4].try_into().unwrap_or([0; 4]));
-                        let entry = u64::from_le_bytes(p[e..e + 8].try_into().unwrap_or([0; 8]));
-                        let shift = u32::from_le_bytes(p[s..s + 4].try_into().unwrap_or([0; 4]));
+                        let (bar, entry, shift) = (dword(p, b), qword(p, e), dword(p, s));
                         // BAR_2: the value is PDE3[0] of the root at bar2PdeBase.
                         let bar2 = bar == v::BAR_PDE_BAR_TYPE_BAR2;
                         let root = if bar2 {
@@ -3461,11 +3489,13 @@ impl BootModel {
                         Some((rpc::NV_OK, msg.payload.clone()))
                     }
                     _ => {
-                        self.unanswered.push(format!(
-                            "{} {}",
-                            rpc::function_name(h.function),
-                            rpc::describe(h.function, &msg.payload)
-                        ));
+                        if self.unanswered.len() < MAX_UNANSWERED {
+                            self.unanswered.push(format!(
+                                "{} {}",
+                                rpc::function_name(h.function),
+                                rpc::describe(h.function, &msg.payload)
+                            ));
+                        }
                         Some((rpc::NV_ERR_NOT_SUPPORTED, msg.payload.clone()))
                     }
                 };
@@ -3581,29 +3611,7 @@ impl BootModel {
         libos_args_pa: u64,
     ) -> Result<Vec<String>, String> {
         let mut notes = Vec::new();
-        let mut rmargs_pa = None;
-        for i in 0..16u64 {
-            let e = libos_args_pa + v::LIBOS_ARG_SIZE * i;
-            let id8 = mem
-                .read_u64(e + v::LIBOS_ARG_ID8)
-                .ok_or("libos args not mapped")?;
-            if id8 == 0 {
-                break;
-            }
-            let pa = mem.read_u64(e + v::LIBOS_ARG_PA).unwrap_or(0);
-            let size = mem.read_u64(e + v::LIBOS_ARG_REGION_SIZE).unwrap_or(0);
-            let name: String = id8
-                .to_be_bytes()
-                .iter()
-                .filter(|&&c| c != 0)
-                .map(|&c| c as char)
-                .collect();
-            notes.push(format!("libos arg {i}: {name:?} pa {pa:#x} size {size:#x}"));
-            if id8 == v::RMARGS_ID8 {
-                rmargs_pa = Some(pa);
-            }
-        }
-        let rmargs = rmargs_pa.ok_or("no RMARGS region in the libos init arguments")?;
+        let rmargs = Self::find_rmargs(mem, libos_args_pa, &mut notes)?;
         // MESSAGE_QUEUE_INIT_ARGUMENTS of message queue v0 (570 keeps 610's four fields).
         use crate::ver::v610::{
             MQ_CMD_QUEUE_OFFSET, MQ_PAGE_TABLE_ENTRY_COUNT, MQ_SHARED_MEM_PA, MQ_STAT_QUEUE_OFFSET,
@@ -3619,7 +3627,8 @@ impl BootModel {
         notes.push(format!(
             "rmargs: sharedMemPhysAddr {shared:#x} pages {count} cmdQueueOffset {cmd_off:#x} statQueueOffset {stat_off:#x}"
         ));
-        if count == 0 || count > 4096 || stat_off >= count as u64 * 4096 {
+        // The status queue holds its header page and at least one slot.
+        if count == 0 || count > 4096 || stat_off.saturating_add(0x2000) > count as u64 * 4096 {
             return Err(format!(
                 "implausible queue arguments: {count} pages, status at {stat_off:#x}"
             ));
@@ -4051,6 +4060,11 @@ impl BootModel {
 
     /// The RMARGS region among the libos init arguments at `libos_args_pa`.
     fn find_rmargs(mem: &GuestMemory, libos_args_pa: u64, notes: &mut Vec<String>) -> Result<u64, String> {
+        // No physical address is wider than 52 bits; offsets added to these cannot wrap then.
+        let wide = |pa: u64| pa >> 52 != 0;
+        if wide(libos_args_pa) {
+            return Err("libos args not mapped".into());
+        }
         let mut rmargs = None;
         for i in 0..16u64 {
             let e = libos_args_pa + v::LIBOS_ARG_SIZE * i;
@@ -4073,7 +4087,9 @@ impl BootModel {
                 rmargs = Some(pa);
             }
         }
-        rmargs.ok_or_else(|| "no RMARGS region in the libos init arguments".into())
+        rmargs
+            .filter(|pa| !wide(*pa))
+            .ok_or_else(|| "no RMARGS region in the libos init arguments".into())
     }
 
     /// Link message queue v2: check RMARGS (`GSP_ARGUMENTS_CACHED`, magic "GSP "), read

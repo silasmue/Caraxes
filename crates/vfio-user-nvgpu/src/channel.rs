@@ -2846,8 +2846,8 @@ impl Registry {
                     )))
                 };
                 match r {
-                    Ok(Some(n)) => notes.push(n),
-                    Ok(None) => {}
+                    Ok(Some(n)) if notes.len() < MAX_SEGMENT_NOTES => notes.push(n),
+                    Ok(_) => {}
                     Err(MethodError::Blocked(n)) => {
                         notes.push(n);
                         if diagnose && a == 0x1C {
@@ -4292,6 +4292,9 @@ enum Stop {
 /// What [`Registry::doorbell_holding`] hands the software executor's `MEM_OP` TLB
 /// invalidates to (the page directory each names, `None`: all); returns the trace notes.
 pub type OnInvalidates<'a> = dyn FnMut(&Registry, &mut GpuMem, &[Option<Target>]) -> Vec<String> + 'a;
+
+/// The notes one pushbuffer segment leaves: a segment may hold two million methods.
+const MAX_SEGMENT_NOTES: usize = 4096;
 
 /// Rounds of invalidate, shadow apply and continue per doorbell; a channel still stopped
 /// after them continues through the held-doorbell replay (its invalidates are handed over).
