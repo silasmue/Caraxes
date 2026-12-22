@@ -3374,17 +3374,16 @@ impl HostMemory {
                 self.free_failures.len()
             )];
         }
-        let (gone, keep): (Vec<Descriptor>, Vec<Descriptor>) = self
-            .descriptors
-            .iter()
-            .partition(|d| d.range.gpa >= gpa && d.range.gpa + d.range.size <= gpa + size);
-        self.descriptors = keep;
-        gone.into_iter()
-            .map(|d| match self.free_descriptor(d.handle) {
-                Ok(()) => format!("freed guest RAM descriptor {:#x} ({})", d.handle, d.range),
-                Err(e) => format!("ERROR freeing descriptor {:#x}: {e}", d.handle),
-            })
-            .collect()
+        let mut descriptors = std::mem::take(&mut self.descriptors);
+        let result = retire_ram_descriptors(&mut descriptors, gpa, gpa + size, |h| self.free_descriptor(h));
+        self.descriptors = descriptors;
+        result.unwrap_or_else(|(h, e)| {
+            // Still registered and counted: the teardown fails closed on it.
+            self.free_failures.push(format!("guest RAM descriptor {h:#x}: {e:#}"));
+            vec![format!(
+                "ERROR freeing descriptor {h:#x}: {e:#}; it and what is left of guest RAM {gpa:#x}+{size:#x} stay registered until the teardown (fail closed)"
+            )]
+        })
     }
 
     /// Free everything by [`run_teardown`]: the mirror objects, then the descriptors
