@@ -82,7 +82,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_HOST_CONTROL_OFFLOCK", Open, "0", "1: experimental ordered A612/A613 host controls outside Device; 615 MsgqV2 trapped head only"),
     var("CARAXES_LEGACY_CACHEABLE", Open, "off", "1: experimental CACHEABLE on sampled GSS-legacy candidates"),
     var("CARAXES_SLOT_CLEAR", Open, "1", "0: the device does not clear an uncompressed VRAM slot at start, at exit and between two clients (about 0.2 s per GiB each)"),
-    var("CARAXES_SLICE_REST", Open, "1", "0: endless software channel work may keep a whole host core busy (no longer pause after 200 ms of it)"),
+    var("CARAXES_SLICE_REST", Open, "1", "0: endless software channel work may keep a whole host core busy (no longer pause after 1 s of it)"),
     var("CARAXES_LANDLOCK", Open, "1", "0: the running device may open every file of its user (confine.rs)"),
     var("CARAXES_SECCOMP", Open, "log", "1: a system call the running device does not need is refused; log: only logged by the kernel; 0: no filter (confine.rs)"),
     var("CARAXES_EXT_CONFIG", Open, "off", "1: the extended config space in the config region too"),
