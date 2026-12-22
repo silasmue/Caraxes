@@ -1,653 +1,741 @@
 // Copyright © 2026 Caraxes contributors
 // SPDX-License-Identifier: Apache-2.0
-//
-// Private, opt-in, same-host Linux/x86_64 vfio-user transport. This page is
-// host-only: it is never a guest BAR or DMA mapping. Both peers are trusted.
-// All shared words are native-endian AtomicU64; VERSION limits this layout to
-// the cooperating x86_64 peers. One Client (&mut self) owns one request slot.
+
+//! `VFIO_USER_REGION_READ` and `VFIO_USER_REGION_WRITE` of 1, 2, 4 or 8 bytes through
+//! one request slot in shared memory instead of the socket.
+//!
+//! The server creates the slot, a page of a memfd sealed against resizing, and passes it
+//! with its VERSION reply. The client owns the first line of the slot and the server the
+//! second one; a request is a new sequence number in the client's line, and the server
+//! answers by copying that number to its own line. Every other command, and every wider
+//! access, stays on the socket. The client issues one command at a time, so the two
+//! paths cannot overtake each other.
+//!
+//! Both sides spin for a bounded time and then sleep, so an idle connection costs
+//! nothing:
+//!
+//! - The server spins for a [`Window`] after a request, says so in `asleep` when it stops
+//!   and blocks in the socket receive. The client then sends a header-only kick message
+//!   behind the request. There is one place to sleep, and a closed socket ends it.
+//! - The client spins for up to [`CLIENT_SPIN`], says so in `asleep` and sleeps on the
+//!   server's sequence number as a futex. It wakes at least every [`LIVENESS`] to look
+//!   for a closed socket, and gives up after [`TIMEOUT`].
+//!
+//! Neither side can miss the other: each one publishes its own word before it reads the
+//! other's, sequentially consistent.
+//!
+//! Spinning needs a CPU for each side. When all CPUs are busy, the scheduler wakes one
+//! side on the CPU of the other, and whoever then spins there delays the other one. Two
+//! rules keep the shared slot at least as fast as the socket in that case: the server
+//! does not spin on the CPU that a sleeping client left ([`ServerSlot::reply`]), and the
+//! client stops spinning for a sleeping server when that did not pay off ([`Backoff`]).
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Error, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub const PAGE_BYTES: usize = 4096;
-pub const PREPARE_BYTES: usize = 64;
-pub const TIMEOUT: Duration = Duration::from_secs(30);
-const MAGIC: &[u8; 4] = b"BSHM";
-const VERSION: u16 = 1;
-const IDLE: u64 = 0;
-const REQUEST: u64 = 1;
-const REPLY: u64 = 2;
-const FAULT: u64 = 3;
-const STATE: usize = 0;
-const SEQ: usize = 8;
-const NONCE0: usize = 16;
-const NONCE1: usize = 24;
-const OP: usize = 32;
-const OFFSET: usize = 40;
-const LEN: usize = 48;
-const VALUE: usize = 56;
-const STATUS: usize = 64;
-const REPLY_SEQ: usize = 72;
+/// How long the client spins for a reply before it sleeps: above the time a sleeping
+/// server needs to wake up and answer, so one access costs at most one wake-up.
+const CLIENT_SPIN: Duration = Duration::from_micros(50);
+/// How long the client spins for a server that should be spinning too but does not take
+/// the request, because it lost its CPU.
+const CLIENT_SPIN_UNTAKEN: Duration = Duration::from_micros(10);
+/// How often a sleeping client looks for a server that is gone.
+const LIVENESS: Duration = Duration::from_millis(100);
+/// When the client gives up on a server that is alive but does not answer.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// The first time a server spins for after a request. Accesses of one guest routine
+/// follow each other faster than this.
+const FIRST_WINDOW: Duration = Duration::from_micros(20);
+/// Looks at the slot between two looks at the socket and the clock.
+const SPINS: u32 = 128;
 
-fn invalid(what: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, what)
-}
+/// The size of the shared mapping. One page is the smallest unit.
+const PAGE: usize = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Metadata {
-    pub nonce: [u8; 16],
-    pub bar0_size: u64,
-}
-impl Metadata {
-    pub fn fresh(bar0_size: u64) -> io::Result<Self> {
-        if bar0_size == 0 {
-            return Err(invalid("zero BAR0"));
-        }
-        let mut nonce = [0u8; 16];
-        let mut done = 0;
-        while done < nonce.len() {
-            // SAFETY: the remaining nonce slice is writable for this call.
-            let n = unsafe {
-                libc::getrandom(nonce[done..].as_mut_ptr().cast(), nonce.len() - done, 0)
-            };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
-            }
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            done += n as usize;
-        }
-        if nonce == [0; 16] {
-            return Err(invalid("zero nonce"));
-        }
-        Ok(Self { nonce, bar0_size })
-    }
-    pub fn encode(self) -> [u8; PREPARE_BYTES] {
-        let mut b = [0u8; PREPARE_BYTES];
-        b[..4].copy_from_slice(MAGIC);
-        b[4..6].copy_from_slice(&VERSION.to_le_bytes());
-        b[8..24].copy_from_slice(&self.nonce);
-        b[24..32].copy_from_slice(&self.bar0_size.to_le_bytes());
-        b[32..40].copy_from_slice(&(PAGE_BYTES as u64).to_le_bytes());
-        b[40..48].copy_from_slice(&(TIMEOUT.as_millis() as u64).to_le_bytes());
-        b
-    }
-    pub fn decode(b: &[u8]) -> io::Result<Self> {
-        if b.len() != PREPARE_BYTES
-            || &b[..4] != MAGIC
-            || u16::from_le_bytes(b[4..6].try_into().unwrap()) != VERSION
-            || b[6..8] != [0; 2]
-            || b[48..].iter().any(|x| *x != 0)
-            || u64::from_le_bytes(b[32..40].try_into().unwrap()) != PAGE_BYTES as u64
-            || u64::from_le_bytes(b[40..48].try_into().unwrap()) != TIMEOUT.as_millis() as u64
-        {
-            return Err(invalid("BAR shared prepare metadata"));
-        }
-        let mut nonce = [0; 16];
-        nonce.copy_from_slice(&b[8..24]);
-        let bar0_size = u64::from_le_bytes(b[24..32].try_into().unwrap());
-        if nonce == [0; 16] || bar0_size == 0 {
-            return Err(invalid("BAR shared nonce or size"));
-        }
-        Ok(Self { nonce, bar0_size })
-    }
-    fn words(self) -> (u64, u64) {
-        (
-            u64::from_le_bytes(self.nonce[..8].try_into().unwrap()),
-            u64::from_le_bytes(self.nonce[8..].try_into().unwrap()),
-        )
-    }
+/// Written by the client. Two lines apart from the server's, because the adjacent line
+/// prefetcher fetches lines in pairs.
+#[repr(C, align(128))]
+struct ClientLine {
+    /// The number of the last request.
+    seq: AtomicU32,
+    /// Nonzero: the client waits for a futex wake on the server's `seq`.
+    asleep: AtomicU32,
+    write: AtomicU32,
+    region: AtomicU32,
+    offset: AtomicU64,
+    value: AtomicU64,
+    len: AtomicU32,
+    /// The CPU the client sent the request from.
+    cpu: AtomicU32,
 }
 
-struct Mapping {
-    ptr: NonNull<u8>,
+/// Written by the server.
+#[repr(C, align(128))]
+struct ServerLine {
+    /// The number of the last request that was answered.
+    seq: AtomicU32,
+    /// The number of the last request the server has begun to serve.
+    taken: AtomicU32,
+    /// Nonzero: the server waits on the socket and needs a kick.
+    asleep: AtomicU32,
+    /// The errno of a failed access, 0 for success.
+    error: AtomicU32,
+    value: AtomicU64,
 }
-// SAFETY: all shared accesses use aligned AtomicU64 words. The mapping stays
-// live while either channel owns it; the single-slot state protocol serializes
-// request/reply writers across processes. No non-atomic shared bytes are read.
+
+#[repr(C)]
+struct Slot {
+    client: ClientLine,
+    server: ServerLine,
+}
+
+const _: () = assert!(size_of::<Slot>() <= PAGE);
+
+/// The slot, mapped into this process.
+struct Mapping(NonNull<Slot>);
+
+// SAFETY: the mapping lives as long as the value, and all accesses to it are atomic.
 unsafe impl Send for Mapping {}
-// SAFETY: same atomic-only and state ownership invariant as Send.
-unsafe impl Sync for Mapping {}
+
 impl Mapping {
-    fn map(fd: &File) -> io::Result<Self> {
-        if fd.metadata()?.len() != PAGE_BYTES as u64 {
-            return Err(invalid("BAR shared page size"));
+    /// Map a slot. The file must not be able to shrink, because an access beyond its
+    /// end would kill this process.
+    fn new(file: &File) -> io::Result<Self> {
+        if file.metadata()?.len() != PAGE as u64 {
+            return Err(Error::new(ErrorKind::InvalidData, "slot size"));
         }
-        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals < 0 {
-            return Err(io::Error::last_os_error());
+        // SAFETY: the call takes no pointer.
+        let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 || seals & libc::F_SEAL_SHRINK == 0 {
+            return Err(Error::new(ErrorKind::InvalidData, "slot can shrink"));
         }
-        if seals & (libc::F_SEAL_GROW | libc::F_SEAL_SHRINK)
-            != libc::F_SEAL_GROW | libc::F_SEAL_SHRINK
-        {
-            return Err(invalid("BAR shared page seals"));
-        }
-        // SAFETY: fd has been sized and sealed against resizing; mmap return is checked.
-        let p = unsafe {
+        // SAFETY: a new shared mapping of a file of that size; the result is checked.
+        let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                PAGE_BYTES,
+                PAGE,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
-                fd.as_raw_fd(),
+                file.as_raw_fd(),
                 0,
             )
         };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        if ptr == libc::MAP_FAILED {
+            return Err(Error::last_os_error());
         }
-        Ok(Self {
-            ptr: NonNull::new(p.cast()).unwrap(),
-        })
+        Ok(Self(NonNull::new(ptr.cast()).unwrap()))
     }
-    fn word(&self, offset: usize) -> &AtomicU64 {
-        debug_assert!(offset % 8 == 0 && offset + 8 <= PAGE_BYTES);
-        // SAFETY: mmap is page aligned; offsets are private fixed aligned words.
-        unsafe { &*self.ptr.as_ptr().add(offset).cast::<AtomicU64>() }
-    }
-    fn fault(&self) {
-        self.word(STATE).store(FAULT, Ordering::Release);
+
+    fn slot(&self) -> &Slot {
+        // SAFETY: the mapping is page aligned, larger than `Slot` and lives as long as
+        // `self`. `Slot` has only atomics, for which every bit pattern is valid.
+        unsafe { self.0.as_ref() }
     }
 }
+
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: this mapping owns exactly PAGE_BYTES from mmap.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), PAGE_BYTES);
-        }
+        // SAFETY: this value owns the mapping of PAGE bytes.
+        unsafe { libc::munmap(self.0.as_ptr().cast(), PAGE) };
     }
 }
 
-fn eventfd() -> io::Result<File> {
-    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: successful eventfd returned a newly owned descriptor.
-    Ok(unsafe { File::from_raw_fd(fd) })
+/// Sleep until `word` differs from `value`, a wake-up or `timeout`. The caller looks at
+/// `word` again, so the reason does not matter.
+fn futex_wait(word: &AtomicU32, value: u32, timeout: Duration) {
+    let timeout = libc::timespec {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_nsec: timeout.subsec_nanos() as libc::c_long,
+    };
+    // SAFETY: `word` and `timeout` live until the call returns. The futex is not
+    // private, because the other process wakes it.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word.as_ptr(),
+            libc::FUTEX_WAIT,
+            value,
+            &raw const timeout,
+        )
+    };
 }
-fn check_eventfd(fd: &File) -> io::Result<()> {
-    let target = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
-    if target.to_string_lossy() != "anon_inode:[eventfd]" {
-        return Err(invalid("BAR descriptor is not eventfd"));
-    }
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if flags & libc::O_NONBLOCK == 0 {
-        return Err(invalid("blocking BAR eventfd"));
-    }
-    Ok(())
+
+fn futex_wake(word: &AtomicU32) {
+    // SAFETY: `word` is mapped; the call only uses its address.
+    unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE, 1) };
 }
-fn eventfd_id(fd: &File) -> io::Result<u64> {
-    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
-    let value = info.lines().find_map(|line| {
-        line.strip_prefix("eventfd-id:")
-            .and_then(|s| s.trim().parse::<u64>().ok())
-    });
-    value.ok_or_else(|| invalid("BAR eventfd identity"))
+
+/// The CPU of this thread. The C library reads it without a system call where it can.
+fn current_cpu() -> u32 {
+    // SAFETY: no arguments. An error is a number that no CPU has.
+    unsafe { libc::sched_getcpu() as u32 }
 }
-fn signal(fd: &File) -> io::Result<()> {
-    let one = 1u64.to_ne_bytes();
-    let n = unsafe { libc::write(fd.as_raw_fd(), one.as_ptr().cast(), 8) };
-    if n != 8 {
-        return Err(if n < 0 {
-            io::Error::last_os_error()
-        } else {
-            invalid("short eventfd write")
-        });
-    }
-    Ok(())
-}
-fn consume(fd: &File) -> io::Result<()> {
-    let mut b = [0u8; 8];
-    let n = unsafe { libc::read(fd.as_raw_fd(), b.as_mut_ptr().cast(), 8) };
-    if n != 8 {
-        return Err(if n < 0 {
-            io::Error::last_os_error()
-        } else {
-            invalid("short eventfd read")
-        });
-    }
-    if u64::from_ne_bytes(b) != 1 {
-        return Err(invalid("BAR shared event count"));
-    }
-    Ok(())
-}
-fn poll_two(a: i32, b: i32, deadline: Instant) -> io::Result<(i16, i16)> {
-    let mut p = [
-        libc::pollfd {
-            fd: a,
-            events: libc::POLLIN,
-            revents: 0,
+
+/// Whether `stream` has a message, without taking it. A closed stream is an error.
+fn readable(stream: &UnixStream) -> io::Result<bool> {
+    let mut byte = 0u8;
+    // SAFETY: `byte` is writable for one byte. MSG_PEEK leaves the message and its
+    // descriptors to the regular receive.
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    match n {
+        0 => Err(ErrorKind::UnexpectedEof.into()),
+        1.. => Ok(true),
+        _ => match Error::last_os_error() {
+            e if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(false),
+            e => Err(e),
         },
-        libc::pollfd {
-            fd: b,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let timeout = remaining.as_millis().min(i32::MAX as u128).max(1) as i32;
-        let n = unsafe { libc::poll(p.as_mut_ptr(), 2, timeout) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-        if n == 0 {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        return Ok((p[0].revents, p[1].revents));
     }
 }
-fn check_access(offset: u64, len: usize, size: u64) -> bool {
+
+/// One region access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Access {
+    pub write: bool,
+    pub region: u32,
+    pub offset: u64,
+    pub len: usize,
+    /// The data of a write, little endian and zero extended.
+    pub value: u64,
+}
+
+/// Whether an access of `len` bytes fits the slot.
+pub(crate) fn fits(len: usize) -> bool {
     matches!(len, 1 | 2 | 4 | 8)
-        && offset
-            .checked_add(len as u64)
-            .is_some_and(|end| end <= size)
 }
 
-pub struct PreparedServer {
-    pub metadata: Metadata,
-    pub channel: ServerChannel,
-    pub page_fd: File,
-    pub request_fd: File,
-    pub reply_fd: File,
-}
-pub fn prepare(bar0_size: u64) -> io::Result<PreparedServer> {
-    let metadata = Metadata::fresh(bar0_size)?;
-    let name = b"caraxes-bar-shmem\0";
-    let raw = unsafe {
-        libc::memfd_create(
-            name.as_ptr().cast(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: successful memfd_create returned a newly owned descriptor.
-    let page_fd = unsafe { File::from_raw_fd(raw) };
-    if unsafe { libc::ftruncate(raw, PAGE_BYTES as libc::off_t) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe {
-        libc::fcntl(
-            raw,
-            libc::F_ADD_SEALS,
-            libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let request_fd = eventfd()?;
-    let reply_fd = eventfd()?;
-    let channel = ServerChannel {
-        map: Mapping::map(&page_fd)?,
-        request_fd: request_fd.try_clone()?,
-        reply_fd: reply_fd.try_clone()?,
-        metadata,
-        next_seq: 1,
-    };
-    Ok(PreparedServer {
-        metadata,
-        channel,
-        page_fd,
-        request_fd,
-        reply_fd,
-    })
-}
-
-pub struct ClientChannel {
+/// The client's side of the slot.
+pub(crate) struct ClientSlot {
     map: Mapping,
-    request_fd: File,
-    reply_fd: File,
-    metadata: Metadata,
-    next_seq: u64,
-    faulted: bool,
+    seq: u32,
+    timeout: Duration,
+    backoff: Backoff,
 }
-impl ClientChannel {
-    pub fn map(
-        metadata: Metadata,
-        page_fd: File,
-        request_fd: File,
-        reply_fd: File,
-    ) -> io::Result<Self> {
-        check_eventfd(&request_fd)?;
-        check_eventfd(&reply_fd)?;
-        if eventfd_id(&request_fd)? == eventfd_id(&reply_fd)? {
-            return Err(invalid("duplicate BAR eventfd roles"));
+
+/// When the client spins for a server that it had to wake.
+///
+/// That saves the client a wake-up of its own, but only if the server finds another CPU.
+/// If the server did not take the request while the client was spinning, the client goes
+/// to sleep at once for the next requests, for twice as long after each further failure.
+#[derive(Debug, Default)]
+struct Backoff {
+    failures: u32,
+    successes: u32,
+    until: Option<Instant>,
+}
+
+impl Backoff {
+    const FIRST: Duration = Duration::from_millis(1);
+    /// The longest backoff is `FIRST << MAX_SHIFT`, 128 ms.
+    const MAX_SHIFT: u32 = 7;
+    /// So many successes in a row halve the next backoff.
+    const STREAK: u32 = 16;
+
+    fn may_spin(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.until = Some(now + Self::FIRST * (1 << self.failures));
+        self.failures = (self.failures + 1).min(Self::MAX_SHIFT);
+        self.successes = 0;
+    }
+
+    fn succeeded(&mut self) {
+        self.successes += 1;
+        if self.successes == Self::STREAK {
+            self.successes = 0;
+            self.failures = self.failures.saturating_sub(1);
         }
-        let map = Mapping::map(&page_fd)?;
-        if map.word(STATE).load(Ordering::Acquire) != IDLE
-            || map.word(SEQ).load(Ordering::Acquire) != 0
-            || map.word(REPLY_SEQ).load(Ordering::Acquire) != 0
-        {
-            return Err(invalid("BAR shared initial slot"));
-        }
+    }
+}
+
+impl ClientSlot {
+    pub fn new(file: &File) -> io::Result<Self> {
+        let map = Mapping::new(file)?;
+        let seq = map.slot().server.seq.load(Ordering::Acquire);
         Ok(Self {
             map,
-            request_fd,
-            reply_fd,
-            metadata,
-            next_seq: 1,
-            faulted: false,
+            seq,
+            timeout: TIMEOUT,
+            backoff: Backoff::default(),
         })
     }
-    pub fn eligible(&self, region: u32, offset: u64, len: usize) -> bool {
-        region == 0 && check_access(offset, len, self.metadata.bar0_size)
-    }
-    pub fn faulted(&self) -> bool {
-        self.faulted || self.map.word(STATE).load(Ordering::Acquire) == FAULT
-    }
-    fn terminal(&mut self, stream: &UnixStream) -> io::Error {
-        self.faulted = true;
-        self.map.fault();
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        invalid("terminal BAR shared transport")
-    }
+
+    /// Send `access` and wait for its answer: the value read, or the errno of the
+    /// server. `kick` wakes a sleeping server. An error means that the server is gone,
+    /// hangs or broke the protocol. The request may still have been carried out, so the
+    /// caller must neither repeat it nor use the slot again.
     pub fn access(
         &mut self,
         stream: &UnixStream,
-        offset: u64,
-        data: &mut [u8],
-        write: bool,
-    ) -> io::Result<()> {
-        self.access_with_timeout(stream, offset, data, write, TIMEOUT)
+        access: Access,
+        kick: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Result<u64, u32>> {
+        let Slot { client, server } = self.map.slot();
+        let previous = self.seq;
+        self.seq = previous.wrapping_add(1);
+        client.write.store(access.write.into(), Ordering::Relaxed);
+        client.region.store(access.region, Ordering::Relaxed);
+        client.offset.store(access.offset, Ordering::Relaxed);
+        client.value.store(access.value, Ordering::Relaxed);
+        client.len.store(access.len as u32, Ordering::Relaxed);
+        client.cpu.store(current_cpu(), Ordering::Relaxed);
+        client.seq.store(self.seq, Ordering::SeqCst);
+        let kicked = server.asleep.load(Ordering::SeqCst) != 0;
+        if kicked {
+            kick()?;
+        }
+        if self.wait(stream, previous, kicked)? != self.seq {
+            return Err(Error::new(ErrorKind::InvalidData, "reply out of sequence"));
+        }
+        let server = &self.map.slot().server;
+        Ok(match server.error.load(Ordering::Relaxed) {
+            0 => Ok(server.value.load(Ordering::Relaxed)),
+            errno => Err(errno),
+        })
     }
-    fn access_with_timeout(
-        &mut self,
-        stream: &UnixStream,
-        offset: u64,
-        data: &mut [u8],
-        write: bool,
-        timeout: Duration,
-    ) -> io::Result<()> {
-        if self.faulted()
-            || !check_access(offset, data.len(), self.metadata.bar0_size)
-            || self.next_seq == 0
-            || self.map.word(STATE).load(Ordering::Acquire) != IDLE
-        {
-            return Err(self.terminal(stream));
+
+    /// The server's sequence number once it is no longer `previous`. `kicked`: the server
+    /// was asleep.
+    fn wait(&mut self, stream: &UnixStream, previous: u32, kicked: bool) -> io::Result<u32> {
+        let Slot { client, server } = self.map.slot();
+        let start = Instant::now();
+        let mut spin = !kicked || self.backoff.may_spin(start);
+        while spin {
+            for _ in 0..SPINS {
+                let seq = server.seq.load(Ordering::Acquire);
+                if seq != previous {
+                    if kicked {
+                        self.backoff.succeeded();
+                    }
+                    return Ok(seq);
+                }
+                std::hint::spin_loop();
+            }
+            let taken = server.taken.load(Ordering::Relaxed) != previous;
+            let limit = if taken || kicked {
+                CLIENT_SPIN
+            } else {
+                CLIENT_SPIN_UNTAKEN
+            };
+            let now = Instant::now();
+            spin = now - start < limit;
+            if !spin && kicked && !taken {
+                self.backoff.failed(now);
+            }
         }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.checked_add(1).unwrap_or(0);
-        let (n0, n1) = self.metadata.words();
-        let value = if write {
-            let mut b = [0u8; 8];
-            b[..data.len()].copy_from_slice(data);
-            u64::from_le_bytes(b)
-        } else {
-            0
+        client.asleep.store(1, Ordering::SeqCst);
+        let result = loop {
+            let seq = server.seq.load(Ordering::SeqCst);
+            if seq != previous {
+                break Ok(seq);
+            }
+            if start.elapsed() >= self.timeout {
+                break Err(ErrorKind::TimedOut.into());
+            }
+            if let Err(e) = readable(stream) {
+                break Err(e);
+            }
+            futex_wait(&server.seq, previous, LIVENESS.min(self.timeout));
         };
-        self.map.word(SEQ).store(seq, Ordering::Relaxed);
-        self.map.word(NONCE0).store(n0, Ordering::Relaxed);
-        self.map.word(NONCE1).store(n1, Ordering::Relaxed);
-        self.map
-            .word(OP)
-            .store(if write { 2 } else { 1 }, Ordering::Relaxed);
-        self.map.word(OFFSET).store(offset, Ordering::Relaxed);
-        self.map
-            .word(LEN)
-            .store(data.len() as u64, Ordering::Relaxed);
-        self.map.word(VALUE).store(value, Ordering::Relaxed);
-        self.map.word(STATUS).store(0, Ordering::Relaxed);
-        self.map.word(REPLY_SEQ).store(0, Ordering::Relaxed);
-        if self
-            .map
-            .word(STATE)
-            .compare_exchange(IDLE, REQUEST, Ordering::Release, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(self.terminal(stream));
+        client.asleep.store(0, Ordering::Relaxed);
+        result
+    }
+}
+
+/// How long the server spins for the next request before it sleeps.
+///
+/// The time moves between zero and a limit, like the halt polling of KVM: it doubles when
+/// a request comes after the server fell asleep but within the limit, and halves when the
+/// request comes later. So the requests of a burst are served awake, and rare ones cost no
+/// CPU time.
+#[derive(Debug)]
+struct Window {
+    current: Duration,
+    limit: Duration,
+}
+
+impl Window {
+    fn new(limit: Duration) -> Self {
+        Self {
+            current: Duration::ZERO,
+            limit,
         }
-        if signal(&self.request_fd).is_err() {
-            return Err(self.terminal(stream));
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(self.terminal(stream));
+    }
+
+    /// A request came `idle` after the last one.
+    fn request_after(&mut self, idle: Duration) {
+        if idle > self.limit {
+            self.current /= 2;
+            if self.current < FIRST_WINDOW / 2 {
+                self.current = Duration::ZERO;
             }
-            let (sock, reply) =
-                match poll_two(stream.as_raw_fd(), self.reply_fd.as_raw_fd(), deadline) {
-                    Ok(v) => v,
-                    Err(_) => return Err(self.terminal(stream)),
-                };
-            if reply & libc::POLLIN != 0 {
-                if consume(&self.reply_fd).is_err() {
-                    return Err(self.terminal(stream));
-                }
-                if self.map.word(STATE).load(Ordering::Acquire) != REPLY
-                    || self.map.word(REPLY_SEQ).load(Ordering::Relaxed) != seq
-                    || self.map.word(SEQ).load(Ordering::Relaxed) != seq
-                    || self.map.word(NONCE0).load(Ordering::Relaxed) != n0
-                    || self.map.word(NONCE1).load(Ordering::Relaxed) != n1
-                {
-                    return Err(self.terminal(stream));
-                }
-                let status = self.map.word(STATUS).load(Ordering::Relaxed);
-                if status != 0 {
-                    return Err(self.terminal(stream));
-                }
-                if !write {
-                    data.copy_from_slice(
-                        &self.map.word(VALUE).load(Ordering::Relaxed).to_le_bytes()[..data.len()],
-                    );
-                }
-                if self
-                    .map
-                    .word(STATE)
-                    .compare_exchange(REPLY, IDLE, Ordering::Release, Ordering::Acquire)
-                    .is_err()
-                {
-                    return Err(self.terminal(stream));
-                }
-                return Ok(());
-            }
-            if sock != 0 || reply & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                return Err(self.terminal(stream));
-            }
+        } else if idle > self.current {
+            self.current = (self.current * 2).max(FIRST_WINDOW).min(self.limit);
         }
     }
 }
 
-pub struct ServerChannel {
+/// The server's side of the slot.
+pub(crate) struct ServerSlot {
     map: Mapping,
-    request_fd: File,
-    reply_fd: File,
-    metadata: Metadata,
-    next_seq: u64,
+    seq: u32,
+    window: Window,
+    /// When the server answered the last request.
+    idle_since: Instant,
+    /// Whether to spin for the next request at all.
+    spin: bool,
 }
-impl ServerChannel {
-    pub fn request_fd(&self) -> i32 {
-        self.request_fd.as_raw_fd()
-    }
-    pub fn terminal(&self) {
-        self.map.fault();
-        let _ = signal(&self.reply_fd);
-    }
-    pub fn serve(
-        &mut self,
-        backend: &mut dyn super::ServerBackend,
-        stream: &UnixStream,
-        before_reply: bool,
-    ) -> io::Result<()> {
-        consume(&self.request_fd)?;
-        if self.map.word(STATE).load(Ordering::Acquire) != REQUEST
-            || self.next_seq == 0
-            || self.map.word(SEQ).load(Ordering::Relaxed) != self.next_seq
-        {
-            self.terminal();
-            return Err(invalid("BAR shared request state/seq"));
-        }
-        let (n0, n1) = self.metadata.words();
-        if self.map.word(NONCE0).load(Ordering::Relaxed) != n0
-            || self.map.word(NONCE1).load(Ordering::Relaxed) != n1
-        {
-            self.terminal();
-            return Err(invalid("BAR shared nonce"));
-        }
-        let op = self.map.word(OP).load(Ordering::Relaxed);
-        let offset = self.map.word(OFFSET).load(Ordering::Relaxed);
-        let len = self.map.word(LEN).load(Ordering::Relaxed) as usize;
-        if !matches!(op, 1 | 2) || !check_access(offset, len, self.metadata.bar0_size) {
-            self.terminal();
-            return Err(invalid("BAR shared access"));
-        }
-        let mut data = self.map.word(VALUE).load(Ordering::Relaxed).to_le_bytes();
-        let result = if op == 1 {
-            backend.region_read(0, offset, &mut data[..len])
-        } else {
-            backend.region_write(0, offset, &data[..len])
+
+impl ServerSlot {
+    /// Create a slot and the descriptor for the client. The server spins for at most
+    /// `limit` after a request.
+    pub fn new(limit: Duration) -> io::Result<(Self, File)> {
+        // SAFETY: the name is a C string.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"vfio-user-slot".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
         };
-        let fence = if before_reply {
-            backend.local_irq_before_reply()
-        } else {
-            Ok(())
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: the descriptor is new and has no other owner.
+        let file = unsafe { File::from_raw_fd(fd) };
+        file.set_len(PAGE as u64)?;
+        let seals = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: the call takes no pointer.
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(Error::last_os_error());
+        }
+        let slot = Self {
+            map: Mapping::new(&file)?,
+            seq: 0,
+            window: Window::new(limit),
+            idle_since: Instant::now(),
+            spin: false,
         };
-        if result.is_err() || fence.is_err() {
-            self.terminal();
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            return Err(invalid("BAR shared backend/fence"));
+        Ok((slot, file))
+    }
+
+    fn pending(&self, order: Ordering) -> bool {
+        self.map.slot().client.seq.load(order) != self.seq
+    }
+
+    /// Wait for a request, true, or until the caller is to receive from the socket,
+    /// false. That receive may block; the client then sends a kick with its next
+    /// request. The caller calls [`awake`](Self::awake) after it.
+    pub fn wait(&mut self, stream: &UnixStream) -> bool {
+        while self.spin && self.idle_since.elapsed() < self.window.current {
+            for _ in 0..SPINS {
+                if self.pending(Ordering::Acquire) {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            // The receive also handles a closed socket.
+            if readable(stream).unwrap_or(true) {
+                return false;
+            }
         }
-        self.map
-            .word(VALUE)
-            .store(u64::from_le_bytes(data), Ordering::Relaxed);
-        self.map.word(STATUS).store(0, Ordering::Relaxed);
-        self.map
-            .word(REPLY_SEQ)
-            .store(self.next_seq, Ordering::Relaxed);
-        self.next_seq = self.next_seq.checked_add(1).unwrap_or(0);
-        if self
-            .map
-            .word(STATE)
-            .compare_exchange(REQUEST, REPLY, Ordering::Release, Ordering::Acquire)
-            .is_err()
+        self.map.slot().server.asleep.store(1, Ordering::SeqCst);
+        let pending = self.pending(Ordering::SeqCst);
+        if pending {
+            self.awake();
+        }
+        pending
+    }
+
+    /// The server is back from the socket and looks at the slot again.
+    pub fn awake(&self) {
+        self.map.slot().server.asleep.store(0, Ordering::Relaxed);
+    }
+
+    /// The pending request, which the caller must answer with [`reply`](Self::reply).
+    pub fn request(&mut self) -> io::Result<Access> {
+        let Slot { client, server } = self.map.slot();
+        let len = client.len.load(Ordering::Relaxed) as usize;
+        let write = client.write.load(Ordering::Relaxed);
+        if client.seq.load(Ordering::Relaxed) != self.seq.wrapping_add(1) || !fits(len) || write > 1
         {
-            self.terminal();
-            return Err(invalid("BAR shared client abandoned request"));
+            return Err(Error::new(ErrorKind::InvalidData, "malformed request slot"));
         }
-        if let Err(e) = signal(&self.reply_fd) {
-            self.terminal();
-            return Err(e);
+        server
+            .taken
+            .store(self.seq.wrapping_add(1), Ordering::Relaxed);
+        self.window.request_after(self.idle_since.elapsed());
+        Ok(Access {
+            write: write == 1,
+            region: client.region.load(Ordering::Relaxed),
+            offset: client.offset.load(Ordering::Relaxed),
+            len,
+            value: if write == 1 {
+                client.value.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+        })
+    }
+
+    /// Answer the pending request with the value read or an errno.
+    ///
+    /// A client that has to be woken wants to continue on the CPU it slept on. If that is
+    /// the CPU of this thread now, the server must not spin there.
+    pub fn reply(&mut self, result: Result<u64, u32>) {
+        let Slot { client, server } = self.map.slot();
+        server
+            .value
+            .store(result.unwrap_or_default(), Ordering::Relaxed);
+        server
+            .error
+            .store(result.err().unwrap_or_default(), Ordering::Relaxed);
+        self.seq = self.seq.wrapping_add(1);
+        server.seq.store(self.seq, Ordering::SeqCst);
+        self.spin = true;
+        if client.asleep.load(Ordering::SeqCst) != 0 {
+            futex_wake(&server.seq);
+            self.spin = client.cpu.load(Ordering::Relaxed) != current_cpu();
         }
-        Ok(())
+        self.idle_since = Instant::now();
+    }
+}
+
+impl Drop for ServerSlot {
+    /// The session is over. Fail a request that is still open, and let the client use
+    /// the closed socket for the next one instead of spinning for an answer.
+    fn drop(&mut self) {
+        self.map.slot().server.asleep.store(1, Ordering::SeqCst);
+        if self.pending(Ordering::SeqCst) {
+            self.reply(Err(libc::ECONNRESET as u32));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DmaMapFlags, DmaUnmapFlags, ServerBackend};
 
-    struct Backend;
-    impl ServerBackend for Backend {
-        fn region_read(&mut self, _: u32, _: u64, data: &mut [u8]) -> io::Result<()> {
-            data.fill(0x81);
-            Ok(())
-        }
-        fn region_write(&mut self, _: u32, _: u64, _: &[u8]) -> io::Result<()> {
-            Ok(())
-        }
-        fn dma_map(
-            &mut self,
-            _: DmaMapFlags,
-            _: u64,
-            _: u64,
-            _: u64,
-            _: Option<File>,
-        ) -> io::Result<()> {
-            Ok(())
-        }
-        fn dma_unmap(&mut self, _: DmaUnmapFlags, _: u64, _: u64) -> io::Result<()> {
-            Ok(())
-        }
-        fn reset(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-        fn set_irqs(&mut self, _: u32, _: u32, _: u32, _: u32, _: Vec<File>) -> io::Result<()> {
-            Ok(())
+    const READ: Access = Access {
+        write: false,
+        region: 0,
+        offset: 0x10,
+        len: 4,
+        value: 0,
+    };
+
+    fn pair() -> (ClientSlot, ServerSlot, UnixStream, UnixStream) {
+        let (server, file) = ServerSlot::new(Duration::ZERO).unwrap();
+        let client = ClientSlot::new(&file).unwrap();
+        let (near, far) = UnixStream::pair().unwrap();
+        (client, server, near, far)
+    }
+
+    #[test]
+    fn unusable_descriptors_are_refused() {
+        assert!(ClientSlot::new(&File::open("/dev/null").unwrap()).is_err());
+        // SAFETY: the name is a C string, and the new descriptor has no other owner.
+        let file = unsafe { File::from_raw_fd(libc::memfd_create(c"unsealed".as_ptr(), 0)) };
+        file.set_len(PAGE as u64).unwrap();
+        assert!(ClientSlot::new(&file).is_err());
+        let (_server, sealed) = ServerSlot::new(Duration::ZERO).unwrap();
+        assert!(sealed.set_len(0).is_err());
+        assert!(sealed.set_len(2 * PAGE as u64).is_err());
+    }
+
+    #[test]
+    fn malformed_requests_are_refused() {
+        let breaks: [fn(&ClientLine); 4] = [
+            |c| c.seq.store(7, Ordering::Relaxed),
+            |c| c.len.store(3, Ordering::Relaxed),
+            |c| c.len.store(u32::MAX, Ordering::Relaxed),
+            |c| c.write.store(2, Ordering::Relaxed),
+        ];
+        for break_request in breaks {
+            let (_client, mut server, near, _far) = pair();
+            let line = &server.map.slot().client;
+            line.len.store(4, Ordering::Relaxed);
+            line.seq.store(1, Ordering::Relaxed);
+            break_request(line);
+            assert!(server.wait(&near));
+            assert!(server.request().is_err());
         }
     }
+
     #[test]
-    fn metadata_fd_roles_and_timeout_are_terminal() {
-        let p = prepare(4096).unwrap();
-        assert_eq!(Metadata::decode(&p.metadata.encode()).unwrap(), p.metadata);
-        let wrong = File::open("/dev/null").unwrap();
-        assert!(ClientChannel::map(
-            p.metadata,
-            p.page_fd.try_clone().unwrap(),
-            wrong,
-            p.reply_fd.try_clone().unwrap()
-        )
-        .is_err());
-        assert!(ClientChannel::map(
-            p.metadata,
-            p.page_fd.try_clone().unwrap(),
-            p.request_fd.try_clone().unwrap(),
-            p.request_fd.try_clone().unwrap()
-        )
-        .is_err());
-        let mut client = ClientChannel::map(
-            p.metadata,
-            p.page_fd.try_clone().unwrap(),
-            p.request_fd.try_clone().unwrap(),
-            p.reply_fd.try_clone().unwrap(),
-        )
-        .unwrap();
-        let (stream, _peer) = UnixStream::pair().unwrap();
-        let mut data = [0u8; 4];
-        assert!(client
-            .access_with_timeout(&stream, 0, &mut data, false, Duration::from_millis(5))
-            .is_err());
-        assert!(client.faulted());
+    fn a_reply_out_of_sequence_is_an_error() {
+        let (mut client, server, near, _far) = pair();
+        server.map.slot().server.seq.store(9, Ordering::Relaxed);
+        let error = client.access(&near, READ, || Ok(())).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
+
     #[test]
-    fn wrong_sequence_nonce_and_overwritten_slot_refuse_without_backend_access() {
-        for mode in 0..3 {
-            let mut p = prepare(4096).unwrap();
-            let (stream, _peer) = UnixStream::pair().unwrap();
-            p.channel
-                .map
-                .word(SEQ)
-                .store(if mode == 0 { 2 } else { 1 }, Ordering::Relaxed);
-            let (n0, n1) = p.metadata.words();
-            p.channel
-                .map
-                .word(NONCE0)
-                .store(if mode == 1 { n0 ^ 1 } else { n0 }, Ordering::Relaxed);
-            p.channel.map.word(NONCE1).store(n1, Ordering::Relaxed);
-            p.channel.map.word(OP).store(1, Ordering::Relaxed);
-            p.channel.map.word(OFFSET).store(0, Ordering::Relaxed);
-            p.channel.map.word(LEN).store(4, Ordering::Relaxed);
-            p.channel
-                .map
-                .word(STATE)
-                .store(if mode == 2 { REPLY } else { REQUEST }, Ordering::Release);
-            signal(&p.request_fd).unwrap();
-            assert!(p.channel.serve(&mut Backend, &stream, false).is_err());
-            assert_eq!(p.channel.map.word(STATE).load(Ordering::Acquire), FAULT);
+    fn a_hanging_server_times_out() {
+        let (mut client, _server, near, _far) = pair();
+        client.timeout = Duration::from_millis(20);
+        let start = Instant::now();
+        let error = client.access(&near, READ, || Ok(())).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_a_sleeping_server_is_kicked() {
+        let (mut client, mut server, near, far) = pair();
+        client.timeout = Duration::ZERO;
+        client.access(&near, READ, || panic!("kick")).unwrap_err();
+        assert!(server.wait(&far));
+        assert_eq!(server.request().unwrap(), READ);
+        server.reply(Ok(5));
+
+        let (mut client, mut server, near, far) = pair();
+        assert!(!server.wait(&far));
+        let mut kicked = false;
+        let result = client.access(&near, READ, || {
+            kicked = true;
+            server.awake();
+            assert!(server.wait(&far));
+            server.request()?;
+            server.reply(Ok(5));
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), Ok(5));
+        assert!(kicked);
+    }
+
+    #[test]
+    fn a_socket_message_ends_the_wait() {
+        use std::io::Write;
+        let (_client, mut server, mut near, far) = pair();
+        server.window.current = Duration::from_secs(60);
+        server.spin = true;
+        near.write_all(&[0]).unwrap();
+        assert!(!server.wait(&far));
+        drop(near);
+        assert!(!server.wait(&far));
+    }
+
+    #[test]
+    fn sequence_numbers_wrap() {
+        let (mut client, mut server, near, far) = pair();
+        client.seq = u32::MAX;
+        server.seq = u32::MAX;
+        let slot = client.map.slot();
+        slot.server.seq.store(u32::MAX, Ordering::Relaxed);
+        slot.server.asleep.store(1, Ordering::Relaxed);
+        slot.client.seq.store(u32::MAX, Ordering::Relaxed);
+        let result = client.access(&near, READ, || {
+            assert!(server.wait(&far));
+            server.request()?;
+            server.reply(Err(libc::EIO as u32));
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), Err(libc::EIO as u32));
+        assert_eq!(server.seq, 0);
+    }
+
+    #[test]
+    fn the_window_follows_the_requests() {
+        let us = Duration::from_micros;
+        let mut window = Window::new(us(100));
+        // Requests within the limit widen it, up to the limit.
+        for expected in [20, 40, 80, 100, 100] {
+            assert!(window.current < us(expected) || expected == 100);
+            window.request_after(us(99));
+            assert_eq!(window.current, us(expected));
+        }
+        // It already covers closer ones.
+        window.request_after(us(20));
+        assert_eq!(window.current, us(100));
+        // Rare ones narrow it, down to nothing.
+        for expected in [50_000, 25_000, 12_500, 0, 0] {
+            window.request_after(us(1000));
+            assert_eq!(window.current, Duration::from_nanos(expected));
+        }
+        let mut never = Window::new(Duration::ZERO);
+        never.request_after(us(1));
+        never.request_after(Duration::ZERO);
+        assert_eq!(never.current, Duration::ZERO);
+    }
+
+    #[test]
+    fn the_backoff_grows_with_failures_and_shrinks_with_successes() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut backoff = Backoff::default();
+        assert!(backoff.may_spin(start));
+        for expected in [1, 2, 4, 8, 16, 32, 64, 128, 128] {
+            backoff.failed(start);
+            assert!(!backoff.may_spin(start + ms(expected) - Duration::from_nanos(1)));
+            assert!(backoff.may_spin(start + ms(expected)));
+        }
+        for _ in 0..2 * Backoff::STREAK {
+            backoff.succeeded();
+        }
+        backoff.failed(start);
+        assert!(!backoff.may_spin(start + ms(31)));
+        assert!(backoff.may_spin(start + ms(32)));
+    }
+
+    #[test]
+    fn a_kick_that_nobody_takes_starts_the_backoff() {
+        let (mut client, mut server, near, far) = pair();
+        client.timeout = Duration::ZERO;
+        assert!(!server.wait(&far));
+        client.access(&near, READ, || Ok(())).unwrap_err();
+        assert_eq!(client.backoff.failures, 1);
+        // A slow access is no reason, nor is a server that was awake.
+        let (mut client, mut server, near, far) = pair();
+        client.timeout = Duration::ZERO;
+        assert!(!server.wait(&far));
+        client
+            .access(&near, READ, || {
+                assert!(server.wait(&far));
+                server.request().map(drop)
+            })
+            .unwrap_err();
+        assert_eq!(client.backoff.failures, 0);
+        let (mut client, _server, near, _far) = pair();
+        client.timeout = Duration::ZERO;
+        client.access(&near, READ, || Ok(())).unwrap_err();
+        assert_eq!(client.backoff.failures, 0);
+    }
+
+    #[test]
+    fn the_server_does_not_spin_on_the_cpu_of_a_sleeping_client() {
+        for (asleep, same_cpu, spin) in [(0, true, true), (1, false, true), (1, true, false)] {
+            // Pinned, so that the CPU does not change between the two looks at it.
+            std::thread::spawn(move || {
+                let cpu = current_cpu();
+                // SAFETY: `set` is a valid CPU set of the given size.
+                unsafe {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_SET(cpu as usize, &mut set);
+                    assert_eq!(libc::sched_setaffinity(0, size_of_val(&set), &set), 0);
+                }
+                let (_client, mut server, _near, _far) = pair();
+                let line = &server.map.slot().client;
+                line.asleep.store(asleep, Ordering::Relaxed);
+                line.cpu
+                    .store(if same_cpu { cpu } else { cpu + 1 }, Ordering::Relaxed);
+                server.reply(Ok(0));
+                assert_eq!(server.spin, spin);
+            })
+            .join()
+            .unwrap();
         }
     }
 }

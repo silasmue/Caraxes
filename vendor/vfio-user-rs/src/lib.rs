@@ -25,8 +25,8 @@ use vfio_bindings::bindings::vfio::*;
 use vm_memory::{ByteValued, FileOffset};
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
+mod bar_shmem;
 pub mod local_irq;
-pub mod bar_shmem;
 
 #[macro_use]
 extern crate serde_derive;
@@ -56,8 +56,9 @@ pub enum Command {
     UserDirtyPages = 14,
     /// Private Caraxes extension, valid only after explicit VERSION negotiation.
     LocalIrq = 0x8000,
-    /// Private, synchronous BAR0 shared request/reply extension.
-    BarShmem = 0x8001,
+    /// Private extension, valid only after VERSION negotiation: a request is in the
+    /// shared slot (bar_shmem.rs). Header only, without a reply.
+    RegionShmemKick = 0x8001,
 }
 
 #[allow(dead_code)]
@@ -556,13 +557,20 @@ struct Capabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     x_caraxes_local_irq: Option<LocalIrqCapability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    x_caraxes_bar_shmem: Option<BarShmemCapability>,
+    x_region_shmem: Option<RegionShmemCapability>,
 }
 
+/// Region accesses through a slot in shared memory (bar_shmem.rs). The client offers
+/// it, and a server that takes it repeats it in its reply, which then carries the
+/// slot's descriptor. A peer that does not know it ignores it, and the accesses stay on
+/// the socket.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-struct BarShmemCapability { version:u16, transport:String, scope:String }
-impl BarShmemCapability {
-    fn v1()->Self {Self{version:1,transport:"sync-slot-v1".into(),scope:"linux-x86_64-bar0".into()}}
+struct RegionShmemCapability {
+    version: u32,
+}
+
+impl RegionShmemCapability {
+    const V1: Self = Self { version: 1 };
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -597,13 +605,18 @@ impl Default for Capabilities {
             max_data_xfer_size: default_max_data_xfer_size(),
             migration: default_migration_capabilities(),
             x_caraxes_local_irq: None,
-            x_caraxes_bar_shmem: None,
+            x_region_shmem: None,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ClientOptions { pub local_irq_required: bool, pub bar_shmem_required: bool }
+pub struct ClientOptions {
+    pub local_irq_required: bool,
+    /// Offer the server to pass region accesses through shared memory. The server
+    /// decides; without its consent they stay on the socket.
+    pub region_shmem: bool,
+}
 
 pub struct Client {
     stream: UnixStream,
@@ -612,9 +625,7 @@ pub struct Client {
     resettable: bool,
     regions: Vec<Region>,
     local_irq_negotiated: bool,
-    bar_shmem_negotiated: bool,
-    bar_shmem: Option<bar_shmem::ClientChannel>,
-    bar_shmem_faulted: bool,
+    region_shmem: Option<bar_shmem::ClientSlot>,
 }
 
 #[derive(Debug)]
@@ -685,8 +696,9 @@ pub enum Error {
     UnexpectedNoReply(Command),
     #[error("Terminal local IRQ session failure: {0}")]
     LocalIrqTerminal(&'static str),
-    #[error("Terminal BAR shared transport failure: {0}")]
-    BarShmemTerminal(&'static str),
+    /// The shared slot failed; the connection is closed.
+    #[error("Error accessing a region through shared memory: {0}")]
+    RegionShmem(#[source] std::io::Error),
 }
 
 /// The header every capability of a region begins with.
@@ -739,10 +751,6 @@ impl Client {
     }
 
     pub fn new_with_options(path: &Path, options: ClientOptions) -> Result<Client, Error> {
-        if options.bar_shmem_required && (!options.local_irq_required
-            || !cfg!(all(target_os="linux",target_arch="x86_64"))) {
-            return Err(Error::UnsupportedFeature);
-        }
         let stream = UnixStream::connect(path).map_err(Error::Connect)?;
 
         let mut client = Client {
@@ -752,9 +760,7 @@ impl Client {
             resettable: false,
             regions: Vec::new(),
             local_irq_negotiated: false,
-            bar_shmem_negotiated: false,
-            bar_shmem: None,
-            bar_shmem_faulted: false,
+            region_shmem: None,
         };
 
         client.negotiate_version(options)?;
@@ -771,7 +777,7 @@ impl Client {
             capabilities: Capabilities {
                 max_msg_fds: CLIENT_MAX_MSG_FDS,
                 x_caraxes_local_irq: options.local_irq_required.then(LocalIrqCapability::v1),
-                x_caraxes_bar_shmem: options.bar_shmem_required.then(BarShmemCapability::v1),
+                x_region_shmem: options.region_shmem.then_some(RegionShmemCapability::V1),
                 ..Default::default()
             },
         };
@@ -797,7 +803,7 @@ impl Client {
             IoSlice::new(version_data.as_bytes_with_nul()),
         ];
 
-        if options.local_irq_required || options.bar_shmem_required {
+        if options.local_irq_required || options.region_shmem {
             // A short VERSION frame would make private extension negotiation ambiguous.
             self.stream.write_all(version.as_slice()).map_err(Error::StreamWrite)?;
             self.stream.write_all(version_data.as_bytes_with_nul()).map_err(Error::StreamWrite)?;
@@ -813,27 +819,24 @@ impl Client {
 
         self.next_message_id += Wrapping(1);
 
-        let mut server_version: Version = Version::default();
-        self.stream
-            .read_exact(server_version.as_mut_slice())
-            .map_err(Error::StreamRead)?;
-
-        if server_version.header.message_id != version.header.message_id
-            || server_version.header.command != Command::Version as u16
-            || server_version.header.flags != HeaderFlags::Reply as u32
-            || server_version.header.error != 0
-            || server_version.major != 0 || server_version.minor > 1
-            || server_version.header.message_size <= size_of::<Version>() as u32
-            || server_version.header.message_size > 4096
-        { return Err(Error::InvalidReply(Command::Version,"version envelope")); }
+        let (reply, payload, fds) =
+            self.recv_reply(&version.header, 4096 - size_of::<Header>() as u32)?;
+        let mut server_version = Version {
+            header: reply,
+            ..Default::default()
+        };
+        const NUMBERS: usize = size_of::<Version>() - size_of::<Header>();
+        if reply.flags != HeaderFlags::Reply as u32 || reply.error != 0 || payload.len() <= NUMBERS
+        {
+            return Err(Error::InvalidReply(Command::Version, "version envelope"));
+        }
+        let (numbers, server_version_data) = payload.split_at(NUMBERS);
+        server_version.as_mut_slice()[size_of::<Header>()..].copy_from_slice(numbers);
+        if server_version.major != 0 || server_version.minor > 1 {
+            return Err(Error::InvalidReply(Command::Version, "version envelope"));
+        }
 
         debug!("Reply: {server_version:?}");
-
-        let mut server_version_data =
-            vec![0; server_version.header.message_size as usize - size_of::<Version>()];
-        self.stream
-            .read_exact(server_version_data.as_mut_slice())
-            .map_err(Error::StreamRead)?;
 
         if server_version_data.last()!=Some(&0) {
             return Err(Error::InvalidReply(Command::Version,"missing NUL"));
@@ -849,9 +852,15 @@ impl Client {
         if options.local_irq_required && !self.local_irq_negotiated {
             return Err(Error::UnsupportedFeature);
         }
-        self.bar_shmem_negotiated=options.bar_shmem_required
-            && server_caps.capabilities.x_caraxes_bar_shmem.as_ref()==Some(&BarShmemCapability::v1());
-        if options.bar_shmem_required && !self.bar_shmem_negotiated {return Err(Error::UnsupportedFeature);}
+        if options.region_shmem
+            && server_caps.capabilities.x_region_shmem == Some(RegionShmemCapability::V1)
+        {
+            let [fd] = fds.as_slice() else {
+                return Err(Error::InvalidReply(Command::Version, "slot descriptor"));
+            };
+            let slot = bar_shmem::ClientSlot::new(fd).map_err(Error::RegionShmem)?;
+            self.region_shmem = Some(slot);
+        }
 
         debug!(
             "Received server version information: major = {} minor = {} capabilities = {:?}",
@@ -862,39 +871,44 @@ impl Client {
     }
 
     pub fn local_irq_negotiated(&self) -> bool { self.local_irq_negotiated }
-    pub fn bar_shmem_negotiated(&self)->bool {self.bar_shmem_negotiated}
-    pub fn bar_shmem_uses(&self,region:u32,offset:u64,len:usize)->bool {
-        self.bar_shmem.as_ref().is_some_and(|c|!c.faulted() && c.eligible(region,offset,len))
+
+    /// Whether region accesses of up to 8 bytes go through shared memory.
+    pub fn region_shmem(&self) -> bool {
+        self.region_shmem.is_some()
     }
 
-    /// Complete the private PREPARE handshake after local IRQ COMMIT. The BAR
-    /// request slot remains owned by this Client and its outer caller mutex.
-    pub fn bar_shmem_prepare(&mut self)->Result<(),Error> {
-        if !self.bar_shmem_negotiated || self.bar_shmem.is_some() || self.bar_shmem_faulted
-            {return Err(Error::UnsupportedFeature);}
-        let result=(|| {
-            let header=Header{message_id:self.next_message_id.0,command:Command::BarShmem as u16,
-                message_size:32,flags:HeaderFlags::Command as u32,..Default::default()};
-            let mut request=[0u8;32];request[..16].copy_from_slice(header.as_slice());
-            request[16..20].copy_from_slice(b"BSHM");request[20..22].copy_from_slice(&1u16.to_le_bytes());
-            self.next_message_id+=Wrapping(1);
-            self.stream.write_all(&request).map_err(Error::StreamWrite)?;
-            let (reply,payload,mut fds)=self.recv_reply(&header,bar_shmem::PREPARE_BYTES as u32)?;
-            if reply.flags!=HeaderFlags::Reply as u32 || reply.error!=0
-                || payload.len()!=bar_shmem::PREPARE_BYTES || fds.len()!=3
-            {return Err(Error::InvalidReply(Command::BarShmem,"prepare reply/FD count"));}
-            let metadata=bar_shmem::Metadata::decode(&payload)
-                .map_err(|_|Error::InvalidReply(Command::BarShmem,"prepare metadata"))?;
-            if self.regions.first().is_none_or(|r|r.index!=0 || r.size!=metadata.bar0_size)
-            {return Err(Error::InvalidReply(Command::BarShmem,"BAR0 size"));}
-            let reply_fd=fds.pop().unwrap();let request_fd=fds.pop().unwrap();let page_fd=fds.pop().unwrap();
-            let channel=bar_shmem::ClientChannel::map(metadata,page_fd,request_fd,reply_fd)
-                .map_err(|_|Error::InvalidReply(Command::BarShmem,"prepare descriptors"))?;
-            self.bar_shmem=Some(channel);
-            Ok(())
-        })();
-        if result.is_err(){self.bar_shmem_faulted=true;let _=self.stream.shutdown(std::net::Shutdown::Both);}
-        result
+    /// Access a region through the shared slot. A failed slot closes the connection:
+    /// nobody knows whether the server carried the request out, so nothing may follow it.
+    /// `None`: the access has to take the socket.
+    fn shared_access(&mut self, access: bar_shmem::Access) -> Option<Result<u64, Error>> {
+        if !bar_shmem::fits(access.len) {
+            return None;
+        }
+        let kick = Header {
+            message_id: self.next_message_id.0,
+            command: Command::RegionShmemKick as u16,
+            flags: HeaderFlags::NoReply as u32,
+            message_size: size_of::<Header>() as u32,
+            ..Default::default()
+        };
+        let slot = self.region_shmem.as_mut()?;
+        let mut stream = &self.stream;
+        Some(match slot.access(stream, access, || stream.write_all(kick.as_slice())) {
+            Ok(result) => result.map_err(|errno| Error::ErrorReply {
+                command: if access.write {
+                    Command::RegionWrite
+                } else {
+                    Command::RegionRead
+                },
+                errno,
+            }),
+            Err(e) => {
+                error!("Shared memory region access failed, closing the connection: {e}");
+                let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                self.region_shmem = None;
+                Err(Error::RegionShmem(e))
+            }
+        })
     }
 
     /// Poll-only clone; callers must never read from this descriptor.
@@ -1243,13 +1257,15 @@ impl Client {
     }
 
     pub fn region_read(&mut self, region: u32, offset: u64, data: &mut [u8]) -> Result<(), Error> {
-        if self.bar_shmem_faulted {return Err(Error::BarShmemTerminal("session faulted"));}
-        if let Some(channel)=&mut self.bar_shmem {
-            if channel.faulted() {self.bar_shmem_faulted=true;return Err(Error::BarShmemTerminal("slot faulted"));}
-            if channel.eligible(region,offset,data.len()) {
-                return channel.access(&self.stream,offset,data,false).map_err(|_|{
-                    self.bar_shmem_faulted=true;Error::BarShmemTerminal("shared read")});
-            }
+        if let Some(result) = self.shared_access(bar_shmem::Access {
+            write: false,
+            region,
+            offset,
+            len: data.len(),
+            value: 0,
+        }) {
+            data.copy_from_slice(&result?.to_le_bytes()[..data.len()]);
+            return Ok(());
         }
         let region_read = RegionAccess {
             header: Header {
@@ -1279,14 +1295,17 @@ impl Client {
     }
 
     pub fn region_write(&mut self, region: u32, offset: u64, data: &[u8]) -> Result<(), Error> {
-        if self.bar_shmem_faulted {return Err(Error::BarShmemTerminal("session faulted"));}
-        if let Some(channel)=&mut self.bar_shmem {
-            if channel.faulted() {self.bar_shmem_faulted=true;return Err(Error::BarShmemTerminal("slot faulted"));}
-            if channel.eligible(region,offset,data.len()) {
-                let mut bytes=[0u8;8];bytes[..data.len()].copy_from_slice(data);
-                return channel.access(&self.stream,offset,&mut bytes[..data.len()],true).map_err(|_|{
-                    self.bar_shmem_faulted=true;Error::BarShmemTerminal("shared write")});
-            }
+        if let Some(result) = self.shared_access(bar_shmem::Access {
+            write: true,
+            region,
+            offset,
+            len: data.len(),
+            value: data
+                .iter()
+                .rev()
+                .fold(0, |value, byte| (value << 8) | u64::from(*byte)),
+        }) {
+            return result.map(drop);
         }
         let region_write = RegionAccess {
             header: Header {
@@ -1606,8 +1625,6 @@ impl Client {
 }
 
 pub trait ServerBackend {
-    /// Explicit opt-in: the server itself owns the transport and dispatch loop.
-    fn bar_shmem_offer(&self)->bool {false}
     /// Explicit opt-in: generic backends never advertise this private extension.
     fn local_irq_offer(&self) -> bool { false }
     fn local_irq_prepare(&mut self) -> Result<local_irq::PreparedServer, std::io::Error> {
@@ -1696,6 +1713,9 @@ pub struct Server {
     /// (vfio-user.rst, "VFIO_USER_VERSION": "If not specified then the receiver
     /// must assume a value of 1").
     client_max_msg_fds: AtomicU32,
+    /// Take region accesses through shared memory, spinning for at most this long after
+    /// one.
+    region_shmem: Option<Duration>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1706,12 +1726,11 @@ struct SessionContext {
     token: u64,
     epoch: u64,
     producer: Option<local_irq::QueueProducer>,
-    bar_shmem_negotiated: bool,
-    bar_shmem: Option<bar_shmem::ServerChannel>,
+    region_shmem: Option<bar_shmem::ServerSlot>,
 }
 impl Default for SessionContext {
     fn default() -> Self { Self { version_seen:false,phase:LocalIrqPhase::Off,token:0,epoch:0,producer:None,
-        bar_shmem_negotiated:false,bar_shmem:None } }
+        region_shmem:None } }
 }
 impl SessionContext {
     fn terminal(&self) -> bool { self.producer.as_ref().is_some_and(|p|p.is_terminal()) }
@@ -1817,6 +1836,7 @@ impl Server {
             regions,
             io_fds: Vec::new(),
             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
+            region_shmem: None,
         })
     }
 
@@ -1836,7 +1856,15 @@ impl Server {
             regions,
             io_fds: Vec::new(),
             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
+            region_shmem: None,
         }
+    }
+
+    /// Let clients that offer it pass region accesses of up to 8 bytes through shared
+    /// memory (bar_shmem.rs). After such an access [`run`](Self::run) spins for the next
+    /// one, for `limit` at most, before it sleeps.
+    pub fn enable_region_shmem(&mut self, limit: Duration) {
+        self.region_shmem = Some(limit);
     }
 
     /// Offer an ioeventfd sub-region of region `index` through
@@ -2005,16 +2033,17 @@ impl Server {
                         Some(LocalIrqCapability::v1());
                     session.phase = LocalIrqPhase::Negotiated;
                 }
-                if cfg!(all(target_os="linux",target_arch="x86_64"))
-                    && backend.bar_shmem_offer()
-                    && session.phase==LocalIrqPhase::Negotiated
-                    && client_capabilities.capabilities.x_caraxes_bar_shmem.as_ref()
-                        == Some(&BarShmemCapability::v1())
-                    && client_capabilities.capabilities.max_msg_fds>=3
-                    && self.regions.first().is_some_and(|r|r.region_info.index==0 && r.region_info.size>0)
-                {
-                    server_capabilities.capabilities.x_caraxes_bar_shmem=Some(BarShmemCapability::v1());
-                    session.bar_shmem_negotiated=true;
+                let mut slot_fd = None;
+                if let (Some(limit), Some(RegionShmemCapability::V1)) = (
+                    self.region_shmem,
+                    client_capabilities.capabilities.x_region_shmem,
+                ) {
+                    let (slot, fd) =
+                        bar_shmem::ServerSlot::new(limit).map_err(Error::RegionShmem)?;
+                    server_capabilities.capabilities.x_region_shmem =
+                        Some(RegionShmemCapability::V1);
+                    session.region_shmem = Some(slot);
+                    slot_fd = Some(fd);
                 }
                 let server_version_data = serde_json::to_string(&server_capabilities)
                     .map_err(Error::SerializeCapabilites)?;
@@ -2037,7 +2066,16 @@ impl Server {
                     IoSlice::new(server_version_data.as_bytes_with_nul()),
                 ];
 
-                if session.phase == LocalIrqPhase::Negotiated || session.bar_shmem_negotiated {
+                if let Some(fd) = slot_fd {
+                    let bytes = [
+                        server_version.as_slice(),
+                        server_version_data.as_bytes_with_nul(),
+                    ]
+                    .concat();
+                    stream
+                        .send_with_fd(bytes.as_slice(), fd.as_raw_fd())
+                        .map_err(Error::SendWithFd)?;
+                } else if session.phase == LocalIrqPhase::Negotiated {
                     stream.write_all(server_version.as_slice()).map_err(Error::StreamWrite)?;
                     stream.write_all(server_version_data.as_bytes_with_nul()).map_err(Error::StreamWrite)?;
                 } else {
@@ -2105,28 +2143,14 @@ impl Server {
                     _ => return Err(Error::LocalIrqTerminal("local IRQ state/token")),
                 }
             }
-            Command::BarShmem => {
-                if !session.bar_shmem_negotiated || session.phase!=LocalIrqPhase::Active
-                    || session.bar_shmem.is_some() || header.message_size!=32
-                    || header.flags!=HeaderFlags::Command as u32 || header.error!=0 || !fds.is_empty()
-                {return Err(Error::BarShmemTerminal("bad prepare request/state"));}
-                let mut request=[0u8;16];stream.read_exact(&mut request).map_err(Error::StreamRead)?;
-                if &request[..4]!=b"BSHM" || u16::from_le_bytes(request[4..6].try_into().unwrap())!=1
-                    || request[6..].iter().any(|x|*x!=0)
-                {return Err(Error::BarShmemTerminal("bad prepare magic/version"));}
-                let bar0_size=self.regions.first().ok_or(Error::BarShmemTerminal("missing BAR0"))?.region_info.size;
-                let prepared=bar_shmem::prepare(bar0_size)
-                    .map_err(|_|Error::BarShmemTerminal("prepare transport"))?;
-                let reply=Header{message_id:header.message_id,command:Command::BarShmem as u16,
-                    flags:HeaderFlags::Reply as u32,
-                    message_size:(size_of::<Header>()+bar_shmem::PREPARE_BYTES) as u32,..Default::default()};
-                let mut buf=Vec::with_capacity(reply.message_size as usize);
-                buf.extend_from_slice(reply.as_slice());buf.extend_from_slice(&prepared.metadata.encode());
-                let sent=stream.send_with_fds(&[buf.as_slice()],&[prepared.page_fd.as_raw_fd(),
-                    prepared.request_fd.as_raw_fd(),prepared.reply_fd.as_raw_fd()])
-                    .map_err(Error::SendWithFd)?;
-                if sent!=buf.len(){return Err(Error::BarShmemTerminal("short prepare reply"));}
-                session.bar_shmem=Some(prepared.channel);
+            // The request is in the slot, where the serve loop looks next.
+            Command::RegionShmemKick => {
+                if session.region_shmem.is_none()
+                    || header.message_size != size_of::<Header>() as u32
+                    || !fds.is_empty()
+                {
+                    return Err(Error::InvalidInput);
+                }
             }
             Command::DmaMap => {
                 let mut cmd = DmaMap {
@@ -2570,6 +2594,42 @@ impl Server {
         Ok(())
     }
 
+    /// Serve the request in the shared slot, as `handle_command` serves
+    /// `VFIO_USER_REGION_READ` and `VFIO_USER_REGION_WRITE`. An error ends the session.
+    fn serve_region_shmem(
+        &self,
+        backend: &mut dyn ServerBackend,
+        slot: &mut bar_shmem::ServerSlot,
+        phase: LocalIrqPhase,
+    ) -> Result<(), Error> {
+        let access = slot.request().map_err(Error::RegionShmem)?;
+        if access.region as usize >= self.regions.len() {
+            slot.reply(Err(EINVAL as u32));
+            return Ok(());
+        }
+        let mut data = access.value.to_le_bytes();
+        let bytes = &mut data[..access.len];
+        let result = if access.write {
+            backend.region_write(access.region, access.offset, bytes)
+        } else {
+            backend.region_read(access.region, access.offset, bytes)
+        };
+        if phase == LocalIrqPhase::Active {
+            backend.local_irq_before_reply().map_err(|_|Error::LocalIrqTerminal("region fence"))?;
+        }
+        match result {
+            Ok(()) => slot.reply(Ok(u64::from_le_bytes(data))),
+            Err(e) => {
+                error!("Error handling region access {access:x?}: {e}");
+                slot.reply(Err(e.raw_os_error().unwrap_or(libc::EIO) as u32));
+                if phase == LocalIrqPhase::Active {
+                    return Err(Error::Backend(e));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn run(&self, backend: &mut dyn ServerBackend) -> Result<(), Error> {
         self.run_inner(backend, IdlePollMode::Off)
     }
@@ -2589,60 +2649,31 @@ impl Server {
         self.client_max_msg_fds.store(default_max_msg_fds(), Ordering::Relaxed);
         let mut session=SessionContext::default();
         let result=(|| {
-            'serve: loop {
+            loop {
                 if session.terminal(){return Err(Error::LocalIrqTerminal("producer fault"));}
-                if let Some(channel)=&mut session.bar_shmem {
-                    let mut p=[libc::pollfd{fd:stream.as_raw_fd(),events:libc::POLLIN,revents:0},
-                        libc::pollfd{fd:channel.request_fd(),events:libc::POLLIN,revents:0}];
-                    loop {
-                        let n=unsafe{libc::poll(p.as_mut_ptr(),2,-1)};
-                        if n<0 {let e=std::io::Error::last_os_error();
-                            if e.kind()==std::io::ErrorKind::Interrupted {continue;}
-                            return Err(Error::StreamRead(e));}
-                        break;
-                    }
-                    if p[0].revents & libc::POLLHUP!=0 && p[0].revents & libc::POLLIN==0
-                        && p[1].revents==0 {
-                        if session.terminal(){return Err(Error::LocalIrqTerminal("producer fault"));}
-                        info!("Connection closed");break 'serve;
-                    }
-                    if p[0].revents & libc::POLLHUP!=0 && p[1].revents & libc::POLLIN!=0
-                    {return Err(Error::BarShmemTerminal("abandoned shared request"));}
-                    if p[0].revents & (libc::POLLERR|libc::POLLNVAL)!=0
-                        || p[1].revents & (libc::POLLERR|libc::POLLHUP|libc::POLLNVAL)!=0
-                    {return Err(Error::BarShmemTerminal("socket/eventfd hangup"));}
-                    if p[1].revents & libc::POLLIN !=0 {
-                        channel.serve(backend,&stream,session.phase==LocalIrqPhase::Active)
-                            .map_err(|_|Error::BarShmemTerminal("request/fence"))?;
+                if let Some(slot) = &mut session.region_shmem {
+                    if slot.wait(&stream) {
+                        self.serve_region_shmem(backend, slot, session.phase)?;
                         continue;
-                    }
-                    if p[0].revents & libc::POLLIN==0 {
-                        if p[0].revents & libc::POLLHUP!=0 {
-                            if session.terminal(){return Err(Error::LocalIrqTerminal("producer fault"));}
-                            info!("Connection closed");break 'serve;
-                        }
-                        return Err(Error::BarShmemTerminal("poll revents"));
                     }
                 } else {
                     idle_poll_header(&stream, mode).map_err(Error::StreamRead)?;
                 }
-                let Some((header, fds)) = receive_header(&mut stream)? else {
+                let received = receive_header(&mut stream)?;
+                if let Some(slot) = &mut session.region_shmem {
+                    slot.awake();
+                }
+                let Some((header, fds)) = received else {
                     if session.terminal(){return Err(Error::LocalIrqTerminal("producer fault"));}
                     info!("Connection closed");
                     break;
                 };
-                if header.command==Command::BarShmem as u16 && mode!=IdlePollMode::Off {
-                    return Err(Error::BarShmemTerminal("shared BAR incompatible with socket idle poll mode"));
-                }
                 if let Err(e) = self.handle_command(backend, &mut stream, header, fds, &mut session) {
                     error!("Error handling command: {:?}: {e}", header.command);
                     if session.phase == LocalIrqPhase::Prepared
                         || session.phase == LocalIrqPhase::Active
                         || header.command == Command::LocalIrq as u16
-                        || session.bar_shmem.is_some()
-                        || header.command == Command::BarShmem as u16
                         || matches!(e,Error::LocalIrqTerminal(_))
-                        || matches!(e,Error::BarShmemTerminal(_))
                     {return Err(e);}
                     let reply = Header {
                         message_id: header.message_id,
@@ -2659,7 +2690,6 @@ impl Server {
         if session.phase == LocalIrqPhase::Prepared || session.phase == LocalIrqPhase::Active {
             if let Some(p)=&session.producer {p.terminal();}
         }
-        if let Some(channel)=&session.bar_shmem {channel.terminal();}
         backend.local_irq_disconnected();
         result
     }
@@ -2713,7 +2743,7 @@ mod tests {
                 resettable: !expected,
                 regions: Vec::new(),
                 local_irq_negotiated: false,
-                bar_shmem_negotiated:false,bar_shmem:None,bar_shmem_faulted:false,
+                region_shmem:None,
             };
             assert!(client.get_regions().unwrap().is_empty());
             assert_eq!(client.num_irqs, 2);
@@ -3196,7 +3226,6 @@ mod tests {
     }
 
     impl ServerBackend for LocalBackend {
-        fn bar_shmem_offer(&self)->bool {true}
         fn local_irq_offer(&self)->bool {true}
         fn local_irq_prepare(&mut self)->Result<local_irq::PreparedServer,std::io::Error>{
             let metadata=local_irq::Metadata::fresh(0,0xb81000,0xb82000,[0;8],1000,true)?;
@@ -3265,80 +3294,6 @@ mod tests {
     }
 
     #[test]
-    fn bar_shmem_real_server_repeated_writes_reset_and_shared_reads() {
-        let path=local_test_path("bar-shared");
-        let server=Server::new(&path,false,Vec::new(),vec![region(0,4096)]).unwrap();
-        let mut backend=LocalBackend::new(false,Arc::new(AtomicU32::new(0)));
-        let writes=backend.writes.clone();
-        let worker=std::thread::spawn(move||server.run(&mut backend));
-        let mut client=Client::new_with_options(&path,ClientOptions{
-            local_irq_required:true,bar_shmem_required:true}).unwrap();
-        assert!(client.bar_shmem_negotiated());
-        let prepared=client.local_irq_prepare().unwrap();
-        client.local_irq_commit(prepared.metadata.token,prepared.metadata.epoch,0).unwrap();
-        client.bar_shmem_prepare().unwrap();
-        assert!(client.bar_shmem_uses(0,4,4));
-        assert!(!client.bar_shmem_uses(0,4094,4));
-        assert!(!client.bar_shmem_uses(1,4,4));
-        assert!(!client.bar_shmem_uses(0,4,3));
-        for _ in 0..3 {client.region_write(0,4,&[1,2,3,4]).unwrap();}
-        let mut read=[0;4];client.region_read(0,4,&mut read).unwrap();
-        assert_eq!(read,[0x5a;4]);
-        client.region_write(0,12,&[1,2,3]).unwrap(); // unsupported width uses socket before submission
-        let mut narrow=[0;3];client.region_read(0,12,&mut narrow).unwrap();
-        assert_eq!(narrow,[0x5a;3]);
-        client.reset().unwrap(); // socket command cannot overtake shared requests
-        client.region_read(0,4,&mut read).unwrap();
-        assert_eq!(read,[0x5a;4]);
-        assert_eq!(writes.load(Ordering::Relaxed),4);
-        drop(client);let outcome=worker.join().unwrap();assert!(outcome.is_ok(),"{outcome:?}");
-    }
-
-    #[test]
-    fn bar_shmem_backend_error_closes_without_socket_fallback() {
-        let path=local_test_path("bar-error");
-        let server=Server::new(&path,false,Vec::new(),vec![region(0,4096)]).unwrap();
-        let worker=std::thread::spawn(move||server.run(&mut LocalBackend::new(true,Arc::new(AtomicU32::new(0)))));
-        let mut client=Client::new_with_options(&path,ClientOptions{
-            local_irq_required:true,bar_shmem_required:true}).unwrap();
-        let prepared=client.local_irq_prepare().unwrap();
-        client.local_irq_commit(prepared.metadata.token,prepared.metadata.epoch,0).unwrap();
-        client.bar_shmem_prepare().unwrap();
-        assert!(matches!(client.region_write(0,0,&[1]),Err(Error::BarShmemTerminal(_))));
-        assert!(matches!(client.region_read(0,0,&mut [0;4]),Err(Error::BarShmemTerminal(_))));
-        assert!(worker.join().unwrap().is_err());
-    }
-
-    #[test]
-    fn bar_shmem_prepare_rejects_wrong_fd_role_and_closes() {
-        let (stream,mut peer)=UnixStream::pair().unwrap();
-        let server=std::thread::spawn(move||{
-            let mut request=[0u8;32];peer.read_exact(&mut request).unwrap();
-            assert_eq!(&request[16..20],b"BSHM");
-            let prepared=bar_shmem::prepare(4096).unwrap();
-            let wrong=File::open("/dev/null").unwrap();
-            let reply=Header{message_id:u16::from_ne_bytes(request[..2].try_into().unwrap()),
-                command:Command::BarShmem as u16,flags:HeaderFlags::Reply as u32,
-                message_size:80,..Default::default()};
-            let mut bytes=Vec::from(reply.as_slice());bytes.extend_from_slice(&prepared.metadata.encode());
-            assert_eq!(peer.send_with_fds(&[bytes.as_slice()],&[prepared.page_fd.as_raw_fd(),
-                prepared.request_fd.as_raw_fd(),wrong.as_raw_fd()]).unwrap(),bytes.len());
-        });
-        let mut client=Client{stream,next_message_id:Wrapping(0),num_irqs:0,resettable:false,
-            regions:vec![Region{flags:0,index:0,size:4096,file_offset:None,sparse_areas:Vec::new()}],
-            local_irq_negotiated:true,bar_shmem_negotiated:true,bar_shmem:None,bar_shmem_faulted:false};
-        assert!(matches!(client.bar_shmem_prepare(),Err(Error::InvalidReply(Command::BarShmem,"prepare descriptors"))));
-        assert!(client.bar_shmem_faulted);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn bar_shmem_requires_local_irq_before_connecting() {
-        assert!(matches!(Client::new_with_options(Path::new("/no-such-vfio-user-socket"),
-            ClientOptions{bar_shmem_required:true,..Default::default()}),Err(Error::UnsupportedFeature)));
-    }
-
-    #[test]
     fn local_irq_default_is_generic_and_required_refuses_unsupported_peer(){
         let path=local_test_path("generic");
         let server=Server::new(&path,false,Vec::new(),vec![region(0,4096)]).unwrap();
@@ -3352,7 +3307,7 @@ mod tests {
         let worker=std::thread::spawn(move||server.run(&mut LocalBackend::new(false,Arc::new(AtomicU32::new(0)))));
         let client=Client::new(&path).unwrap();
         assert!(!client.local_irq_negotiated());
-        assert!(!client.bar_shmem_negotiated());
+        assert!(!client.region_shmem());
         drop(client);assert!(worker.join().unwrap().is_ok());
     }
 
@@ -3392,7 +3347,7 @@ mod tests {
             });
             let mut client=Client{stream,next_message_id:Wrapping(0),num_irqs:0,
                 resettable:false,regions:Vec::new(),local_irq_negotiated:true,
-                bar_shmem_negotiated:false,bar_shmem:None,bar_shmem_faulted:false};
+                region_shmem:None};
             let result=client.local_irq_prepare();
             if error {assert!(matches!(result,Err(Error::ErrorReply{command:Command::LocalIrq,errno}) if errno==EINVAL as u32));}
             else {assert!(matches!(result,Err(Error::InvalidReply(Command::LocalIrq,"prepare size or FD count"))));}
@@ -3732,7 +3687,7 @@ mod tests {
             resettable: false,
             regions: Vec::new(),
             local_irq_negotiated: false,
-            bar_shmem_negotiated:false,bar_shmem:None,bar_shmem_faulted:false,
+            region_shmem:None,
         };
         let fake = std::thread::spawn(move || {
             let error_reply = |peer: &mut UnixStream, raw: &[u8]| {
@@ -3794,5 +3749,236 @@ mod tests {
         ));
         client.reset().unwrap();
         fake.join().unwrap();
+    }
+
+    /// Records what reaches the device; `log` holds every access and reset in order.
+    #[derive(Clone, Default)]
+    struct ShmemBackend {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        delay: Duration,
+    }
+
+    impl ServerBackend for ShmemBackend {
+        fn region_read(
+            &mut self,
+            region: u32,
+            offset: u64,
+            data: &mut [u8],
+        ) -> Result<(), std::io::Error> {
+            std::thread::sleep(self.delay);
+            let len = data.len();
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("R{region} {offset:#x} {len}"));
+            if offset == 0xbad {
+                return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+            }
+            assert!(data.iter().all(|b| *b == 0));
+            data.iter_mut().zip(1..).for_each(|(b, i)| *b = i);
+            Ok(())
+        }
+        fn region_write(
+            &mut self,
+            region: u32,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<(), std::io::Error> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("W{region} {offset:#x} {data:x?}"));
+            Ok(())
+        }
+        fn dma_map(
+            &mut self,
+            _: DmaMapFlags,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: Option<File>,
+        ) -> Result<(), std::io::Error> {
+            Ok(())
+        }
+        fn dma_unmap(&mut self, _: DmaUnmapFlags, _: u64, _: u64) -> Result<(), std::io::Error> {
+            Ok(())
+        }
+        fn reset(&mut self) -> Result<(), std::io::Error> {
+            self.log.lock().unwrap().push("reset".into());
+            Ok(())
+        }
+        fn set_irqs(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: Vec<File>,
+        ) -> Result<(), std::io::Error> {
+            Ok(())
+        }
+    }
+
+    /// A server with two regions that spins for `limit`, `None` without shared memory,
+    /// and a client that offers it if `offer` is set.
+    fn shmem_pair(
+        tag: &str,
+        limit: Option<Duration>,
+        offer: bool,
+        backend: ShmemBackend,
+    ) -> (Client, std::thread::JoinHandle<Result<(), Error>>) {
+        let path = local_test_path(tag);
+        let mut server = Server::new(
+            &path,
+            true,
+            Vec::new(),
+            vec![region(0, 0x1000), region(1, 0x1000)],
+        )
+        .unwrap();
+        if let Some(limit) = limit {
+            server.enable_region_shmem(limit);
+        }
+        let worker = std::thread::spawn(move || server.run(&mut backend.clone()));
+        let options = ClientOptions {
+            region_shmem: offer,
+            ..Default::default()
+        };
+        (Client::new_with_options(&path, options).unwrap(), worker)
+    }
+
+    #[test]
+    fn region_shmem_needs_both_sides() {
+        for (enabled, offered) in [(false, true), (true, false), (true, true)] {
+            let limit = enabled.then_some(Duration::from_micros(100));
+            let (mut client, worker) =
+                shmem_pair("shmem-version", limit, offered, ShmemBackend::default());
+            assert_eq!(client.region_shmem(), enabled && offered);
+            let mut data = [0; 4];
+            client.region_read(1, 8, &mut data).unwrap();
+            assert_eq!(data, [1, 2, 3, 4]);
+            drop(client);
+            worker.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn region_shmem_equals_the_socket_and_keeps_the_order() {
+        let mut logs = Vec::new();
+        for offered in [false, true] {
+            let backend = ShmemBackend::default();
+            let log = backend.log.clone();
+            let limit = Duration::from_micros(100);
+            let (mut client, worker) = shmem_pair("shmem-order", Some(limit), offered, backend);
+            for round in 0..20u8 {
+                // Every length, those that do not fit the slot too, with the server
+                // awake and asleep.
+                for len in 1..=9 {
+                    let value: Vec<u8> = (0..len).map(|i| round + i).collect();
+                    client.region_write(0, u64::from(len), &value).unwrap();
+                    let mut data = vec![0; len as usize];
+                    client.region_read(1, u64::from(len), &mut data).unwrap();
+                    assert_eq!(data, (1..=len).collect::<Vec<u8>>());
+                }
+                client.reset().unwrap();
+                if round % 4 == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            drop(client);
+            worker.join().unwrap().unwrap();
+            logs.push(std::mem::take(&mut *log.lock().unwrap()));
+        }
+        assert_eq!(logs[0].len(), 20 * 19);
+        assert_eq!(logs[0], logs[1]);
+    }
+
+    #[test]
+    fn region_shmem_error_fails_one_access() {
+        let limit = Duration::from_micros(100);
+        let (mut client, worker) =
+            shmem_pair("shmem-error", Some(limit), true, ShmemBackend::default());
+        for (region, offset, expected) in [(0, 0xbad, libc::EACCES), (2, 0, EINVAL)] {
+            let result = client.region_read(region, offset, &mut [0; 4]);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::ErrorReply { command: Command::RegionRead, errno })
+                        if errno == expected as u32
+                ),
+                "{result:?}"
+            );
+            client.region_write(0, 0, &[1]).unwrap();
+        }
+        drop(client);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn region_shmem_sleeping_client_is_woken() {
+        let backend = ShmemBackend {
+            delay: Duration::from_millis(5),
+            ..Default::default()
+        };
+        let (mut client, worker) = shmem_pair("shmem-slow", Some(Duration::ZERO), true, backend);
+        let start = Instant::now();
+        for _ in 0..20 {
+            client.region_read(0, 0, &mut [0; 8]).unwrap();
+        }
+        // Without the wake-up each access would last until the client looks for a dead
+        // server, 100 ms.
+        assert!(start.elapsed() < Duration::from_secs(1));
+        drop(client);
+        worker.join().unwrap().unwrap();
+    }
+
+    /// A client whose server has accepted the slot and then does what `server` does.
+    fn shmem_client(
+        tag: &str,
+        server: impl FnOnce(UnixStream, bar_shmem::ServerSlot) + Send + 'static,
+    ) -> (Client, std::thread::JoinHandle<()>) {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let (slot, fd) = bar_shmem::ServerSlot::new(Duration::from_millis(1)).unwrap();
+        let worker = std::thread::Builder::new()
+            .name(tag.into())
+            .spawn(move || server(peer, slot))
+            .unwrap();
+        let client = Client {
+            stream,
+            next_message_id: Wrapping(0),
+            num_irqs: 0,
+            resettable: false,
+            regions: Vec::new(),
+            local_irq_negotiated: false,
+            region_shmem: Some(bar_shmem::ClientSlot::new(&fd).unwrap()),
+        };
+        (client, worker)
+    }
+
+    #[test]
+    fn region_shmem_dead_server_ends_in_an_error() {
+        // The server is gone before the request, with the request in the slot, and
+        // without its destructor, as after a kill.
+        type Death = fn(UnixStream, bar_shmem::ServerSlot);
+        let deaths: [Death; 3] = [
+            |_, _| (),
+            |stream, mut slot| {
+                while !slot.wait(&stream) {}
+            },
+            |stream, mut slot| {
+                while !slot.wait(&stream) {}
+                std::mem::forget(slot);
+            },
+        ];
+        for (i, death) in deaths.into_iter().enumerate() {
+            let (mut client, worker) = shmem_client("dead", death);
+            if i == 0 {
+                worker.join().unwrap();
+            }
+            let start = Instant::now();
+            assert!(client.region_read(0, 0, &mut [0; 4]).is_err(), "{i}");
+            // The slot is not used again once it failed.
+            assert!(client.region_write(0, 0, &[0; 4]).is_err(), "{i}");
+            assert!(start.elapsed() < Duration::from_secs(2), "{i}");
+        }
     }
 }

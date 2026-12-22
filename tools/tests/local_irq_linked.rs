@@ -82,11 +82,7 @@ mod linked {
                 .with_intr_shared(shared.clone())
                 .with_local_irq(page.clone(), rearm)
                 .unwrap();
-            let device = if shmem {
-                device.with_guest_dma_gpa(true).with_bar_shmem().unwrap()
-            } else {
-                device
-            };
+            let device = device.with_guest_dma_gpa(shmem);
             let routes = Routes {
                 terminal_fault: Some(device.terminal_fault_handle()),
                 intr_page: Some(page.clone()),
@@ -103,7 +99,8 @@ mod linked {
                 !socket.exists(),
                 "Refusing to replace an existing test socket"
             );
-            let server = Server::new(&socket, true, irqs(), regions(&board)).unwrap();
+            let mut server = Server::new(&socket, true, irqs(), regions(&board)).unwrap();
+            server.enable_region_shmem(std::time::Duration::from_micros(200));
             let server = thread::spawn(move || {
                 // Faulted sessions may end with a transport error. Joining still
                 // verifies that disconnect/fault wakes and retires the real server.
@@ -113,7 +110,7 @@ mod linked {
                 &socket,
                 ClientOptions {
                     local_irq_required: true,
-                    bar_shmem_required: shmem,
+                    region_shmem: shmem,
                 },
             )
             .unwrap();
@@ -130,9 +127,6 @@ mod linked {
                 .local_irq_commit(metadata.token, metadata.epoch, metadata.initial_ticket)
                 .unwrap();
             owner.committed().unwrap();
-            if shmem {
-                client.bar_shmem_prepare().unwrap();
-            }
             let msi = EventFd::new(EFD_NONBLOCK).unwrap();
             owner.set_irq(1, &[&msi]).unwrap();
             let mut control = [0; 2];
@@ -206,7 +200,7 @@ mod linked {
         fixture.page.scan();
         let result = {
             let mut client = fixture.client.lock().unwrap();
-            assert!(client.bar_shmem_uses(0, 0x88740, 4));
+            assert!(client.region_shmem());
             client.region_write(0, 0x88740, &[1, 2, 3, 4])
         };
         fixture.owner.rpc_complete(result).unwrap();

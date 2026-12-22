@@ -120,8 +120,6 @@ pub struct Device {
     /// Explicitly opted-in, negotiated VMM-owned exact interrupt tree.
     local_irq_page: Option<Arc<crate::intr_page::IntrPage>>,
     local_irq_rearm: Option<u64>,
-    /// Experimental synchronous BAR0 transport, served by the same command thread.
-    bar_shmem: bool,
 }
 
 /// A BAR1 pool poll that holds the device longer than this is traced as an event (the
@@ -354,7 +352,6 @@ pub struct SharedDevice {
     gate: Arc<crate::ringgate::RingGate>,
     terminal_fault: Arc<AtomicBool>,
     local_irq_offer: bool,
-    bar_shmem_offer: bool,
 }
 
 /// The current display engine, for the paths without the device mutex (`Device::display_slot`).
@@ -563,7 +560,6 @@ impl SharedDevice {
         let doorbell = locked.bar0.boot().map(|b| b.usermode_doorbell());
         let terminal_fault = locked.terminal_fault.clone();
         let local_irq_offer = locked.local_irq_page.is_some();
-        let bar_shmem_offer = locked.bar_shmem;
         drop(locked);
         Self {
             device,
@@ -572,7 +568,6 @@ impl SharedDevice {
             gate,
             terminal_fault,
             local_irq_offer,
-            bar_shmem_offer,
         }
     }
 
@@ -719,10 +714,6 @@ impl SharedDevice {
 }
 
 impl ServerBackend for SharedDevice {
-    fn bar_shmem_offer(&self) -> bool {
-        self.bar_shmem_offer && !self.terminal_fault.load(Ordering::Acquire)
-    }
-
     fn local_irq_offer(&self) -> bool {
         self.local_irq_offer
     }
@@ -1097,7 +1088,6 @@ impl Device {
             terminal_fault: Arc::new(AtomicBool::new(false)),
             local_irq_page: None,
             local_irq_rearm: None,
-            bar_shmem: false,
         }
     }
 
@@ -1520,21 +1510,6 @@ impl Device {
         }
         self.local_irq_page = Some(page);
         self.local_irq_rearm = Some(rearm_offset);
-        Ok(self)
-    }
-
-    /// Opt in before serving a client. Main validates host execution before
-    /// allocating resources; the builder also rejects an ineligible or used model.
-    /// This changes only transport advertisement, never BAR0 register handling.
-    pub fn with_bar_shmem(mut self) -> Result<Self, String> {
-        if !self.guest_dma_gpa || !self.bar0.chip().data().short_name.eq_ignore_ascii_case("tu106")
-            || self.bar0.boot().is_none() || self.local_irq_page.is_none()
-            || self.local_irq_page.as_ref().is_some_and(|page| page.remote_owned())
-            || !self.dma.is_empty() || self.irq_fds.iter().any(|fds| !fds.is_empty())
-            || self.reset_error.is_some() || self.terminal_fault.load(Ordering::Acquire) {
-            return Err("BAR shared memory requires a fresh TU106 host-execution model with local IRQ configured".into());
-        }
-        self.bar_shmem = true;
         Ok(self)
     }
 
@@ -3257,8 +3232,6 @@ mod tests {
                 .with_boot_model(boot).with_intr_page(page.clone());
             device.intr = Some(source.clone());
             let device = device.with_local_irq(page.clone(), rearm).unwrap();
-            assert!(!device.bar_shmem, "local IRQ alone does not enable the transport");
-            let device = device.with_bar_shmem().unwrap();
             let routes = Routes {
                 terminal_fault: Some(device.terminal_fault_handle()),
                 intr_page: Some(page.clone()), rearm: Some(rearm), ..Routes::default()
@@ -3267,21 +3240,18 @@ mod tests {
             let mut backend = SharedDevice::with_gate(
                 device.clone(), routes, Arc::new(crate::ringgate::RingGate::default()),
             );
-            assert!(ServerBackend::bar_shmem_offer(&backend));
             let board = Board::load("rtx2070").unwrap();
             let path = std::env::temp_dir().join(format!("caraxes-bar-shmem-{}-{name}.sock", std::process::id()));
-            let server = vfio_user::Server::new(&path, true, irqs(), regions(&board)).unwrap();
+            let mut server = vfio_user::Server::new(&path, true, irqs(), regions(&board)).unwrap();
+            server.enable_region_shmem(std::time::Duration::from_micros(200));
             let server = std::thread::spawn(move || { let _ = server.run(&mut backend); });
             let mut client = vfio_user::Client::new_with_options(&path, vfio_user::ClientOptions {
-                local_irq_required: true, bar_shmem_required: shared,
+                local_irq_required: true, region_shmem: shared,
             }).unwrap();
             let prepared = client.local_irq_prepare().unwrap();
             let consumer = vfio_user::local_irq::QueueConsumer::map(&prepared).unwrap();
             client.local_irq_commit(prepared.metadata.token, prepared.metadata.epoch, 0).unwrap();
-            if shared {
-                assert!(client.bar_shmem_negotiated());
-                client.bar_shmem_prepare().unwrap();
-            }
+            assert_eq!(client.region_shmem(), shared);
             Self { client, device, source, page, consumer, _hook: hook, server: Some(server) }
         }
 
@@ -3299,15 +3269,6 @@ mod tests {
     }
 
     #[test]
-    fn bar_shmem_builder_refuses_a_model_without_local_irq() {
-        assert!(rtx2070_device().with_bar_shmem().is_err());
-        assert!(rtx2070_device().with_guest_dma_gpa(true).with_bar_shmem().is_err());
-        let device = Arc::new(Mutex::new(rtx2070_device()));
-        let backend = SharedDevice::with_gate(device, Routes::default(), Arc::new(crate::ringgate::RingGate::default()));
-        assert!(!ServerBackend::bar_shmem_offer(&backend));
-    }
-
-    #[test]
     fn bar_shmem_matches_socket_bar0_values_widths_and_byte_lanes() {
         let mut socket = BarShmemFixture::new("differential-socket", false);
         let mut shared = BarShmemFixture::new("differential-shared", true);
@@ -3318,12 +3279,9 @@ mod tests {
             (0x88743, vec![0x78, 0x9a, 0xbc, 0xde]),
             (0x88750, vec![1, 2, 3, 4, 5, 6, 7, 8]), (0x88760, vec![9, 10, 11]),
         ] {
-            assert!(!socket.client.bar_shmem_uses(0, offset, data.len()));
-            assert_eq!(shared.client.bar_shmem_uses(0, offset, data.len()), matches!(data.len(), 1 | 2 | 4 | 8));
             socket.client.region_write(0, offset, &data).unwrap();
             shared.client.region_write(0, offset, &data).unwrap();
             for width in [1, 2, 4, 8, 16] {
-                assert_eq!(shared.client.bar_shmem_uses(0, offset, width), width != 16);
                 let (mut expected, mut actual) = (vec![0xa5; width], vec![0x5a; width]);
                 socket.client.region_read(0, offset, &mut expected).unwrap();
                 shared.client.region_read(0, offset, &mut actual).unwrap();
@@ -3331,10 +3289,9 @@ mod tests {
             }
         }
         let (mut expected, mut actual) = ([0; 4], [0; 4]);
-        assert!(!shared.client.bar_shmem_uses(7, 0, 4));
         socket.client.region_read(7, 0, &mut expected).unwrap();
         shared.client.region_read(7, 0, &mut actual).unwrap();
-        assert_eq!(actual, expected, "non-BAR0 requests remain ordinary RPC");
+        assert_eq!(actual, expected, "configuration space");
     }
 
     #[test]
