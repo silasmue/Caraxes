@@ -1742,6 +1742,11 @@ impl Display {
     /// The value of the display register at the dword-aligned `off`, or `None` when it
     /// is not the display's.
     pub fn read32(&mut self, off: u64) -> Option<u32> {
+        self.read32_at(off, engine::now_ns())
+    }
+
+    /// [`Self::read32`] at display-clock time `now`.
+    fn read32_at(&mut self, off: u64, now: u64) -> Option<u32> {
         if off == NV_FUSE_STATUS_OPT_DISPLAY {
             // DATA 0 = display present (gm107/dev_fuse.h:29).
             return Some(if self.enabled { 0 } else { 1 });
@@ -1752,7 +1757,7 @@ impl Display {
         if off == NV_PDISP_VGA_WORKSPACE_BASE {
             return Some(self.chip().vga_workspace_base);
         }
-        let v = self.eng().read32(off, engine::now_ns());
+        let v = self.eng().read32(off, now);
         if v.is_some() {
             return v;
         }
@@ -1785,7 +1790,7 @@ impl Display {
             if base == CORE_USERD {
                 let heads = self.eng().heads.len();
                 if let Some(h) = core_pio_head(rel, CORE_GET_RG_SCAN_LINE, heads) {
-                    return Some(self.eng().rg_scan_line(h, engine::now_ns()));
+                    return Some(self.eng().rg_scan_line(h, now));
                 }
                 if let Some(h) = core_pio_head(rel, CORE_SET_GET_BLANKING_CTRL, heads) {
                     return Some(self.eng().blanking_ctrl(h));
@@ -1817,11 +1822,17 @@ impl Display {
     /// A guest read through BAR0: the clock advances first (engine.rs), so the
     /// interrupt handler sees the state of now, with the notifiers already written.
     pub fn read32_io(&mut self, off: u64, fb: &mut FakeFb, mem: &GuestMemory) -> Option<u32> {
+        self.read32_io_at(off, engine::now_ns(), fb, mem)
+    }
+
+    /// [`Self::read32_io`] at display-clock time `now`: the value is the one of the time the
+    /// clock advanced to, so a tick that comes in between cannot show in it.
+    fn read32_io_at(&mut self, off: u64, now: u64, fb: &mut FakeFb, mem: &GuestMemory) -> Option<u32> {
         if self.enabled && (engine::Engine::handles(off) || self.scan_line_ahead_of_page(off)) {
-            self.eng().catch_up(engine::now_ns(), fb, mem);
+            self.eng().catch_up(now, fb, mem);
             self.maybe_auto_dump(fb, mem);
         }
-        self.read32(off)
+        self.read32_at(off, now)
     }
 
     /// Whether a read of `off` shows the guest a scan line that may lie past a tick the
