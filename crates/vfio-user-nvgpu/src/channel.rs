@@ -144,6 +144,69 @@ impl GpuMem<'_> {
     }
 }
 
+/// A semaphore the host class executes itself (`clc46f.h` `NVC46F_SEM_*`), found in a push.
+struct HostSemaphore {
+    va: u64,
+    payload: u64,
+    execute: u32,
+}
+
+impl HostSemaphore {
+    /// `NVC46F_SEM_EXECUTE_OPERATION`.
+    fn op(&self) -> &'static str {
+        match self.execute & 7 {
+            0 => "acquire",
+            1 => "release",
+            2 => "acquire >=",
+            3 => "acquire circular >=",
+            4 => "acquire and",
+            5 => "acquire nor",
+            _ => "reduction",
+        }
+    }
+}
+
+/// The host semaphores of one push, in order (for [`Registry::state_lines`]).
+fn host_semaphores(raw: &[u8]) -> Vec<HostSemaphore> {
+    const ADDR_LO: u32 = 0x5c;
+    const EXECUTE: u32 = 0x6c;
+    let words: Vec<u32> = raw.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let (mut out, mut regs, mut i) = (Vec::new(), [0u32; 5], 0);
+    let mut method = |m: u32, v: u32| {
+        if (ADDR_LO..=EXECUTE).contains(&m) {
+            regs[((m - ADDR_LO) / 4) as usize] = v;
+        }
+        if m == EXECUTE {
+            out.push(HostSemaphore {
+                va: u64::from(regs[1] & 0xFF) << 32 | u64::from(regs[0] & !3),
+                payload: u64::from(regs[3]) << 32 | u64::from(regs[2]),
+                execute: v,
+            });
+        }
+    };
+    while i < words.len() {
+        let h = words[i];
+        let (op, count, m) = (h >> 29, ((h >> 16) & 0x1FFF) as usize, (h & 0xFFF) << 2);
+        i += 1;
+        match op {
+            4 => method(m, count as u32),
+            1 | 3 | 5 => {
+                for k in 0..count.min(words.len() - i) {
+                    let step = match op {
+                        1 => k as u32,
+                        5 => u32::from(k > 0),
+                        _ => 0,
+                    };
+                    method(m + 4 * step, words[i + k]);
+                }
+                i += count;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Copy-engine method state (`clc5b5.h`).
 #[derive(Clone, Debug, Default)]
 struct CeState {
@@ -1318,9 +1381,58 @@ impl Registry {
                     ch.entries_done,
                     ch.resume,
                     if ch.budget_stop { " budget-stop" } else { "" },
-                )
+                ) + &self.stalled_line(mem, ch)
             })
             .collect()
+    }
+
+    /// What a channel with entries left (GPGet behind GPPut) stands at: the semaphore methods
+    /// (host class `NVC46F_SEM_*`) of the entries around its GPGet, each with the value at its
+    /// address now and where that address lives. A host channel that waits for an acquire the
+    /// guest's CPU or another engine should release shows here as "wants .. reads ..".
+    fn stalled_line(&self, mem: &GpuMem, ch: &Channel) -> String {
+        const AROUND: u32 = 2; // entries before GPGet: GPGet moves when an entry is fetched
+        let word = |off: u64| match ch.userd {
+            Some(Target::Fb(pa)) => mem.read_u32(Target::Fb(pa + off)),
+            Some(Target::Sys(pa)) => mem.read_u32(Target::Sys(pa + off)),
+            _ => None,
+        };
+        let (Some(get), Some(put)) = (word(0x88), word(0x8c)) else { return String::new() };
+        let Some(root) = self.vas_key_of(ch).and_then(|k| self.vas_root(k)) else { return String::new() };
+        if get == put || ch.gpfifo_entries == 0 || get >= ch.gpfifo_entries {
+            return String::new();
+        }
+        let mut out = String::new();
+        for i in (0..=AROUND).rev() {
+            let gp = (get + ch.gpfifo_entries - i) % ch.gpfifo_entries;
+            let mut e = [0u8; 8];
+            if mem.read_va(root, ch.gpfifo_va + 8 * u64::from(gp), &mut e).is_err() {
+                continue;
+            }
+            let e = u64::from_le_bytes(e);
+            let (va, dwords) = (e & 0xFF_FFFF_FFFC, ((e >> 42) & 0x1F_FFFF) as usize);
+            let mut raw = vec![0u8; dwords.min(256) * 4];
+            out += &format!("; entry {gp:#x} push {va:#x} {dwords} dword(s)");
+            if mem.read_va(root, va, &mut raw).is_err() {
+                out += " unreadable";
+                continue;
+            }
+            for s in host_semaphores(&raw) {
+                let mut now = [0u8; 8];
+                let now = mem
+                    .read_va(root, s.va, &mut now)
+                    .map_or("unreadable".into(), |()| format!("{:#x}", u64::from_le_bytes(now)));
+                out += &format!(
+                    " [{} va {:#x} ({:x?}) payload {:#x} execute {:#x}, now {now}]",
+                    s.op(),
+                    s.va,
+                    mem.fb.translate_in(Some(mem.sys), root, s.va),
+                    s.payload,
+                    s.execute
+                );
+            }
+        }
+        out
     }
 
     /// Register a deferred ring migration on software channel `owner` (the device runs its
@@ -5390,6 +5502,22 @@ mod tests {
             0xAABB_CCDD
         );
         std::fs::remove_file(path).ok();
+    }
+
+    /// The state dump's reading of a push: an acquire and a release by incrementing methods, an
+    /// execute by an immediate one, and a method count past the push's end.
+    #[test]
+    fn host_semaphores_of_a_push_are_found() {
+        let inc = |m: u32, n: u32| 1 << 29 | n << 16 | m >> 2;
+        let words = [
+            inc(0x5c, 5), 0x1000_0010, 0x12, 7, 0, 3, // acquire circular >= 7
+            inc(0x5c, 4), 0x20, 0, 9, 1, 4 << 29 | 1 << 16 | 0x6c >> 2, // release by an immediate
+            inc(0x5c, 9), 0x30,
+        ];
+        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let s = host_semaphores(&raw);
+        let got: Vec<_> = s.iter().map(|s| (s.op(), s.va, s.payload)).collect();
+        assert_eq!(got, [("acquire circular >=", 0x12_1000_0010, 7), ("release", 0x20, 0x1_0000_0009)]);
     }
 
     /// The device's private pages (its own copy engine's page tables and rings) are no

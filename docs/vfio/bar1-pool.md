@@ -161,8 +161,10 @@ and back. `P = pool0 + g`.
   This is the doorbell ordering rule of the mirror (`mirror.rs:472`): nothing is forwarded to
   the GPU before the worker has applied every plan submitted so far. No doorbell can be forwarded
   during the barrier, because the poll runs on the device's thread with the model held.
-- **Fail closed.** When the barrier fails (a busy channel, a refused preempt, or
-  `CARAXES_BAR1_POOL_WARM=refuse`):
+- A channel with work left (GPGet not GPPut) does not refuse the move since §17: the channels
+  are switched off for it.
+- **Fail closed.** When the barrier fails (a refused stop or preempt, a channel still being
+  built, or `CARAXES_BAR1_POOL_WARM=refuse`):
   - the remap is not made. `X` stays where the GPU and every device path find it;
   - the refusal is logged once (`ERROR: bar1 pool: ... remap refused`) and counted;
   - it is retried at the next trapped BAR0 write, at most every millisecond.
@@ -967,7 +969,8 @@ worker jobs now, behind the held rings of execution.md §9.1 (`PoolGpu::begin_ba
 `barrier_ready`, `end_barrier`, `cancel_barrier`).
 
 - **Begin** (under the lock, one state change):
-  - every host channel on the roots must be idle (GPGet = GPPut), as before;
+  - every host channel on the roots must be idle (GPGet = GPPut), as before; since §17 they
+    are stopped when one is not;
   - each root's rings are held (`Mirror::hold_rings`): a doorbell of these roots is recorded,
     not forwarded;
   - each TSG's preempt is queued as a worker job in order with the root's plans
@@ -1062,3 +1065,50 @@ no device-side generation can tell that it did not change. A full merge reads it
 **Tests.** `device::tests::the_pool_poll_merges_only_at_a_display_kick`,
 `bar1pool::tests::the_pool_has_work_due_only_after_a_tracked_change_or_on_its_clocks`,
 `boot::tests::a_doorbell_merges_the_replicas_its_channel_sees_home`.
+
+## 17. Two ways a move could stop the guest for good (2026-12-22)
+
+Records: `hangloop` rounds of 60 page flips (`kmsflip`) and one second of `vkmark` in immediate mode, the
+Linux guest with 620.85.02, `CARAXES_DISPLAY_PAGE=1`, `CARAXES_DOORBELL_TOKENS=64`. One round in
+two to four hung: vkmark waited in `poll`, no Xid, no refusal of the host. It never hung with
+`CARAXES_BAR1_POOL_MIB=0` or with `CARAXES_DOORBELL_TOKENS=0`.
+
+**A move refused because the channel is busy, and busy because of the refusal.** An install was
+refused while a channel of its roots had GPGet not at GPPut. Until the retry succeeded the
+guest's writes through the area page reached only the pool page (§4), and the copy of the later
+install overwrote them. When the channel waits for exactly such a write (a semaphore the CPU
+releases), it stays busy, and every retry is refused.
+
+- A busy channel no longer refuses the barrier. `MirrorGpu::begin_barrier` switches the
+  scheduling of the roots' host channels off (`NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`,
+  `bOnlyDisableScheduling`), as a worker job before the preempts, and `end_barrier` switches it
+  on again after the re-sync and rings each of them once: a channel switched on with work left
+  does not look at its ring by itself.
+- Left alone: a channel whose scheduling the guest or a limit switched off, and one that waits
+  for its context (`Mirror::stoppable`). Its end must not start it.
+- Still refused: a root with a channel that is being built (its commit starts it), one that only
+  waits for its teardown, and a stop or a preempt the host refuses.
+- Idle channels: no stop, as before.
+
+**A parked batch that nothing continued.** The poll after a trapped BAR0 write does not wait for
+the worker (`Pace::NO_WAIT`): with a barrier begun and its preempts not applied yet, the batch is
+parked with the rings held (§15). Only the next trapped BAR0 write or TRIGGER read continued it.
+With untrapped doorbells and the shared display and interrupt pages, a guest whose doorbells are
+held makes no trapped access any more, so the rings stayed held. Typical trigger: 3,330 pages the last
+program left retired age out two seconds later, while the next one renders; the exit
+summary showed a batch of 10.6 s.
+
+- The ring completer (`main.rs`, `RingGate::wait_ready`) continues a parked batch: at the
+  worker's progress when a ring is held, else every `ringgate::POOL_TICK` (1 ms).
+- Its step (`bar1pool::continue_parked`) runs the parked batch and decides nothing new, so it
+  never reads page tables the guest is changing. The guest's own sync points do that, as before.
+
+**Counters.** The exit summary has `N step(s) of a parked batch by the ring completer` and, in the
+pool's line, the barriers that stopped channels.
+
+**Tests.** `bar1pool::tests::the_clock_continues_a_parked_batch_and_decides_nothing`,
+`ringgate::tests::a_parked_pool_batch_shortens_the_completers_wait`. The stop itself needs the
+host RM and is exercised by the hang loop only.
+
+**Still open.** An install refused for another reason (a USERD, a failed preempt) keeps the gap of
+§4: the guest's writes through that area page are lost until it moves.

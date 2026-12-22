@@ -2144,6 +2144,9 @@ pub struct HostChannel {
     /// the USERD poller ([`UserdSlot`]).
     userd: Option<Arc<UserdSlot>>,
     context_ready: bool,
+    /// Its scheduling is off on the host for the guest or by a limit (`schedule_hosts`): the
+    /// BAR1 pool's barrier neither stops nor starts it ([`Mirror::stoppable`]).
+    sched_off: std::sync::atomic::AtomicBool,
     /// A failed build is teardown-only, even after its GFXP backing is detached.
     cleanup_quarantined: bool,
     /// The host error notifier when the guest's could not be mirrored (a guest notifier in
@@ -3510,6 +3513,100 @@ impl Mirror {
         ((root, self.worker.seqs.last_of(root)), slot)
     }
 
+    /// The host channels on the shadows of `roots` that the host may run, by root: what the
+    /// BAR1 pool's barrier stops when one of them has work left (bar1-pool.md §17). A channel
+    /// whose scheduling is off, for the guest or by a limit, or that waits for its context, is
+    /// left out: it does not run, and the barrier's end must not start it. `Err`: a channel
+    /// there is still being built and starts by itself, or only its teardown is left.
+    pub fn stoppable(&self, roots: &BTreeSet<u64>) -> Result<Vec<(u64, Vec<(u32, u32)>)>, String> {
+        if let Some((chid, _)) = self.builds.iter().find(|(_, b)| roots.contains(&b.root)) {
+            return Err(format!("chid {chid} is being built"));
+        }
+        let mut out: BTreeMap<u64, Vec<(u32, u32)>> = BTreeMap::new();
+        for (chid, hc) in &self.channels {
+            let Some(root) = hc.shadow_root.filter(|r| roots.contains(r)) else { continue };
+            if hc.sched_off.load(std::sync::atomic::Ordering::Relaxed) || !hc.context_ready && !hc.cleanup_quarantined {
+                continue;
+            }
+            if hc.cleanup_quarantined || self.gfxp_quarantined(hc.tsg) {
+                return Err(format!("chid {chid} waits for its teardown"));
+            }
+            out.entry(root).or_default().push((*chid, hc.handle));
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Switch the scheduling of host channels `hosts` (guest ChID, handle) off or on as a
+    /// worker job in order with `root`'s plans. Off: none of them starts again; one that runs
+    /// leaves with the preempt after it. On: only those the mirror still has and nobody else
+    /// switched off meanwhile, one by one when the host refuses the list (a channel freed
+    /// since must not keep the others stopped).
+    pub fn submit_scheduling(
+        &mut self,
+        root: u64,
+        hosts: &[(u32, u32)],
+        disable: bool,
+    ) -> ((u64, u64), Arc<Mutex<Option<u32>>>) {
+        let slot = Arc::new(Mutex::new(None));
+        let out = slot.clone();
+        let hosts: Vec<(u32, u32)> = hosts
+            .iter()
+            .filter(|(chid, handle)| {
+                self.channels.get(chid).is_some_and(|hc| {
+                    hc.handle == *handle && !hc.sched_off.load(std::sync::atomic::Ordering::Relaxed)
+                })
+            })
+            .copied()
+            .collect();
+        let call: HostCall = Box::new(move |hm: &Mutex<HostMemory>| {
+            let (mut st, mut note) = Self::switch_scheduling(hm, &hosts, disable, true);
+            if st != sys::NV_OK && !disable {
+                for h in &hosts {
+                    let (one, line) = Self::switch_scheduling(hm, std::slice::from_ref(h), false, true);
+                    if one == sys::NV_OK {
+                        continue;
+                    }
+                    eprintln!("vfio-user-nvgpu: bar1 pool: a stopped channel did not start again: {line}");
+                    note = line;
+                }
+                st = sys::NV_OK;
+            }
+            *out.lock().unwrap() = Some(st);
+            vec![note]
+        });
+        self.submit_call(root, call, None);
+        ((root, self.worker.seqs.last_of(root)), slot)
+    }
+
+    /// Ring host channels `hosts` once `root`'s jobs submitted so far are applied and no hold
+    /// names it: a channel stopped with work left does not look at its ring again by itself
+    /// when it is switched on.
+    pub fn ring_after_jobs(&mut self, root: u64, hosts: &[(u32, u32)]) {
+        let target = crate::invgate::Target::Roots(vec![(root, self.worker.seqs.last_of(root))]);
+        for (chid, handle) in hosts {
+            if self.channels.get(chid).is_none_or(|hc| hc.handle != *handle) {
+                continue;
+            }
+            self.ring_stats.held += 1;
+            match self.held_rings.get_mut(chid) {
+                Some(h) => {
+                    h.target = target.clone();
+                    self.ring_stats.coalesced += 1;
+                }
+                None => {
+                    let ring = crate::ringgate::HeldRing {
+                        root: Some(root),
+                        target: target.clone(),
+                        since: Instant::now(),
+                        doorbells: 1,
+                    };
+                    self.held_rings.insert(*chid, ring);
+                }
+            }
+        }
+        self.update_waiting();
+    }
+
     /// Release ring hold `token` once `root`'s jobs submitted so far are applied (a job
     /// that does nothing but release it, in order with the root's plans).
     pub fn release_rings_after(&mut self, root: u64, token: u64) -> (u64, u64) {
@@ -4616,6 +4713,7 @@ impl Mirror {
                 fwd_unwaited: 0,
                 userd: built.shadow_userd.map(|u| UserdSlot::new(u, false)),
                 context_ready: false,
+                sched_off: Default::default(),
                 cleanup_quarantined: false,
                 rc_page: built.rc_page,
                 gr_capture,
@@ -4968,6 +5066,7 @@ impl Mirror {
                 fwd_unwaited: 0,
                 userd: built.shadow_userd.map(|u| UserdSlot::new(u, pb.submit)),
                 context_ready: pb.submit,
+                sched_off: Default::default(),
                 cleanup_quarantined: false,
                 rc_page: built.rc_page,
                 gr_capture,
@@ -6562,6 +6661,7 @@ impl Mirror {
                         fwd_unwaited: 0,
                         userd: None,
                         context_ready: true,
+                        sched_off: Default::default(),
                         cleanup_quarantined: false,
                         rc_page,
                         gr_capture: None,
@@ -7301,7 +7401,20 @@ impl Mirror {
 
     /// [`Self::set_scheduling`] on `(guest chid, host channel)` pairs of this mirror.
     fn schedule_hosts(&self, hosts: &[(u32, u32)], disable: bool, only_scheduling: bool) -> (u32, String) {
-        let h = self.hm.lock().unwrap();
+        for hc in hosts.iter().filter_map(|(chid, _)| self.channels.get(chid)) {
+            hc.sched_off.store(disable, std::sync::atomic::Ordering::Relaxed);
+        }
+        Self::switch_scheduling(&self.hm, hosts, disable, only_scheduling)
+    }
+
+    /// The host calls of [`Self::schedule_hosts`], also for a worker job.
+    fn switch_scheduling(
+        hm: &Mutex<HostMemory>,
+        hosts: &[(u32, u32)],
+        disable: bool,
+        only_scheduling: bool,
+    ) -> (u32, String) {
+        let h = hm.lock().unwrap();
         let mut worst = sys::NV_OK;
         let mut parts = Vec::new();
         for batch in hosts.chunks(DISABLE_MAX_ENTRIES) {
@@ -11188,6 +11301,7 @@ mod tests {
             fwd_unwaited: 0,
             userd: Some(slot.clone()),
             context_ready: true,
+            sched_off: Default::default(),
             cleanup_quarantined: false,
             rc_page: None,
             gr_capture: None,

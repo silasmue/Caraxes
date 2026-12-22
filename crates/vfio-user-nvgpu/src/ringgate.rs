@@ -45,8 +45,16 @@ struct State {
     userd_rings: Vec<u32>,
     userd_posted: u64,
     userd_joined: u64,
+    /// A batch of BAR1 pool moves waits for its next step (bar1-pool.md §17), and how often
+    /// the completer took it on.
+    pool_parked: bool,
+    pool_steps: u64,
     stop: bool,
 }
+
+/// The completer's tick while a batch of BAR1 pool moves is parked. The worker's progress
+/// wakes it earlier when a ring is held.
+pub const POOL_TICK: Duration = Duration::from_millis(1);
 
 /// See the module docs.
 #[derive(Default, Debug)]
@@ -126,11 +134,34 @@ impl RingGate {
     /// gone with the model).
     pub fn clear_holds(&self) {
         let mut st = self.st();
+        st.pool_parked = false;
         if !st.holds.is_empty() {
             st.holds.clear();
             st.generation += 1;
             self.cv.notify_all();
         }
+    }
+
+    /// Whether a batch of BAR1 pool moves is parked. Its barrier holds the rings of the
+    /// roots it moves pages of, and the guest may make no further trapped access while it
+    /// waits for one of them: the completer continues the batch (bar1-pool.md §17).
+    pub fn set_pool_parked(&self, on: bool) {
+        let mut st = self.st();
+        if on && !st.pool_parked {
+            self.cv.notify_all();
+        }
+        st.pool_parked = on;
+    }
+
+    /// Whether a batch is parked now, for the completer: counted as a step it takes.
+    pub fn take_pool_step(&self) -> bool {
+        let mut st = self.st();
+        st.pool_steps += u64::from(st.pool_parked);
+        st.pool_parked
+    }
+
+    pub fn pool_steps(&self) -> u64 {
+        self.st().pool_steps
     }
 
     /// Whether a hold names `root`.
@@ -242,11 +273,11 @@ impl RingGate {
     }
 
     /// The completer's wait: until rings are held or doorbells posted and the generation
-    /// moved past `seen` (or at most `max`, a safety tick). Returns the generation to pass
-    /// next time, `None` once stopped.
+    /// moved past `seen` (or at most `max`, a safety tick; [`POOL_TICK`] with a parked batch
+    /// of BAR1 pool moves). Returns the generation to pass next time, `None` once stopped.
     pub fn wait_ready(&self, seen: u64, max: Duration) -> Option<u64> {
         let mut st = self.st();
-        let end = std::time::Instant::now() + max;
+        let start = std::time::Instant::now();
         loop {
             if st.stop {
                 return None;
@@ -256,6 +287,7 @@ impl RingGate {
             {
                 return Some(st.generation);
             }
+            let end = start + if st.pool_parked { max.min(POOL_TICK) } else { max };
             let now = std::time::Instant::now();
             if now >= end {
                 return Some(st.generation);
@@ -349,6 +381,34 @@ mod tests {
             since: Instant::now(),
             doorbells: 1,
         }
+    }
+
+    /// A parked batch of BAR1 pool moves brings the completer back at its tick, whatever the
+    /// caller's own bound, also when it is parked during the wait; without one the wait
+    /// lasts as long as before.
+    #[test]
+    fn a_parked_pool_batch_shortens_the_completers_wait() {
+        let g = Arc::new(RingGate::default());
+        let long = Duration::from_secs(20);
+        assert!(!g.take_pool_step());
+        let t = Instant::now();
+        g.set_pool_parked(true);
+        let seen = g.wait_ready(u64::MAX, long).unwrap();
+        assert!(g.take_pool_step());
+        g.set_pool_parked(false);
+        assert!(!g.take_pool_step());
+        let waiter = {
+            let g = g.clone();
+            std::thread::spawn(move || g.wait_ready(seen, long))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        g.set_pool_parked(true);
+        assert_eq!(waiter.join().unwrap(), Some(seen));
+        assert!(t.elapsed() < long / 2);
+        assert_eq!(g.pool_steps(), 1);
+        // A device reset drops the batch with its holds.
+        g.clear_holds();
+        assert!(!g.take_pool_step());
     }
 
     /// A ring is ready only when its root's jobs up to it are applied and no hold names the

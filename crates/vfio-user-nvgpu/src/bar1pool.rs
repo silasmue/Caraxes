@@ -444,6 +444,8 @@ pub struct PoolStats {
     /// Barriers taken and refused, and the TSGs preempted by them.
     pub barriers: u64,
     pub barriers_refused: u64,
+    /// Barriers begun with a channel that had work left (§17).
+    pub barriers_stopped: u64,
     pub preempts: u64,
     /// Bytes copied into and out of the pool, and the time the copies took.
     pub bytes_in: u64,
@@ -1116,7 +1118,7 @@ impl Bar1Pool {
         let s = &self.stats;
         let (pool0, len) = self.table.pool();
         format!(
-            "bar1 pool: guest BAR1 [0, {len:#x}) on the pool FB [{pool0:#x}, {:#x}); {} poll(s), {} unit walk(s); {} page(s) in the pool now; moved in {} cold + {} behind the barrier, back {} cold + {} behind the barrier; {} barrier(s) ({} refused, {} TSG preempt(s)); {} refused, {} pending now, {} sysmem page(s) in the area; copied {} KiB in, {} KiB back in {} us; {} page-table hazard(s) ({} evicted, {} refused, {} re-read(s) while pooled); {} replica(s) made, {} now, {} merge(s) at sync points, {} page merge(s) to home, {} to the area, {} conflicting word(s); {} page(s) also behind the BAR2 memfd; {} retry poll(s), {} of them moved nothing (interval now {} ms, at most {} ms); slowest poll {} us (docs/caraxes/bar1-pool.md §10); lazy move back: {} retired now, {} retired in all (no copy), {} re-lived (no copy), home {} for another page, {} relocated, {} aged out after {} ms; {} FB store window map(s) for moves; {} device-CE transfer(s) kept on the CPU by a pooled page ({} by a retired one) (§13); lock holds: {} batch(es) in more than one hold ({} hold(s) left the rest for the next poll, longest batch {} us), {} wait(s) for a shadow job in flight ({} left to the next poll, {} us of worker waits in all), {} hold(s) left a barrier to the worker, GPU checks {} ms, barriers {} ms, moves {} ms, re-syncs {} ms in all (§14, §15); {} poll(s) skipped after a BAR0 write with nothing due; {} doorbell(s) merged {} replica(s) their channels see, {} carried area writes home (§16)",
+            "bar1 pool: guest BAR1 [0, {len:#x}) on the pool FB [{pool0:#x}, {:#x}); {} poll(s), {} unit walk(s); {} page(s) in the pool now; moved in {} cold + {} behind the barrier, back {} cold + {} behind the barrier; {} barrier(s) ({} refused, {} with channels stopped, {} TSG preempt(s)); {} refused, {} pending now, {} sysmem page(s) in the area; copied {} KiB in, {} KiB back in {} us; {} page-table hazard(s) ({} evicted, {} refused, {} re-read(s) while pooled); {} replica(s) made, {} now, {} merge(s) at sync points, {} page merge(s) to home, {} to the area, {} conflicting word(s); {} page(s) also behind the BAR2 memfd; {} retry poll(s), {} of them moved nothing (interval now {} ms, at most {} ms); slowest poll {} us (docs/caraxes/bar1-pool.md §10); lazy move back: {} retired now, {} retired in all (no copy), {} re-lived (no copy), home {} for another page, {} relocated, {} aged out after {} ms; {} FB store window map(s) for moves; {} device-CE transfer(s) kept on the CPU by a pooled page ({} by a retired one) (§13); lock holds: {} batch(es) in more than one hold ({} hold(s) left the rest for the next poll, longest batch {} us), {} wait(s) for a shadow job in flight ({} left to the next poll, {} us of worker waits in all), {} hold(s) left a barrier to the worker, GPU checks {} ms, barriers {} ms, moves {} ms, re-syncs {} ms in all (§14, §15); {} poll(s) skipped after a BAR0 write with nothing due; {} doorbell(s) merged {} replica(s) their channels see, {} carried area writes home (§16)",
             pool0 + len,
             s.polls,
             s.units_walked,
@@ -1127,6 +1129,7 @@ impl Bar1Pool {
             s.releases_warm,
             s.barriers,
             s.barriers_refused,
+            s.barriers_stopped,
             s.preempts,
             s.refused,
             self.pending.len(),
@@ -1195,11 +1198,14 @@ pub struct Barrier {
     pub roots: BTreeSet<u64>,
     /// A ring hold per root, released by the worker after the root's re-sync.
     pub tokens: Vec<(u64, u64)>,
-    /// The preempt jobs (root, sequence number) and each TSG's status slot.
+    /// The preempt jobs (root, sequence number) and each one's status slot, with its name.
     pub jobs: Vec<(u64, u64)>,
-    pub status: Vec<(u32, std::sync::Arc<std::sync::Mutex<Option<u32>>>)>,
+    pub status: Vec<(String, std::sync::Arc<std::sync::Mutex<Option<u32>>>)>,
     /// The host channels found idle, checked again once the preempts ran.
     pub channels: Vec<u32>,
+    /// §17: a channel had work left, so the host channels (guest ChID, handle) of each root
+    /// are switched off until the end; then none has to be idle.
+    pub stopped: Vec<(u64, Vec<(u32, u32)>)>,
     pub nchannels: usize,
     pub ntsgs: usize,
 }
@@ -1302,6 +1308,15 @@ const USERD_GP_GET: u64 = 0x88;
 const USERD_GP_PUT: u64 = 0x8C;
 
 impl MirrorGpu<'_> {
+    /// The end of a barrier that stopped channels with work left (§17): on again after the
+    /// jobs so far (the re-sync among them), then a ring each.
+    fn start_stopped(&mut self, stopped: &[(u64, Vec<(u32, u32)>)]) {
+        for (root, hosts) in stopped {
+            self.mirror.submit_scheduling(*root, hosts, false);
+            self.mirror.ring_after_jobs(*root, hosts);
+        }
+    }
+
     /// Whether mirrored channel `chid` has no work left: GPGet equals GPPut in its USERD.
     fn channel_idle(&self, fb: &mut FakeFb, chid: u32) -> Result<(), String> {
         let gm = crate::channel::GpuMem { fb, sys: self.sys };
@@ -1458,9 +1473,14 @@ impl PoolGpu for MirrorGpu<'_> {
             .into_iter()
             .filter(|c| c.1.is_some_and(|r| roots.contains(&r)))
             .collect();
-        for c in &chans {
-            self.channel_idle(fb, c.0)?;
-        }
+        // Work left: the page moves all the same, with the channels switched off meanwhile.
+        // Refused until the channel is idle it could wait for good: the work may wait for
+        // what the guest's CPU wrote through this very area page.
+        let busy = chans.iter().find_map(|c| self.channel_idle(fb, c.0).err());
+        let stopped = match &busy {
+            Some(why) => self.mirror.stoppable(roots).map_err(|e| format!("{why}; {e}"))?,
+            None => Vec::new(),
+        };
         let tokens: Vec<(u64, u64)> = roots.iter().map(|r| (*r, self.mirror.hold_rings(vec![*r]))).collect();
         let tsgs: BTreeMap<u32, u64> = chans
             .iter()
@@ -1468,17 +1488,23 @@ impl PoolGpu for MirrorGpu<'_> {
             .collect();
         let mut jobs = Vec::new();
         let mut status = Vec::new();
+        for (root, hosts) in &stopped {
+            let (job, slot) = self.mirror.submit_scheduling(*root, hosts, true);
+            jobs.push(job);
+            status.push((format!("stop of the host channels of root {root:#x}"), slot));
+        }
         for (tsg, root) in &tsgs {
             let (job, slot) = self.mirror.submit_preempt(*root, *tsg);
             jobs.push(job);
-            status.push((*tsg, slot));
+            status.push((format!("preempt of host TSG {tsg:#x}"), slot));
         }
         Ok(Barrier {
             roots: roots.clone(),
             tokens,
             jobs,
             status,
-            channels: chans.iter().map(|c| c.0).collect(),
+            channels: if busy.is_some() { Vec::new() } else { chans.iter().map(|c| c.0).collect() },
+            stopped,
             nchannels: chans.len(),
             ntsgs: tsgs.len(),
         })
@@ -1488,11 +1514,11 @@ impl PoolGpu for MirrorGpu<'_> {
         if !self.mirror.shadow_jobs_applied(&b.jobs, max) {
             return Ok(false);
         }
-        for (tsg, slot) in &b.status {
+        for (what, slot) in &b.status {
             match *slot.lock().unwrap() {
                 Some(st) if st == nvrm_abi::sys::NV_OK => {}
-                Some(st) => return Err(format!("preempt of host TSG {tsg:#x}: status {st:#x}")),
-                None => return Err(format!("preempt of host TSG {tsg:#x} did not run")),
+                Some(st) => return Err(format!("{what}: status {st:#x}")),
+                None => return Err(format!("{what} did not run")),
             }
         }
         // GPPut may have moved while the preempts ran (a guest CPU write through the area):
@@ -1516,6 +1542,7 @@ impl PoolGpu for MirrorGpu<'_> {
             self.mirror.trace_note(format!("bar1 pool re-sync: {n}"));
         }
         gm.fb.flush();
+        self.start_stopped(&b.stopped);
         // The worker releases each root's rings after its re-sync (ringgate.rs): no wait here.
         let jobs = b
             .tokens
@@ -1526,8 +1553,14 @@ impl PoolGpu for MirrorGpu<'_> {
     }
 
     fn cancel_barrier(&mut self, b: Barrier) {
-        for (_, t) in b.tokens {
-            self.mirror.release_rings(t);
+        self.start_stopped(&b.stopped);
+        for (r, t) in b.tokens {
+            if b.stopped.is_empty() {
+                self.mirror.release_rings(t);
+            } else {
+                // After the stop, the preempts and the start, which are the worker's.
+                self.mirror.release_rings_after(r, t);
+            }
         }
     }
 
@@ -1579,6 +1612,32 @@ pub fn continue_model(b: &mut crate::boot::BootModel, mem: &GuestMemory, pace: P
     }
     poll_model(b, mem, false, pace);
     true
+}
+
+/// The next step of a parked batch and nothing else: no new decision, so no walk of page
+/// tables the guest may be changing. For a caller that no guest access brought here (the
+/// ring completer, §17). Returns whether a batch was parked.
+pub fn continue_parked(b: &mut crate::boot::BootModel, mem: &GuestMemory, pace: Pace) -> bool {
+    let reg = &b.ctrl.channels;
+    match b.ctrl.mirror.as_mut() {
+        Some(mirror) => run_parked(&mut b.fb, &mut MirrorGpu { mirror, reg, sys: mem }, pace),
+        None => run_parked(&mut b.fb, &mut NoGpu, pace),
+    }
+    .is_some()
+}
+
+/// Continue the parked batch, if there is one: `Some(true)` once it is done and settled,
+/// `Some(false)` when it is parked again.
+fn run_parked(fb: &mut FakeFb, gpu: &mut dyn PoolGpu, pace: Pace) -> Option<bool> {
+    let t0 = Instant::now();
+    let mut b = fb.pool_mut().as_mut().and_then(|p| p.batch.take())?;
+    let done = run_batch(fb, gpu, &mut b, pace);
+    if done {
+        settle(fb, *b, t0);
+    } else {
+        park(fb, b, t0);
+    }
+    Some(done)
 }
 
 /// One remap change the poll decided on.
@@ -2028,14 +2087,10 @@ pub fn poll_sliced(fb: &mut FakeFb, gpu: &mut dyn PoolGpu, merge: bool, pace: Pa
     let mut synced = sync_inner(fb, merge, &mut bd);
     bd.sync_us = t0.elapsed().as_micros();
     // A batch an earlier poll decided: its next chunks first.
-    let parked = fb.pool_mut().as_mut().and_then(|p| p.batch.take());
-    if let Some(mut b) = parked {
-        if !run_batch(fb, gpu, &mut b, pace) {
-            park(fb, b, t0);
-            return true;
-        }
-        settle(fb, *b, t0);
-        synced = true;
+    match run_parked(fb, gpu, pace) {
+        Some(false) => return true,
+        Some(true) => synced = true,
+        None => {}
     }
     let aged: Vec<u64>;
     let (root, full, path_only, retry, hazard) = {
@@ -2558,6 +2613,9 @@ fn run_chunk(fb: &mut FakeFb, gpu: &mut dyn PoolGpu, b: &mut Batch, chunk: Vec<O
     b.bd.barrier_us += tb.elapsed().as_micros();
     match begun {
         Ok(barrier) => {
+            if let Some(p) = fb.pool_mut().as_mut().filter(|_| !barrier.stopped.is_empty()) {
+                p.stats.barriers_stopped += 1;
+            }
             b.stage = Some(Stage {
                 run,
                 warm,
@@ -3878,6 +3936,32 @@ mod tests {
     /// The pages of `xs` that live in the pool now.
     fn pooled(fb: &FakeFb, xs: &[u64]) -> usize {
         xs.iter().filter(|x| fb.remap(**x) != **x).count()
+    }
+
+    /// §17: the clock's step runs the parked batch to its end and decides nothing new, so a
+    /// mapping the guest is writing meanwhile waits for the guest's own sync point.
+    #[test]
+    fn the_clock_continues_a_parked_batch_and_decides_nothing() {
+        let (mut fb, pt, pool0) = setup();
+        let (x, y) = (BASE + 0x30_0000, BASE + 0x31_0000);
+        let mut gpu = FakeGpu::new(0x1234_0000);
+        assert_eq!(run_parked(&mut fb, &mut gpu, Pace::SLICED), None);
+        gpu.in_flight.insert(x, 5);
+        gpu.stamp.set(1);
+        gpu.slow_waits.set(2);
+        fb.write_u64(pt + 8, pte(x));
+        assert!(poll_sliced(&mut fb, &mut gpu, false, Pace::NO_WAIT));
+        assert!(batch_pending(&fb));
+        // No trapped access follows; the guest is about to map another page.
+        fb.write_u64(pt + 16, pte(y));
+        assert_eq!(run_parked(&mut fb, &mut gpu, Pace::SLICED), Some(false));
+        assert_eq!(run_parked(&mut fb, &mut gpu, Pace::SLICED), Some(true));
+        assert!(!batch_pending(&fb));
+        assert_eq!(fb.remap(x), pool0 + 0x1000);
+        assert_eq!(fb.remap(y), y);
+        assert_eq!(run_parked(&mut fb, &mut gpu, Pace::SLICED), None);
+        assert!(poll_sliced(&mut fb, &mut gpu, false, Pace::NO_WAIT));
+        assert_eq!(fb.remap(y), pool0 + 0x2000);
     }
 
     /// §14: the GPU check waits for the shadow worker only when a job in flight took a page

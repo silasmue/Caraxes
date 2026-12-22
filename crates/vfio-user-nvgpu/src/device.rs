@@ -2461,6 +2461,12 @@ impl Device {
             s.push_str(&posted.line());
             s.push('\n');
         }
+        let steps = crate::ringgate::global().pool_steps();
+        if steps > 0 {
+            s.push_str(&format!(
+                "bar1 pool: {steps} step(s) of a parked batch by the ring completer (bar1-pool.md §17)\n"
+            ));
+        }
         let (userd_posts, userd_joined) = crate::ringgate::global().userd_stats();
         if userd_posts > 0 {
             s.push_str(&format!(
@@ -2938,12 +2944,25 @@ impl Device {
         self.after_write();
     }
 
+    /// The next step of a parked batch of BAR1 pool moves, without a guest access (the ring
+    /// completer, bar1-pool.md §17).
+    pub fn continue_pool(&mut self) {
+        let t0 = std::time::Instant::now();
+        if let Some(b) = self.bar0.boot_mut() {
+            crate::bar1pool::continue_parked(b, &self.mem, crate::bar1pool::Pace::SLICED);
+        }
+        self.after_pool_poll("clock", 0, t0.elapsed());
+    }
+
     /// The churn line and the slow-poll event after a BAR1 pool poll that held the device
     /// `held` (after a BAR0 `what` at `offset`).
     fn after_pool_poll(&mut self, what: &str, offset: u64, held: std::time::Duration) {
         let Some(b) = self.bar0.boot_mut() else { return };
         // A batch still running keeps the TRIGGER reads on the locked path, which continues it.
-        b.fast().set_pool_busy(b.fb.pool_mut().as_ref().is_some_and(|p| p.batch_pending()));
+        // The ring completer continues it as well, should no such read follow (§17).
+        let parked = b.fb.pool_mut().as_ref().is_some_and(|p| p.batch_pending());
+        b.fast().set_pool_busy(parked);
+        crate::ringgate::global_ref().set_pool_parked(parked);
         // The guest's BAR1 mapping churn, once per second with activity
         // (docs/caraxes/bar1-pool.md §13).
         let churn = b.fb.pool_mut().as_mut().and_then(|p| p.take_churn());

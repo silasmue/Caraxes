@@ -2207,6 +2207,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                         let _handler = Span::new(Stage::RingHandler, Source::PolledUserd, Ids::NONE);
                         dev.ring_polled_userds(&gate);
                     }
+                    // A parked batch of BAR1 pool moves holds rings, and no trapped access
+                    // need follow (docs/vfio/bar1-pool.md §17).
+                    if gate.take_pool_step() {
+                        vfio_user_nvgpu::dlock::lock(&d, "BAR1 pool clock").continue_pool();
+                    }
                     if gate.waiting() == 0 {
                         continue;
                     }
