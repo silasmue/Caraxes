@@ -165,8 +165,8 @@ pub fn set_ctxsw_preemption_mode(
     };
     let note = format!("GR_SET_CTXSW_PREEMPTION_MODE {{{}}}: {whom}", r.describe());
     if new_shape {
-        eprintln!(
-            "vfio-user-nvgpu: preemption: guest SET of a new shape (client {h_client:#x}): {note} (every SET is counted in the exit summary)"
+        crate::guest_log!(
+            "preemption: guest SET of a new shape (client {h_client:#x}): {note} (every SET is counted in the exit summary)"
         );
     }
     (

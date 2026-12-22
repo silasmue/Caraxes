@@ -155,6 +155,9 @@ impl Recorded {
     }
 }
 
+/// Payload shapes kept: the three words are the guest's, a driver sends a handful.
+const SHAPES_MAX: usize = 64;
+
 /// The guest's SETs by guest object (the TSG, or a bare channel that has its own TSG), and
 /// how often each payload shape came (for the exit summary; the first of each shape is
 /// logged). Owned by the registry, which drops an entry with its guest object.
@@ -163,6 +166,8 @@ pub struct Ledger {
     by_guest: BTreeMap<(u32, u32), Recorded>,
     /// (flags, gfxpPreemptMode, cilpPreemptMode) → count.
     shapes: BTreeMap<(u32, u32, u32), u64>,
+    /// SETs of further shapes, once there are [`SHAPES_MAX`].
+    more_shapes: u64,
     /// SETs whose hChannel named no TSG or channel of this device.
     unresolved: u64,
     /// SETs too short to decode.
@@ -173,9 +178,13 @@ impl Ledger {
     /// Record `r` for guest object `guest` (`None`: unresolved). Returns the merged record
     /// and whether this payload shape is new.
     pub fn record(&mut self, guest: Option<(u32, u32)>, r: &SetRequest) -> (Option<Recorded>, bool) {
-        let count = self.shapes.entry((r.flags, r.gfxp, r.cilp)).or_default();
-        *count += 1;
-        let new_shape = *count == 1;
+        let shape = (r.flags, r.gfxp, r.cilp);
+        let new_shape = !self.shapes.contains_key(&shape) && self.shapes.len() < SHAPES_MAX;
+        if new_shape || self.shapes.contains_key(&shape) {
+            *self.shapes.entry(shape).or_default() += 1;
+        } else {
+            self.more_shapes += 1;
+        }
         let Some(g) = guest else {
             self.unresolved += 1;
             return (None, new_shape);
@@ -215,6 +224,7 @@ impl Ledger {
             .shapes
             .iter()
             .map(|((f, g, c), n)| format!("{n}x {{flags {f:#x}, gfxp {g}, cilp {c}}}"))
+            .chain((self.more_shapes > 0).then(|| format!("{}x of further shapes", self.more_shapes)))
             .collect();
         Some(format!(
             "preemption, guest SETs: {} ({} unresolved, {} too short); {} guest TSG record(s) live at exit",
@@ -481,6 +491,21 @@ mod tests {
     enum Call {
         Get(u32),
         Bind(u32, u32),
+    }
+
+    /// The payload shapes a guest can make up: kept up to the limit, counted beyond it.
+    #[test]
+    fn made_up_payload_shapes_do_not_pile_up() {
+        let mut l = Ledger::default();
+        let set = |n: u32| SetRequest { flags: 1, h_channel: 7, gfxp: 0, cilp: n };
+        for n in 0..SHAPES_MAX as u32 {
+            assert!(l.record(None, &set(n)).1, "{n}");
+        }
+        for n in 0..1000 {
+            assert!(!l.record(None, &set(n)).1, "{n}: known, or past the limit");
+        }
+        assert_eq!((l.shapes.len(), l.more_shapes), (SHAPES_MAX, 1000 - SHAPES_MAX as u64));
+        assert!(l.summary().unwrap().contains("936x of further shapes"));
     }
 
     /// A host context: its modes, which compute modes a BIND is accepted for, and the calls.

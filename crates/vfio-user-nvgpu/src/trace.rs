@@ -190,15 +190,20 @@ impl Trace {
         }
     }
 
-    fn line(&mut self, text: &str) {
-        let t = self.start.elapsed().as_micros();
-        self.space_guard();
+    /// The size limit, before each line: count one of `len` bytes, or end the trace.
+    fn size_guard(&mut self, len: usize) {
         if self.written >= self.max && self.out.is_some() {
             self.stop(&format!("trace stopped: it has {} MiB ({MAX_ENV})", self.max >> 20));
         }
+        // The time takes 12 columns, a space and the line's end two more.
+        self.written += len as u64 + 14;
+    }
+
+    fn line(&mut self, text: &str) {
+        let t = self.start.elapsed().as_micros();
+        self.space_guard();
+        self.size_guard(text.len());
         if let Some(out) = &mut self.out {
-            // The time takes 12 columns, a space and the line's end two more.
-            self.written += text.len() as u64 + 14;
             let _ = writeln!(out, "{t:>12} {text}");
             // Flushed at event lines and at most every 100 ms, not after every line (one
             // write syscall per trapped access; CARAXES_TRACE_FLUSH=0 until 2026-09-30).
@@ -273,10 +278,12 @@ impl Trace {
         }
         let t = self.start.elapsed().as_micros();
         self.space_guard();
+        for text in texts {
+            self.size_guard("E ".len() + text.len());
+            let Some(out) = &mut self.out else { return };
+            let _ = writeln!(out, "{t:>12} E {text}");
+        }
         if let Some(out) = &mut self.out {
-            for text in texts {
-                let _ = writeln!(out, "{t:>12} E {text}");
-            }
             if !texts.is_empty() {
                 let _ = out.flush();
                 self.last_flush = Instant::now();
@@ -379,6 +386,17 @@ mod tests {
         assert_eq!((t.written, t.records_events()), (100, true));
         t.line("c");
         t.line("d");
+        assert!(!t.records_events());
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.lines().last().unwrap().contains("trace stopped"));
+
+        // The batches of the ring path and of the BAR0 writes count as single lines do.
+        let mut t = super::Trace::new(Some(&p)).unwrap();
+        t.max = 100;
+        t.events(&["a".repeat(34), "b".repeat(34)]);
+        assert_eq!((t.written, t.records_events()), (100, true));
+        t.events(&["c".into(), "d".into()]);
         assert!(!t.records_events());
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(text.lines().count(), 3);
