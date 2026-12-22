@@ -803,6 +803,17 @@ fn retire_ram_descriptors<E>(
     Ok(log)
 }
 
+/// Write the card's L2 back, then invalidate it, each with its own status. One invalidate would
+/// do both, but the host RM then returns the invalidate's status alone and hides a write-back
+/// that timed out (kern_mem_sys_gm200.c:92-112).
+fn write_back_and_invalidate(flush: impl Fn(crate::hostabi::L2Flush) -> Status) -> Status {
+    use crate::hostabi::L2Flush;
+    match flush(L2Flush::WriteBack) {
+        sys::NV_OK => flush(L2Flush::Invalidate),
+        st => st,
+    }
+}
+
 /// Evict the card's L2 (`evict`) before a descriptor is freed, tried twice; `evicts` counts the
 /// calls and the failed ones. An error means the lines may still be there: the descriptor
 /// must then stay, and with it the IOVAs and the pins those lines would be written to.
@@ -882,6 +893,20 @@ mod ram_retirement_tests {
         assert_eq!(run(&[sys::NV_OK]), (true, 1, (1, 0)));
         assert_eq!(run(&[0x65, sys::NV_OK]), (true, 2, (2, 1)));
         assert_eq!(run(&[0x65, 0x65]), (false, 2, (2, 2)));
+
+        // A write-back that failed is the evict's status, and no invalidate follows it.
+        use crate::hostabi::L2Flush;
+        let ops = std::cell::RefCell::new(Vec::new());
+        let evict = |fail: Option<L2Flush>| {
+            ops.borrow_mut().clear();
+            write_back_and_invalidate(|op| {
+                ops.borrow_mut().push(op);
+                if Some(op) == fail { 0x65 } else { sys::NV_OK }
+            })
+        };
+        assert_eq!((evict(None), ops.borrow().as_slice()), (sys::NV_OK, &[L2Flush::WriteBack, L2Flush::Invalidate][..]));
+        assert_eq!((evict(Some(L2Flush::WriteBack)), ops.borrow().as_slice()), (0x65, &[L2Flush::WriteBack][..]));
+        assert_eq!(evict(Some(L2Flush::Invalidate)), 0x65);
 
         let mut ds: Vec<_> = (1..=2).map(|h| Descriptor {
             handle: h, range: DmaRange { gpa: h as u64 * 4096, iova: h as u64 * 4096, size: 4096 },
@@ -2830,12 +2855,14 @@ impl HostMemory {
 
     fn free_descriptor(&mut self, h: u32) -> Result<()> {
         // A descriptor's pages lose their IOVAs with it. After a GPU cacheable map the card's
-        // L2 may hold dirty lines of them, which RM does not write back at the free
-        // (mem_desc.c:1466, osmemdesc.c:1185-1232): write back and invalidate first.
+        // L2 may hold lines of them, which RM neither writes back nor drops at the free
+        // (mem_desc.c:1466, osmemdesc.c:1185-1232): write back and invalidate first. The L2 of
+        // the discrete chips is write-through (g_kern_mem_sys_nvoc.c `l2WriteMode`), so there
+        // the lines are clean; a write-back L2 needs this.
         if self.l2_may_hold_guest_ram() {
             let mut evicts = self.l2_evicts;
             let r = evict_before_free(&mut evicts, || {
-                self.flush_gpu_cache(crate::hostabi::L2Flush::Invalidate)
+                write_back_and_invalidate(|op| self.flush_gpu_cache(op))
             });
             self.l2_evicts = evicts;
             r?;
