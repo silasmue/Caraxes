@@ -145,3 +145,46 @@ Binary l2cache-340bbb9b, the ZCULL lane's scored settings, `CARAXES_SYSMEM_GPU_C
 - A1b's second Fire Strike result, if 3DMark wrote one before the guest stopped answering (it is on the guest disk).
 - Which resources the guest maps cacheable: the probe's arms in separate processes would split it.
 - Why 3DMark stalled before the workload in D1, and for 9 minutes in the ZCULL lane's W5.
+
+## Addendum, 22 December 2026: the native driver, and what a dead device leaves behind
+
+`RM6` = the 620.85.02 open tree, the running host driver. No guest ran with the switch on yet.
+
+### The volatile bit is the cause on this card (native, no guest)
+
+- The native Vulkan driver asks for `NVOS32_ATTR2_GPU_CACHEABLE_YES` on every piece of application-visible system memory: the vertex buffer, the staging buffer and the read-back buffer the GPU writes (`crates/nvrm-trace` on `vk-draw-timing`). Its own rings and notifiers are `_NO`. It makes no `FB_FLUSH_GPU_CACHE` control: the maintenance is in its command stream, which the mirror runs unchanged.
+- The same program with those mappings made volatile (`GUEST_MEMORY=volatile`, `tools/graphics/guest-memory.c`) shows the Windows guest's numbers, us per draw at 3.84 KiB:
+
+| Data | native | native, volatile (2 to 3 runs) | Windows guest, switch off (A1, A1b) |
+|---|---|---|---|
+| own, host memory | 0.30 | 0.47 to 0.54 | 0.549 |
+| shared, host memory | 0.05 | 1.40 to 2.06 | 2.03 to 2.11 |
+| video memory | 0.05 | 0.04 to 0.05 | 0.057 |
+
+- So the own-data rows should move too, by about 40 percent (the expectation above said they would not).
+- v1 passes the guest driver's request on (`crates/vhost-user-nvrm/src/session.rs` `nvos02_flags_for_osdesc`); this device drops it with the switch off.
+- What it is worth in a game is not measured. The same preload on a native game answers it without a VM.
+
+### The host RM evicts the L2 at every cacheable map
+
+- On TU102 to TU117 `kmemsysNeedInvalidateGpuCacheOnMap` is true for a non-volatile mapping of system memory [RM6 src/kernel/gpu/mem_sys/arch/volta/kern_mem_sys_gv100.c:88-104], and the map then does `FB_CACHE_EVICT` for the whole cache [virt_mem_allocator_gm107.c, before "Build PTE template"]. The unmap has it only from GA100 on.
+- For safety: a clean stale line cannot serve a later cacheable mapping of a reused IOVA.
+- For speed: every map call of cacheable guest RAM costs one evict, and cacheable leaves are not gathered. Fire Strike's test 1 has 17135 of them. The time per evict is not measured: the shadow's map times in the device log show it.
+
+### Where a stale dirty line can go
+
+| Case | State after this branch |
+|---|---|
+| Orderly end (SIGTERM, SIGINT, SIGHUP, guest gone) | mirror objects freed, evict, descriptors freed: closed |
+| The evict fails | tried twice, then the descriptor stays with its pins and IOVAs; the process ends non-zero, and from there it is the next row |
+| Device dead without its teardown (SIGKILL, abort, out-of-memory kill, a panic of the main thread: the signal thread's reference keeps `HostMemory` from being dropped) while Cloud Hypervisor lives | open: the kernel frees channels, mappings and descriptors without a write-back. The pages are still this guest's. A line written later goes to a stale IOTLB entry (this guest's page), to an unmapped IOVA (IOMMU fault, dropped) or to a reused IOVA (another mapping of this card: host desktop or another VM) |
+| Device and Cloud Hypervisor killed together | open: as above, and until the deferred IOTLB flush (domain type DMA-FQ) the page may already belong to somebody else |
+| Cloud Hypervisor dies first, memory hot-unplug, balloon | closed: the descriptor pins the pages until the evict |
+| A gather descriptor | closed: never mapped cacheable, so no line carries its IOVA |
+| Guest without maintenance of its own | hits only this guest's memory: its IOVAs are its own while the device lives |
+
+- The two open rows are not new for the host: a native Vulkan program that is killed leaves the same RM path with cacheable, GPU-written system memory, and its pages go back to the kernel at once. v1 has had the same exposure. Whether the firmware writes the L2 back when it frees a channel is not visible in the open tree.
+- Smallest step that closes both (proposal, not built and not tried):
+  - the device opens a second RM client on a second `/dev/nvidiactl` file and duplicates each guest-RAM descriptor into it (`NV_ESC_RM_DUP_OBJECT`; same process, so no share policy that another VM's device could use). A duplicate shares the memory descriptor and its reference count [RM6 src/kernel/mem_mgr/mem.c `memCopyConstruct_IMPL`; `osdescCanCopy_IMPL` is true on Unix], so pins and IOVAs last as long as the duplicate;
+  - a second process inherits only that file. RM frees a client when its file is closed for the last time [arch/nvalloc/unix/src/osapi.c `RmFreeUnusedClients`], so the duplicates outlive the device. It blocks on the device's pidfd (no polling), which reports after the device's files are closed and its channels gone, evicts once and exits;
+  - it must be outside the device's cgroup, or a kill of the whole group takes both.
