@@ -41,6 +41,57 @@ process, while an external harness should also apply its own timeout. One run
 does not establish sustained FPS, physical DRAM bandwidth, clock equivalence,
 or a depth-rendering result.
 
+## Vulkan per-draw timing
+
+`vk-draw-timing` (`build.sh /absolute/output/vk-draw-timing`) is the Linux counterpart of
+`tools/windows/d3d11-draw-timing.ps1`. A frame is 0, 250, 500 or 1000 small indexed draws into
+an offscreen image; the result per arm is the least-squares slope of the GPU timestamps over
+the number of draws. The same binary runs natively and in a guest (glibc 2.34, Vulkan 1.3,
+the NVIDIA driver); a whole run takes about 5 s natively.
+
+```sh
+vk-draw-timing                       # 64 quads (3.84 KiB) per draw, 8 frames per point
+vk-draw-timing --quads 16 --only host-
+```
+
+An arm's name is memory, data and what happens between two draws:
+
+- memory: `vram`, `bar` (video memory the CPU can write), `host` (coherent), `host-cached`;
+- data: `own` (every draw fetches its own vertices and indices) or `shared` (all fetch the
+  first draw's, so only a cache that keeps guest RAM makes it cheap);
+- between draws: `plain`, `uniform` (the draw's data from a uniform buffer instead of push
+  constants), `pipeline` (two pipelines in turn), `pass` (a render pass per draw),
+  `depth-near` and `depth-far` (full-image layers, nearest first or last: early depth and ZCULL).
+
+Host-visible data is rewritten before every frame and every pixel is compared with the CPU's
+result, so stale cache lines show as `wrong_pixels`. Exit 0 needs all arms exact. `--self-test`
+checks the arithmetic without Vulkan.
+
+`guest-memory.c` is an `LD_PRELOAD` library that gives a native program the memory attributes
+the emulated device gives a guest, and changes nothing else. `GUEST_MEMORY` is a comma list:
+`volatile` (the default; system memory without GPU caching, `CARAXES_SYSMEM_GPU_CACHE=0`) and
+`uncompressed` (`CARAXES_COMPRESSION=off`). With it a game tells natively what each attribute
+costs it:
+
+```sh
+cc -O2 -Wall -shared -fPIC -o /absolute/guest-memory.so tools/graphics/guest-memory.c
+LD_PRELOAD=/absolute/guest-memory.so vk-draw-timing
+GUEST_MEMORY=volatile,uncompressed LD_PRELOAD=/absolute/guest-memory.so vk-draw-timing
+```
+
+Medians of a run, driver 620.85.02, us per draw or layer (22 December 2026; the graphics clock
+moved between 1410 and 1710 MHz, so a row varies by about 25 percent between runs):
+
+| Arm | native | `volatile` | `uncompressed` |
+|---|---|---|---|
+| `vram-own`, `vram-shared` (`plain`) | 0.052 to 0.053 | 0.043 to 0.053 | 0.050 (`shared`) |
+| `host-own-plain` | 0.30 | 0.47 to 0.53 | not run |
+| `host-shared-plain` | 0.053 to 0.054 | 1.64 to 1.89 | not run |
+| `host-cached-shared-plain` | 0.054 | 1.40 to 2.06 | not run |
+| `host-shared-uniform` | 0.055 | 1.52 to 1.80 | not run |
+| `vram-shared-depth-near` | 1.29 to 1.56 | 1.38 to 1.70 | 3.24 |
+| `vram-shared-depth-far` | 14.0 to 17.2 | 15.6 to 18.4 | 22.0 |
+
 ## Offline Nsight GPU-metrics summary
 
 `nsys-device-map.py` is an importable, pure parser for saved Nsight device help
