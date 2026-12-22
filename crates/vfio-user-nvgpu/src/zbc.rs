@@ -23,8 +23,8 @@
 //! fast clears run on the host GPU with compressible kinds, which on Turing are exactly the
 //! ZBC kinds (mem_mgr_tu102_base.c:52-53), so the hardware resolves their ZBC indices through
 //! the host's one table. Then the adding setters go to the host's table on the device's own
-//! client, capped per VM (`CARAXES_ZBC_MAX`), the indexed setter is refused, and the getters
-//! show the defaults and this VM's entries at their host indices. Without the switch nothing
+//! client, capped per VM ([`DEFAULT_MAX`]), the indexed setter is refused, and the getters
+//! show the defaults and this VM's entries. Without the switch nothing
 //! changes (docs/research/zbc-host-table-2026-09-28.md).
 
 use serde::Deserialize;
@@ -509,8 +509,9 @@ fn fill_value(b: &mut [u8], st: &str, ty: u32, e: Option<&Entry>) {
 /// to the host's table ([`SliceZbc`]). Anything else keeps this VM's local table. The one
 /// parser of the switch is compslice.rs [`requested`](crate::compslice::requested).
 pub const COMPRESSION_ENV: &str = crate::compslice::ENV;
-/// How many free slots of each host table (colour, depth, stencil) one VM may fill; an equal
-/// entry the host already holds costs nothing. Each host table has 15 slots, 2-3 of them the chip defaults; at most
+/// How many entries of each host table (colour, depth, stencil) one VM may use beside the
+/// chip defaults, whether its setter filled the slot or met an equal entry of somebody else:
+/// the answer must not tell the two apart. Each host table has 15 slots, 2-3 of them the chip defaults; at most
 /// two VMs run beside the desktop, so two full shares still leave the desktop four or more.
 pub const DEFAULT_MAX: u32 = 4;
 
@@ -525,10 +526,13 @@ pub const NV_ERR_INSUFFICIENT_ZBC_ENTRY: u32 = 0x80;
 pub const HOST_SET: &str =
     "host (forwarded to the host's ZBC table on the device's own client; the host dedups and places the entry)";
 /// D9 label of a getter with real compression.
-pub const HOST_VIEW: &str = "host (the host's ZBC table as this VM sees it: the chip defaults and this VM's entries at their host indices; other tenants' entries read as empty)";
+pub const HOST_VIEW: &str = "host (the host's ZBC table as this VM sees it: the chip defaults and this VM's entries, in this VM's order; other tenants' entries do not show)";
 /// D9 label of a setter refused at the cap.
 pub const CAPPED: &str =
     "refused (this VM filled its share of the host table: the answer of a full table)";
+/// D9 label of a setter on a full host table: refused here, so that an entry of somebody else
+/// is answered as a new one.
+pub const FULL: &str = "refused (the host's table is full: the answer of a full table)";
 /// D9 label of a setter refused here, never forwarded.
 pub const REFUSED_HERE: &str =
     "refused (isolation: never forwarded to the host's shared ZBC table)";
@@ -549,9 +553,12 @@ pub struct HostRef {
     pub ty: u32,
     /// The host's index: the one the hardware stores in the compbits of this VM's clears.
     pub index: u32,
+    /// The index in the guest's view: the next free one there, which says nothing about the
+    /// slots others hold. No class method takes an index, only the hardware stores one.
+    pub shown: u32,
     pub entry: Entry,
-    /// This VM's set filled a free slot (counts against the cap); else the host already
-    /// held an equal entry (a default, the desktop's or another VM's).
+    /// This VM's set filled a free slot; else the host already held an equal entry (a
+    /// default, the desktop's or another VM's).
     pub filled: bool,
 }
 
@@ -563,7 +570,7 @@ pub struct SliceStats {
     /// ... that met an equal entry, and that filled a free slot.
     pub equal: u64,
     pub filled: u64,
-    /// ... that the host answered [`NV_ERR_INSUFFICIENT_ZBC_ENTRY`] (its table full).
+    /// Setters answered [`NV_ERR_INSUFFICIENT_ZBC_ENTRY`] because the host's table is full.
     pub full: u64,
     /// Setters answered [`NV_ERR_INSUFFICIENT_ZBC_ENTRY`] at the cap, not forwarded.
     pub capped: u64,
@@ -597,8 +604,8 @@ pub struct SliceStats {
 /// the slots a VM can take for the rest of the host session.
 ///
 /// The guest's view ([`SliceZbc::view`]) is the chip's defaults (the host seeds the same,
-/// chips/tu106/zbc.toml) and this VM's entries at their host indices. The desktop's and other
-/// VMs' entries read as empty: the hardware matches clear values against the whole table
+/// chips/tu106/zbc.toml) and this VM's entries in the next free slots. The desktop's and other
+/// VMs' entries do not show: the hardware matches clear values against the whole table
 /// anyway, and nothing in the guest needs another tenant's clear colours.
 #[derive(Clone, Debug)]
 pub struct SliceZbc {
@@ -633,6 +640,16 @@ impl SliceZbc {
         self.refs.iter().filter(|r| r.ty == ty && r.filled).count()
     }
 
+    /// Whether `e` is a chip default, which every card's table holds.
+    fn is_default(&self, ty: u32, e: &Entry) -> bool {
+        self.seed.table(ty).is_some_and(|t| t.slots.iter().flatten().any(|x| x == e))
+    }
+
+    /// Entries of table `ty` that count against the cap: all of this VM's but the defaults.
+    pub fn counted(&self, ty: u32) -> usize {
+        self.refs.iter().filter(|r| r.ty == ty && !self.is_default(ty, &r.entry)).count()
+    }
+
     /// Drop this VM's entries of table `ty` that the host no longer holds at their index
     /// (the host flushed its table); their slots show the seed again. Returns how many.
     fn reconcile(&mut self, ty: u32, host: &[(u32, Option<Entry>)]) -> usize {
@@ -649,14 +666,18 @@ impl SliceZbc {
             .cloned()
             .collect();
         for r in &gone {
-            self.refs.retain(|x| x != r);
-            let seed = self.seed.table(ty).and_then(|t| t.get(r.index)).cloned();
-            if let Some(t) = self.view.table_mut(ty) {
-                t.set(r.index, seed);
-            }
+            self.forget(r);
         }
         self.stats.lost += gone.len() as u64;
         gone.len()
+    }
+
+    fn forget(&mut self, r: &HostRef) {
+        self.refs.retain(|x| x != r);
+        let seed = self.seed.table(r.ty).and_then(|t| t.get(r.shown)).cloned();
+        if let Some(t) = self.view.table_mut(r.ty) {
+            t.set(r.shown, seed);
+        }
     }
 
     fn record(&mut self, ty: u32, index: u32, entry: Entry, filled: bool) {
@@ -665,25 +686,24 @@ impl SliceZbc {
             .iter_mut()
             .find(|r| r.ty == ty && r.index == index)
         {
-            Some(r) if r.entry == entry => r.filled |= filled,
-            Some(r) => {
-                *r = HostRef {
-                    ty,
-                    index,
-                    entry: entry.clone(),
-                    filled,
-                }
+            Some(r) if r.entry == entry => {
+                r.filled |= filled;
+                return;
             }
-            None => self.refs.push(HostRef {
-                ty,
-                index,
-                entry: entry.clone(),
-                filled,
-            }),
+            Some(r) => {
+                let old = r.clone();
+                self.forget(&old);
+            }
+            None => {}
         }
-        if let Some(t) = self.view.table_mut(ty) {
-            t.set(index, Some(entry));
-        }
+        let shown = self.view.table_mut(ty).and_then(|t| t.add(entry.clone()));
+        self.refs.push(HostRef {
+            ty,
+            index,
+            shown: shown.unwrap_or(0),
+            entry,
+            filled,
+        });
     }
 
     /// VM exit: what this VM leaves in the host's table, then the VM's state is dropped.
@@ -719,7 +739,7 @@ impl SliceZbc {
                 self.max
             ),
             format!(
-                "ZBC (real compression): {} setter(s) forwarded ({} equal, {} filled, {} host table full), {} at the cap, {} refused here, {} entr(ies) lost to a host flush; guest ZBC-kind surfaces at exit: {}",
+                "ZBC (real compression): {} setter(s) forwarded ({} equal, {} filled), {} on a full host table, {} at the cap, {} refused here, {} entr(ies) lost to a host flush; guest ZBC-kind surfaces at exit: {}",
                 st.forwarded,
                 st.equal,
                 st.filled,
@@ -864,17 +884,30 @@ fn slice_set(
         .iter()
         .find(|(_, x)| x.as_ref() == Some(&e))
         .map(|(i, _)| *i);
-    if equal.is_none() && s.filled(ty) >= s.max as usize {
+    // An entry the guest knows to be there: a default or its own. For any other value the
+    // answer depends on the VM's share and on the free slots alone, not on whether somebody
+    // else's entry has the value.
+    let known = s.is_default(ty, &e) || s.refs.iter().any(|r| r.ty == ty && r.entry == e);
+    if !known && s.counted(ty) >= s.max as usize {
         s.stats.capped += 1;
         return answer(
             NV_ERR_INSUFFICIENT_ZBC_ENTRY,
             b,
             CAPPED,
             format!(
-                "ZBC {what}: this VM filled {} host slot(s), its cap is {}; not forwarded{lost}",
-                s.filled(ty),
+                "ZBC {what}: this VM uses {} host slot(s), its cap is {}; not forwarded{lost}",
+                s.counted(ty),
                 s.max
             ),
+        );
+    }
+    if !known && before.iter().all(|(_, x)| x.is_some()) {
+        s.stats.full += 1;
+        return answer(
+            NV_ERR_INSUFFICIENT_ZBC_ENTRY,
+            b,
+            FULL,
+            format!("ZBC {what}: the host table is full (this VM's clears of the value stay non-ZBC, as on a full card); not forwarded{lost}"),
         );
     }
     // bSkipL2Table is for verification platforms (ctrl9096.h:101-107): a DS entry without its
@@ -900,11 +933,12 @@ fn slice_set(
         );
     }
     let at = match equal {
-        Some(i) => Some((i, e.clone(), false)),
-        None => host_table(host, ty, range)
+        Some(i) if known => Some((i, e.clone(), false)),
+        // The same reads for an entry the host held as for a new one.
+        _ => host_table(host, ty, range)
             .ok()
             .and_then(|after| placed(&before, &after, &e))
-            .map(|(i, x)| (i, x, true)),
+            .map(|(i, x)| (i, x, equal.is_none())),
     };
     let Some((index, stored, filled)) = at else {
         return answer(
@@ -1367,8 +1401,8 @@ mod tests {
     }
 
     /// A new colour goes to the host (bSkipL2Table cleared) and lands in the host's first
-    /// free slot, after the desktop's two; the guest reads it back there, reads the
-    /// defaults, and reads the desktop's slots as empty.
+    /// free slot, after the desktop's two; the guest reads it back in the first free slot of
+    /// its view, reads the defaults, and sees nothing of the desktop's slots.
     #[test]
     fn slice_forwards_and_learns_the_host_index() {
         let mut h = FakeZbcHost::new(&[
@@ -1404,22 +1438,23 @@ mod tests {
             [HostRef {
                 ty: 1,
                 index: 6,
+                shown: 4,
                 entry: color_entry(0x3F00_0000, 0x28),
                 filled: true
             }]
         );
-        let a = slice_entry(&mut s, &mut h, 1, 6);
+        let a = slice_entry(&mut s, &mut h, 1, 4);
         assert_eq!((a.status, a.label), (0, HOST_VIEW));
         assert_eq!(
             rd(&a.params, off(GET_ENTRY, "value.colorFB[1]")),
             0x3F00_0001
         );
         assert_eq!(a.params[off(GET_ENTRY, "bIndexValid")], 1);
-        let a = slice_entry(&mut s, &mut h, 1, 4);
+        let a = slice_entry(&mut s, &mut h, 1, 6);
         assert_eq!(
             a.params[off(GET_ENTRY, "bIndexValid")],
             0,
-            "the desktop's entry is hidden"
+            "the guest does not see that others hold two slots"
         );
         assert_eq!(rd(&a.params, off(GET_ENTRY, "value.colorFB[0]")), 0);
         let a = slice_entry(&mut s, &mut h, 1, 2);
@@ -1435,39 +1470,56 @@ mod tests {
         );
     }
 
-    /// An entry the host already holds (the desktop's) costs no slot: it is referenced at
-    /// the desktop's index and becomes visible; with a cap of 0 only such entries pass.
+    /// An entry of somebody else (the desktop's) is referenced where it is, but counts and
+    /// is answered as a new one: below the cap both pass, at the cap both are refused.
     #[test]
-    fn an_equal_entry_costs_no_slot() {
-        let desk = color_entry(0xFF11_0000, 0x28);
-        let mut h = FakeZbcHost::new(&[(1, desk.value.clone(), 0x28)]);
-        let mut s = SliceZbc::new("tu106", 0);
+    fn an_entry_of_another_tenant_is_answered_as_a_new_one() {
+        let held = |w: u32| (1, color_entry(w, 0x28).value, 0x28);
+        let mut h = FakeZbcHost::new(&[held(0xFF11_0000), held(0xFF22_0000)]);
+        let mut s = SliceZbc::new("tu106", 1);
         let a = slice_set_color(&mut s, &mut h, 0xFF11_0000);
-        assert_eq!(a.status, 0);
+        assert_eq!((a.status, a.label), (0, HOST_SET));
         assert!(
             a.note
                 .contains("host index 4 (an equal entry the host held)"),
             "{}",
             a.note
         );
-        assert_eq!(
-            (h.calls(), h.sets()),
-            (16, 1),
-            "no scan after an equal entry"
-        );
-        assert_eq!(s.filled(1), 0);
+        assert_eq!((h.calls(), h.sets()), (31, 1), "the calls of a new entry");
+        assert_eq!((s.filled(1), s.counted(1)), (0, 1));
         assert_eq!(
             slice_entry(&mut s, &mut h, 1, 4).params[off(GET_ENTRY, "bIndexValid")],
             1
         );
-        let a = slice_set_color(&mut s, &mut h, 0x1234_0000);
-        assert_eq!((a.status, a.label), (NV_ERR_INSUFFICIENT_ZBC_ENTRY, CAPPED));
-        assert_eq!(h.sets(), 1, "the capped setter is not forwarded");
-        assert_eq!(s.stats.equal, 1);
-        assert_eq!(s.stats.capped, 1);
+        let calls = h.calls();
+        for w in [0xFF22_0000, 0x1234_0000] {
+            let a = slice_set_color(&mut s, &mut h, w);
+            assert_eq!((a.status, a.label), (NV_ERR_INSUFFICIENT_ZBC_ENTRY, CAPPED), "{w:#x}");
+        }
+        assert_eq!(h.sets(), 1, "the capped setters are not forwarded");
+        assert_eq!(h.calls(), calls + 30, "one scan each");
+        // Its own entry and a chip default still pass.
+        assert_eq!(slice_set_color(&mut s, &mut h, 0xFF11_0000).status, 0);
+        let d = s.seed.color.get(1).cloned().unwrap();
+        let mut p = vec![0u8; 40];
+        for i in 0..4 {
+            wr(&mut p, off(COLOR, &format!("colorFB[{i}]")), d.value[i]);
+            wr(&mut p, off(COLOR, &format!("colorDS[{i}]")), d.value[4 + i]);
+        }
+        wr(&mut p, off(COLOR, "format"), d.format);
+        let a = slice_control(
+            &mut s,
+            Some(&mut h as &mut dyn HostRm),
+            "NV9096_CTRL_CMD_SET_ZBC_COLOR_CLEAR",
+            &p,
+        )
+        .unwrap();
+        assert_eq!(a.status, 0, "{}", a.note);
+        assert_eq!((s.counted(1), s.refs.len()), (1, 2), "a default costs nothing");
+        assert_eq!((s.stats.equal, s.stats.capped), (3, 2));
     }
 
-    /// The cap counts the host slots a VM filled, per table: the third new colour is refused
+    /// The cap counts the host slots a VM uses, per table: the third new colour is refused
     /// without reaching the host; its own entries and a depth value still pass.
     #[test]
     fn the_cap_bounds_the_slots_a_vm_fills() {
@@ -1510,15 +1562,15 @@ mod tests {
             .collect();
         let mut h = FakeZbcHost::new(&desk);
         let mut s = SliceZbc::new("tu106", DEFAULT_MAX);
-        let a = slice_set_color(&mut s, &mut h, 0x4000_0000);
-        assert_eq!(
-            (a.status, a.label),
-            (NV_ERR_INSUFFICIENT_ZBC_ENTRY, HOST_SET)
-        );
-        assert!(a.note.contains("host table is full"), "{}", a.note);
+        // A new value and one the desktop holds.
+        for w in [0x4000_0000, 0xFF00_0000] {
+            let a = slice_set_color(&mut s, &mut h, w);
+            assert_eq!((a.status, a.label), (NV_ERR_INSUFFICIENT_ZBC_ENTRY, FULL), "{w:#x}");
+            assert!(a.note.contains("host table is full"), "{}", a.note);
+        }
         assert!(s.refs.is_empty());
         assert_eq!(s.view, ZbcTable::for_chip("tu106"));
-        assert_eq!((s.stats.forwarded, s.stats.full), (1, 1));
+        assert_eq!((s.stats.forwarded, s.stats.full), (0, 2));
     }
 
     /// The indexed setter and a setter with format INVALID never reach the host.
@@ -1578,6 +1630,7 @@ mod tests {
             [HostRef {
                 ty: 1,
                 index: 4,
+                shown: 4,
                 entry: color_entry(0x2000_0000, 0x28),
                 filled: true
             }]
@@ -1601,7 +1654,7 @@ mod tests {
             log[0]
         );
         assert!(
-            log[1].contains("2 setter(s) forwarded (1 equal, 1 filled, 0 host table full)"),
+            log[1].contains("2 setter(s) forwarded (1 equal, 1 filled), 0 on a full host table"),
             "{}",
             log[1]
         );

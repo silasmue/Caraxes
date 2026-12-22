@@ -71,8 +71,8 @@ guests are untested in both; every isolation run used the stock driver.
 - Timing side channels: the host's non-stall notifier is host-wide, so an idle guest sees
   the desktop's completions as interrupts ([interrupts](interrupts.md)); the host API has no
   per-channel non-stall event. With compression on, the host's ZBC table is shared: a guest
-  can learn whether a slot is free and whether a value is present, a covert channel of one
-  bit per setter over 15 slots; each VM may add 4 entries
+  can learn whether a slot is free; each VM may use 4 entries beside the chip defaults, and
+  an entry another tenant holds is counted and answered as a new one
   ([research: zbc-host-table](../research/zbc-host-table-2026-09-28.md)).
 - The device cannot check that the host has scrub on free enabled, since an unprivileged
   client cannot read the key.
