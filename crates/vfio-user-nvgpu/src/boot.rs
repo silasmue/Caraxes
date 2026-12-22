@@ -1506,6 +1506,10 @@ impl BootModel {
     /// choice: a trace stopped later by the disk-space guard may still format diagnostics.
     pub(crate) fn set_rpc_diagnostics(&mut self, on: bool) {
         self.ctrl.rpc_diagnostics = on;
+        // The event thread's lines go to the trace only.
+        if let Some((_, shared)) = &self.exec {
+            shared.notes_off.store(!on, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Give the device a host RM connection for the forwardable RPCs.

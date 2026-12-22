@@ -13,6 +13,8 @@
 //! has the counts.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crate::hostfloor::NO_MEMORY;
 
@@ -189,6 +191,106 @@ impl Refusal {
     }
 }
 
+/// Lines kept for the trace between two trapped accesses (seen: 14574 in one go).
+pub const MAX_NOTES: usize = 65536;
+
+/// The last [`MAX_NOTES`] lines and how many were dropped before them.
+#[derive(Default)]
+pub struct NoteRing {
+    lines: VecDeque<String>,
+    dropped: u64,
+}
+
+impl NoteRing {
+    pub fn push(&mut self, line: String) {
+        if self.lines.len() >= MAX_NOTES {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        self.lines.push_back(line);
+    }
+
+    /// The lines, oldest first, and before them one line about those dropped.
+    pub fn take(&mut self) -> Vec<String> {
+        let dropped = std::mem::take(&mut self.dropped);
+        let lines = std::mem::take(&mut self.lines);
+        (dropped > 0)
+            .then(|| format!("{dropped} earlier event line(s) dropped"))
+            .into_iter()
+            .chain(lines)
+            .collect()
+    }
+}
+
+// ---- interrupts --------------------------------------------------------------------------
+
+/// Raises of one guest vector per second (seen: 280 in the mean over twelve minutes of a
+/// Windows desktop with 3D load). The host's non-stall events are engine-wide, so another
+/// client's work raises this guest's vectors too.
+pub const RAISES_PER_SECOND: u32 = 10_000;
+/// Raises that pass at once after a quiet time.
+pub const RAISE_BURST: u32 = 1_000;
+
+/// The event thread's rate limit (mirror.rs `event_loop`): above the rate a raise is delayed
+/// and merged with the next ones of its vector, never dropped, so a completion reaches the
+/// guest at most one interval late.
+pub struct RaisePacer {
+    /// Per vector below 64: when the budget is full again.
+    full_at: [Option<Instant>; 64],
+    held: u64,
+    /// Events that waited for a later raise.
+    pub delayed: u64,
+}
+
+impl Default for RaisePacer {
+    fn default() -> Self {
+        RaisePacer { full_at: [None; 64], held: 0, delayed: 0 }
+    }
+}
+
+impl RaisePacer {
+    const INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / RAISES_PER_SECOND as u64);
+
+    /// Take one raise of `vector` from its budget at `now`, if there is one.
+    fn take(&mut self, now: Instant, vector: usize) -> bool {
+        let full = self.full_at[vector].map_or(now, |t| t.max(now));
+        if full - now > Self::INTERVAL * (RAISE_BURST - 1) {
+            return false;
+        }
+        self.full_at[vector] = Some(full + Self::INTERVAL);
+        true
+    }
+
+    /// An event for `vector`: whether to raise it now. Else [`Self::due`] gives it later.
+    pub fn event(&mut self, now: Instant, vector: u32) -> bool {
+        // The engines' vectors are below 64 (mirror.rs `engine_vectors_are_in_the_chip_table`).
+        let Some(bit) = 1u64.checked_shl(vector) else { return true };
+        if self.held & bit == 0 && self.take(now, vector as usize) {
+            return true;
+        }
+        self.held |= bit;
+        self.delayed += 1;
+        false
+    }
+
+    /// Whether a raise waits; the caller comes back after [`Self::INTERVAL`].
+    pub fn wait(&self) -> Option<Duration> {
+        (self.held != 0).then_some(Self::INTERVAL)
+    }
+
+    /// The vectors to raise now, a bit each.
+    pub fn due(&mut self, now: Instant) -> u64 {
+        let mut out = 0;
+        for v in 0..64 {
+            if self.held & (1 << v) != 0 && self.take(now, v) {
+                out |= 1 << v;
+            }
+        }
+        self.held &= !out;
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +355,64 @@ mod tests {
         live.pop();
         assert_eq!(l.admit("shadow-virtual", &live), Ok(()));
         assert_eq!(l.admit("shadow-channel", &held(MAX_CHANNELS, "inv-channel")), Ok(()));
+    }
+
+    #[test]
+    fn the_notes_keep_the_newest_and_say_what_is_gone() {
+        let mut r = NoteRing::default();
+        for i in 0..MAX_NOTES {
+            r.push(i.to_string());
+        }
+        let all = r.take();
+        assert_eq!((all.len(), all[0].as_str()), (MAX_NOTES, "0"));
+        assert!(r.take().is_empty(), "taken");
+        for i in 0..MAX_NOTES + 3 {
+            r.push(i.to_string());
+        }
+        let all = r.take();
+        assert_eq!(all.len(), MAX_NOTES + 1);
+        assert_eq!((all[0].as_str(), all[1].as_str()), ("3 earlier event line(s) dropped", "3"));
+        r.push("next".into());
+        assert_eq!(r.take(), ["next"], "the count starts again");
+    }
+
+    /// A burst passes at once; above it a raise waits for the budget, is merged and comes
+    /// later; a quiet time gives the budget back; the vectors do not share it.
+    #[test]
+    fn raises_above_the_rate_are_merged_and_come_later() {
+        let mut p = RaisePacer::default();
+        let t = Instant::now();
+        for i in 0..RAISE_BURST {
+            assert!(p.event(t, 4), "{i}");
+        }
+        assert_eq!(p.wait(), None);
+        assert!(!p.event(t, 4) && !p.event(t, 4), "above the burst");
+        assert!(p.event(t, 5), "another vector");
+        assert_eq!(p.delayed, 2);
+        assert_eq!(p.due(t), 0, "not yet");
+        let t1 = t + p.wait().expect("one waits");
+        assert_eq!(p.due(t1), 1 << 4, "both events in one raise");
+        assert_eq!((p.wait(), p.due(t1 + Duration::from_secs(1))), (None, 0));
+        // At the rate nothing waits.
+        let mut t2 = t1;
+        for i in 0..5000 {
+            t2 += RaisePacer::INTERVAL;
+            assert!(p.event(t2, 4), "{i}");
+        }
+        // A flood of a second: the rate, not the events, decides the raises.
+        let (mut raises, step) = (0, Duration::from_micros(1));
+        for i in 0..1_000_000 {
+            let now = t2 + step * i;
+            raises += p.due(now).count_ones();
+            raises += u32::from(p.event(now, 4));
+        }
+        assert!((RAISES_PER_SECOND - 1..=RAISES_PER_SECOND + 1).contains(&raises), "{raises}");
+        // After a quiet time the whole burst is there again.
+        let t3 = t2 + Duration::from_secs(3);
+        p.due(t3);
+        for i in 0..RAISE_BURST - 1 {
+            assert!(p.event(t3, 4), "{i}");
+        }
+        assert!(p.event(t3, 100), "a vector outside the mask passes");
     }
 }

@@ -41,7 +41,9 @@ pub struct IntrShared {
     pub coalesced: AtomicU64,
     pub rc_events: AtomicU64,
     /// Lines the event thread wants in the trace (drained by the server thread).
-    pub notes: Mutex<Vec<String>>,
+    pub notes: Mutex<crate::limits::NoteRing>,
+    /// Nobody reads the notes (no trace): the callers do not even format them.
+    pub notes_off: AtomicBool,
     /// The interrupt page (host execution, intr_page.rs): when set, a raise does
     /// not write the MSI itself but hands the vector to the reactor, which writes the
     /// page first and then the MSI.
@@ -342,11 +344,18 @@ impl IntrShared {
     }
 
     pub fn note(&self, s: String) {
-        self.notes.lock().unwrap().push(s);
+        self.note_with(|| s);
+    }
+
+    /// [`Self::note`] with a line made only when somebody reads it.
+    pub fn note_with(&self, line: impl FnOnce() -> String) {
+        if !self.notes_off.load(Ordering::Relaxed) {
+            self.notes.lock().unwrap().push(line());
+        }
     }
 
     pub fn take_notes(&self) -> Vec<String> {
-        std::mem::take(&mut *self.notes.lock().unwrap())
+        self.notes.lock().unwrap().take()
     }
 
     pub(crate) fn take_pending(&self, leaf: usize) -> u32 {

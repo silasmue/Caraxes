@@ -7911,6 +7911,8 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
         .collect();
     // The host interrupt gate (launch.rs `GATE_ENV`, backlog item 5): off unless set.
     let mut gate = crate::launch::gate_hold().map(crate::launch::Gate::new);
+    // The rate limit of the raises (limits.rs): it only delays, as the gate does.
+    let mut pacer = crate::limits::RaisePacer::default();
     let raise_mask = |mask: u64| {
         for v in (0..64).filter(|v| mask & (1u64 << v) != 0) {
             backend_markers::record(Kind::VectorRaiseRequested, Ids {
@@ -7920,13 +7922,20 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
         }
     };
     while !stop.load(Ordering::SeqCst) {
+        if let Some(d) = pacer.wait() {
+            // Above the rate: the events of this time come with the waiting raise.
+            std::thread::sleep(d);
+            raise_mask(pacer.due(std::time::Instant::now()));
+        }
         for f in fds.iter_mut() {
             f.revents = 0;
         }
-        let wait_ms = gate.as_ref().map_or(250, |g| {
-            g.wait(std::time::Instant::now(), std::time::Duration::from_millis(250))
+        let longest = if pacer.wait().is_some() { 0 } else { 250 };
+        let wait_ms = gate.as_ref().map_or(longest, |g| {
+            (g.wait(std::time::Instant::now(), std::time::Duration::from_millis(250))
                 .as_millis()
-                .max(1) as i32
+                .max(1) as i32)
+                .min(longest)
         });
         // SAFETY: a pollfd array over fds this thread owns.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
@@ -7963,13 +7972,16 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
                             Some(held) => raise_mask(held),
                         }
                     }
+                    if !pacer.event(std::time::Instant::now(), *vec) {
+                        continue;
+                    }
                     backend_markers::record(Kind::VectorRaiseRequested, Ids {
                         producer_generation: Some(generation), vector: Some(*vec),
                         notifier: Some(ev.notifier), ..Ids::default()
                     });
                     let msi = intr.raise_in_generation(generation, *vec);
                     crate::launch::raised();
-                    intr.note(format!(
+                    intr.note_with(|| format!(
                         "event: host notifier {:#x} fired ({} record(s)) -> guest vector {vec}{} [host]",
                         ev.notifier,
                         recs.len(),
@@ -8000,6 +8012,13 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
     }
     if let Some(g) = gate {
         eprintln!("vfio-user-nvgpu: {}", g.summary());
+    }
+    if pacer.delayed > 0 {
+        eprintln!(
+            "vfio-user-nvgpu: limit: {} host event(s) above {} raises per second and vector came with a later raise [host protection]",
+            pacer.delayed,
+            crate::limits::RAISES_PER_SECOND
+        );
     }
 }
 
