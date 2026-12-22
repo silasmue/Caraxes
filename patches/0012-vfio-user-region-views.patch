@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Tue, 22 Dec 2026 14:21:50 +0100
+Subject: [PATCH] pci: vfio-user: Show a server's page of another file in a BAR
+
+VFIO_USER_DEVICE_GET_REGION_INFO carries one descriptor per region, and
+the areas of a region are mapped from it at their own offsets. A server
+whose BAR already has a file cannot show the guest a page of another
+one. A register page of a physical device is such a page: NVIDIA's
+driver gives any process a read-only mapping of the page with the GPU's
+clock, but only at offset 0 of its own file.
+
+The vfio_user crate has an experimental capability for this. The server
+offers the page as a region of its own, behind the PCI ones, with views
+that say which bytes of other regions read as bytes of it. Use them:
+
+- whole pages become a read-only memory slot, one of the BAR's areas, so
+  it moves with the BAR and goes away with the device. Writes trap and
+  ioeventfds in the page are registered;
+- a single aligned 32-bit register is read from the mapped page by the
+  VMM instead of asking the server. With INTx in use the server is still
+  asked, because the access also acknowledges the interrupt.
+
+The mapping is always PROT_READ, whatever the server's region allows. A
+view outside its regions, or on top of a mapped area or the MSI-X table
+or PBA, is logged and the range stays trapped.
+
+Client::regions() and RegionView are in no release of vfio_user, like
+the region I/O fds before.
+
+Assisted-by: Claude:Opus-5.6
+---
+ docs/vfio-user.md          |  10 ++
+ pci/src/vfio_user.rs       | 193 ++++++++++++++++++++++++++++++++++++-
+ pci/src/vfio_user/views.rs | 147 ++++++++++++++++++++++++++++
+ 3 files changed, 345 insertions(+), 5 deletions(-)
+ create mode 100644 pci/src/vfio_user/views.rs
+
+diff --git a/docs/vfio-user.md b/docs/vfio-user.md
+index 4b9d93c35..9d1c3c578 100644
+--- a/docs/vfio-user.md
++++ b/docs/vfio-user.md
+@@ -35,6 +35,16 @@ ones in one region, the server gives each area its own file descriptor
+ The server's ioeventfds inside a read-only area are registered, because
+ writes there trap.
+ 
++## Views of other regions
++
++A server can let parts of a BAR read as bytes of a region of its own that
++has another file, such as a register page of a physical device. It says so
++with the experimental capability 0xC001 of `VFIO_USER_DEVICE_GET_REGION_INFO`
++(`RegionView` in the `vfio_user` crate). Cloud Hypervisor maps whole pages
++read-only into the guest and answers reads of a single 32-bit register from
++the page itself, without a message. Writes trap as in a read-only mmap area.
++A view that cannot be used is logged, and the range stays trapped.
++
+ ## Example (GPIO device)
+ 
+ There is a simple GPIO device included in the libvfio-user repository:
+diff --git a/pci/src/vfio_user.rs b/pci/src/vfio_user.rs
+index 3bfcf2a88..6e7c71ec5 100644
+--- a/pci/src/vfio_user.rs
++++ b/pci/src/vfio_user.rs
+@@ -4,6 +4,7 @@
+ //
+ 
+ mod ioevents;
++mod views;
+ 
+ use std::any::Any;
+ use std::fs::File;
+@@ -11,11 +12,11 @@
+ use std::sync::{Arc, Barrier, Mutex};
+ use std::{io, result};
+ 
+-use log::{error, info};
++use log::{error, info, warn};
+ use thiserror::Error;
+ use vfio_bindings::bindings::vfio::*;
+ use vfio_ioctls::VfioIrq;
+-use vfio_user::{Client, Error as VfioUserError};
++use vfio_user::{Client, Error as VfioUserError, RegionView};
+ use vm_allocator::page_size::get_page_size;
+ use vm_allocator::{
+     AddressAllocator, GuestRegion, GuestRegionError, MemorySlotAllocator, SystemAllocator,
+@@ -23,7 +24,9 @@
+ use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
+ use vm_device::interrupt::{InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig};
+ use vm_device::{BusDevice, Resource};
+-use vm_memory::{Address, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion};
++use vm_memory::{
++    Address, FileOffset, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion,
++};
+ use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
+ use vmm_sys_util::eventfd::EventFd;
+ 
+@@ -181,6 +184,7 @@ pub struct VfioUserPciDevice {
+     client: Arc<Mutex<Client>>,
+     common: VfioCommon,
+     io_events: Vec<ioevents::RegionEvents>,
++    register_views: Vec<views::RegisterView>,
+     memory_slot_allocator: Arc<MemorySlotAllocator>,
+     bdf: PciBdf,
+ }
+@@ -272,6 +276,7 @@ pub fn new(
+             client,
+             common,
+             io_events: Vec::new(),
++            register_views: Vec::new(),
+             memory_slot_allocator,
+             bdf,
+         })
+@@ -407,6 +412,8 @@ pub fn map_mmio_regions(
+             }
+         }
+ 
++        self.map_views()?;
++
+         // Resolve descriptors only after the mappable areas are known.
+         for bar in bars {
+             if bar.idx() >= VFIO_PCI_ROM_REGION_INDEX as usize {
+@@ -447,7 +454,147 @@ pub fn map_mmio_regions(
+         Ok(())
+     }
+ 
++    /// Show the views the server offers of its other regions in the BARs
++    /// ([`views`]). One that cannot be used is logged and stays trapped.
++    fn map_views(&mut self) -> Result<(), VfioUserPciDeviceError> {
++        let readable = VFIO_REGION_INFO_FLAG_MMAP | VFIO_REGION_INFO_FLAG_READ;
++        let sources: Vec<_> = self
++            .client
++            .lock()
++            .unwrap()
++            .regions()
++            .iter()
++            .filter(|r| !r.views.is_empty() && r.flags & readable == readable)
++            .filter_map(|r| Some((r.index, r.size, r.file_offset.clone()?, r.views.clone())))
++            .collect();
++        for (source, source_size, file, views) in sources {
++            let mut pages = Vec::new();
++            let mut registers = Vec::new();
++            for view in views {
++                match self.view_kind(&view, source_size) {
++                    Ok(views::ViewKind::Pages) => {
++                        pages.push((view.source, self.map_view(&file, &view)?));
++                    }
++                    Ok(views::ViewKind::Register) => registers.push(view),
++                    Err(reason) => warn!(
++                        "{}: region {} at 0x{:x} stays trapped, view of region {source}: {reason}",
++                        self.id, view.target, view.offset
++                    ),
++                }
++            }
++            info!(
++                "{}: region {source}: {} read-only mapping(s) and {} register(s) in other regions",
++                self.id,
++                pages.len(),
++                registers.len()
++            );
++            for view in registers {
++                // A register is not worth a mapping of its own.
++                let page = pages.iter().find(|(start, pages)| {
++                    *start <= view.source && view.source - start < pages.lock().unwrap().len()
++                });
++                let Some((start, pages)) = page else {
++                    warn!(
++                        "{}: region {} at 0x{:x} stays trapped, view of region {source}: page not mapped",
++                        self.id, view.target, view.offset
++                    );
++                    continue;
++                };
++                self.register_views.push(views::RegisterView {
++                    region: view.target,
++                    offset: view.offset,
++                    pages: Arc::clone(pages),
++                    source: view.source - start,
++                });
++            }
++        }
++        Ok(())
++    }
++
++    fn view_kind(
++        &self,
++        view: &RegionView,
++        source_size: u64,
++    ) -> Result<views::ViewKind, &'static str> {
++        let bar = self.common.bars.iter().find(|b| b.index == view.target);
++        let bar = bar.ok_or("not in a memory BAR")?;
++        // MSI-X relocation can enlarge the guest BAR beyond the region.
++        let region_size = self
++            .client
++            .lock()
++            .unwrap()
++            .region(view.target)
++            .map_or(0, |r| r.size);
++        let mapped = mapped_areas(&bar.bar_memory_regions, libc::PROT_READ | libc::PROT_WRITE);
++        let msix = self.common.interrupt.msix.as_ref();
++        views::check_view(
++            view,
++            source_size,
++            region_size.min(bar.length),
++            |offset, len| {
++                overlaps(&mapped, offset, len)
++                    || msix.is_some_and(|m| m.overlaps(view.target, offset, len))
++            },
++        )
++    }
++
++    /// Map a view that [`Self::view_kind`] found to be pages, always read-only.
++    fn map_view(
++        &mut self,
++        file: &FileOffset,
++        view: &RegionView,
++    ) -> Result<Arc<Mutex<GuestRegion>>, VfioUserPciDeviceError> {
++        let bar = self
++            .common
++            .bars
++            .iter_mut()
++            .find(|b| b.index == view.target)
++            .ok_or(VfioUserPciDeviceError::MissingRegion(view.target))?;
++        let offset = file.start().checked_add(view.source).ok_or_else(|| {
++            VfioUserPciDeviceError::Other(io::Error::other("File offset overflows"))
++        })?;
++        let size = usize::try_from(view.size)
++            .map_err(|e| VfioUserPciDeviceError::Other(io::Error::other(e)))?;
++        let mapping = GuestRegion::from_file(
++            FileOffset::from_arc(Arc::clone(file.arc()), offset),
++            size,
++            find_alignment(size),
++            GuestAddress(bar.start.0 + view.offset),
++            libc::PROT_READ,
++            Arc::clone(&self.vm),
++            Arc::clone(&self.memory_slot_allocator),
++        )
++        .map_err(|e| VfioUserPciDeviceError::Other(io::Error::other(e)))?;
++        mapping
++            .register()
++            .map_err(VfioUserPciDeviceError::MapRegionGuest)?;
++        let mapping = Arc::new(Mutex::new(mapping));
++        bar.bar_memory_regions.push(VfioBarMemoryRegion {
++            offset: view.offset,
++            region: Arc::clone(&mapping),
++            p2p_mapping: None,
++        });
++        Ok(mapping)
++    }
++
++    /// Answer the read of a register that a mapped page holds.
++    fn read_register_view(&self, addr: u64, data: &mut [u8]) -> bool {
++        // An access to a device with INTx also acknowledges the interrupt.
++        !self.register_views.is_empty()
++            && !self.common.interrupt.intx_in_use()
++            && self.common.bars.iter().any(|bar| {
++                addr.checked_sub(bar.start.0)
++                    .filter(|offset| *offset < bar.length)
++                    .is_some_and(|offset| {
++                        self.register_views
++                            .iter()
++                            .any(|v| v.read(bar.index, offset, data))
++                    })
++            })
++    }
++
+     fn unmap_mmio_regions(&mut self) {
++        self.register_views.clear();
+         for mmio_region in &mut self.common.bars {
+             mmio_region.bar_memory_regions.clear();
+         }
+@@ -614,7 +761,9 @@ fn read_config_register(&mut self, reg_idx: usize) -> u32 {
+     }
+ 
+     fn read_bar(&mut self, base: u64, offset: u64, data: &mut [u8]) {
+-        self.common.read_bar(base, offset, data);
++        if !self.read_register_view(base + offset, data) {
++            self.common.read_bar(base, offset, data);
++        }
+     }
+ 
+     fn write_bar(&mut self, base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
+@@ -773,6 +922,7 @@ fn unmap(&self, iova: u64, size: u64) -> result::Result<(), ExternalDmaMappingEr
+ mod tests {
+     use std::fs::File;
+     use std::os::fd::FromRawFd;
++    use std::os::unix::fs::FileExt;
+     use std::ptr;
+     use std::sync::atomic::AtomicU32;
+ 
+@@ -791,7 +941,7 @@ fn mapped_area(
+         ));
+         let page = get_page_size() as usize;
+         let mapping = GuestRegion::from_file(
+-            vm_memory::FileOffset::new(file.try_clone().unwrap(), 0),
++            FileOffset::new(file.try_clone().unwrap(), 0),
+             page,
+             page,
+             GuestAddress(gpa),
+@@ -838,6 +988,39 @@ fn stores_trap_in_readonly_areas_only() {
+         assert!(overlaps(&any, page + 0x90, 4));
+     }
+ 
++    #[test]
++    fn register_view_reads_its_word_only() {
++        let vm = hypervisor::new()
++            .unwrap()
++            .create_vm(hypervisor::HypervisorVmConfig::default())
++            .unwrap();
++        let file = page_file();
++        file.write_all_at(&[1, 2, 3, 4, 5, 6, 7, 8], 0x80).unwrap();
++        let view = views::RegisterView {
++            region: 0,
++            offset: 0x9410,
++            pages: mapped_area(&vm, &file, 0, libc::PROT_READ).region,
++            source: 0x84,
++        };
++        let mut data = [0; 4];
++        assert!(view.read(0, 0x9410, &mut data));
++        assert_eq!(data, [5, 6, 7, 8]);
++        // The mapping is the file, not a copy.
++        file.write_all_at(&[9], 0x84).unwrap();
++        assert!(view.read(0, 0x9410, &mut data));
++        assert_eq!(data, [9, 6, 7, 8]);
++        for (region, offset, len) in [
++            (1, 0x9410, 4),
++            (0, 0x9400, 4),
++            (0, 0x9410, 2),
++            (0, 0x9410, 8),
++        ] {
++            let mut other = vec![0xaa; len];
++            assert!(!view.read(region, offset, &mut other));
++            assert_eq!(other, vec![0xaa; len]);
++        }
++    }
++
+     #[test]
+     fn mapping_is_readonly_when_the_file_allows_no_other() {
+         const RW: i32 = libc::PROT_READ | libc::PROT_WRITE;
+diff --git a/pci/src/vfio_user/views.rs b/pci/src/vfio_user/views.rs
+new file mode 100644
+index 000000000..191deb636
+--- /dev/null
++++ b/pci/src/vfio_user/views.rs
+@@ -0,0 +1,147 @@
++// SPDX-License-Identifier: Apache-2.0
++
++//! Parts of a BAR whose reads another region answers.
++//!
++//! `VFIO_USER_DEVICE_GET_REGION_INFO` carries one descriptor per region, mapped
++//! at the region's own offsets. A server that wants to show the guest a page of
++//! another file, such as a register page of a physical device, offers that page
++//! as a region of its own and says where it shows ([`RegionView`], a private
++//! capability of the vfio_user crate). A whole page becomes a read-only memory
++//! slot; a 32-bit register is read from that page by the VMM. Writes trap in
++//! both cases.
++
++use std::sync::atomic::Ordering;
++use std::sync::{Arc, Mutex};
++
++use vfio_user::RegionView;
++use vm_allocator::GuestRegion;
++use vm_allocator::page_size::get_page_size;
++use vm_memory::{Bytes, MemoryRegionAddress};
++
++const REGISTER_SIZE: u64 = 4;
++
++/// How a view that passed [`check_view`] is used.
++#[derive(Debug, PartialEq, Eq)]
++pub(super) enum ViewKind {
++    /// Whole pages, for a read-only memory slot.
++    Pages,
++    /// One aligned 32-bit register.
++    Register,
++}
++
++/// Check a view the server offered. The region it shows has `source_size`
++/// bytes, and the guest sees `target_size` bytes of the one it shows in.
++/// `taken(offset, len)` says whether the VMM or another mapping already
++/// answers reads of a range there.
++pub(super) fn check_view(
++    view: &RegionView,
++    source_size: u64,
++    target_size: u64,
++    taken: impl Fn(u64, u64) -> bool,
++) -> Result<ViewKind, &'static str> {
++    let within = |start: u64, limit: u64| {
++        start
++            .checked_add(view.size)
++            .is_some_and(|end| view.size != 0 && end <= limit)
++    };
++    if !within(view.source, source_size) || !within(view.offset, target_size) {
++        return Err("empty or outside its regions");
++    }
++    if taken(view.offset, view.size) {
++        return Err("overlaps a mapped area or the MSI-X table or PBA");
++    }
++    let aligned = |to: u64| {
++        [view.offset, view.source, view.size]
++            .iter()
++            .all(|v| v.is_multiple_of(to))
++    };
++    if aligned(get_page_size()) {
++        Ok(ViewKind::Pages)
++    } else if view.size == REGISTER_SIZE && aligned(REGISTER_SIZE) {
++        Ok(ViewKind::Register)
++    } else {
++        Err("neither whole pages nor a 32-bit register")
++    }
++}
++
++/// A register of BAR `region` at `offset` that reads as the word at `source` of
++/// a mapped page.
++pub(super) struct RegisterView {
++    pub(super) region: u32,
++    pub(super) offset: u64,
++    pub(super) pages: Arc<Mutex<GuestRegion>>,
++    pub(super) source: u64,
++}
++
++impl RegisterView {
++    /// Answer a read of exactly this register. Everything else is the server's.
++    pub(super) fn read(&self, region: u32, offset: u64, data: &mut [u8]) -> bool {
++        if (region, offset) != (self.region, self.offset) || data.len() as u64 != REGISTER_SIZE {
++            return false;
++        }
++        // One load of the whole register: it may be a device's.
++        let value = self
++            .pages
++            .lock()
++            .unwrap()
++            .load::<u32>(MemoryRegionAddress(self.source), Ordering::Relaxed);
++        match value {
++            Ok(value) => {
++                data.copy_from_slice(&value.to_ne_bytes());
++                true
++            }
++            Err(_) => false,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn view(offset: u64, size: u64, source: u64) -> RegionView {
++        RegionView {
++            target: 0,
++            reserved: 0,
++            offset,
++            size,
++            source,
++        }
++    }
++
++    #[test]
++    fn view_is_pages_or_a_register() {
++        let page = get_page_size();
++        let check = |v| check_view(&v, page, 16 * page, |_, _| false);
++        assert_eq!(check(view(3 * page, page, 0)), Ok(ViewKind::Pages));
++        assert_eq!(check(view(15 * page, page, 0)), Ok(ViewKind::Pages));
++        assert_eq!(check(view(page + 0x400, 4, 0x80)), Ok(ViewKind::Register));
++        for refused in [
++            view(0, 0, 0),
++            view(16 * page, page, 0),
++            view(0, 2 * page, 0),
++            view(0, 4, page),
++            view(u64::MAX - 3, 4, 0),
++            view(0, u64::MAX, 4),
++            view(0, 4, u64::MAX - 3),
++            // Neither a slot nor one register.
++            view(4, page - 4, 4),
++            view(0, 8, 0x80),
++            view(2, 4, 0x80),
++            view(0, 4, 0x82),
++        ] {
++            check(refused).unwrap_err();
++        }
++    }
++
++    #[test]
++    fn view_keeps_clear_of_other_answers() {
++        let page = get_page_size();
++        let taken = |offset, len| offset < 2 * page && page < offset + len;
++        let check = |v| check_view(&v, page, 4 * page, taken);
++        check(view(page, page, 0)).unwrap_err();
++        check(view(2 * page - 4, 4, 0)).unwrap_err();
++        assert_eq!(check(view(2 * page, page, 0)), Ok(ViewKind::Pages));
++        assert_eq!(check(view(page - 4, 4, 0)), Ok(ViewKind::Register));
++    }
++}
+-- 
+2.56.1
+

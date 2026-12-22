@@ -2,8 +2,9 @@
 # Cloud Hypervisor patches
 
 Apply the patches in numeric order to the tag in [CH_VERSION](../CH_VERSION),
-currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005 and 0007 for the
-Leandro VFIO device (v2); each group also applies without the other. 0007 needs 0005.
+currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005, 0007 and 0009 to 0012
+for the Leandro VFIO device (v2); each group also applies without the other. Within a group the
+later patches need the earlier ones.
 `tools/build.sh ch` fetches, patches and builds it. The
 [manual setup](../docs/virtio/vm-preparation.md#build-and-patch-cloud-hypervisor)
 shows the equivalent commands. The patches are `git format-patch` output, so
@@ -11,7 +12,8 @@ shows the equivalent commands. The patches are `git format-patch` output, so
 
 The patches extend Cloud Hypervisor's generic vhost-user device
 (`--generic-vhost-user`) and the vhost-user backend channel; 0005 extends the
-vfio-user client (`--user-device`), and 0007 adds read-only mmap areas to it. None of
+vfio-user client (`--user-device`), 0007 adds read-only mmap areas to it, and 0009 to 0012 let a
+server show the guest pages of further files. None of
 them refers to NVIDIA or to Leandro; virtio-nvrm is one user, the Leandro VFIO device another.
 
 | Patch | Change | Files |
@@ -20,6 +22,10 @@ them refers to NVIDIA or to Leandro; virtio-nvrm is one user, the Leandro VFIO d
 | [0003](0003-generic-vhost-user-refused-request.patch) | Keep serving the backend channel after a refused request. Upstream commit `4ba01039fd8d`, newer than v55.0; drop it once CH_VERSION contains it | `virtio-devices/src/vhost_user/mod.rs` |
 | [0005](0005-vfio-user-region-io-fds.patch) | vfio-user region I/O fds: request `VFIO_USER_DEVICE_GET_REGION_IO_FDS` for each BAR and register the server's ioeventfd sub-regions with KVM (exact length and datamatch), moved with the BAR, removed with the device; a region the server refuses stays trapped. One INFO line per region (registered of offered, descriptors received, datamatch range). Builds against [../vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md) beside the tree ([Patch 0005](#patch-0005-vfio-user-region-io-fds), [Datamatch sub-regions at one offset](#datamatch-sub-regions-at-one-offset)) | `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `hypervisor/src/vm.rs`, `hypervisor/src/kvm/mod.rs`, `pci/src/vfio.rs`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/ioevents.rs` and its tests, `vmm/src/device_manager.rs` |
 | [0007](0007-vfio-user-readonly-mmap-areas.patch) | Read-only vfio-user mmap areas: `--user-device ...,x_readonly_mmap_areas=[<region>:<offset>:<size>,...]` maps those parts of a region's sparse areas as read-only KVM slots, so reads stay direct and writes trap to the region protocol. An area outside one readable mmap area of its region, unaligned or overlapping another fails device creation. The areas stay read-only when firmware moves the BAR | `docs/vfio-user.md`, `pci/src/lib.rs`, `pci/src/vfio_user.rs`, `vm-allocator/src/guest_memory.rs`, `vmm/src/api/openapi/cloud-hypervisor.yaml`, `vmm/src/config.rs`, `vmm/src/device_manager.rs`, `vmm/src/vm_config.rs` |
+| [0009](0009-vfio-user-area-fds.patch) | One file per sparse mmap area (`VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS`, 0x8001). A file that cannot be mapped writable (open for reading only, or sealed with `F_SEAL_FUTURE_WRITE`) is mapped read-only without an option. Used by `CARAXES_DISPLAY_PAGE=ro` | `docs/vfio-user.md`, `pci/src/vfio_user.rs` |
+| [0010](0010-vfio-user-readonly-ioeventfds.patch) | Register the server's ioeventfds inside read-only areas too, because stores there trap | `docs/vfio-user.md`, `pci/src/vfio_user.rs` |
+| [0011](0011-kvm-wait-for-host-pages.patch) | Repeat `KVM_RUN` for up to 60 s when the host has no page for a guest access (`EFAULT`), as the NVIDIA driver does around a system suspend. Applies to every KVM guest: an access that can never succeed ends the VM after that time instead of at once. A real suspend is untested | `hypervisor/src/kvm/mod.rs` |
+| [0012](0012-vfio-user-region-views.patch) | Region views (experimental capability 0xC001): a server region with a file of its own shows through at bytes of a BAR, always read-only. Used by `CARAXES_USERMODE_PAGE=gpu` | `docs/vfio-user.md`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/views.rs` |
 
 Dropped with the move from v53.0 to v55.0 (2026-12-22); the last commit that has them is
 `c1065733`:

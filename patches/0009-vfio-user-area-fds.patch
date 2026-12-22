@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Tue, 22 Dec 2026 14:27:23 +0100
+Subject: [PATCH] pci: vfio-user: Map each area from its own file, as it allows
+
+A vfio-user server can now give each sparse mmap area of a region a file
+descriptor of its own (VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS in the
+vfio-user specification). Take the file and its offset per area from the
+client library instead of one file for the region.
+
+Such a descriptor may refuse a writable mapping: it is open for reading
+only, or a memfd with F_SEAL_FUTURE_WRITE. The mapping then failed, and
+with it the device. Drop PROT_WRITE for these areas instead. The memory
+slot takes its permission from the mapping, so guest reads need no exit
+and guest writes go to the server as VFIO_USER_REGION_WRITE.
+
+With this a server can offer registers that the guest only reads, beside
+memory that it also writes, and nobody has to repeat their place in
+x_readonly_mmap_areas: a server that seals its file cannot get it mapped
+writable by a forgotten option.
+
+Region::sparse_area_file() is not in a vfio_user release yet; it is in
+the patched crate that the workspace already takes from a path.
+
+Assisted-by: Claude:Opus-5.6
+---
+ docs/vfio-user.md    |   7 +++
+ pci/src/vfio_user.rs | 127 +++++++++++++++++++++++++++++++++++--------
+ 2 files changed, 111 insertions(+), 23 deletions(-)
+
+diff --git a/docs/vfio-user.md b/docs/vfio-user.md
+index 453564521..d9991b662 100644
+--- a/docs/vfio-user.md
++++ b/docs/vfio-user.md
+@@ -25,6 +25,13 @@ nonoverlapping ranges within a single readable mmap area. Each split
+ can consume additional guest memory slots. This policy adds no wire
+ messages or flags. It has been tested with KVM memory slots.
+ 
++A server can also decide this itself, without the option. If it passes a
++file descriptor that cannot be mapped writable, because it is open for
++reading only or sealed with `F_SEAL_FUTURE_WRITE`, the areas of that file
++are mapped read-only in the same way. To combine such areas with writable
++ones in one region, the server gives each area its own file descriptor
++(`VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS`).
++
+ ## Example (GPIO device)
+ 
+ There is a simple GPIO device included in the libvfio-user repository:
+diff --git a/pci/src/vfio_user.rs b/pci/src/vfio_user.rs
+index 27982020b..7d9b75112 100644
+--- a/pci/src/vfio_user.rs
++++ b/pci/src/vfio_user.rs
+@@ -6,6 +6,7 @@
+ mod ioevents;
+ 
+ use std::any::Any;
++use std::fs::File;
+ use std::os::unix::prelude::AsRawFd;
+ use std::sync::{Arc, Barrier, Mutex};
+ use std::{io, result};
+@@ -137,6 +138,26 @@ fn mmap_sections(
+     Ok(sections)
+ }
+ 
++// The part of `prot` that a shared mapping of `file` can have. A server passes
++// a descriptor that is open for reading only, or sealed against new writable
++// mappings, for an area that the guest may read but not write.
++fn mappable_prot(file: &File, prot: i32) -> io::Result<i32> {
++    let fd = file.as_raw_fd();
++    // SAFETY: the descriptor is open for the lifetime of `file`.
++    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
++    if flags < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: as above. Files that cannot be sealed return an error.
++    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
++    let sealed = seals > 0 && seals & (libc::F_SEAL_WRITE | libc::F_SEAL_FUTURE_WRITE) != 0;
++    if flags & libc::O_ACCMODE == libc::O_RDWR && !sealed {
++        Ok(prot)
++    } else {
++        Ok(prot & !libc::PROT_WRITE)
++    }
++}
++
+ pub struct VfioUserPciDevice {
+     id: String,
+     vm: Arc<dyn hypervisor::Vm>,
+@@ -260,17 +281,23 @@ pub fn map_mmio_regions(
+             }
+         }
+         for mmio_region in &mut self.common.bars {
+-            let (region_flags, region_size, file_offset, sparse_areas) = {
++            // Every area with the file and the offset in it that back the area.
++            let (region_flags, region_size, areas) = {
+                 let client = self.client.lock().unwrap();
+                 let region = client
+                     .region(mmio_region.index)
+                     .ok_or(VfioUserPciDeviceError::MissingRegion(mmio_region.index))?;
+-                (
+-                    region.flags,
+-                    region.size,
+-                    region.file_offset.clone(),
+-                    region.sparse_areas.clone(),
+-                )
++                let areas: Vec<_> = if region.sparse_areas.is_empty() {
++                    let whole = vfio_region_sparse_mmap_area {
++                        offset: 0,
++                        size: region.size,
++                    };
++                    vec![(whole, region.file_offset.clone())]
++                } else {
++                    let files = (0..).map(|i| region.sparse_area_file(i));
++                    region.sparse_areas.iter().copied().zip(files).collect()
++                };
++                (region.flags, region.size, areas)
+             };
+ 
+             let selected = requests.iter().any(|r| r.region == mmio_region.index);
+@@ -292,18 +319,7 @@ pub fn map_mmio_regions(
+                     prot |= libc::PROT_WRITE;
+                 }
+ 
+-                let mmaps = if sparse_areas.is_empty() {
+-                    vec![vfio_region_sparse_mmap_area {
+-                        offset: 0,
+-                        size: region_size,
+-                    }]
+-                } else {
+-                    sparse_areas
+-                };
+-
+-                let file_offset = file_offset
+-                    .as_ref()
+-                    .ok_or(VfioUserPciDeviceError::MissingRegionFd(mmio_region.index))?;
++                let mmaps = areas.iter().map(|(area, _)| *area).collect();
+ 
+                 // MSI-X relocation can enlarge the guest BAR beyond the
+                 // backend region. Both limits must constrain the mappings.
+@@ -322,9 +338,18 @@ pub fn map_mmio_regions(
+                         });
+                     }
+ 
+-                    let offset = file_offset.start().checked_add(s.offset).ok_or_else(|| {
+-                        VfioUserPciDeviceError::Other(io::Error::other("File offset overflows"))
+-                    })?;
++                    // A section lies within one area.
++                    let (area_offset, file_offset) = areas
++                        .iter()
++                        .find(|(a, _)| s.offset >= a.offset && s.offset - a.offset < a.size)
++                        .and_then(|(a, file_offset)| Some((a.offset, file_offset.as_ref()?)))
++                        .ok_or(VfioUserPciDeviceError::MissingRegionFd(mmio_region.index))?;
++                    let offset = file_offset
++                        .start()
++                        .checked_add(s.offset - area_offset)
++                        .ok_or_else(|| {
++                            VfioUserPciDeviceError::Other(io::Error::other("File offset overflows"))
++                        })?;
+                     let size = usize::try_from(s.size)
+                         .map_err(|e| VfioUserPciDeviceError::Other(io::Error::other(e)))?;
+                     if s.readonly && !offset.is_multiple_of(get_page_size()) {
+@@ -333,12 +358,18 @@ pub fn map_mmio_regions(
+                             offset,
+                         });
+                     }
++                    let prot = if s.readonly {
++                        libc::PROT_READ
++                    } else {
++                        mappable_prot(file_offset.file(), prot)
++                            .map_err(VfioUserPciDeviceError::Other)?
++                    };
+                     let mapping = GuestRegion::from_file(
+                         vm_memory::FileOffset::from_arc(Arc::clone(file_offset.arc()), offset),
+                         size,
+                         find_alignment(size),
+                         GuestAddress(mmio_region.start.0 + s.offset),
+-                        if s.readonly { libc::PROT_READ } else { prot },
++                        prot,
+                         Arc::clone(&self.vm),
+                         Arc::clone(&self.memory_slot_allocator),
+                     )
+@@ -727,8 +758,58 @@ fn unmap(&self, iova: u64, size: u64) -> result::Result<(), ExternalDmaMappingEr
+ 
+ #[cfg(test)]
+ mod tests {
++    use std::os::fd::FromRawFd;
++    use std::ptr;
++
+     use super::*;
+ 
++    #[test]
++    fn mapping_is_readonly_when_the_file_allows_no_other() {
++        const RW: i32 = libc::PROT_READ | libc::PROT_WRITE;
++        let size = get_page_size();
++        let mmap = |file: &File, prot| {
++            // SAFETY: a new mapping, checked and removed here.
++            unsafe {
++                let addr = libc::mmap(
++                    ptr::null_mut(),
++                    size as usize,
++                    prot,
++                    libc::MAP_SHARED,
++                    file.as_raw_fd(),
++                    0,
++                );
++                addr != libc::MAP_FAILED && libc::munmap(addr, size as usize) == 0
++            }
++        };
++
++        for (seal, writable) in [
++            (0, true),
++            (libc::F_SEAL_GROW | libc::F_SEAL_SHRINK, true),
++            (libc::F_SEAL_FUTURE_WRITE, false),
++            (libc::F_SEAL_WRITE, false),
++        ] {
++            // SAFETY: the name is a valid C string. The result is checked.
++            let fd =
++                unsafe { libc::memfd_create(c"ch-vfio-user".as_ptr(), libc::MFD_ALLOW_SEALING) };
++            assert!(fd >= 0);
++            // SAFETY: memfd_create returned this descriptor for us to own.
++            let file = unsafe { File::from_raw_fd(fd) };
++            file.set_len(size).unwrap();
++            // SAFETY: the descriptor is open.
++            assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seal) }, 0);
++
++            let expected = if writable { RW } else { libc::PROT_READ };
++            assert_eq!(mappable_prot(&file, RW).unwrap(), expected);
++            assert_eq!(mmap(&file, RW), writable, "seals {seal:#x}");
++            assert!(mmap(&file, expected));
++
++            // The descriptor's access mode counts as well.
++            let read_only = File::open(format!("/proc/self/fd/{fd}")).unwrap();
++            assert_eq!(mappable_prot(&read_only, RW).unwrap(), libc::PROT_READ);
++            assert!(!mmap(&read_only, RW));
++        }
++    }
++
+     #[test]
+     fn readonly_mmap_areas_keep_sparse_offsets() {
+         let page = get_page_size();
+-- 
+2.56.1
+

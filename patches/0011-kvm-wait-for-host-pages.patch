@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Tue, 22 Dec 2026 14:21:36 +0100
+Subject: [PATCH] hypervisor: kvm: Wait for host pages that are gone for a
+ while
+
+KVM_RUN fails with EFAULT when the host has no page for an address the
+guest touched, and the VMM then ends the VM. A driver whose device pages
+are mapped into the guest may take them back for some time. NVIDIA's
+does so around a system suspend: it revokes its mappings before the
+processes are frozen and restores them after they run again, and a vCPU
+that reads such a page in one of the two windows gets EFAULT.
+
+The guest instruction did not complete, so entering the guest again
+repeats it. Do that every millisecond for up to 60 seconds of faults in
+a row, with a warning at the first one, and fail as before after that.
+Suspended time does not count.
+
+An access that can never succeed now ends the VM after that time instead
+of at once.
+
+Assisted-by: Claude:Opus-5.6
+---
+ hypervisor/src/kvm/mod.rs | 124 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 122 insertions(+), 2 deletions(-)
+
+diff --git a/hypervisor/src/kvm/mod.rs b/hypervisor/src/kvm/mod.rs
+index 9817dfb2b..e2b2e0943 100644
+--- a/hypervisor/src/kvm/mod.rs
++++ b/hypervisor/src/kvm/mod.rs
+@@ -27,9 +27,10 @@
+ #[cfg(target_arch = "x86_64")]
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, RwLock};
++use std::time::{Duration, Instant};
+ #[cfg(target_arch = "aarch64")]
+ use std::time::{SystemTime, UNIX_EPOCH};
+-use std::{fs, io, result};
++use std::{fs, io, result, thread};
+ 
+ #[cfg(target_arch = "x86_64")]
+ use anyhow::Context;
+@@ -41,7 +42,6 @@
+ use kvm_ioctls::{NoDatamatch, VcpuFd, VmFd};
+ #[cfg(feature = "sev_snp")]
+ use log::debug;
+-#[cfg(target_arch = "x86_64")]
+ use log::warn;
+ use vmm_sys_util::eventfd::EventFd;
+ 
+@@ -822,6 +822,7 @@ fn create_vcpu(
+             memory_slots: self.memory_slots.clone(),
+             #[cfg(feature = "sev_snp")]
+             memory_conversion_handler: Arc::clone(&self.memory_conversion_handler),
++            fault_retry: FaultRetry::default(),
+         };
+         Ok(Box::new(vcpu))
+     }
+@@ -1755,6 +1756,41 @@ pub struct KvmVcpu {
+     memory_slots: Option<Arc<RwLock<HashMap<u32, KvmMemorySlot>>>>,
+     #[cfg(feature = "sev_snp")]
+     memory_conversion_handler: Arc<OnceLock<Arc<dyn vm::MemoryConversionHandler>>>,
++    fault_retry: FaultRetry,
++}
++
++/// Entering the guest again after KVM_RUN failed with EFAULT.
++///
++/// KVM returns EFAULT when the host has no page for an address the guest
++/// touched. That can pass: a driver may take back the pages of a device it
++/// mapped and give them again later, as NVIDIA's does around a system suspend.
++/// The guest instruction did not complete, so the next entry repeats it.
++#[derive(Debug, Default)]
++struct FaultRetry {
++    /// The first and the last fault of the current series.
++    series: Option<(Instant, Instant)>,
++}
++
++impl FaultRetry {
++    /// Long enough for a driver to save and restore its device. The clock does
++    /// not count the time the host is suspended.
++    const LIMIT: Duration = Duration::from_secs(60);
++    const PAUSE: Duration = Duration::from_millis(1);
++    /// Without a fault for this long the guest got past the last one.
++    const GAP: Duration = Duration::from_secs(1);
++
++    /// Whether to enter the guest again after a fault at `now`.
++    fn retry(&mut self, now: Instant) -> bool {
++        let first = match self.series {
++            Some((first, last)) if now.duration_since(last) < Self::GAP => first,
++            _ => {
++                warn!("KVM_RUN found no host page behind a guest access, trying again");
++                now
++            }
++        };
++        self.series = Some((first, now));
++        now.duration_since(first) < Self::LIMIT
++    }
+ }
+ 
+ #[cfg(feature = "sev_snp")]
+@@ -2572,6 +2608,10 @@ fn run(&mut self) -> result::Result<cpu::VmExit, cpu::HypervisorCpuError> {
+ 
+             Err(ref e) => match e.errno() {
+                 libc::EAGAIN | libc::EINTR => Ok(cpu::VmExit::Ignore),
++                libc::EFAULT if self.fault_retry.retry(Instant::now()) => {
++                    thread::sleep(FaultRetry::PAUSE);
++                    Ok(cpu::VmExit::Ignore)
++                }
+                 _ => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                     "VCPU error {e:?}"
+                 ))),
+@@ -3747,6 +3787,9 @@ fn set_nested_state(&self, state: &KvmNestedStateBuffer) -> cpu::Result<()> {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[cfg(target_arch = "x86_64")]
++    use std::ptr::null_mut;
++
+     use super::*;
+ 
+     #[test]
+@@ -3776,6 +3819,82 @@ fn exact_ioeventfd_registration_and_deassignment() {
+             .unwrap_err();
+     }
+ 
++    #[test]
++    fn fault_retry_ends_after_an_unbroken_series() {
++        let start = Instant::now();
++        let mut faults = FaultRetry::default();
++        let mut now = start;
++        while now - start < FaultRetry::LIMIT {
++            assert!(faults.retry(now));
++            now += FaultRetry::GAP / 2;
++        }
++        assert!(!faults.retry(now));
++        assert!(!faults.retry(now + FaultRetry::PAUSE));
++        // The guest ran in between: a new series with its full time.
++        now += FaultRetry::GAP * 2;
++        assert!(faults.retry(now));
++        assert!(faults.retry(now + FaultRetry::GAP / 2));
++    }
++
++    /// A vCPU whose page the host does not provide waits for it and then runs.
++    #[test]
++    #[cfg(target_arch = "x86_64")]
++    fn run_waits_for_a_missing_host_page() {
++        let vm = KvmHypervisor::new()
++            .unwrap()
++            .create_vm(HypervisorVmConfig::default())
++            .unwrap();
++        // SAFETY: a new anonymous mapping, kept until the process ends.
++        let page = unsafe {
++            libc::mmap(
++                null_mut(),
++                4096,
++                libc::PROT_NONE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        };
++        assert_ne!(page, libc::MAP_FAILED);
++        // SAFETY: the mapping stays for the life of the VM.
++        unsafe {
++            vm.create_user_memory_region(
++                0,
++                0x1000,
++                4096,
++                page.cast(),
++                false,
++                false,
++                vm::MemoryVisibility::Shared,
++            )
++            .unwrap();
++        }
++        let mut vcpu = vm.create_vcpu(0, None, None).unwrap();
++        let mut sregs = vcpu.get_sregs().unwrap();
++        sregs.cs.base = 0;
++        sregs.cs.selector = 0;
++        vcpu.set_sregs(&sregs).unwrap();
++        let mut regs = vcpu.create_standard_regs();
++        regs.set_rip(0x1000);
++        regs.set_rflags(2);
++        vcpu.set_regs(&regs).unwrap();
++        for _ in 0..3 {
++            assert!(matches!(vcpu.run(), Ok(cpu::VmExit::Ignore)));
++        }
++        assert_eq!(vcpu.get_regs().unwrap().get_rip(), 0x1000);
++        // SAFETY: the page is this test's, and the vCPU is not running.
++        unsafe {
++            assert_eq!(
++                libc::mprotect(page, 4096, libc::PROT_READ | libc::PROT_WRITE),
++                0
++            );
++            page.cast::<u8>().write(0xf4); // hlt
++        }
++        // Without an interrupt controller KVM reports the halt.
++        assert!(matches!(vcpu.run(), Ok(cpu::VmExit::Reset)));
++        assert_eq!(vcpu.get_regs().unwrap().get_rip(), 0x1001);
++    }
++
+     #[cfg(target_arch = "x86_64")]
+     struct TscDeadlineVm {
+         vm: Arc<dyn vm::Vm>,
+@@ -3926,6 +4045,7 @@ fn test_validate_gpa_range() {
+             vm_fd,
+             memory_slots: slots,
+             memory_conversion_handler: Arc::new(OnceLock::new()),
++            fault_retry: FaultRetry::default(),
+         };
+ 
+         assert_eq!(vcpu.validate_gpa_range(0x1000, 1).unwrap(), 0x1000);
+-- 
+2.56.1
+

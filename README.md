@@ -83,8 +83,8 @@ on the branch `windows-3dmark-2026-10-04`.
 |---|---|---|---|
 | 3DMark Fire Strike 1.1, 1080p, graphics score (Windows 11) | not measured | no Windows guest | 5486 to 5696 |
 | Fire Strike graphics test 1 / test 2, fps (Windows 11) | not measured | no Windows guest | 18.9 to 19.6 / 32.2 to 33.7 |
-| Unigine Heaven 4.0, 1080p High, fps (Windows 11) | not measured | no Windows guest | 152.6 |
-| Unigine Superposition, 1080p Medium, points (Windows 11) | not measured | no Windows guest | 11656 (87.2 fps) |
+| Unigine Heaven 4.0, 1080p High, fps (Windows 11) | not measured | no Windows guest | 160.3, 163.1 |
+| Unigine Superposition, 1080p Medium, points (Windows 11) | not measured | no Windows guest | 11958, 12103 (89.4, 90.5 fps) |
 | Shadow of the Tomb Raider, 1080p, fps (Linux) | 91.7 | 68.2, 70.1 | 34.7 in one run, fails at start in another |
 | glmark2-wayland, 1280x720, score (Linux) | 12214 | not measured | 3324 |
 | vkmark, 1280x720, score (Linux) | 15973 | not measured | 2388, 2635 |

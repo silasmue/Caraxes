@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Tue, 22 Dec 2026 14:21:35 +0100
+Subject: [PATCH] pci: vfio-user: Register ioeventfds inside read-only mmap
+ areas
+
+The ioeventfds a vfio-user server offers were skipped wherever they
+overlap a mapped area, because the hypervisor completes a store to
+mapped memory and never signals an eventfd for it. That does not hold
+for a read-only memory slot: a store there exits, KVM emulates it and
+its ioeventfds fire. A server that has a page mapped read-only for its
+status registers and offers a doorbell in the same page silently lost
+the doorbell's ioeventfds.
+
+Skip only the ones that overlap a writable area. The MSI-X table and PBA
+stay excluded.
+
+Assisted-by: Claude:Opus-5.6
+---
+ docs/vfio-user.md    |  3 ++
+ pci/src/vfio_user.rs | 91 ++++++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 86 insertions(+), 8 deletions(-)
+
+diff --git a/docs/vfio-user.md b/docs/vfio-user.md
+index d9991b662..4b9d93c35 100644
+--- a/docs/vfio-user.md
++++ b/docs/vfio-user.md
+@@ -32,6 +32,9 @@ are mapped read-only in the same way. To combine such areas with writable
+ ones in one region, the server gives each area its own file descriptor
+ (`VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS`).
+ 
++The server's ioeventfds inside a read-only area are registered, because
++writes there trap.
++
+ ## Example (GPIO device)
+ 
+ There is a simple GPIO device included in the libvfio-user repository:
+diff --git a/pci/src/vfio_user.rs b/pci/src/vfio_user.rs
+index 7d9b75112..3bfcf2a88 100644
+--- a/pci/src/vfio_user.rs
++++ b/pci/src/vfio_user.rs
+@@ -158,6 +158,23 @@ fn mappable_prot(file: &File, prot: i32) -> io::Result<i32> {
+     }
+ }
+ 
++/// Offset and size of the areas mapped with `prot`.
++fn mapped_areas(areas: &[VfioBarMemoryRegion], prot: i32) -> Vec<(u64, u64)> {
++    areas
++        .iter()
++        .filter_map(|area| {
++            let region = area.region.lock().unwrap();
++            (region.prot() & prot != 0).then(|| (area.offset, region.len()))
++        })
++        .collect()
++}
++
++fn overlaps(areas: &[(u64, u64)], offset: u64, len: u64) -> bool {
++    areas
++        .iter()
++        .any(|&(start, size)| offset < start + size && start < offset + len)
++}
++
+ pub struct VfioUserPciDevice {
+     id: String,
+     vm: Arc<dyn hypervisor::Vm>,
+@@ -399,11 +416,9 @@ pub fn map_mmio_regions(
+             let Some(region) = self.common.bars.iter().find(|r| r.index == index) else {
+                 continue;
+             };
+-            let mapped: Vec<_> = region
+-                .bar_memory_regions
+-                .iter()
+-                .map(|r| (r.offset, r.region.lock().unwrap().len()))
+-                .collect();
++            // The hypervisor completes a store to a writable area, so no
++            // ioeventfd there would fire. A store to a read-only one exits.
++            let mapped = mapped_areas(&region.bar_memory_regions, libc::PROT_WRITE);
+             let msix = self.common.interrupt.msix.as_ref();
+             let mut client = self.client.lock().unwrap();
+             let size = client
+@@ -417,9 +432,7 @@ pub fn map_mmio_regions(
+                 bar,
+                 size,
+                 |offset, len| {
+-                    mapped
+-                        .iter()
+-                        .any(|&(start, size)| offset < start + size && start < offset + len)
++                    overlaps(&mapped, offset, len)
+                         || msix.is_some_and(|m| m.overlaps(index, offset, len))
+                 },
+             )
+@@ -758,11 +771,73 @@ fn unmap(&self, iova: u64, size: u64) -> result::Result<(), ExternalDmaMappingEr
+ 
+ #[cfg(test)]
+ mod tests {
++    use std::fs::File;
+     use std::os::fd::FromRawFd;
+     use std::ptr;
++    use std::sync::atomic::AtomicU32;
+ 
+     use super::*;
+ 
++    // Pages of a file mapped into a VM at `gpa`, as a device's area at `gpa`.
++    fn mapped_area(
++        vm: &Arc<dyn hypervisor::Vm>,
++        file: &File,
++        gpa: u64,
++        prot: i32,
++    ) -> VfioBarMemoryRegion {
++        let slots = Arc::new(MemorySlotAllocator::new(
++            Arc::new(AtomicU32::new(0)),
++            Arc::new(Mutex::new(Vec::new())),
++        ));
++        let page = get_page_size() as usize;
++        let mapping = GuestRegion::from_file(
++            vm_memory::FileOffset::new(file.try_clone().unwrap(), 0),
++            page,
++            page,
++            GuestAddress(gpa),
++            prot,
++            Arc::clone(vm),
++            slots,
++        )
++        .unwrap();
++        VfioBarMemoryRegion {
++            offset: gpa,
++            region: Arc::new(Mutex::new(mapping)),
++            p2p_mapping: None,
++        }
++    }
++
++    fn page_file() -> File {
++        // SAFETY: FFI call with a valid name; the result is checked and owned.
++        let file = unsafe {
++            let fd = libc::memfd_create(c"page".as_ptr(), libc::MFD_CLOEXEC);
++            assert!(fd >= 0);
++            File::from_raw_fd(fd)
++        };
++        file.set_len(get_page_size()).unwrap();
++        file
++    }
++
++    #[test]
++    fn stores_trap_in_readonly_areas_only() {
++        let page = get_page_size();
++        let vm = hypervisor::new()
++            .unwrap()
++            .create_vm(hypervisor::HypervisorVmConfig::default())
++            .unwrap();
++        let file = page_file();
++        let areas = [
++            mapped_area(&vm, &file, 0, libc::PROT_READ | libc::PROT_WRITE),
++            mapped_area(&vm, &file, page, libc::PROT_READ),
++        ];
++        let writable = mapped_areas(&areas, libc::PROT_WRITE);
++        assert_eq!(writable, [(0, page)]);
++        assert!(overlaps(&writable, page - 4, 4));
++        assert!(!overlaps(&writable, page + 0x90, 4));
++        let any = mapped_areas(&areas, libc::PROT_READ | libc::PROT_WRITE);
++        assert!(overlaps(&any, page + 0x90, 4));
++    }
++
+     #[test]
+     fn mapping_is_readonly_when_the_file_allows_no_other() {
+         const RW: i32 = libc::PROT_READ | libc::PROT_WRITE;
+-- 
+2.56.1
+

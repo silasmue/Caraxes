@@ -79,13 +79,19 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
 | `WIN_ACKS`, `WIN_DISPLAY_QUERIES`, `RUSD`, `LPWR_2806_OK` | not set | not set | set | Linux (the card answers every OS alike) |
 | knob `COMPRESSION` | `slice` | `slice` | `off` | Windows (D16) |
 
+- Windows, measured on 2026-12-22 with driver 620.85.02 on a quiet host: `DISPLAY_PAGE=ro`, `USERMODE_PAGE=gpu`,
+  `INTR_TAGGED_REARM=1`, `MSI_REARM_IOEVENTFD=1`, `SYSMEM_GPU_CACHE=1`, the tree page read-write (no
+  `x_readonly_mmap_areas`) and `core_scheduling=off` for the vCPUs. Heaven 163.1 and 160.3 fps against 130.3 and
+  129.7 with the tree page read-only and these switches off, Superposition 90.5 and 89.4 against 78.2 and 80.1.
+  `BAR2_MEMFD=1` together with `COMPRESSION=slice` made each doorbell slower there (p50 313 to 322 us against 42 us).
+- Linux keeps `DISPLAY_PAGE=1`: `ro` has no kick page, and vkmark with immediate present fell from 6520 to 1651.
 - `EMU_GR` and `PREFER_RECORDED` act only in pure emulation (Windows bring-up); `EMU_GR` breaks
   the Linux emu-boot. Both, `WIN_ACKS` and `LPWR_2806_OK` answer from the chip's recorded
   data, so they act only on TU106 and the ladder chips on top of it.
-- Built, off, set by no wrapper: `USERMODE_PAGE`, `INVALIDATE_PAGE`, `BAR2_FLUSH_PAGE=memory`,
+- Built, off, set by no wrapper: `USERMODE_PAGE`, `SYSMEM_GPU_CACHE`, `INVALIDATE_PAGE`, `BAR2_FLUSH_PAGE=memory`,
   `INTR_DIRECT`, `INTR_GATE_MS`, `INTR_TAGGED_REARM`, `DISPLAY_SINGLE_ACK`, `RPC_IOEVENTFD`,
   `LEGACY_CACHEABLE`, `EXT_CONFIG`.
-- Interrupt tree mode is a launcher choice: Windows maps the tree page read-only in Cloud
+- Interrupt tree mode is a launcher choice: the Windows wrappers map the tree page read-only in Cloud
   Hypervisor (exact mode), Linux keeps it read-write (tagged mode).
 - The nova gate runs pure emulation (`--boot-model`) with the guest ABI pinned to 570.
 

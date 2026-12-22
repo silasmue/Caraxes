@@ -85,8 +85,8 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
 | nouveau + NVK: glmark2-wayland (3 scenes, 5 s each), vkcube, vkmark | - | - | 3875; 131 fps; fails ([known issue 8](vfio/known-issues.md)) | - | |
 | Shadow of the Tomb Raider, 1080p, texture, shadow and LOD 3, VSync off, average fps | 91.7 (2026-08-20) | 68.2, 70.1 (2026-08-20) | fails at start ([known issue 2](vfio/known-issues.md)); 34.7 in the morning's gate | not measured | [e] |
 | D3D11 stages (triangle to tessellation) | - | - | - | 12 of 12 | |
-| Unigine Heaven 4.0, 1080p High, tessellation normal, windowed, fps | - | - | - | 152.6 | |
-| Unigine Superposition, 1080p Medium, points | - | - | - | 11656 (87.2 fps, min 14.9) | |
+| Unigine Heaven 4.0, 1080p High, tessellation normal, windowed, fps | - | - | - | 163.1, 160.3 (2026-12-22) | |
+| Unigine Superposition, 1080p Medium, points | - | - | - | 12103, 11958 (90.5, 89.4 fps; min 40.8, 31.6; 2026-12-22) | |
 | 3DMark Steel Nomad (DX12) | - | - | - | fails ([known issue 1](vfio/known-issues.md)), not run | |
 
 - glmark2 `build` on the same binary this morning: 4501 to 4756, and 432 once
@@ -94,7 +94,9 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
 - v1 SotTR at texture and shadow 1, LOD 2: 67.2 fps (2026-08-21) and 48.0 (2026-09-19) [e].
   The native 91.7 is cited in `caraxes/runs/night-2026-09-28/README.md`; its result file is
   not in the records.
-- Windows earlier on this line: Heaven 140.4 and Superposition 11622 in the morning's gate,
+- The Windows values of 2026-12-22 are with driver 620.85.02 and the switches listed in
+  [device-configuration](wiki/device-configuration.md).
+- Windows earlier on this line: Heaven 152.6 and Superposition 11656 (87.2 fps), Heaven 140.4 and Superposition 11622 in the morning's gate,
   Heaven 152 to 158 and Superposition up to 12247 in
   [windows-findings](research/windows-findings.md) step 23. No native Windows value exists on
   this card (the host runs Linux).

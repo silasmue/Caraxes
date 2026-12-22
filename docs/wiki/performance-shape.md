@@ -62,6 +62,8 @@ native (above 1 slower for times, below 1 slower for rates). Each row carries it
 | SotTR 1080p benchmark | Linux 615, 4 GiB, display reserve | average 15.4 FPS, max 106.7 (native 91.7), 2026-09-29 | [research: sottr-invgate-2026-09-29](../research/sottr-invgate-2026-09-29.md) |
 | Heaven 4.0 DX11 1920x1080 High | Windows 617.14 | 152.5 to 158.3 fps (C116 to C118) | [research: windows-findings](../research/windows-findings.md) step 23 |
 | Superposition 1.1 1080p Medium | Windows 617.14 | 12160 to 12247 (C117, C118); min fps 52 to 59 in C117 | same |
+| Heaven / Superposition, same settings | Windows 620.85.02, 2026-12-22, switches of [device-configuration](device-configuration.md) | 163.1, 160.3 fps / 12103, 11958 (90.5, 89.4 fps; min 40.8, 31.6); GPU 97 % busy | - |
+| Heaven / Superposition, same settings | same day and host, switches off | 130.3, 129.7 fps / 10461, 10710 (78.2, 80.1 fps; min 36.3, 33.5); GPU 83 to 84 % busy | - |
 
 - No native Heaven or Superposition run on this card is recorded; the note gives about 12k to
   13k for Superposition on a desktop RTX 2070. SotTR has not run on the train binary.
