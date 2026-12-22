@@ -2024,6 +2024,13 @@ impl FakeFb {
         }
     }
 
+    /// Zero the BAR2 memfd for a new client ([`crate::bar2area::Bar2Area::wipe`]).
+    pub fn wipe_bar2_area(&mut self) {
+        if let Some(a) = self.bar2.as_deref_mut() {
+            a.wipe();
+        }
+    }
+
     /// Record the KIND (bits 63:56) and COMPTAGLINE (bits 55:36) of a vidmem PTE the
     /// walker resolved (Turing v2, exec-formats.md §2.6): distinct pairs, capped.
     fn observe_pte(&self, pte: u64) {

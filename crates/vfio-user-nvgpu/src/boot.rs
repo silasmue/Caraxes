@@ -1663,6 +1663,20 @@ impl BootModel {
         *self = fresh;
     }
 
+    /// After [`Self::reset`], before another client is served: what the old client's guest left
+    /// in the VRAM slot and in the BAR2 memfd goes. The reset freed every host channel, so
+    /// nothing runs on the slot. Returns the log line of the slot's clear, with one.
+    pub fn wipe_for_next_client(&mut self) -> Result<Option<String>, String> {
+        self.fb.wipe_bar2_area();
+        let Some((hm, _)) = &self.exec else {
+            return Ok(None);
+        };
+        let mut hm = hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        hm.clear_slice("for the next client")
+            .map(Some)
+            .map_err(|e| format!("the VRAM slot could not be cleared for the next client: {e}"))
+    }
+
     pub fn with_host_control(mut self, service: crate::host_control::Service) -> Self {
         self.host_control = Some(service);
         self
@@ -5789,6 +5803,25 @@ pub(crate) mod tests {
         assert!(b.fb.bar2_sync(Some(bar2), None));
         assert_eq!(b.fb.backing(x), crate::fb::Backing::Bar2Memfd(0x2000));
         (b, x, guest)
+    }
+
+    /// A new client finds nothing of the old one in the BAR2 memfd it maps: a reset leaves the
+    /// content (the same guest's), the wipe between two clients does not. The mapping of the
+    /// old client sees the zeros too, and the next guest's pages are loaded as before.
+    #[test]
+    fn the_bar2_memfd_is_wiped_between_two_clients() {
+        let (mut b, x, guest) = memfd_model(false);
+        guest.write(0x2000, &[0x5A; 8]);
+        guest.write(0x1_0000, &[0x5A; 8]);
+        b.reset();
+        let mut got = [0u8; 8];
+        guest.read(0x1_0000, &mut got);
+        assert_eq!(got, [0x5A; 8]);
+        assert_eq!(b.wipe_for_next_client(), Ok(None), "no slot without host execution");
+        let mut all = vec![0xFFu8; guest.len() as usize];
+        guest.read(0, &mut all);
+        assert!(all.iter().all(|b| *b == 0));
+        assert_eq!(b.fb.backing(x), crate::fb::Backing::Store);
     }
 
     /// The reads without the device lock (fastread.rs, execution.md §9.10): a locked read of

@@ -1342,6 +1342,15 @@ impl Bar2Area {
         })
     }
 
+    /// Zero the memfd for a new client: the VMM maps it, so what the old client's guest left
+    /// in it would be the new one's (nothing is mapped through BAR2 any more,
+    /// [`Self::reset_mapping`]). The pages stay; only their content goes.
+    pub fn wipe(&mut self) {
+        for page in 0..self.size / PAGE {
+            self.mem.view().write(page * PAGE, &[0; PAGE as usize]);
+        }
+    }
+
     /// See [`Bar2Area::private`]; set before the first sync.
     pub fn set_private(&mut self, private: Vec<(u64, u64)>) {
         self.private = private;

@@ -2110,6 +2110,11 @@ impl Device {
             ServerBackend::dma_unmap(self, DmaUnmapFlags::empty(), address, size)
                 .map_err(|e| format!("DMA_UNMAP {address:#x}+{size:#x}: {e}"))?;
         }
+        if let Some(boot) = self.bar0.boot_mut() {
+            if let Some(line) = boot.wipe_for_next_client()? {
+                self.trace.event(&format!("client gone: {line}"));
+            }
+        }
         self.sync_msi_enabled();
         self.trace
             .event("client gone: done; the device waits for the new client's messages");
