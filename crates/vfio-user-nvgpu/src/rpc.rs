@@ -426,6 +426,11 @@ pub fn build_static_info(
     // Compression per VM slice (compression.rs): the usable region, where the guest's heap
     // lives, is compressible; `None` keeps D16 below.
     let compression = crate::compression::GuestView::of(layout, chip);
+    // nova-core (since Linux 7.4) and nouveau, the r570 guests, use only regions that
+    // support compression and ISO, as every region of a card does (docs/caraxes/nova.md
+    // item 13). Without a host reservation no guest PTE reaches a card, so D16 has nothing
+    // to protect; with one the slice decides for them too.
+    let r570_emulated = layout.reservation.is_none() && crate::ver::older_guest() == Some(570);
     let region = |b: &mut [u8], i: usize, base: u64, limit: u64, reserved: u64, compressed: bool| {
         let o = v::SI_FB_REGIONS + i * v::FB_REGION_SIZE;
         put64(b, o + v::FB_REGION_BASE, base);
@@ -450,7 +455,7 @@ pub fn build_static_info(
         b[o + v::FB_REGION_SUPPORT_COMPRESSED] = compressed as u8;
         b[o + v::FB_REGION_SUPPORT_ISO] = 1;
     };
-    region(&mut b, 0, usable_start, usable_end - 1, 0, compression.is_some());
+    region(&mut b, 0, usable_start, usable_end - 1, 0, compression.is_some() || r570_emulated);
     region(&mut b, 1, rsvd_start, reserved_end - 1, reserved_end - rsvd_start, false);
     label(
         &mut labels,
@@ -1033,6 +1038,29 @@ pub(crate) mod tests {
             };
             assert_eq!(flags(0), Value::U32(want | sc::FB_REGION_FLAGS_IS_ISO_SUPPORTED));
             assert_eq!(flags(1), Value::U32(sc::FB_REGION_FLAGS_IS_ISO_SUPPORTED));
+        }
+    }
+
+    /// An r570 guest finds a usable region in pure emulation (nova-core of Linux 7.4 fails
+    /// its probe with ENODEV without one), and D16 holds for it once a host reservation
+    /// backs the FB. Every other guest sees no compression either way.
+    #[test]
+    fn r570_guests_find_a_usable_region_without_a_host() {
+        use crate::ver::{GuestAbi, TestGuest};
+        let f = crate::fixture::rtx2070();
+        let id = f.identity(1 << 30);
+        let reserved = FbLayout::reserved(4 << 30, 8 << 30, 0xE900_0000, 0x1_E900_0000).unwrap();
+        for (guest, layout, want) in [
+            (GuestAbi::V570, FbLayout::plain(1 << 30), 1),
+            (GuestAbi::V570, reserved, 0),
+            (GuestAbi::V610, FbLayout::plain(1 << 30), 0),
+            (GuestAbi::V615, FbLayout::plain(1 << 30), 0),
+            (GuestAbi::V620, FbLayout::plain(1 << 30), 0),
+        ] {
+            let _g = TestGuest::set(guest);
+            let (b, _) = build_static_info(f.chip.data(), &id, None, &layout);
+            let flag = |i: usize| b[v::SI_FB_REGIONS + i * v::FB_REGION_SIZE + v::FB_REGION_SUPPORT_COMPRESSED];
+            assert_eq!((flag(0), flag(1)), (want, 0), "{guest}");
         }
     }
 
