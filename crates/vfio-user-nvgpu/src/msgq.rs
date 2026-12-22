@@ -93,7 +93,7 @@ impl<'a> QueueMemory<'a> {
         if off % 4 != 0 {
             return None;
         }
-        let pa = self.pages.get((off / PAGE) as usize)? + off % PAGE;
+        let pa = self.pages.get((off / PAGE) as usize)?.wrapping_add(off % PAGE);
         let gpa = self.mem.translate(pa, 4)?;
         let p = self.mem.host_ptr(gpa, 4)?;
         if (p as usize) % 4 != 0 {
@@ -993,6 +993,19 @@ pub(crate) mod tests {
         assert!(qm.write(0x1000 + cmd.entry_off as u64 + slot as u64 * 0x1000, &raw));
         cmd.write_ptr = (cmd.write_ptr + 1) % cmd.msg_count;
         assert!(qm.write_u32(0x1000 + 16, cmd.write_ptr));
+    }
+
+    /// A page address at the top of the address space (the page table is the guest's) names no
+    /// memory, for the pointer words as for the elements.
+    #[test]
+    fn a_page_address_that_wraps_reaches_nothing() {
+        let (mem, mut pages, _base, path) = queue_fixture("top");
+        pages[1] = u64::MAX - 7;
+        let qm = QueueMemory::new(&mem, &pages);
+        assert_eq!(qm.load_acquire(PAGE + 16), None);
+        assert!(!qm.store_release(PAGE + 16, 1));
+        assert!(!qm.read(PAGE + 16, &mut [0; 4]) && !qm.write(PAGE + 16, &[0; 4]));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
