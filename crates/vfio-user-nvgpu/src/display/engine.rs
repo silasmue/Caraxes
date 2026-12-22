@@ -596,7 +596,7 @@ pub struct DeviceIo<'a> {
 impl RecordIo for DeviceIo<'_> {
     fn read(&self, m: MemRef, off: u64, buf: &mut [u8]) -> bool {
         if m.target == 1 {
-            self.fb.read(m.addr + off, buf)
+            self.fb.read_guest(m.addr.saturating_add(off), buf)
         } else {
             self.mem.read(m.addr + off, buf)
         }
@@ -604,7 +604,7 @@ impl RecordIo for DeviceIo<'_> {
 
     fn write(&mut self, m: MemRef, off: u64, data: &[u8]) -> bool {
         if m.target == 1 {
-            self.fb.write(m.addr + off, data)
+            self.fb.write_guest(m.addr.saturating_add(off), data)
         } else {
             self.mem.write(m.addr + off, data)
         }
@@ -1829,6 +1829,22 @@ mod tests {
         // The 99th percentile is the largest value's bucket, capped at the maximum.
         assert_eq!(h.quantile(0.99), 2500);
         assert!(h.describe().contains("1 of 10 at 1 ms or more"));
+    }
+
+    /// A context DMA's base is guest data: its records do not reach the device's private pages.
+    #[test]
+    fn records_do_not_reach_the_private_pages() {
+        let mut fb = FakeFb::new(1 << 20);
+        fb.set_private(vec![(0xF_0000, 0x10_0000)]);
+        let mem = GuestMemory::new();
+        let mut io = DeviceIo { fb: &mut fb, mem: &mem };
+        let mut b = [1u8; 16];
+        for (addr, ok) in [(0xE_FFF0, true), (0xE_FFF8, false), (0xF_8000, false), (u64::MAX - 8, false)] {
+            let m = MemRef { target: 1, addr };
+            assert_eq!(io.write(m, 0, &b), ok, "{addr:#x}");
+            assert_eq!(io.read(m, 0, &mut b), ok, "{addr:#x}");
+        }
+        assert!(fb.read(0xF_8000, &mut b) && b == [0; 16]);
     }
 
     /// Bind a context DMA the way `_instmemAddHashEntry` and `instmemCommitContextDma`

@@ -4194,6 +4194,9 @@ impl Mirror {
 
     /// The USERD a build's host channel uses (from the guest's state under the lock).
     fn userd_plan(&self, gm: &mut GpuMem, chid: u32, ch: &crate::channel::Channel) -> Result<UserdPlan, String> {
+        if matches!(ch.userd, Some(Target::Fb(pa)) if gm.fb.private_overlaps(pa, PAGE)) {
+            return Err("USERD in the device's private pages: refused".into());
+        }
         // P21 design H: a USERD page the guest maps into the BAR1 pool area lives at
         // its pool page (fb.rs `remap`).
         match ch.userd.map(|t| match t {
@@ -5907,6 +5910,9 @@ impl Mirror {
         let mut rc_page: Option<crate::hostmem::DevicePage> = None;
         let r = (|| -> Result<Built, String> {
             // USERD: the guest's page, as the host memory object over the same bytes.
+            if matches!(ch.userd, Some(Target::Fb(pa)) if gm.fb.private_overlaps(pa, PAGE)) {
+                return Err("USERD in the device's private pages: refused".into());
+            }
             // P21 design H: the USERD's pool page when it lives in the pool (fb.rs `remap`).
             let (userd_mem, userd_off) = match ch.userd.map(|t| match t {
                 Target::Fb(pa) => Target::Fb(gm.fb.remap(pa)),

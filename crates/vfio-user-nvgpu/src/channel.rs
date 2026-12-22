@@ -74,7 +74,9 @@ fn gmmu_aperture(aperture: u32, pa: u64) -> Option<Target> {
     }
 }
 
-/// The engines' view of memory: the fake FB and guest RAM.
+/// The engines' view of memory: the fake FB and guest RAM. Every address here comes from the
+/// guest (its page tables, instance blocks and pushbuffers), so the device's private pages
+/// (fb.rs `FbLayout::private_ranges`) are no memory for it, whichever engine asks.
 pub struct GpuMem<'a> {
     pub fb: &'a mut FakeFb,
     pub sys: &'a GuestMemory,
@@ -83,7 +85,7 @@ pub struct GpuMem<'a> {
 impl GpuMem<'_> {
     pub fn read(&self, t: Target, buf: &mut [u8]) -> bool {
         match t {
-            Target::Fb(pa) => self.fb.read(pa, buf),
+            Target::Fb(pa) => self.fb.read_guest(pa, buf),
             Target::Sys(pa) => self.sys.read(pa, buf),
             _ => false,
         }
@@ -91,7 +93,7 @@ impl GpuMem<'_> {
 
     pub fn write(&mut self, t: Target, data: &[u8]) -> bool {
         match t {
-            Target::Fb(pa) => self.fb.write(pa, data),
+            Target::Fb(pa) => self.fb.write_guest(pa, data),
             Target::Sys(pa) => self.sys.write(pa, data),
             _ => false,
         }
@@ -5128,6 +5130,40 @@ mod tests {
             0xAABB_CCDD
         );
         std::fs::remove_file(path).ok();
+    }
+
+    /// The device's private pages (its own copy engine's page tables and rings) are no
+    /// memory for a guest pushbuffer: neither the compute class's inline copy, nor its
+    /// report semaphore, nor a host semaphore release reaches them through a guest PTE.
+    #[test]
+    fn software_methods_do_not_reach_the_private_pages() {
+        // VA 0x1000_1000 and 0x1000_2000 map FB 0x10_1000 (private) and 0x10_2000 (guest).
+        for (private, va) in [(true, 0x1000_1000u32), (false, 0x1000_2000)] {
+            let inline = {
+                let mut pb = inc(1, 0x0, &[0xC5C0]);
+                pb.extend(inc(1, 0x180, &[8, 1, 0, va, 8]));
+                pb.extend(inc(1, 0x1B0, &[1]));
+                pb.push((3 << 29) | (2 << 16) | (1 << 13) | (0x1B4 >> 2));
+                pb.extend([0xDEAD_BEEF, 0x0123_4567]);
+                pb
+            };
+            let report = {
+                let mut pb = inc(1, 0x0, &[0xC5C0]);
+                pb.extend(inc(1, 0x1B00, &[0, va, 5, 1 << 28]));
+                pb
+            };
+            for (what, pb) in [("inline", inline), ("report", report), ("release", release(va, 5))] {
+                let (mut fb, sys, path, mut reg) = software_fixture("private-pages", &pb);
+                let pa = 0x10_0000 + u64::from(va & 0xF000);
+                fb.write(pa, &[0x5A; 64]);
+                fb.set_private(vec![(0x10_1000, 0x10_2000)]);
+                let log = reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9).join("\n");
+                let mut got = [0u8; 64];
+                assert!(fb.read(pa, &mut got));
+                assert_eq!(got == [0x5A; 64], private, "{what} at {va:#x}: {log}");
+                std::fs::remove_file(path).ok();
+            }
+        }
     }
 
     /// A large remap with NO_WRITE components and no source (Windows C91: 210 of them,

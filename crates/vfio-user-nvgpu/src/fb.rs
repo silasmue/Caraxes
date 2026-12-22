@@ -1359,6 +1359,24 @@ impl FakeFb {
         self.private.iter().any(|&(b, e)| pa < e && b < end)
     }
 
+    /// [`Self::read`] at an address the guest chose: refused at the private pages.
+    pub fn read_guest(&self, pa: u64, buf: &mut [u8]) -> bool {
+        if self.private_overlaps(pa, buf.len() as u64) {
+            self.note_private_refused();
+            return false;
+        }
+        self.read(pa, buf)
+    }
+
+    /// [`Self::write`] at an address the guest chose: refused at the private pages.
+    pub fn write_guest(&mut self, pa: u64, data: &[u8]) -> bool {
+        if self.private_overlaps(pa, data.len() as u64) {
+            self.note_private_refused();
+            return false;
+        }
+        self.write(pa, data)
+    }
+
     /// Count a guest access refused at the private pages (returns the new count).
     pub fn note_private_refused(&self) -> u64 {
         let n = self.private_refused.get() + 1;
@@ -2165,7 +2183,7 @@ impl FakeFb {
     fn read_with(&self, pa: u64, buf: &mut [u8], tables: bool) -> bool {
         let _why = if tables { ReadWhy::Tables } else { ReadWhy::Data }.scope();
         self.check('r', pa, buf.len());
-        if pa + buf.len() as u64 > self.size {
+        if pa.saturating_add(buf.len() as u64) > self.size {
             return false;
         }
         // The BAR2 memfd (bar2area.rs) is keyed by the guest FB address (`pa`); the store
@@ -2192,7 +2210,7 @@ impl FakeFb {
 
     pub fn write(&mut self, pa: u64, data: &[u8]) -> bool {
         self.check('w', pa, data.len());
-        if pa + data.len() as u64 > self.size {
+        if pa.saturating_add(data.len() as u64) > self.size {
             return false;
         }
         self.filter.before_write(pa, data);
@@ -3278,6 +3296,12 @@ mod tests {
         assert_eq!(fb.read_u64(0x8_1000), Some(0x77));
         assert_eq!(fb.private_refused(), 1);
         assert!(fb.private_overlaps(0x7_F000, 0x2000) && !fb.private_overlaps(0x9_0000, 0x1000));
+        // The software engines' accesses, at the edges of a slot and past the end of the FB.
+        let mut b = [0u8; 8];
+        for (pa, ok) in [(0x7_FFF8, true), (0x7_FFFC, false), (0x8_FFF8, false), (0x9_0000, true), (u64::MAX - 3, false)] {
+            assert_eq!(fb.write_guest(pa, &b), ok, "{pa:#x}");
+            assert_eq!(fb.read_guest(pa, &mut b), ok, "{pa:#x}");
+        }
     }
 
     /// The BAR2 memfd's drift check: a GPU engine's write to VRAM behind a mapped page (the
