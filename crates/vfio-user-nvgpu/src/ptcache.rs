@@ -554,9 +554,20 @@ impl WalkCache {
         self.raw.remove(&page);
     }
 
-    /// Whether the next update has work (never built, a dirty page, or unwatchable).
+    /// Whether the next update has work (never built, a dirty page, unwatchable, or a cut tree
+    /// with room again).
     pub fn is_dirty(&self) -> bool {
-        !self.built || self.sys_tables || !self.dirty.is_empty()
+        !self.built || self.sys_tables || !self.dirty.is_empty() || self.wants_rewalk()
+    }
+
+    /// Whether a tree that was cut at a cap has room again: nothing watches the tables of the
+    /// parts left out, so only a full walk finds them. Half of every cap must be free: a walk
+    /// that is cut leaves one of them nearly full, so it does not ask for the next one.
+    fn wants_rewalk(&self) -> bool {
+        self.truncated
+            && self.leaves + self.runs < self.max_leaves / 2
+            && self.units.len() < self.max_units() / 2
+            && self.dirs.len() < self.max_dirs() / 2
     }
 
     /// 2 MiB units cached at most: 512 GiB of VA with the shadow's leaf cap.
@@ -752,7 +763,7 @@ impl WalkCache {
         self.left.clear();
         let dirty_pages = self.dirty.len();
         let mut changed = BTreeSet::new();
-        let full = full || !self.built;
+        let full = full || !self.built || self.wants_rewalk();
         let sys_nodes = if full { 0 } else { self.sys_uses.len() };
         self.sparse_touched = false;
         if full {
@@ -1782,5 +1793,47 @@ mod tests {
         c.mark_dirty(0x13);
         c.update(&m, false);
         assert_eq!((c.sparse_ranges().len(), c.runs), (0, 0));
+    }
+
+    /// A tree that is cut at a cap and shrinks later: nothing watches the tables of the part
+    /// left out, so the cache asks for a full walk once there is room, and not before.
+    #[test]
+    fn a_cut_tree_is_walked_again_when_it_fits() {
+        let m = tree();
+        // Five 512 MiB of VA on one PD0 of 256 units, and one with a single leaf of its own.
+        for i in 0..256 {
+            m.w(0x13000 + 16 * i, 0);
+            m.w(0x13008 + 16 * i, vid(0x14000));
+        }
+        for i in 0..5 {
+            m.w(0x12000 + 8 * i, vid(0x13000));
+        }
+        m.w(0x12000 + 8 * 5, vid(0x16000));
+        m.w(0x16008, vid(0x17000));
+        m.w(0x17000, pte(0x90000));
+        let own = 5 * 256 * UNIT;
+        let mut c = WalkCache::new(Target::Fb(0x10000), 1 << 14);
+        c.update(&m, false);
+        assert!(c.truncated && c.units.len() == c.max_units() && c.unit_leaves(own).is_empty());
+        assert!(!c.is_dirty(), "a full cache does not ask for the next walk");
+        // One goes: still more than half of the units.
+        m.w(0x12000, 0);
+        c.mark_dirty(0x12);
+        assert!(!c.update(&m, false).full);
+        assert!(c.truncated && !c.is_dirty());
+        // Three more go: the next update finds the leaf that was left out.
+        for i in 1..4 {
+            m.w(0x12000 + 8 * i, 0);
+        }
+        c.mark_dirty(0x12);
+        assert!(!c.update(&m, false).full);
+        assert!(c.truncated && c.is_dirty());
+        let u = c.update(&m, false);
+        assert!(u.full && u.changed.contains(&own), "{u:?}");
+        assert!(!c.truncated && !c.is_dirty());
+        assert_eq!(c.unit_leaves(own), [(own, Target::Fb(0x90000), 0x1000, 6)]);
+        let mut full = WalkCache::new(Target::Fb(0x10000), 1 << 20);
+        full.update(&m, true);
+        assert_eq!(c.all_leaves(), full.all_leaves());
     }
 }

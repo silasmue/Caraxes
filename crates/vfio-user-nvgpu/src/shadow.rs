@@ -1036,6 +1036,8 @@ pub struct ShadowFront {
     pub skipped: u64,
     /// Malformed entries of the root's tree at the last plan.
     malformed: usize,
+    /// Whether the walk was cut at one of its caps at the last plan.
+    truncated: bool,
     /// The census of the tree's sparse entries when last noted, and (diagnostic, the D3D12
     /// fault at VA 0) the raw entries along VA 0 at the last plan (ptcache.rs `Sparse`,
     /// `describe_va`).
@@ -1066,6 +1068,7 @@ impl ShadowFront {
             layout: Layout::default(),
             skipped: 0,
             malformed: 0,
+            truncated: false,
             sparse_noted: crate::ptcache::Sparse::default(),
             va0: String::new(),
             sparse_gen: 0,
@@ -1139,6 +1142,20 @@ impl ShadowFront {
             ),
         });
         self.malformed = malformed;
+        let truncated = fb.with_walk(root, |c| c.truncated) == Some(true);
+        let truncated_note = (truncated != self.truncated).then(|| match truncated {
+            true => format!(
+                "shadow: root {:#x}: the page tables pass a cap of the walk (ptcache.rs); the rest is not mirrored, and the GPU faults there",
+                self.root
+            ),
+            false => format!("shadow: root {:#x}: the page tables fit the walk's caps again", self.root),
+        });
+        self.truncated = truncated;
+        if let Some(line) = truncated_note.as_ref().filter(|_| truncated) {
+            // The first one also in the device log; the trace has them all.
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| eprintln!("vfio-user-nvgpu: {line}"));
+        }
         // Sparse entries read as zero on the card: their ranges go to the shadow when the
         // walk's stamp, set B or the verdict on the root changed (a wrong root mirrors none).
         let (sparse, lowest, va0, sparse_gen) = fb
@@ -1204,12 +1221,13 @@ impl ShadowFront {
             full: upd.full,
             reads: upd.reads,
             sys_nodes: upd.sys_nodes,
-            truncated: fb.with_walk(root, |c| c.truncated) == Some(true),
+            truncated,
             ghosts: upd.removed.clone(),
             sparse: sparse_plan,
             ..Default::default()
         };
         plan.notes.extend(malformed_note);
+        plan.notes.extend(truncated_note);
         plan.notes.extend(sparse_note);
         plan.notes.extend(va0_note);
         let mut logged = 0usize;
@@ -3082,7 +3100,7 @@ impl ShadowVas {
             if plan.full { " [full walk]" } else { "" },
             plan.units.len(),
             plan.reads,
-            if plan.truncated { " [TRUNCATED at the leaf cap]" } else { "" },
+            if plan.truncated { " [TRUNCATED at a walk cap]" } else { "" },
             plan.want,
             plan.excluded,
             plan.refused_now,

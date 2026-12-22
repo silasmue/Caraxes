@@ -406,3 +406,43 @@ fn a_leaf_is_mapped_only_when_all_of_it_is_the_vms() {
     }
     assert!(inside > 15, "{inside}");
 }
+
+/// Tables that pass the walk's cap on directories: the trace names the root, and the leaf
+/// that was left out is mapped once the guest drops the other tables.
+#[test]
+fn a_tree_past_the_caps_is_named_and_mirrored_when_it_fits() {
+    let mut g = Guest::new("caps", 1);
+    let vid = |t: u64| match Guest::table(t) {
+        Target::Fb(pa) => (pa >> 12) << 8 | 0b010,
+        _ => unreachable!(),
+    };
+    let Target::Fb(root) = Guest::table(0) else { unreachable!() };
+    g.store(Guest::table(0), 0, vid(1));
+    // 32 PD1 with 512 empty PD0 each, all of them one page.
+    for i in 0..32 {
+        g.store(Guest::table(1), i, vid(2));
+    }
+    for i in 0..512 {
+        g.store(Guest::table(2), i, vid(3));
+    }
+    // Behind them a leaf with tables of its own.
+    g.store(Guest::table(1), 40, vid(4));
+    g.store(Guest::table(4), 0, vid(5));
+    g.store(Guest::table(5), 1, vid(6));
+    g.store(Guest::table(6), 0, ((BASE + 0x80_0000) >> 12) << 8 | 6 << 56 | 1);
+    let mut front = ShadowFront::new(root);
+    let mut plan = |g: &Guest| front.plan(&g.fb, &g.mem, BASE, END, RESERVATION, &[SET_B], &DESCS);
+    let leaves = |p: &Plan| p.units.iter().map(|(_, w)| w.len()).sum::<usize>();
+    let p = plan(&g).unwrap();
+    assert!(p.truncated && p.notes.iter().any(|n| n.contains("pass a cap")), "{:?}", p.notes);
+    assert_eq!(leaves(&p), 0);
+    assert!(plan(&g).is_none(), "no further walk of a tree that did not change");
+    for i in 0..32 {
+        g.store(Guest::table(1), i, 0);
+    }
+    plan(&g).unwrap();
+    let p = plan(&g).unwrap();
+    assert!(!p.truncated && p.notes.iter().any(|n| n.contains("fit the walk's caps")), "{:?}", p.notes);
+    assert_eq!(leaves(&p), 1);
+    assert!(plan(&g).is_none());
+}
