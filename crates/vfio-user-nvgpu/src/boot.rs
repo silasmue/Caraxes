@@ -3036,13 +3036,10 @@ impl BootModel {
         ));
         // 610 or older: the frame of the first element the CPU queued before its doorbell
         // (the events below and every element after depend on it).
-        let frame = {
-            let qm = QueueMemory::new(mem, &pages);
-            queues.peek_first(&qm).and_then(|raw| crate::ver::element_frame(&raw))
-        };
-        self.guest_from_frame(frame, &mut notes);
+        let first = queues.peek_first(&QueueMemory::new(mem, &pages)).unwrap_or_default();
+        self.guest_from_frame(&first, &mut notes);
         // GSP_INIT_DONE: function 0x1001, sequence 0, rpc_result 0, bIsD3Hot = 0; for a 570
-        // guest (nova-core) an empty GSP_RUN_CPU_SEQUENCER first (ver::link_events).
+        // or 580 guest (nova-core, nvdriver) an empty GSP_RUN_CPU_SEQUENCER first (ver::link_events).
         for (function, payload) in crate::ver::link_events(crate::ver::older_guest()) {
             let sent = {
                 let qm = QueueMemory::new(mem, &pages);
@@ -3098,7 +3095,7 @@ impl BootModel {
     /// queue v2 and the GMCAPI init), provisionally 615 until it names its driver in
     /// `GMCAPI_CMD_GSP_INIT` ([`BootModel::guest_from_driver`]); without it the queues are
     /// message queue v0, provisionally 610 until the link reads the first element's frame
-    /// ([`BootModel::guest_from_frame`]: 570 for nova-core). Only when the guest chooses; a
+    /// ([`BootModel::guest_from_frame`]: 570 for nova-core, 580 for nvdriver). Only when the guest chooses; a
     /// pin keeps its transport. Returns whether the transport is known (always with a pin).
     fn detect_guest(&mut self, mem: &GuestMemory, libos_args_pa: u64, notes: &mut Vec<String>) -> bool {
         use crate::ver::GuestAbi;
@@ -3151,12 +3148,13 @@ impl BootModel {
 
     /// The guest behind message queue v0, from the frame of the first element it queued
     /// ([`crate::ver::element_frame`]): 610's MCTP/NVDM header, or the pre-610 one with the
-    /// RPC header at 0x30, which nova-core's r570.144 uses (595 has the same frame and is
-    /// served only by pin). With a pin a mismatch is noted.
-    fn guest_from_frame(&mut self, frame: Option<crate::ver::ElementFrame>, notes: &mut Vec<String>) {
+    /// RPC header at 0x30, which nova-core's r570.144 and nvdriver's 580.178.04 use and
+    /// whose message size tells the two apart (`pre_610_guest`; 595 has the same
+    /// frame and is served only by pin). With a pin a mismatch is noted.
+    fn guest_from_frame(&mut self, first: &[u8], notes: &mut Vec<String>) {
         use crate::ver::{ElementFrame, GuestAbi};
         let g = crate::ver::guest();
-        let Some(frame) = frame else {
+        let Some(frame) = crate::ver::element_frame(first) else {
             notes.push(format!(
                 "guest ABI {g}: the first command element shows no RPC header at 0x10 or 0x30; kept"
             ));
@@ -3172,7 +3170,7 @@ impl BootModel {
         }
         let abi = match frame {
             ElementFrame::V610 => GuestAbi::V610,
-            ElementFrame::Pre610 => GuestAbi::V570,
+            ElementFrame::Pre610 => crate::ver::pre_610_guest(first),
         };
         // Once per link, in the device log too (the gates grep it).
         crate::ver::set_guest(abi);
@@ -3776,17 +3774,54 @@ mod tests {
         {
             let _g = TestGuest::pin(None);
             assert_eq!(crate::ver::guest(), GuestAbi::V610, "before the boot: the default");
-            let notes = nova_570_boot("nova570-auto");
+            let notes = older_boot("nova570-auto", &NOVA_570);
             assert_eq!(crate::ver::guest(), GuestAbi::V570, "chosen by the guest");
             assert!(notes.iter().any(|n| n.contains("guest ABI 570") && n.contains("Pre610")), "{notes:?}");
         }
         let _g = TestGuest::pin(Some(GuestAbi::V570));
-        let notes = nova_570_boot("nova570-pin");
+        let notes = older_boot("nova570-pin", &NOVA_570);
+        assert!(!notes.iter().any(|n| n.contains("ERROR") || n.contains("WARNING guest registry")), "{notes:?}");
+    }
+
+    /// nvdriver's exchange (firmware 580.178.04; docs/vfio/nvdriver.md) is nova-core's
+    /// with 580's sizes: the 936-byte `GspSystemInfo` chooses the guest ABI, the static info
+    /// has 0x700 bytes and the control parameters sit at 40.
+    #[test]
+    fn nvdriver_580_boot_through_the_queue() {
+        use crate::ver::{GuestAbi, TestGuest};
+        {
+            let _g = TestGuest::pin(None);
+            let notes = older_boot("nvdriver580-auto", &NVDRIVER_580);
+            assert_eq!(crate::ver::guest(), GuestAbi::V580, "chosen by the guest");
+            assert!(notes.iter().any(|n| n.contains("guest ABI 580") && n.contains("Pre610")), "{notes:?}");
+        }
+        let _g = TestGuest::pin(Some(GuestAbi::V580));
+        let notes = older_boot("nvdriver580-pin", &NVDRIVER_580);
         assert!(!notes.iter().any(|n| n.contains("ERROR")), "{notes:?}");
     }
 
-    /// One nova boot (see above); the notes of the first link.
-    fn nova_570_boot(tag: &str) -> Vec<String> {
+    /// What differs between the pre-610 guests in [`older_boot`].
+    struct Older {
+        system_info: usize,
+        static_info: usize,
+        gpu_name: usize,
+        control_params: usize,
+    }
+    const NOVA_570: Older = Older {
+        system_info: 928,
+        static_info: 1656,
+        gpu_name: 1260,
+        control_params: crate::ver::v570::RM_CONTROL_PARAMS,
+    };
+    const NVDRIVER_580: Older = Older {
+        system_info: crate::ver::v580::SYSTEM_INFO_SIZE,
+        static_info: crate::ver::v580::layout::SIZE,
+        gpu_name: crate::ver::v580::layout::at::GPU_NAME_STRING,
+        control_params: v::RM_CONTROL_PARAMS,
+    };
+
+    /// One boot of a pre-610 guest (see above); the notes of the first link.
+    fn older_boot(tag: &str, guest: &Older) -> Vec<String> {
         use crate::msgq::tests::queue_fixture;
         let f = crate::fixture::rtx2070();
         let (mem, pages, base, path) = queue_fixture(tag);
@@ -3852,7 +3887,7 @@ mod tests {
             b.write32(sec2 + falcon::MAILBOX0, 0x7654_3000, &mem);
             b.write32(sec2 + falcon::MAILBOX1, 0, &mem);
             let mut notes = b.write32(sec2 + falcon::CPUCTL, 2, &mem).unwrap();
-            send(cmd, rpc::FN_GSP_SET_SYSTEM_INFO, &[0u8; 928]);
+            send(cmd, rpc::FN_GSP_SET_SYSTEM_INFO, &vec![0u8; guest.system_info]);
             send(cmd, rpc::FN_SET_REGISTRY, &[8, 0, 0, 0, 0, 0, 0, 0]);
             notes.extend(b.write32(queue_head, 0, &mem).unwrap());
             notes
@@ -3865,18 +3900,17 @@ mod tests {
         assert_eq!(status(1).0, rpc::EV_GSP_INIT_DONE);
         assert_eq!(status(1).1, 32 + 4);
         assert!(notes.iter().any(|n| n.contains("GSP_SET_SYSTEM_INFO") && n.contains("checksum ok")), "{notes:?}");
-        assert!(!notes.iter().any(|n| n.contains("WARNING guest registry")), "{notes:?}");
-        send(&mut cmd, rpc::FN_GET_GSP_STATIC_INFO, &[0u8; 1656]);
+        send(&mut cmd, rpc::FN_GET_GSP_STATIC_INFO, &vec![0u8; guest.static_info]);
         b.write32(queue_head, 0, &mem).unwrap();
         let (function, len, payload) = status(2);
-        assert_eq!((function, len), (rpc::FN_GET_GSP_STATIC_INFO, 32 + 1656));
-        let name = &payload[1260..1260 + 64];
+        assert_eq!((function, len), (rpc::FN_GET_GSP_STATIC_INFO, 32 + guest.static_info));
+        let name = &payload[guest.gpu_name..guest.gpu_name + 64];
         let name = &name[..name.iter().position(|&c| c == 0).expect("NUL-terminated")];
         assert!(std::str::from_utf8(name).unwrap().contains("RTX 2070"), "{name:?}");
-        // A control in the 570.144 frame (nouveau's r570 path): the params at 24, and the
-        // reply the same frame with the status at 12 (crate::ver::RmControlFrame::V570).
-        // 0x20800A36 is chip info for a 570 guest; its PCI ids sit at 12 of the params.
-        let mut ctl = vec![0u8; crate::ver::v570::RM_CONTROL_PARAMS + 88];
+        // A control in the guest's frame (nouveau's r570 path has the params at 24), and the
+        // reply the same frame with the status at 12 (crate::ver::RmControlFrame).
+        // 0x20800A36 is chip info for a pre-610 guest; its PCI ids sit at 12 of the params.
+        let mut ctl = vec![0u8; guest.control_params + 88];
         for (o, x) in [
             (v::RM_CONTROL_H_CLIENT, crate::ctrl::INTERNAL_CLIENT),
             (v::RM_CONTROL_H_OBJECT, 0xCA7A_0003),
@@ -3889,11 +3923,11 @@ mod tests {
         send(&mut cmd, rpc::FN_GSP_RM_CONTROL, &ctl);
         b.write32(queue_head, 0, &mem).unwrap();
         let (function, len, reply) = status(3);
-        assert_eq!((function, len), (rpc::FN_GSP_RM_CONTROL, 32 + 24 + 88));
+        assert_eq!((function, len), (rpc::FN_GSP_RM_CONTROL, 32 + ctl.len()));
         let at = |o: usize| u32::from_le_bytes(reply[o..o + 4].try_into().unwrap());
         assert_eq!(at(v::RM_CONTROL_CMD), 0x2080_0A36);
         assert_eq!(at(v::RM_CONTROL_STATUS), rpc::NV_OK);
-        assert_eq!(at(24 + 12), 0x1F02_10DE, "chip info's PCI ids at 12 of the params");
+        assert_eq!(at(guest.control_params + 12), 0x1F02_10DE, "chip info's PCI ids at 12 of the params");
         // Unbind: UNLOADING_GUEST_DRIVER (newLevel 0), reply, MAILBOX0 bit 31.
         send(&mut cmd, crate::gsprpc::FN_UNLOADING_GUEST_DRIVER, &[0u8; 8]);
         b.write32(queue_head, 0, &mem).unwrap();
@@ -4151,14 +4185,14 @@ mod tests {
     fn one_binary_serves_nova_610_and_615_in_turn() {
         use crate::ver::{GuestAbi, TestGuest};
         let _g = TestGuest::pin(None);
-        nova_570_boot("turn-nova");
+        older_boot("turn-nova", &NOVA_570);
         assert_eq!(crate::ver::guest(), GuestAbi::V570);
         let (_, static_len) = v610_boot("turn-610");
         assert_eq!((crate::ver::guest(), static_len), (GuestAbi::V610, 0x640));
         let g = Guest615::boot("turn-615");
         assert_eq!((g.b.transport(), crate::ver::guest()), (GspTransport::MsgqV2, GuestAbi::V615));
         drop(g);
-        nova_570_boot("turn-nova-again");
+        older_boot("turn-nova-again", &NOVA_570);
         assert_eq!(crate::ver::guest(), GuestAbi::V570);
     }
 

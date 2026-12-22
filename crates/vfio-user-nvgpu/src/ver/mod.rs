@@ -41,6 +41,10 @@ pub mod v620;
 /// ([`GuestAbi::V570`], [`older_guest`]).
 pub mod v570;
 
+// Driver 580.178.04's GSP vocabulary, the firmware nvdriver loads (docs/vfio/nvdriver.md),
+// over the 610 control vocabulary (`GuestAbi::V580`).
+pub mod v580;
+
 /// The vocabulary every guest ABI shares: the 610 module without the items that differ,
 /// which are private there and read through [`layouts`] (src/ver/common.rs).
 pub mod common;
@@ -274,15 +278,18 @@ pub const ABIS: &[Abi] = &[
 ];
 
 impl Abi {
-    /// The tables of the guest ABI in force ([`guest`]; a 570 or 595 guest's controls are
-    /// 610's).
+    /// The tables of the guest ABI in force ([`guest`]; a 570, 580 or 595 guest's controls
+    /// are 610's).
     pub fn active() -> &'static Abi {
         Self::of(guest())
     }
 
     /// The tables of `g`.
     pub fn of(g: GuestAbi) -> &'static Abi {
-        let driver = g.layouts().driver;
+        let driver = match g {
+            GuestAbi::V580 => L610.driver,
+            _ => g.layouts().driver,
+        };
         ABIS.iter()
             .find(|a| a.driver == driver)
             .expect("generated control tables for every guest ABI")
@@ -385,6 +392,10 @@ pub enum GuestAbi {
     /// pre-610 queue elements, the GSP_RUN_CPU_SEQUENCER event before GSP_INIT_DONE, the
     /// 570 static info; controls as 610 ([`v570`]).
     V570,
+    /// 580.178.04, the firmware nvdriver loads (docs/vfio/nvdriver.md): the 570 boot with
+    /// the 610 control frame and its own static info; controls as 610 but for the internal
+    /// GR structs ([`v580`]).
+    V580,
     /// 595.91.07, the Ubuntu driver experiment of docs/caraxes/guest-driver-versions.md:
     /// pre-610 elements and the 595 static info. Only by pin: its elements look like 570's.
     V595,
@@ -399,13 +410,20 @@ pub enum GuestAbi {
 }
 
 impl GuestAbi {
-    pub const ALL: [GuestAbi; 5] =
-        [GuestAbi::V570, GuestAbi::V595, GuestAbi::V610, GuestAbi::V615, GuestAbi::V620];
+    pub const ALL: [GuestAbi; 6] = [
+        GuestAbi::V570,
+        GuestAbi::V580,
+        GuestAbi::V595,
+        GuestAbi::V610,
+        GuestAbi::V615,
+        GuestAbi::V620,
+    ];
 
     /// As `--guest-abi` and `CARAXES_GUEST_ABI` name it.
     pub fn number(self) -> u32 {
         match self {
             GuestAbi::V570 => 570,
+            GuestAbi::V580 => 580,
             GuestAbi::V595 => 595,
             GuestAbi::V610 => 610,
             GuestAbi::V615 => 615,
@@ -440,16 +458,17 @@ impl GuestAbi {
     /// 610's: nova-core sends few, and the 595 experiment was a 610 build).
     pub fn layouts(self) -> &'static GuestLayouts {
         match self {
+            GuestAbi::V580 => &L580,
             GuestAbi::V615 => &L615,
             GuestAbi::V620 => &L620,
             _ => &L610,
         }
     }
 
-    /// 570 or 595 for a guest older than 610 (the pre-610 queue elements), else `None`.
+    /// 570, 580 or 595 for a guest older than 610 (the pre-610 queue elements), else `None`.
     pub fn older(self) -> Option<u32> {
         match self {
-            GuestAbi::V570 | GuestAbi::V595 => Some(self.number()),
+            GuestAbi::V570 | GuestAbi::V580 | GuestAbi::V595 => Some(self.number()),
             _ => None,
         }
     }
@@ -461,6 +480,7 @@ impl GuestAbi {
             GuestAbi::V610 => 3,
             GuestAbi::V615 => 4,
             GuestAbi::V620 => 5,
+            GuestAbi::V580 => 6,
         }
     }
 
@@ -473,6 +493,7 @@ impl std::fmt::Display for GuestAbi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             GuestAbi::V570 => "570 (r570.144, nova-core)",
+            GuestAbi::V580 => "580 (580.178.04, nvdriver)",
             GuestAbi::V595 => "595 (595.91.07, experiment)",
             GuestAbi::V610 => "610 (610.57.04)",
             GuestAbi::V615 => "615 (615.71.09; 617 Windows on its model)",
@@ -604,6 +625,14 @@ macro_rules! guest_layouts {
 
 /// The 610.57.04 layouts (also the 570 and 595 guests').
 pub static L610: GuestLayouts = guest_layouts!(v610);
+/// The 580.178.04 layouts: 610's with the smaller internal GR structs ([`v580`]).
+pub static L580: GuestLayouts = GuestLayouts {
+    driver: v580::DRIVER_VERSION,
+    fs: v580::FS,
+    sm_order: v580::SM_ORDER,
+    sm_order_params: v580::SM_ORDER_PARAMS,
+    ..guest_layouts!(v610)
+};
 /// The 615.71.09 layouts (also the 617.14 Windows guest's).
 pub static L615: GuestLayouts = guest_layouts!(v615);
 /// The 620.85.02 layouts (also the 621 Windows guests').
@@ -710,7 +739,7 @@ pub fn layouts() -> &'static GuestLayouts {
     guest().layouts()
 }
 
-/// `--guest-abi` (fail closed): it may pin one of 570, 595, 610, 615 and 620. Unset: `None`, the
+/// `--guest-abi` (fail closed): it may pin one of 570, 580, 595, 610, 615 and 620. Unset: `None`, the
 /// guest chooses (every build serves every guest ABI; the variable `CARAXES_GUEST_ABI` went
 /// on 2026-09-30, the launcher passes the flag).
 pub fn check_guest_abi(flag: Option<u32>) -> Result<Option<GuestAbi>, String> {
@@ -718,7 +747,7 @@ pub fn check_guest_abi(flag: Option<u32>) -> Result<Option<GuestAbi>, String> {
         None => Ok(None),
         Some(n) => GuestAbi::from_number(n)
             .map(Some)
-            .ok_or_else(|| format!("guest ABI {n} is none of 570, 595, 610, 615, 620 (617 runs on 615, 621 on 620)")),
+            .ok_or_else(|| format!("guest ABI {n} is none of 570, 580, 595, 610, 615, 620 (617 runs on 615, 621 on 620)")),
     }
 }
 
@@ -730,7 +759,7 @@ pub enum ElementFrame {
     /// `mctpHeader`, `nvdmHeader`, `checkSum`, `seqNum`, the RPC header at 0x10 (610).
     V610,
     /// `authTagBuffer[16]`, `aadBuffer[16]`, `checkSum`, `seqNum`, `elemCount`, the RPC
-    /// header at 0x30 (before 610: 570.144, 595.91.07).
+    /// header at 0x30 (before 610: 570.144, 580.178.04, 595.91.07).
     Pre610,
 }
 
@@ -746,6 +775,19 @@ pub fn element_frame(raw: &[u8]) -> Option<ElementFrame> {
         (true, false) => Some(ElementFrame::V610),
         (false, true) => Some(ElementFrame::Pre610),
         _ => None,
+    }
+}
+
+/// The guest behind a pre-610 first element `raw`: 580 when it is a GSP_SET_SYSTEM_INFO with
+/// 580.178.04's `GspSystemInfo`, else 570 (570.144's is 8 bytes shorter). nova-core, nouveau
+/// and nvdriver all queue that message first.
+pub fn pre_610_guest(raw: &[u8]) -> GuestAbi {
+    let rpc = ElementLayout::PRE_610.header_size;
+    let u32_at = |o: usize| raw.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let length = common::RPC_HEADER_SIZE + v580::SYSTEM_INFO_SIZE;
+    match (u32_at(rpc + 8), u32_at(rpc + 12)) {
+        (Some(l), Some(crate::rpc::FN_GSP_SET_SYSTEM_INFO)) if l as usize == length => GuestAbi::V580,
+        _ => GuestAbi::V570,
     }
 }
 
@@ -770,7 +812,7 @@ mod abi_tests {
         ] {
             assert_eq!(GuestAbi::of_driver(v), g, "{v:?}");
         }
-        assert!(check_guest_abi(Some(580)).is_err());
+        assert!(check_guest_abi(Some(590)).is_err());
     }
 
     #[test]
@@ -794,6 +836,7 @@ mod abi_tests {
         use GspTransport::{MsgqV1, MsgqV2};
         let want = [
             (570, MsgqV1, "610"),
+            (580, MsgqV1, "610"),
             (595, MsgqV1, "610"),
             (610, MsgqV1, "610"),
             (615, MsgqV2, "615"),
@@ -1030,7 +1073,7 @@ pub fn older_guest() -> Option<u32> {
 /// `gsp/fw/r570_144/bindings.rs:868-876` of Linux 7.2.7).
 pub fn element_layout() -> ElementLayout {
     match guest() {
-        GuestAbi::V570 | GuestAbi::V595 => ElementLayout::PRE_610,
+        GuestAbi::V570 | GuestAbi::V580 | GuestAbi::V595 => ElementLayout::PRE_610,
         GuestAbi::V610 => ElementLayout::V610,
         GuestAbi::V615 | GuestAbi::V620 => ElementLayout::V2,
     }
@@ -1072,9 +1115,11 @@ impl GuestAbi {
     pub fn rm_control(self) -> RmControlFrame {
         match self {
             GuestAbi::V570 => RmControlFrame::V570,
-            GuestAbi::V595 | GuestAbi::V610 | GuestAbi::V615 | GuestAbi::V620 => {
-                RmControlFrame::V610
-            }
+            GuestAbi::V580
+            | GuestAbi::V595
+            | GuestAbi::V610
+            | GuestAbi::V615
+            | GuestAbi::V620 => RmControlFrame::V610,
         }
     }
 }
@@ -1086,10 +1131,12 @@ pub fn rm_control() -> RmControlFrame {
 
 /// RM alloc parameters of the guest in force in the layout the device handles (610.57.04),
 /// or `None` when they need no translation: a 570.144 guest's channel and VA space
-/// parameters ([`v570::alloc_params_up`]); every other guest ABI and class as they are.
+/// parameters ([`v570::alloc_params_up`]) and a 580.178.04 guest's channel parameters
+/// ([`v580::alloc_params_up`]); every other guest ABI and class as they are.
 pub fn alloc_params_to_device(h_class: u32, params: &[u8]) -> Option<Vec<u8>> {
     match guest() {
         GuestAbi::V570 => v570::alloc_params_up(h_class, params),
+        GuestAbi::V580 => v580::alloc_params_up(h_class, params),
         _ => None,
     }
 }
@@ -1099,18 +1146,19 @@ pub fn alloc_params_to_device(h_class: u32, params: &[u8]) -> Option<Vec<u8>> {
 pub fn alloc_params_to_guest(h_class: u32, params: &[u8]) -> Option<Vec<u8>> {
     match guest() {
         GuestAbi::V570 => v570::alloc_params_down(h_class, params),
+        GuestAbi::V580 => v580::alloc_params_down(h_class, params),
         _ => None,
     }
 }
 
 /// The events the device sends when it links message queue v0, in order: GSP_INIT_DONE
-/// for a 610 guest (`rpc_init_done_v17_00`, 1 byte in 610); for a 570 guest first an empty
+/// for a 610 guest (`rpc_init_done_v17_00`, 1 byte in 610); for a 570 or 580 guest first an empty
 /// GSP_RUN_CPU_SEQUENCER and then GSP_INIT_DONE, because nova-core waits for the sequencer
 /// first and consumes and drops every message it is not waiting for (Linux 7.2.7 nova-core
 /// `gsp/hal/tu102.rs:335-356`, then `gsp/boot.rs:153-154`; `gsp/cmdq.rs:813-848`).
 pub fn link_events(guest: Option<u32>) -> Vec<(u32, Vec<u8>)> {
     match guest {
-        Some(570) => vec![
+        Some(570 | 580) => vec![
             (v570::EV_GSP_RUN_CPU_SEQUENCER, v570::empty_sequence()),
             (common::EV_GSP_INIT_DONE, vec![0u8; v570::INIT_DONE_SIZE]),
         ],
@@ -1118,7 +1166,7 @@ pub fn link_events(guest: Option<u32>) -> Vec<(u32, Vec<u8>)> {
     }
 }
 
-/// `GspStaticConfigInfo` as a pre-610 guest reads it (595 by pin, 570 detected):
+/// `GspStaticConfigInfo` as a pre-610 guest reads it (595 by pin, 570 and 580 detected):
 /// 595.91.07 lacks `vbiosRevision`/`vbiosOemRevision` (610: 0x5fc, 0x600),
 /// `bSysL2CacheCoherentMode` (610: 0x616) and `bBusResetRequired` (610: 0x638), so
 /// its tail sits 8 bytes lower and the struct is 0x638 bytes, not 0x640
@@ -1130,10 +1178,14 @@ pub fn static_info_for_guest(info: Vec<u8>) -> Vec<u8> {
 
 /// [`static_info_for_guest`] for a given older guest (the tests pass it; the device uses
 /// [`older_guest`]). A 570 guest gets the 570.144 layout, remapped field by field by the
-/// table generated from the two snapshots ([`v570::static_info`]).
+/// table generated from the two snapshots ([`v570::static_info`]), a 580 guest the
+/// 580.178.04 one likewise ([`v580::static_info`]).
 pub fn static_info_for(guest: Option<u32>, info: Vec<u8>) -> Vec<u8> {
     if guest == Some(570) {
         return v570::static_info(&info);
+    }
+    if guest == Some(580) {
+        return v580::static_info(&info);
     }
     if guest != Some(595) || info.len() != 0x640 {
         return info;

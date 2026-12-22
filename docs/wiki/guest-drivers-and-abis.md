@@ -1,20 +1,22 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Guest drivers and ABIs
 
-One device binary serves four guest drivers: the Linux 615.71.09 open kernel modules, the
-Windows 11 KMD of driver 617.14, nova-core with the GSP-RM 570.144 firmware, and nouveau's
-r570 path with Mesa NVK. All four are GSP clients, but they speak two transport generations
+One device binary serves five guest drivers: the Linux 615.71.09 open kernel modules, the
+Windows 11 KMD of driver 617.14, nova-core with the GSP-RM 570.144 firmware, nouveau's
+r570 path with Mesa NVK, and nvdriver with the GSP-RM 580.178.04 firmware. All five are GSP
+clients, but they speak two transport generations
 with their own control and allocation layouts. The device reads the generation from the
 guest's GSP boot, before any queue links, and answers with that generation's layouts
 ([research: one-abi-binary](../research/one-abi-binary-2026-09-28.md)).
 
-## The four guests
+## The five guests
 
 | Guest | Driver and firmware | Transport | What reaches the device |
 |---|---|---|---|
 | Linux 615 | open kernel modules 615.71.09 with their `gsp_tu10x.bin` | message queue v2, GMCAPI `GSP_INIT` | the 14 RPC functions of a 615 client, 272 RPCs per boot |
 | Windows 617 | the closed 617.14 KMD in GSP-RM mode | message queue v2, GMCAPI `GSP_INIT`, served as 615 | the same RPC functions, plus controls outside the 615 export tables |
 | nova-core | Linux 7.2.7, GSP-RM 570.144 | message queue v0, pre-610 element | the boot RPCs only: no allocation, no control |
+| nvdriver | nvdriver 0.4.0, GSP-RM 580.178.04 | message queue v0, pre-610 element | the boot RPCs, then RM allocations and controls in 580 layouts ([vfio/nvdriver.md](../vfio/nvdriver.md)) |
 | nouveau with NVK | Linux 7.2.7 nouveau (r570 path), GSP-RM 570.144, Mesa NVK | message queue v0, pre-610 element | the boot RPCs, then RM allocations and controls in 570 layouts |
 
 ## How the device picks the ABI
@@ -28,8 +30,9 @@ guest's GSP boot, before any queue links, and answers with that generation's lay
   ([vfio/gsp-transport-615.md](../vfio/gsp-transport-615.md) §8).
 - Without the magic the queue is v0. At the link the first command element decides
   (`ver::element_frame`): the "VRPC" v3.0 header at offset 0x10 is 610, at 0x30 pre-610,
-  served as 570. RMARGS not yet mapped: the next doorbell or Booter Load decides.
-- `--guest-abi 570|595|610|615` pins the ABI, and 595 exists only as a pin. A guest that
+  served as 580 when it is a `GSP_SET_SYSTEM_INFO` of 580's size, else as 570
+  (`ver::pre_610_guest`). RMARGS not yet mapped: the next doorbell or Booter Load decides.
+- `--guest-abi 570|580|595|610|615|620` pins the ABI, and 595 exists only as a pin. A guest that
   shows another gets a `guest ABI: ERROR` note and no link. `CARAXES_GUEST_ABI` is gone since
   2026-09-30; the device log names the choice (`grep 'guest ABI' gpu.log`).
 - The generation is read, not the version: 570 and 595 look alike, and 617 is not named.

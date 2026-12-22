@@ -49,7 +49,7 @@ vfio-user-nvgpu --socket <path> [--trace <file>] [--board-data <name|file>] [--c
                 [--boot-model] [--fb-mib <n>] [--board <name>] [--host-rm] [--sm-version <m.n>]
                 [--reserve-vram [--reserve-slot <n>]] [--register-guest-ram | --identity-dma-table] [--dma-ranges <file>]
                 [--host-exec] [--profile <size>] [--name-format <legacy|transport>] [--display]
-                [--guest-abi <570|595|610|615|620>] [--bar0-registers <file|none>]
+                [--guest-abi <570|580|595|610|615|620>] [--bar0-registers <file|none>]
                 [--persist <file>]
 vfio-user-nvgpu --print-name [--board-data <name|file>] [--board <name>] [--fb-mib <n> | --profile <size>]
                 [--name-format <legacy|transport>]
@@ -102,11 +102,11 @@ vfio-user-nvgpu --selftest <socket> [--board-data <name|file>] [--chip <chip>] [
              and MIG modes of a chip that models them, src/families): read at start, where the
              pending settings take effect, and written at every change
   --guest-abi  pin the guest driver's GSP ABI (default: none): 570
-             (nova-core), 595 (experiment), 610, 615 (also the 617 Windows guest) or 620 (also
-             621); anything else is refused (fail closed). Without a pin the guest chooses:
+             (nova-core), 580 (nvdriver), 595 (experiment), 610, 615 (also the 617 Windows
+             guest) or 620 (also 621); anything else is refused (fail closed). Without a pin the guest chooses:
              every build serves all of them and reads the guest's from its GSP boot (RMARGS
              magic 'GSP ' from 615 on, then the driver version the guest announces; the first
-             queue element's frame for 610 or 570;
+             queue element's frame for 610, 570 or 580;
              docs/research/one-abi-binary-2026-09-28.md)
   --bar0-registers  the physical card's captured BAR0 registers (bar0.rs CapturedRegisters),
              answering reads of offsets no model owns and nothing latched, traced `captured`
@@ -162,7 +162,7 @@ struct Args {
 fn describe_guest_abi(pin: Option<ver::GuestAbi>) -> String {
     match pin {
         Some(g) => format!("{g}, pinned (--guest-abi)"),
-        None => "chosen by the guest (570, 610, 615 or 620; 610 until its GSP boot shows it)".to_string(),
+        None => "chosen by the guest (570, 580, 610, 615 or 620; 610 until its GSP boot shows it)".to_string(),
     }
 }
 
@@ -273,7 +273,7 @@ fn parse_args() -> Result<Args> {
                 a.bar0_registers = (v != "none").then(|| PathBuf::from(v));
             }
             "--guest-abi" => {
-                guest_abi_flag = Some(value()?.parse().context("--guest-abi needs 570, 595, 610, 615 or 620")?)
+                guest_abi_flag = Some(value()?.parse().context("--guest-abi needs 570, 580, 595, 610, 615 or 620")?)
             }
             "-h" | "--help" => {
                 println!("{USAGE}");

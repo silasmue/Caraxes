@@ -118,6 +118,7 @@ source surveys and measured studies, one document per topic, dated where their n
 | [v1-615-image.md](v1-615-image.md) | The Leandro VirtIO guest image for 615.71.09 and how the v1 gates run on it |
 | [nova.md](nova.md) | nova-core against the synthetic TU106: what the probe reads and waits for, the differences, the ABI diff, gates N0 to N4 |
 | [nova-guest.md](nova-guest.md) | nova-core as a guest driver of the device: the 570 transport, the re-probe, the five-probe run |
+| [nvdriver.md](nvdriver.md) | nvdriver (Rust, GSP-RM 580.178.04) as a guest driver: the 580 guest ABI, the boot to `nvidia-smi`, what it needs |
 | [nova-vgpu-upstream.md](nova-vgpu-upstream.md) | The upstream nova-core vGPU manager series read against the device: what transfers, what is VF-only |
 | [vfio-user.md](vfio-user.md) | The vfio-user facts that matter: Cloud Hypervisor and QEMU client behaviour, the rust-vmm server API, memory sharing |
 | [leandro-reuse.md](leandro-reuse.md) | What of v1's host backend and translation tables the device reuses as libraries, and what breaks |

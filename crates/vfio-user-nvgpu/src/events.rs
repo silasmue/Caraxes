@@ -108,7 +108,7 @@ pub fn rc_triggered(layout: RcLayout, nv2080_engine_type: u32, chid: u32, except
 }
 
 // rpc_os_error_log_v17_00 (g_rpc-structures.h:1533-1540; 272 bytes in 570, 610 and 615).
-// The offsets are 610's and 615's; 570.144 has preemptiveRemovalPreviousXid last and the
+// The offsets are 580's, 610's and 615's; 570.144 has preemptiveRemovalPreviousXid last and the
 // other fields 4 bytes lower (crate::ver::v570::OEL_*).
 pub const OS_ERROR_LOG_SIZE: usize = 272;
 pub const OEL_EXCEPT_TYPE: usize = 0;
@@ -255,6 +255,7 @@ mod tests {
         };
         for (g, tsv) in [
             (GuestAbi::V570, include_str!("../../../caraxes/abi/gsp-570.144/layouts.tsv")),
+            (GuestAbi::V580, include_str!("../../../caraxes/abi/gsp-580.178.04/layouts.tsv")),
             (GuestAbi::V610, include_str!("../../../caraxes/abi/gsp-610.57.04/layouts.tsv")),
             (GuestAbi::V615, include_str!("../../../caraxes/abi/gsp-615.71.09/layouts.tsv")),
         ] {
