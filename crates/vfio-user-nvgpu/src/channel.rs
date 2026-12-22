@@ -236,6 +236,48 @@ pub fn ce_slices_pending() -> bool {
     CE_SLICES_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// The pauses of the `ce-slices` clock between two passes, during which the accesses that wait
+/// for the device lock take it (Windows C81: the KMD's paging channel is the critical path of
+/// a context creation; a 1 ms pause after every 2 ms run idled a third of it).
+///
+/// Software work without an end must not keep a host core busy: after [`FULL_RUNS`] passes in a
+/// row that used up [`RUN_BUDGET`] the pause is as long as the last pass, so the thread takes
+/// at most half a core. A pass that ends earlier starts the count again.
+pub struct SlicePace {
+    /// `CARAXES_SLICE_REST=0`: never the longer pause.
+    rest: bool,
+    full: u32,
+}
+
+/// 200 ms of uninterrupted software work. In the Windows runs with 3D load the continued runs
+/// of a whole session took 2.1 s in 17,000 passes, 99 of 100 under two budgets.
+pub const FULL_RUNS: u32 = 100;
+pub const SLICE_REST_ENV: &str = "CARAXES_SLICE_REST";
+
+impl SlicePace {
+    pub fn from_env() -> Self {
+        Self::new(std::env::var(SLICE_REST_ENV).map_or(true, |v| v != "0"))
+    }
+
+    pub fn new(rest: bool) -> Self {
+        SlicePace { rest, full: 0 }
+    }
+
+    /// The pause after a pass that continued a run for `took` (`None`: nothing was pending).
+    pub fn pause(&mut self, took: Option<std::time::Duration>) -> std::time::Duration {
+        let Some(took) = took else {
+            self.full = 0;
+            return std::time::Duration::from_millis(1);
+        };
+        self.full = if took >= RUN_BUDGET { self.full.saturating_add(1) } else { 0 };
+        if self.rest && self.full > FULL_RUNS {
+            took
+        } else {
+            std::time::Duration::from_micros(50)
+        }
+    }
+}
+
 /// A software channel waits on a semaphore acquire ([`AcquireWait`]): the `ce-slices` clock
 /// re-reads the semaphore ([`Registry::ready_acquires`]).
 static ACQUIRE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4857,6 +4899,27 @@ mod tests {
             done = now;
         }
         std::fs::remove_file(path).ok();
+    }
+
+    /// Endless software work: after `FULL_RUNS` passes in a row at the budget the clock rests
+    /// as long as it works; a shorter pass or an idle one starts the count again.
+    #[test]
+    fn the_slice_clock_rests_after_a_long_series_of_full_runs() {
+        let short = std::time::Duration::from_micros(50);
+        let run = RUN_BUDGET + std::time::Duration::from_micros(300);
+        let mut p = SlicePace::new(true);
+        assert_eq!(p.pause(None), std::time::Duration::from_millis(1));
+        for end in [Some(RUN_BUDGET / 2), None] {
+            for k in 0..FULL_RUNS {
+                assert_eq!(p.pause(Some(run)), short, "pass {k}");
+            }
+            assert_eq!(p.pause(Some(run)), run);
+            assert_eq!(p.pause(Some(run)), run);
+            p.pause(end);
+        }
+        assert_eq!(p.pause(Some(run)), short);
+        let mut off = SlicePace::new(false);
+        assert!((0..3 * FULL_RUNS).all(|_| off.pause(Some(run)) == short));
     }
 
     /// A sliced copy and a sliced fill end exactly as a whole one: every byte once, the fill

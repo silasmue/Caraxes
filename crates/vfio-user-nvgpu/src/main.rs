@@ -2158,23 +2158,18 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         std::thread::Builder::new()
             .name("ce-slices".into())
             .spawn(move || {
-                // Whether the last pass continued a run: the next one comes after 50 us.
-                let mut busy = false;
+                let mut pace = vfio_user_nvgpu::channel::SlicePace::from_env();
+                // How long the last pass continued a run.
+                let mut took = None;
                 while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                    // A run stopped at its budget continues after a short pause, in which the
-                    // accesses waiting for the device lock take it (Windows C81: the KMD's
-                    // paging channel is the critical path of a context creation; a 1 ms pause
-                    // after every 2 ms run idled a third of it). The flag is read once per
-                    // pass: reading it takes it.
-                    std::thread::sleep(if busy {
-                        std::time::Duration::from_micros(50)
-                    } else {
-                        std::time::Duration::from_millis(1)
-                    });
-                    busy = vfio_user_nvgpu::channel::ce_slices_pending();
-                    if busy {
-                        vfio_user_nvgpu::dlock::lock(&d, "software run continuation")
-                            .continue_ce_slices();
+                    // A run stopped at its budget continues after a short pause (channel.rs
+                    // `SlicePace`). The flag is read once per pass: reading it takes it.
+                    std::thread::sleep(pace.pause(took.take()));
+                    if vfio_user_nvgpu::channel::ce_slices_pending() {
+                        let mut d = vfio_user_nvgpu::dlock::lock(&d, "software run continuation");
+                        let t0 = std::time::Instant::now();
+                        d.continue_ce_slices();
+                        took = Some(t0.elapsed());
                     }
                     // A software channel blocked on a semaphore acquire continues once the
                     // release is there, as the host re-evaluates an acquire (channel.rs
