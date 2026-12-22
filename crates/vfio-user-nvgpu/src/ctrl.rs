@@ -454,8 +454,13 @@ impl Dispatcher {
 
     /// The host client leaves the dispatcher; the guest's video sessions on the host end.
     pub fn take_host(&mut self) -> Option<Box<dyn HostRm>> {
-        crate::nvml::close_video_sessions(self.host.as_mut(), &mut self.video_sessions);
+        self.close_video_sessions();
         self.host.take()
+    }
+
+    /// The video sessions the guest has open end on the host (nvml.rs).
+    pub fn close_video_sessions(&mut self) -> usize {
+        crate::nvml::close_video_sessions(self.host.as_mut(), &mut self.video_sessions, None)
     }
 
     /// The guest channels a doorbell write of `token` rings ([`Self::doorbell`]), without
@@ -2409,6 +2414,7 @@ impl Dispatcher {
         self.families.free(h_client, h_object);
         if h_object == h_client {
             self.objects.retain(|(c, _), _| *c != h_client);
+            crate::nvml::close_video_sessions(self.host.as_mut(), &mut self.video_sessions, Some(h_client));
         }
         Answer::ok(
             Vec::new(),
@@ -3010,7 +3016,7 @@ impl Dispatcher {
             }
         }
         if let Some(a) =
-            crate::nvml::video_session(self.host.as_mut(), &mut self.video_sessions, cmd, params)
+            crate::nvml::video_session(self.host.as_mut(), &mut self.video_sessions, h_client, cmd, params)
         {
             return Ok(a);
         }

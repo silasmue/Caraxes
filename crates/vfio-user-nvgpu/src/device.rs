@@ -1879,6 +1879,10 @@ impl Device {
         for l in zbc_log {
             self.note(&l);
         }
+        let sessions = self.bar0.boot_mut().map_or(0, |b| b.ctrl.close_video_sessions());
+        if sessions > 0 {
+            self.note(&format!("{sessions} video session(s) the guest left open closed on the host"));
+        }
         if let Some(b) = self.bar0.boot_mut() {
             // The display core's FB record windows go with the store's own (their BAR1
             // mappings need the host RM client).

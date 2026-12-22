@@ -199,20 +199,22 @@ fn wrong_size(has_host: bool, cmd: u32, params: &[u8]) -> Option<Answer> {
 /// The video session open and close of libnvidia-encode and libnvcuvid (no public layout;
 /// 4 bytes, zero in every trace): the only opaque controls that change state on the host's
 /// GSP. The sessions of all guests and of the host count in the same place, so the device
-/// keeps this VM's: at most [`MAX_VIDEO_SESSIONS`] open, a close only for one of its own, and
-/// what is open at a reset is closed ([`close_video_sessions`]).
+/// keeps this VM's: at most [`MAX_VIDEO_SESSIONS`] open, a close only for one of its own. What
+/// a guest client leaves open (a program that was killed) is closed when the client is freed,
+/// the rest at a reset and at the exit ([`close_video_sessions`]).
 pub const VIDEO_SESSION_OPEN: u32 = 0x2080_8163;
 pub const VIDEO_SESSION_CLOSE: u32 = 0x2080_8164;
 /// Far above what the encoder opens: one session at a time in every trace.
 pub const MAX_VIDEO_SESSIONS: usize = 64;
 
-/// The params of the sessions the guest has open.
-pub type VideoSessions = Vec<[u8; 4]>;
+/// The sessions the guest has open: its client and their params.
+pub type VideoSessions = Vec<(u32, [u8; 4])>;
 
 /// The answer to a video session control, `None` for every other one.
 pub fn video_session(
     host: Option<&mut Box<dyn HostRm>>,
     open: &mut VideoSessions,
+    client: u32,
     cmd: u32,
     params: &[u8],
 ) -> Option<Answer> {
@@ -223,7 +225,10 @@ pub fn video_session(
         return Some(a);
     }
     let session: [u8; 4] = params.try_into().ok()?;
-    let at = open.iter().rposition(|s| *s == session);
+    let at = open
+        .iter()
+        .rposition(|s| *s == (client, session))
+        .or_else(|| open.iter().rposition(|(_, s)| *s == session));
     match (cmd, at) {
         (VIDEO_SESSION_OPEN, _) if open.len() >= MAX_VIDEO_SESSIONS => {
             crate::guestlog::once(
@@ -262,18 +267,24 @@ pub fn video_session(
             Some(i) if cmd == VIDEO_SESSION_CLOSE => {
                 open.remove(i);
             }
-            _ => open.push(session),
+            _ => open.push((client, session)),
         }
         a.note.push_str(&format!("; {} open", open.len()));
     }
     Some(a)
 }
 
-/// Close what the guest left open; returns how many.
-pub fn close_video_sessions(host: Option<&mut Box<dyn HostRm>>, open: &mut VideoSessions) -> usize {
-    let left = std::mem::take(open);
+/// Close what guest client `client` (`None`: any) left open; returns how many.
+pub fn close_video_sessions(
+    host: Option<&mut Box<dyn HostRm>>,
+    open: &mut VideoSessions,
+    client: Option<u32>,
+) -> usize {
+    let (left, kept): (VideoSessions, VideoSessions) =
+        std::mem::take(open).into_iter().partition(|(c, _)| client.is_none_or(|x| x == *c));
+    *open = kept;
     if let Some(host) = host {
-        for mut session in left.iter().copied() {
+        for (_, mut session) in left.iter().copied() {
             host.control(NV20_SUBDEVICE_0, VIDEO_SESSION_CLOSE, &mut session);
         }
     }
@@ -1184,7 +1195,7 @@ mod tests {
         let mut h: Box<dyn HostRm> = Box::new(host);
         let mut open = VideoSessions::new();
         let mut call = |open: &mut VideoSessions, cmd, p: &[u8]| {
-            video_session(Some(&mut h), open, cmd, p).unwrap().status
+            video_session(Some(&mut h), open, 0xC1, cmd, p).unwrap().status
         };
         assert_eq!(call(&mut open, VIDEO_SESSION_CLOSE, &[0; 4]), NV_OK);
         assert_eq!(state.lock().unwrap().0, 0, "nothing to close: not sent");
@@ -1206,9 +1217,22 @@ mod tests {
         assert_eq!(call(&mut open, VIDEO_SESSION_CLOSE, &[0; 4]), 0x56);
         assert_eq!(open.len(), MAX_VIDEO_SESSIONS - 1);
         *state.lock().unwrap() = (open.len() as i64, NV_OK);
-        assert_eq!(close_video_sessions(Some(&mut h), &mut open), MAX_VIDEO_SESSIONS - 1);
+        // A program that ends without its close: its client's sessions end with the client.
+        assert_eq!(video_session(Some(&mut h), &mut open, 0xC2, VIDEO_SESSION_OPEN, &[0; 4]).unwrap().status, NV_OK);
+        assert_eq!(close_video_sessions(Some(&mut h), &mut open, Some(0xC3)), 0);
+        assert_eq!(close_video_sessions(Some(&mut h), &mut open, Some(0xC2)), 1);
+        assert_eq!((state.lock().unwrap().0, open.len()), (MAX_VIDEO_SESSIONS as i64 - 1, MAX_VIDEO_SESSIONS - 1));
+        // A close takes the client's own session, and any of the VM's when it has none.
+        open = vec![(0xC2, [0; 4]), (0xC1, [0; 4])];
+        for left in [vec![(0xC1, [0; 4])], vec![]] {
+            video_session(Some(&mut h), &mut open, 0xC2, VIDEO_SESSION_CLOSE, &[0; 4]);
+            assert_eq!(open, left);
+        }
+        open = vec![(0xC1, [0; 4]), (0xC2, [0; 4])];
+        state.lock().unwrap().0 = 2;
+        assert_eq!(close_video_sessions(Some(&mut h), &mut open, None), 2);
         assert_eq!((state.lock().unwrap().0, open.len()), (0, 0));
-        assert!(video_session(Some(&mut h), &mut open, 0x2080_8165, &[0]).is_none());
+        assert!(video_session(Some(&mut h), &mut open, 0xC1, 0x2080_8165, &[0]).is_none());
     }
 
     #[test]
