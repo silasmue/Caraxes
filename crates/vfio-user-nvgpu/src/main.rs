@@ -1682,7 +1682,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             intr_shared.attach_page(wake);
             if intr_direct && intr_shared.attach_direct(p) {
                 eprintln!(
-                    "vfio-user-nvgpu: intr page: direct completion on ({}=1): a host event's raise writes the page and then the MSI on the event thread",
+                    "vfio-user-nvgpu: intr page: direct completion on ({}): a raise writes the page and then the MSI on the raising thread",
                     intr_page::DIRECT_ENV
                 );
             }
@@ -2012,8 +2012,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             ticker().set_scoped_driver(Arc::new(move || {
                 match vfio_user_nvgpu::dlock::try_lock(&d, "display clock tick") {
                     Some(mut g) => {
-                        // catch_up already signals changed causes; keep the ordinary
-                        // level re-raise, but complete it while Device owns the engine.
+                        // The tick's one raise, completed while Device owns the engine.
                         if g.display_tick() { ticker().raise(); }
                     }
                     None => { if let Some(route) = route.as_ref() { route.tick_exact_and_raise(); } }

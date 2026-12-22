@@ -283,7 +283,7 @@ pub struct TickTiming {
 
 /// What the display clock runs at a tick when the engine does not advance on reads.
 /// The display clock's driver (main.rs: the device's display tick): advances the engine
-/// to now and returns whether the display interrupt line is asserted afterwards.
+/// to now and returns whether the clock raises the display interrupt ([`Engine::tick_io`]).
 pub type Driver = dyn Fn() -> bool + Send + Sync;
 
 /// Exact-page delivery completed inside Device/current-engine ownership. The ticker
@@ -349,7 +349,8 @@ impl Ticker {
     /// raises its tree leaf: a `LAST_DATA` the guest left pending (vblank callbacks still
     /// queued) is raised again at the next frame; a tick with nothing pending raises
     /// nothing (a leaf pending without an FE cause is one the guest's display handler never
-    /// acknowledges: C64, a re-arm storm after an FLR). Without a driver the tick raises and
+    /// acknowledges: C64, a re-arm storm after an FLR). It raises once per tick, whatever
+    /// became pending ([`Engine::tick_io`]). Without a driver the tick raises and
     /// the guest's trapped status read advances the engine (`Display::read32_io`).
     fn fire(&self) {
         let producer = self.intr();
@@ -796,6 +797,9 @@ pub struct Engine {
     pub core_updates: u64,
     pub core_notifier_writes: u64,
     pub vblank_raised: u64,
+    /// Raises of the asserted line outside the clock's ticks: a guest access caught up with
+    /// a tick first or changed a cause (`Engine::signal`).
+    pub signals: u64,
     pub unresolved: u64,
     pub notes: Vec<String>,
     /// FB record windows for the path without the device mutex (display/core_path.rs).
@@ -837,6 +841,7 @@ impl Engine {
             core_updates: 0,
             core_notifier_writes: 0,
             vblank_raised: 0,
+            signals: 0,
             unresolved: 0,
             notes: Vec::new(),
             pins: Arc::default(),
@@ -982,6 +987,7 @@ impl Engine {
 
     fn signal(&mut self) {
         if self.pending() {
+            self.signals += 1;
             ticker().raise();
         }
     }
@@ -1210,11 +1216,30 @@ impl Engine {
     /// [`Engine::catch_up`] through `io`: the display clock's path without the device mutex
     /// passes its own (display-own-clock.md §2.5).
     pub fn catch_up_io(&mut self, now: u64, io: &mut dyn RecordIo) {
+        if self.advance_io(now, io) {
+            self.signal();
+        }
+    }
+
+    /// The display clock's own catch-up. It raises nothing: the clock raises the vector once
+    /// for everything the tick made pending (`Ticker::fire`), when this returns true. A raise
+    /// here and another one there would be two interrupts: the direct completion folds the
+    /// first at once, and the second is pended again at the guest's ack.
+    /// False with the line low, and when a guest access caught up with the tick first: that
+    /// access raised for it.
+    pub fn tick_io(&mut self, now: u64, io: &mut dyn RecordIo) -> bool {
+        self.advance_io(now, io) && self.pending()
+    }
+
+    /// Advance every active head to `now`. Returns whether one reached a new tick or a cause
+    /// changed; whoever advanced the engine raises the line for it, once.
+    fn advance_io(&mut self, now: u64, io: &mut dyn RecordIo) -> bool {
         let snap = |e: &Self| {
             let i = e.irq();
             (i.dispatch(), i.awaken_win, i.awaken_other)
         };
         let before = snap(self);
+        let mut ticked = false;
         for h in 0..self.heads.len() {
             let (active, p, t0) = {
                 let hd = &self.heads[h];
@@ -1233,6 +1258,7 @@ impl Engine {
                 hd.loadv = hd.loadv.wrapping_add(skip as u32);
             }
             while self.heads[h].ticks < cur {
+                ticked = true;
                 self.heads[h].ticks += 1;
                 let tick = self.heads[h].ticks;
                 let tick_ns = t0 + tick * p;
@@ -1275,9 +1301,7 @@ impl Engine {
             }
         }
         self.sync_ticker();
-        if snap(self) != before {
-            self.signal();
-        }
+        ticked || snap(self) != before
     }
 
     /// Latch the first pending presentation of window `w` if it is eligible at tick
@@ -1786,13 +1810,14 @@ impl Engine {
         let clock = ticker().timing_summary();
         let (pinned, refused) = self.pins.counts();
         format!(
-            "display engine: {} core UPDATEs, {} core notifiers written, {} vblank interrupts, {} unresolved context DMAs, ticker raised {} ({} MSIs); {}; {}; without the device mutex: {} clock ticks, {} register reads, {} register writes, {} FB record window(s), {} region(s) left to the device path ({} window(s) taken back when a page entered the BAR2 memfd or the BAR1 pool){}{}",
+            "display engine: {} core UPDATEs, {} core notifiers written, {} vblank interrupts, {} unresolved context DMAs, ticker raised {} ({} MSIs, {} raise(s) by guest accesses); {}; {}; without the device mutex: {} clock ticks, {} register reads, {} register writes, {} FB record window(s), {} region(s) left to the device path ({} window(s) taken back when a page entered the BAR2 memfd or the BAR1 pool){}{}",
             self.core_updates,
             self.core_notifier_writes,
             self.vblank_raised,
             self.unresolved,
             ticker().raised.load(Ordering::Relaxed),
             ticker().msis.load(Ordering::Relaxed),
+            self.signals,
             heads.join("; "),
             wins.join("; "),
             self.core_ticks,
@@ -2475,6 +2500,142 @@ mod tests {
         assert_eq!(clock.driven.load(Ordering::Relaxed), 1);
         for off in (FE_PAGE..FE_PAGE + crate::intr_page::PAGE).step_by(4) { assert_eq!(page.read32(off), 0); }
         assert!(!Arc::ptr_eq(slot.read().unwrap().as_ref().unwrap(), &old), "reset published a new engine while the stale Arc remains live");
+    }
+
+    /// One tick is one interrupt, whatever it made pending (a vblank and a flip's AWAKEN
+    /// here), on the device path and on the one without it, with the direct completion and
+    /// with the reactor's, in every delivery mode; the guest's ack pends none again.
+    #[test]
+    fn a_tick_raises_once_for_all_its_causes() {
+        use crate::intr::LEAF;
+        use crate::intr_page::{Config, IntrPage, Mapping, PageHook, TAG};
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use vfio_user::local_irq::{Metadata, Prepared, QueueConsumer, QueueProducer, RecordKind};
+        const TREE: u64 = 0xb8_1000;
+        const VECTOR: u32 = 76;
+        const BIT: u32 = 1 << (VECTOR % 32);
+        for (mode, direct, core_path) in [
+            ("tagged", true, false),
+            ("tagged", false, false),
+            ("exact", true, true),
+            ("exact", false, false),
+            ("local", true, true),
+            ("local", false, true),
+        ] {
+            let what = format!("{mode}, direct {direct}, core path {core_path}");
+            let intr = IntrShared::new();
+            // SAFETY: a plain syscall; checked.
+            let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+            assert!(raw >= 0);
+            // SAFETY: a new descriptor that nothing else owns.
+            let mut msi = unsafe { std::fs::File::from_raw_fd(raw) };
+            intr.set_msi_fd(Some(msi.try_clone().unwrap()));
+            intr.set_msi_enabled(true);
+            let identity = crate::fixture::rtx2070().chip.data().identity;
+            let page =
+                IntrPage::create(16 << 20, TREE, identity, intr.clone(), Config::default()).unwrap();
+            let (_hook, wake) = PageHook::new(page.clone()).unwrap();
+            intr.attach_page(wake);
+            if direct {
+                assert!(intr.attach_direct(&page));
+            }
+            let guest = Mapping::new(page.raw_fd(), TREE).unwrap();
+            let leaf = LEAF + 4 * u64::from(VECTOR / 32);
+            let mut consumer = None;
+            match mode {
+                "exact" => page.write(TREE + leaf, &0u32.to_le_bytes()),
+                "local" => {
+                    let m = Metadata::fresh(0, TREE, 0x88_0704, page.hint_masks(), 10_000, true).unwrap();
+                    let producer = QueueProducer::create(&m).unwrap();
+                    let (queue_fd, event_fd) =
+                        (producer.queue_fd().unwrap(), producer.event_fd().unwrap());
+                    consumer = Some(
+                        QueueConsumer::map(&Prepared { metadata: m.clone(), queue_fd, event_fd }).unwrap(),
+                    );
+                    page.prepare_remote(producer).unwrap();
+                    page.commit_remote(m.token, m.epoch, 0).unwrap();
+                }
+                _ => {}
+            }
+            // The interrupts the guest got since the last call, the reactor's scan first.
+            let mut interrupts = || {
+                page.scan();
+                let mut b = [0u8; 8];
+                match &mut consumer {
+                    Some(c) => {
+                        let tail = c.published_tail().unwrap();
+                        let folds = c.drain_through(tail).unwrap();
+                        folds
+                            .iter()
+                            .filter(|r| matches!(r.kind, RecordKind::Fold(l) if l[VECTOR as usize / 32] & BIT != 0))
+                            .count() as u64
+                    }
+                    None => msi.read(&mut b).map_or(0, |_| u64::from_ne_bytes(b)),
+                }
+            };
+
+            let mut fb = crate::fb::testing::shared_ram_fb(16 << 20);
+            let mut e = engine_with_head(&mut fb);
+            e.write32(FE_EVT_STAT_AWAKEN_OTHER, 1);
+            e.write32(FE_RM_INTR_EN_HEAD_TIMING, LAST_DATA);
+            let (p, t0) = (e.heads[0].period_ns, e.heads[0].t0_ns);
+            fb.write(0x60_0000 + 32, &7u32.to_le_bytes());
+            let engine = Arc::new(Mutex::new(e));
+            let fb = Arc::new(Mutex::new(fb));
+            let now = Arc::new(AtomicU64::new(0));
+            let clock = Ticker::default();
+            *clock.intr.lock().unwrap() = Some(intr.clone());
+            clock.vector.store(VECTOR, Ordering::Relaxed);
+            let (e, f, n) = (engine.clone(), fb.clone(), now.clone());
+            clock.set_driver(Arc::new(move || {
+                let (now, mem) = (n.load(Ordering::Relaxed), GuestMemory::new());
+                if core_path {
+                    return super::super::core_path::tick_at(&e, &mem, now);
+                }
+                let fb = &mut *f.lock().unwrap();
+                lock(&e).tick_io(now, &mut DeviceIo { fb, mem: &mem })
+            }));
+            for k in 1..=6 {
+                let t = t0 + k * p;
+                {
+                    let (mut e, mut fb) = (lock(&engine), fb.lock().unwrap());
+                    fb.write(0x60_0000 + 32, &7u32.to_le_bytes());
+                    queue_flip(&mut e, &mut fb, &GuestMemory::new(), t - p / 2);
+                    e.signals = 0;
+                }
+                now.store(t, Ordering::Relaxed);
+                clock.fire();
+                assert_eq!(interrupts(), 1, "{what}: tick {k}");
+                {
+                    let mut e = lock(&engine);
+                    assert_eq!(e.signals, 0, "{what}: the engine raised beside the clock");
+                    let irq = e.irq();
+                    assert!(irq.evt[0] & LAST_DATA != 0 && !e.window_busy(0), "{what}");
+                    assert!(k == 1 || irq.awaken_win == 1, "{what}: the displaced flip's AWAKEN");
+                    e.with_irq(|i| (i.evt[0], i.awaken_win) = (0, 0));
+                }
+                match mode {
+                    "tagged" => guest.word(leaf).store(BIT, Ordering::Release),
+                    "exact" => page.write(TREE + leaf, &BIT.to_le_bytes()),
+                    _ => {}
+                }
+                assert_eq!(interrupts(), 0, "{what}: pended again at the ack of tick {k}");
+                assert_eq!(guest.word(leaf).load(Ordering::Acquire) & !TAG, 0, "{what}");
+            }
+            // A guest access that caught up with the tick raised for it; the clock does not.
+            let t = t0 + 7 * p;
+            lock(&engine).catch_up(t, &mut fb.lock().unwrap(), &GuestMemory::new());
+            assert_eq!(lock(&engine).signals, 1, "{what}");
+            now.store(t, Ordering::Relaxed);
+            clock.fire();
+            assert_eq!(interrupts(), 0, "{what}: raised twice for one tick");
+            // Left pending by the guest, the cause is raised again at the next frame.
+            now.store(t + p, Ordering::Relaxed);
+            clock.fire();
+            assert_eq!(interrupts(), 1, "{what}: LAST_DATA still pending");
+            assert_eq!(clock.raised.load(Ordering::Relaxed), 7, "{what}");
+        }
     }
 
     /// The display page (fe_page.rs): the clock's catch-up writes the vblank and the

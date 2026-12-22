@@ -386,8 +386,8 @@ impl DisplayRoute {
         Some(f(engine, &mem))
     }
 
-    /// Exact clock fallback: any normal catch-up raise and the level re-raise finish
-    /// before releasing current ownership. Ticker::fire must return Delivered.
+    /// Exact clock fallback: the tick's one raise finishes before releasing current
+    /// ownership. Ticker::fire must return Delivered.
     pub fn tick_exact_and_raise(&self) {
         let _ = self.with_current(|engine, mem| {
             if crate::display::core_path::tick(engine, mem) {
@@ -397,7 +397,7 @@ impl DisplayRoute {
     }
 
     /// The display clock's tick when the device mutex is taken: advance the engine
-    /// without it. Returns whether the display interrupt line is asserted.
+    /// without it. Returns whether the clock raises the display interrupt for it.
     pub fn tick(&self) -> bool {
         match self.engine() {
             Some(e) => crate::display::core_path::tick(&e, &self.mem()),
@@ -2212,17 +2212,17 @@ impl Device {
     }
 
     /// The display clock's tick (engine.rs `Ticker::set_driver`, display/fe_page.rs):
-    /// advance the display engine, trace its notes. Returns whether the display interrupt
-    /// line is asserted afterwards (the clock raises the vector only then).
+    /// advance the display engine, trace its notes. Returns whether the clock raises the
+    /// display interrupt for this tick (engine.rs `Engine::tick_io`).
     pub fn display_tick(&mut self) -> bool {
-        let notes = match self.bar0.boot_mut() {
+        let (raise, notes) = match self.bar0.boot_mut() {
             Some(b) => b.display_tick(&self.mem),
             None => return false,
         };
         for n in notes {
             self.trace.event(&format!("boot: {n}"));
         }
-        self.bar0.boot().is_some_and(|b| b.ctrl.display.line())
+        raise
     }
 
     /// The BAR2 memfd's owed flush (bar2area.rs `DeferredFlush`), for the flush clock.

@@ -190,13 +190,13 @@ impl RecordIo for CoreIo<'_> {
 
 /// The display clock's tick without the device mutex: advance the engine to now through
 /// guest memory `mem` and the pinned FB record windows. Latches whose records neither
-/// reaches wait for the device path. Returns whether the display interrupt line is asserted
-/// afterwards.
+/// reaches wait for the device path. Returns whether the clock raises the display interrupt
+/// for it ([`Engine::tick_io`]).
 pub fn tick(engine: &Mutex<Engine>, mem: &GuestMemory) -> bool {
     let t0 = engine::now_ns();
-    let asserted = tick_at(engine, mem, t0);
+    let raise = tick_at(engine, mem, t0);
     engine::ticker().note_catch_up(engine::now_ns().saturating_sub(t0) / 1000);
-    asserted
+    raise
 }
 
 /// [`tick`] at display-clock time `now`.
@@ -204,9 +204,9 @@ pub(crate) fn tick_at(engine: &Mutex<Engine>, mem: &GuestMemory, now: u64) -> bo
     let mut e = engine::lock(engine);
     let pins = e.pins.clone();
     let windows = pins.read();
-    e.catch_up_io(now, &mut CoreIo { mem, pins: &windows });
+    let raise = e.tick_io(now, &mut CoreIo { mem, pins: &windows });
     e.core_ticks += 1;
-    e.pending()
+    raise
 }
 
 /// A guest read of an engine register (`Engine::handles`) without the device mutex: the

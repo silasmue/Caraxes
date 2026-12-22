@@ -105,7 +105,7 @@ windows-findings.md step 10 (C61).
     Fixed BAR1 passthrough keeps FB records on the device path. Counted: the display line's
     "window(s) taken back".
   - The ticker's driver tries the device mutex. When it is held, the tick runs without it
-    (`DisplayRoute::tick`) and returns whether the FE line is asserted; the clock raises only then.
+    (`DisplayRoute::tick`) and returns whether the clock raises the line for this tick, once.
   - Routed registers: `Engine::handles` offsets (FE interrupt status, enables, head state, scan
     position) are read and written under the display lock only. The display page keeps its own
     path.
