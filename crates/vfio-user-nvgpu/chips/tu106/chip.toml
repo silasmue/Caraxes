@@ -11,6 +11,14 @@
 name = "tu106"
 short_name = "TU106"
 
+# The GSP-RM image the driver loads for this chip: gsp_tu10x.bin. Turing up to TU106 is the
+# chip family TU10X (nv_firmware_get_chip_family, src/nvidia/arch/nvalloc/common/inc/
+# nv-firmware-chip-family-select.h:33-75 of 615.71.09), and TU10X, TU11X and GA100 load
+# gsp_tu10x (nv_firmware_for_chip_family, nv-firmware.h:86-130 beside it). The controls the
+# image exports are gsp/tu10x-controls-615.71.09.tsv, one table for every chip the image
+# serves (src/chipctl.rs `GspControls`).
+gsp_image = "tu10x"
+
 # TU106 revision A1 as predicted from `nv_ref.h` (docs/caraxes/environment.md):
 # BOOT_0 = architecture 0x16 in 28:24, implementation 6 in 23:20, major revision A
 # in 7:4, minor 1 in 3:0; BOOT_1 = 0 (VGPU field 17:16 = REAL); BOOT_42 =
@@ -347,3 +355,44 @@ present = []
 empty_ok = [
     { name = "NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS", label = "card (NV_OK, zeros: the kernel's answer on the card, native trace nvml.jsonl:419)" },
 ]
+
+# Pure emulation without a host RM (src/recorded.rs): the card's own answers are the rows of
+# recorded-controls.tsv, and this table holds what goes with them: the D9 labels of those
+# answers and the card facts no capture has. The two come together; a chip directory
+# without them gets none of these answers (recorded.rs refuses and never answers from
+# another chip's recording). A costume-ladder chip has its base's, labelled as borrowed where
+# the chip is not the captured one (src/chip/derived.rs, docs/vfio/versatility.md).
+[recorded]
+label = "card (native control trace of the RTX 2070 on 610.57.04, chips/tu106/recorded-controls.tsv)"
+label_chip = "chip (pure emulation: TU106 facts, recorded.rs)"
+label_emu_gr = "card+chip (pure emulation: kgr from the recorded GR controls and TU106 facts, recorded.rs EmuGrHost)"
+# A slot of the Windows KMD's graphics-preemption pool (GR_GFX_POOL_QUERY_SIZE, which the
+# card refuses to a user client): the card's graphics-preemption buffer (engine 0xb,
+# 0x10f300) in 4 KiB pages.
+gfxp_slot_stride = 0x11_0000
+# GR context buffer sizes by NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID
+# (ctrl0080fifo.h:120-146) where the recordings have none, 4 KiB aligned. Only zcull (8) is
+# the card's; the rest is chosen generously, no capture has them: the main context (0) is
+# 2 MiB (the zcull buffer alone is 0x78600 on the card), the preemption buffers are a GfxP
+# slot. Engines 1 to 7 are not GR buffers.
+gr_ctx_sizes = [
+    [0x00, 0x20_0000],
+    [0x08, 0x7_8600],
+    [0x09, 0x2_0000],
+    [0x0A, 0x11_0000], [0x0B, 0x11_0000], [0x13, 0x11_0000], [0x15, 0x11_0000],
+    [0x0C, 0x1_0000], [0x0F, 0x1_0000], [0x10, 0x1_0000], [0x14, 0x1_0000], [0x17, 0x1_0000], [0x18, 0x1_0000], [0x19, 0x1_0000],
+    [0x0D, 0x8_0000], [0x0E, 0x8_0000], [0x11, 0x8_0000], [0x12, 0x8_0000],
+    [0x16, 0x1000],
+]
+# FB info no recording has (ctrl2080fb.h:318-390): PARTITION_COUNT 0x04, PARTITION_MASK 0x14
+# and LTC_MASK 0x2B, from the card's four FBPs (FBP_COUNT 4, FBP_MASK 0xf recorded) and
+# eight LTCs (LTC_COUNT 8 recorded).
+fb_topology = [[0x04, 4], [0x14, 0xF], [0x2B, 0xFF]]
+# SUSPEND_RESUME_RSVD_SIZE: the card reserves 512 MiB of its 8 GiB for the FB save and
+# restore; the emulated FB gets the same sixteenth.
+fb_suspend_resume_rsvd_div = 16
+# The GV100/TU10x GPC: three PES per GPC and two TPCs per PES (the host capture:
+# numPesInGpc 3, activePesMask 0x7), zcull mask 0xf.
+pes_per_gpc = 3
+tpcs_per_pes = 2
+zcull_mask = 0xF

@@ -4,10 +4,13 @@
 //! tables are a **base chip's tables with an overlay**. `chips/<chip>/chip.toml` names
 //! the base (`base = "tu106"`) and holds only what the presented chip changes (identity,
 //! short name, class database, channel classes, feature families, ...); the tables the
-//! directory does not carry (regmap, device info, interrupts, controls) and the
-//! firmware-boot model are the base's, and an optional `boot.toml` overlay changes the
-//! boot model's data. Merging is by TOML table: a table in the overlay merges key by key
-//! into the base's table, any other value (numbers, strings, arrays) replaces it.
+//! directory does not carry (regmap, device info, interrupts, controls, the recorded
+//! control answers) and the firmware-boot model are the base's, and an optional `boot.toml`
+//! overlay changes the boot model's data. Merging is by TOML table: a table in the overlay
+//! merges key by key into the base's table, any other value (numbers, strings, arrays)
+//! replaces it. The base's recorded class list is dropped when the overlay brings a class
+//! database: the chip's own answers then. What stays of the base's recording on a chip
+//! that is not the captured one is labelled as borrowed (recorded.rs).
 //!
 //! The overlay is how a rung says what it lies about: everything absent from it is the
 //! base chip's truth.
@@ -136,10 +139,21 @@ fn load(f: &DerivedFiles) -> Result<Derived, String> {
         other => return Err(format!("chip.toml: unknown base {other:?}")),
     };
     let (chip, _) = overlay(files.chip, f.chip, &["base"]).map_err(|e| format!("chip.toml {e}"))?;
-    let data = ChipData::load(&ChipFiles {
+    let mut data = ChipData::load(&ChipFiles {
         chip: &chip,
         ..*files
     })?;
+    if let Some(r) = data.recorded.as_mut() {
+        if head.contains_key("classes") {
+            r.forget(crate::recorded::GPU_GET_CLASSLIST_V2);
+        }
+        // Another chip than the capture's (BOOT_42 names the chip): what stays the base's
+        // is borrowed, and says so. The TU106 as a virtual function is the captured chip.
+        let captured = super::by_name(base)?.data();
+        if data.identity.boot_42 != captured.identity.boot_42 {
+            r.borrow(&captured.short_name, &data.short_name);
+        }
+    }
     let boot_text = match f.boot {
         Some(o) => overlay(boot_text, o, &[]).map_err(|e| format!("boot.toml {e}"))?.0,
         None => boot_text.to_string(),

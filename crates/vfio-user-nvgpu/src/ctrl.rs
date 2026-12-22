@@ -2648,7 +2648,7 @@ impl Dispatcher {
         if crate::recorded::overrides(cmd)
             && !(self.host.is_some() && crate::recorded::PREFER_RECORDED.contains(&cmd))
         {
-            if let Some(r) = crate::recorded::answer(cmd, params, &facts) {
+            if let Some(r) = crate::recorded::answer(self.chip, cmd, params, &facts) {
                 return Ok(r);
             }
         }
@@ -2668,7 +2668,7 @@ impl Dispatcher {
         if !(unmodelled || host_refused) || !known {
             return Ok(a);
         }
-        Ok(match crate::recorded::answer(cmd, params, &facts) {
+        Ok(match crate::recorded::answer(self.chip, cmd, params, &facts) {
             Some(mut r) => {
                 r.note = format!("{} (was: {} [{}])", r.note, a.note, a.label);
                 r
@@ -2692,6 +2692,17 @@ impl Dispatcher {
                 let mut a = a;
                 let head: String = params.iter().take(48).map(|b| format!("{b:02x}")).collect();
                 a.note.push_str(&format!("; request {head}"));
+                // A chip without a recording: say that nothing was taken from another's.
+                if let Some(why) = crate::recorded::no_recording(self.chip) {
+                    a.note.push_str(&why);
+                }
+                // What the chip's own firmware has for the control (chipctl.rs).
+                let fw = self.chip.gsp_controls;
+                if let Some(n) =
+                    fw.and_then(|t| t.note(&self.chip.short_name, cmd, params.len()))
+                {
+                    a.note.push_str(&n);
+                }
                 a
             }
         })
@@ -2879,17 +2890,23 @@ impl Dispatcher {
             return Ok(a);
         }
         // Graphics static-info rows (docs/caraxes/phase5-rpcs.md rows 35, 39-52) live in kgr.rs.
-        // Pure emulation with `CARAXES_EMU_GR=1`: a whole TU106 GR from the recordings.
-        let kgr = if self.host.is_none() && crate::recorded::emu_gr() {
+        // Pure emulation with `CARAXES_EMU_GR=1`: a whole GR from the chip's recordings
+        // (the TU106's). A chip without a recording has no stand-in and keeps the fallbacks.
+        let recorded = self
+            .chip
+            .recorded
+            .as_ref()
+            .filter(|_| self.host.is_none() && crate::recorded::emu_gr());
+        let kgr = if let Some(recorded) = recorded {
             let facts = crate::recorded::Facts {
                 fb_bytes: self.profile.fb_bytes,
                 gpcs: self.gr_info(0x14).unwrap_or(1),
                 tpcs_per_gpc: self.gr_info(0x17).unwrap_or(1),
             };
-            let mut h: Box<dyn HostRm> = Box::new(crate::recorded::EmuGrHost { facts });
+            let mut h: Box<dyn HostRm> = Box::new(crate::recorded::EmuGrHost { facts, recorded });
             crate::kgr::answer(self.chip, cmd, params, Some(&mut h)).map(|mut a| {
                 a.note = format!("{} [{}]", a.note, a.label);
-                a.label = crate::recorded::LABEL_EMU_GR;
+                a.label = recorded.facts.label_emu_gr.as_str();
                 a
             })
         } else {

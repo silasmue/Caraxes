@@ -418,6 +418,12 @@ gsp_abi_baseline() {
         echo "note: no 615.71.09 tree found (CARAXES_OGKM_615, ../Leandro, /mnt/vmstore) -- drift check skipped"
         return 0
     fi
+    # The class database of every chip is the tree's (directory:chip of the tree).
+    for c in tu106:tu106 tu104:tu104 tu106vf:tu106 ga106:ga106 ad106:ad106 ga100:ga100 \
+             gh100:gh100 gb206:gb206; do
+        python3 caraxes/tools/gsp-classlist.py --ogkm "$tree" --chip "${c#*:}" \
+            --check "crates/vfio-user-nvgpu/chips/${c%:*}/chip.toml" || return 1
+    done
     for c in cc clang; do
         command -v "$c" >/dev/null 2>&1 || { echo "note: $c not installed -- drift check skipped"; return 0; }
     done

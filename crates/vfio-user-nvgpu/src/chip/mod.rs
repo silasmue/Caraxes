@@ -159,6 +159,16 @@ pub struct ChipData {
     /// `[compression]`: the card's compression facts (compression.rs); `None` for a chip
     /// whose card was never read: its guest is told no compression, whatever the switch.
     pub compression: Option<crate::compression::ComprData>,
+    /// The card's recorded control answers and the facts that go with them
+    /// (`recorded-controls.tsv` and `[recorded]`, recorded.rs); `None` for a chip without a
+    /// recording: recorded.rs then answers nothing but the class list of `classes`.
+    pub recorded: Option<crate::recorded::Recorded>,
+    /// `gsp_image` of chip.toml: the GSP-RM image the driver loads for the chip (`tu10x`,
+    /// `ga10x`), by the open tree's chip-family table.
+    pub gsp_image: Option<String>,
+    /// The RM controls that image exports (`gsp/<image>-controls-<driver>.tsv`, chipctl.rs):
+    /// one table per image, shared by the chips it serves. `None` without `gsp_image`.
+    pub gsp_controls: Option<&'static crate::chipctl::GspControls>,
 }
 
 impl ChipData {
@@ -441,6 +451,8 @@ pub struct ChipFiles<'a> {
     pub device_info: &'a str,
     pub interrupts: &'a str,
     pub controls: &'a str,
+    /// `recorded-controls.tsv`, for a chip whose card's answers were recorded.
+    pub recorded: Option<&'a str>,
 }
 
 // The file formats. Driver enums are strings here and numbers in [`ChipData`].
@@ -450,6 +462,8 @@ pub struct ChipFiles<'a> {
 struct ChipFile {
     name: String,
     short_name: String,
+    #[serde(default)]
+    gsp_image: Option<String>,
     identity: BootIdentity,
     bar0: Bar0Windows,
     registers: Registers,
@@ -471,6 +485,8 @@ struct ChipFile {
     mig: Option<crate::families::mig::MigData>,
     #[serde(default)]
     compression: Option<crate::compression::ComprData>,
+    #[serde(default)]
+    recorded: Option<crate::recorded::CardFacts>,
 }
 
 #[derive(Deserialize)]
@@ -662,7 +678,31 @@ impl ChipData {
                 }
             }
         }
+        // The recording and its facts come together or not at all (recorded.rs).
+        let recorded = match (f.recorded, c.recorded) {
+            (Some(text), Some(facts)) => Some(crate::recorded::Recorded::parse(text, facts)?),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(format!(
+                    "chip {}: recorded-controls.tsv needs the [recorded] table of chip.toml",
+                    c.name
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "chip {}: chip.toml has [recorded], but the chip has no recorded-controls.tsv",
+                    c.name
+                ))
+            }
+        };
+        let gsp_controls = match &c.gsp_image {
+            Some(image) => Some(crate::chipctl::GspControls::of_image(image)?),
+            None => None,
+        };
         Ok(ChipData {
+            recorded,
+            gsp_image: c.gsp_image,
+            gsp_controls,
             ecc: c.ecc,
             mig: c.mig,
             compression: c.compression,
