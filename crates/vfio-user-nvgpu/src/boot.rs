@@ -3162,6 +3162,10 @@ impl BootModel {
                             let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
                             notes.extend(self.ctrl.zcull_apply(&mut gm));
                         }
+                        if !self.ctrl.dstate.rc.resumed.is_empty() {
+                            let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+                            notes.extend(self.ctrl.start_resumed(&mut gm));
+                        }
                         if self.rusd.enabled() && a.status == rpc::NV_OK {
                             if cmd == v::CMD_INTERNAL_INIT_USER_SHARED_DATA {
                                 let abi = crate::ver::guest();
@@ -3690,7 +3694,28 @@ impl BootModel {
         if !held {
             self.async_status_pending = false;
         }
+        notes.extend(self.wake_preempted(mem));
         notes
+    }
+
+    /// The guest switched a TSG off in this pass and it is off the engine (rc.rs
+    /// `switch_group`): the guest's listener on RUNLIST_PREEMPT_COMPLETE hears it, with the
+    /// event the request named. The Windows kernel driver waits 2 s for that and then resets
+    /// the channel.
+    fn wake_preempted(&mut self, mem: &GuestMemory) -> Vec<String> {
+        let events = std::mem::take(&mut self.ctrl.dstate.rc.preempted);
+        let items: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                self.ctrl
+                    .listeners
+                    .wake(nvrm_sys::NV2080_NOTIFIERS_RUNLIST_PREEMPT_COMPLETE, &event.to_le_bytes())
+            })
+            .collect();
+        if items.is_empty() {
+            return Vec::new();
+        }
+        self.post_unsolicited(mem, &items)
     }
 
     fn link_queues(

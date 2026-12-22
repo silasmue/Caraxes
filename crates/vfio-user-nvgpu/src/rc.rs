@@ -11,7 +11,10 @@
 //!   disable with preemption a `PREEMPT` of its own host TSG: the same controls the guest may
 //!   send on its channels today (ctrl.rs `MIRROR_FORWARDED`). Never a runlist, engine or
 //!   subdevice-wide action on the host. A channel of the software executor only records the
-//!   state: that executor runs a channel only at the guest's doorbell.
+//!   state: that executor runs a channel only at the guest's doorbell. An entry may also name
+//!   a TSG of this guest and then stands for every channel in it: the Windows kernel driver
+//!   stops a process that way before it moves the process's memory, one request per context
+//!   ([`RcState::disable_channels`]).
 //! * `GPU_REPORT_NON_REPLAYABLE_FAULT` (6.10): the fault packet's instance block names the
 //!   channel (recorded from the channel's allocation, `instanceMem`); an unknown one is
 //!   refused with NV_ERR_INVALID_ARGUMENT. A known one is RC'd: its host mirror, if any, is
@@ -85,6 +88,11 @@ pub trait MirrorOps {
         cmd: u32,
         params: &[u8],
     ) -> Option<(u32, String)>;
+    /// Switch the scheduling of the mirrored channels of `list` off (and, unless `only`, take
+    /// them off their engines) or on (mirror.rs `set_scheduling`). `None`: none is mirrored.
+    fn schedule(&mut self, _list: &[(u32, u32)], _disable: bool, _only: bool) -> Option<(u32, String)> {
+        None
+    }
 }
 
 /// [`MirrorOps`] over the device's mirror (`Mirror::forward_control`).
@@ -103,6 +111,10 @@ impl MirrorOps for MirrorRef<'_> {
     ) -> Option<(u32, String)> {
         self.mirror
             .forward_control(self.reg, h_client, h_object, cmd, params)
+    }
+
+    fn schedule(&mut self, list: &[(u32, u32)], disable: bool, only: bool) -> Option<(u32, String)> {
+        self.mirror.set_scheduling(self.reg, list, disable, only)
     }
 }
 
@@ -153,6 +165,12 @@ pub struct RcState {
     /// Software channels rung while not enabled: run when enabled again (ctrl.rs
     /// `replay_held`).
     pub held: BTreeSet<u32>,
+    /// Mirrored channels of a TSG the guest enabled again: switched on on the host once its
+    /// page tables are planned (ctrl.rs `start_resumed`), not in the request itself.
+    pub resumed: BTreeSet<u32>,
+    /// `pRunlistPreemptEvent` of every request that switched a TSG off, once it left the
+    /// engine: the guest hears of it after the request (boot.rs `wake_preempted`).
+    pub preempted: Vec<u64>,
     /// `CARAXES_RC_SELFTEST=<seconds>`: a SIMULATED device RC record of no channel every so
     /// often once the guest can take it (boot.rs `rc_selftest`), for the journal probe
     /// (caraxes/tools/rc-journal-probe.sh). A guest user process cannot log an Xid itself:
@@ -296,6 +314,11 @@ impl RcState {
     }
 
     /// `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS` (ctrl2080fifo.h:198-251).
+    ///
+    /// The Windows kernel driver names TSGs in `hChannelList`. It stops the contexts of a
+    /// process, unmaps or moves its pages, and starts them again. While the device refused
+    /// that, the host went on running them: host Xid 31 (`FAULT_PDE`) in Steel Nomad on
+    /// 2026-12-22, 27 ms after the guest had cleared the entry.
     pub fn disable_channels(
         &mut self,
         reg: &Registry,
@@ -309,6 +332,8 @@ impl RcState {
             .copied()
             .unwrap_or(0)
             != 0;
+        let rewind = params.get(off(P, "bRewindGpPut")).copied().unwrap_or(0) != 0;
+        let event = rd64(params, off(P, "pRunlistPreemptEvent"));
         let n = rd(params, off(P, "numChannels"));
         let max = Abi::active()
             .layout(P)
@@ -328,6 +353,7 @@ impl RcState {
             );
         }
         let mut chans = Vec::new();
+        let mut groups = Vec::new();
         for i in 0..n as usize {
             let key = (
                 rd(params, off(P, &format!("hClientList[{i}]"))),
@@ -336,12 +362,13 @@ impl RcState {
             let rkey = reg.resolve(key);
             match reg.channels().find(|c| (c.h_client, c.h_object) == rkey) {
                 Some(c) => chans.push((rkey, c.chid, c.mirrored, c.h_parent)),
+                None if reg.tsg(rkey).is_some() => groups.push(rkey),
                 None => return ans(
                     crate::dmodel::status("NV_ERR_INVALID_CHANNEL"),
                     params,
                     CHANNELS,
                     format!(
-                        "disable channels: {:#x}/{:#x} is no channel of this guest; nothing done",
+                        "disable channels: {:#x}/{:#x} is no channel and no TSG of this guest; nothing done",
                         key.0, key.1
                     ),
                 ),
@@ -377,8 +404,21 @@ impl RcState {
                 }
             }
         }
+        let mut status = 0;
+        for tsg in groups {
+            let (st, note) = self.switch_group(reg, mirror.as_deref_mut(), tsg, disable, only_sched);
+            status = if status == 0 { st } else { status };
+            notes.push(note);
+        }
+        if rewind {
+            notes.push("bRewindGpPut not applied".into());
+        }
+        if event != 0 && disable && status == 0 {
+            self.preempted.push(event);
+            notes.push(format!("pRunlistPreemptEvent {event:#x} due"));
+        }
         ans(
-            0,
+            status,
             params,
             CHANNELS,
             format!(
@@ -388,6 +428,43 @@ impl RcState {
                 notes.join("; ")
             ),
         )
+    }
+
+    /// Switch every channel of guest TSG `tsg` off or on. Off: its mirrored channels leave the
+    /// host's engines before the guest gets its answer; the host's status is the answer. On:
+    /// they start once the device planned what the guest changed in its page tables meanwhile
+    /// ([`Self::resumed`]).
+    fn switch_group(
+        &mut self,
+        reg: &Registry,
+        mirror: Option<&mut (dyn MirrorOps + '_)>,
+        tsg: (u32, u32),
+        disable: bool,
+        only_sched: bool,
+    ) -> (u32, String) {
+        let mut chids = Vec::new();
+        let mut mirrored = Vec::new();
+        for c in reg.channels().filter(|c| (c.h_client, c.h_parent) == tsg) {
+            let key = (c.h_client, c.h_object);
+            chids.push(c.chid);
+            if disable {
+                self.disabled.insert(key);
+                self.resumed.remove(&c.chid);
+            } else if self.disabled.remove(&key) && c.mirrored {
+                self.resumed.insert(c.chid);
+            }
+            if c.mirrored {
+                mirrored.push(key);
+            }
+        }
+        let (status, how) = if !disable {
+            (0, "enabled; the mirrored ones start after the page tables' plans".into())
+        } else {
+            mirror
+                .and_then(|m| m.schedule(&mirrored, true, only_sched))
+                .unwrap_or((0, "disabled; none runs on the host".into()))
+        };
+        (status, format!("TSG {:#x}/{:#x} (chids {chids:?}): {how}", tsg.0, tsg.1))
     }
 
     /// `NV2080_CTRL_CMD_GPU_REPORT_NON_REPLAYABLE_FAULT` (ctrl2080gpu.h:2874-2893).
@@ -614,15 +691,24 @@ mod tests {
     use super::*;
     use crate::ver::common as v;
 
-    /// Records what reached the host mirrors.
+    /// Records what reached the host mirrors; the second field is the host's answer to `schedule`.
     #[derive(Default)]
-    struct Fake(Vec<(u32, u32, u32, Vec<u8>)>);
+    struct Fake(Vec<(u32, u32, u32, Vec<u8>)>, u32);
     impl MirrorOps for Fake {
         fn forward(&mut self, hc: u32, ho: u32, cmd: u32, p: &[u8]) -> Option<(u32, String)> {
             self.0.push((hc, ho, cmd, p.to_vec()));
             Some((0, "fake host".into()))
         }
+        fn schedule(&mut self, list: &[(u32, u32)], disable: bool, only: bool) -> Option<(u32, String)> {
+            for (c, h) in list {
+                self.0.push((*c, *h, SCHEDULE, vec![disable as u8, only as u8]));
+            }
+            (!list.is_empty()).then(|| (self.1, "fake host".into()))
+        }
     }
+
+    /// [`Fake::schedule`]'s mark in its call list.
+    const SCHEDULE: u32 = 0;
 
     fn registry_with_channel(mirrored: bool) -> Registry {
         let chip = crate::chip::by_name("tu106").unwrap().data();
@@ -703,6 +789,41 @@ mod tests {
         let a = s.disable_channels(&reg, Some(&mut f), &disable_params(true, &[(0xC1, 0x7001)]));
         assert_eq!(a.status, 0);
         assert!(f.0.is_empty(), "software channel: no host control");
+    }
+
+    /// A TSG handle stands for the TSG's channels: the mirrored ones are off before the answer,
+    /// whose status is the host's, and an enable leaves their start to `start_resumed`.
+    #[test]
+    fn disable_channels_takes_a_tsg_for_its_channels() {
+        let reg = registry_with_channel(true);
+        let chid = reg.channels().next().unwrap().chid;
+        let mut s = RcState::default();
+        let mut f = Fake::default();
+        let a = s.disable_channels(&reg, Some(&mut f), &disable_params(true, &[(0xC1, 0x7000)]));
+        assert_eq!((a.status, a.label), (0, CHANNELS));
+        assert_eq!(f.0, [(0xC1, 0x7001, SCHEDULE, vec![1, 0])]);
+        assert!(s.disabled.contains(&(0xC1, 0x7001)) && s.resumed.is_empty());
+        let a = s.disable_channels(&reg, Some(&mut f), &disable_params(false, &[(0xC1, 0x7000)]));
+        assert_eq!((a.status, f.0.len()), (0, 1), "no host call in the enable itself");
+        assert!(s.disabled.is_empty());
+        assert_eq!(s.resumed, BTreeSet::from([chid]));
+        // A second enable finds nothing off; a disable takes the start back.
+        s.resumed.clear();
+        s.disable_channels(&reg, Some(&mut f), &disable_params(false, &[(0xC1, 0x7000)]));
+        assert!(s.resumed.is_empty());
+        s.disable_channels(&reg, Some(&mut f), &disable_params(true, &[(0xC1, 0x7000)]));
+        s.disable_channels(&reg, Some(&mut f), &disable_params(false, &[(0xC1, 0x7000)]));
+        s.disable_channels(&reg, Some(&mut f), &disable_params(true, &[(0xC1, 0x7000)]));
+        assert!(s.resumed.is_empty() && !s.disabled.is_empty());
+        // The host could not take it off: the guest hears it.
+        f.1 = 0x65;
+        let a = s.disable_channels(&reg, Some(&mut f), &disable_params(true, &[(0xC1, 0x7000)]));
+        assert_eq!(a.status, 0x65);
+        // A software channel reaches no host object.
+        let reg = registry_with_channel(false);
+        let mut f = Fake::default();
+        let a = s.disable_channels(&reg, Some(&mut f), &disable_params(true, &[(0xC1, 0x7000)]));
+        assert_eq!((a.status, f.0.len()), (0, 0));
     }
 
     fn fault_packet(inst: u64, aperture: u32) -> Vec<u8> {

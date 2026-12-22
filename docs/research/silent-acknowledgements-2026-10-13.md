@@ -146,7 +146,7 @@ Scope: every guest request (RM control, allocation parameter, channel or TSG set
 ### Adjacent findings, outside the class
 
 - The mirror creates every recorded engine object on the host channel with the guest's parameters (mirror.rs:1876-1878). L has 48 host GF100_DISP_SW (0x9072) objects [L:81380]. The host RM ties such an object to the host's head `logicalHeadId` and its vblank callbacks [615 tree: src/nvidia/src/kernel/disp/disp_sw.c:83-126]. Guest vblank semaphores would then follow the host monitor (inference; whether the guest uses these methods is not checked).
-- 0x2080110b FIFO_DISABLE_CHANNELS fails 43 times in W with status 0x21: the KMD names a TSG handle [W trace 57406].
+- 0x2080110b FIFO_DISABLE_CHANNELS fails 43 times in W with status 0x21: the KMD names a TSG handle [W trace 57406]. Answered since 2026-12-22 ([execution-mirror](../wiki/execution-mirror.md), Windows).
 - SET_TIMESLICE is applied uncapped (400 to 16000 us asked in W), while the interleave level is capped at MEDIUM.
 
 ## Consequence for Leandro VFIO

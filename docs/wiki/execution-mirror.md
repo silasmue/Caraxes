@@ -81,6 +81,18 @@ channels stay in the device is on [software-executor](software-executor.md).
   first plan of a D3D device's VA space carves the fence 8 to 12 times, and the device's first
   channel waits for that plan: 114 to 165 ms before, 20 to 27 ms with the lazy placeholder
   (2026-12-22, on a busy machine).
+- Before the KMD moves or unmaps memory of a process it stops the process's contexts with
+  `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS` (0x2080110b), one request per context. The list names
+  TSGs, not channels. The device takes all mirrored channels of the TSG off the host's engines
+  before it answers. When the KMD starts the contexts again, the device plans the root's page
+  tables, switches the host channels on after those jobs and rings them (rc.rs `switch_group`,
+  mirror.rs `start_again`). Until 2026-12-22 the device refused the request and the host went on
+  running the contexts: Steel Nomad ended with host Xid 31 27 ms after the guest had cleared a
+  2 MiB entry.
+- The request carries `pRunlistPreemptEvent`, and the KMD waits up to 2 s for that event. GSP-RM
+  raises it on the subdevice's notifier 139 (`NV2080_NOTIFIERS_RUNLIST_PREEMPT_COMPLETE`) with
+  the 8 bytes of the field as its data (rc.rs `preempted`, events.rs `post_notifier`). Without
+  the data the KMD does not count it, waits out the 2 s and later resets the channels.
 - Deferred contexts and ring migrations run through the 0x5080 object
   ([channel-migration-and-deferred-api](channel-migration-and-deferred-api.md)).
 

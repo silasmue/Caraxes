@@ -192,6 +192,8 @@ pub struct Dispatcher {
     handle_gen: BTreeMap<u32, u32>,
     client_handle_gen: u32,
     deferred_context: deferred_context::State,
+    /// The guest's event objects by the notifier they listen to (events.rs).
+    pub listeners: crate::events::Listeners,
     /// The new USERD of an UpdateChannelInfo the next control carries (direct, or a deferred
     /// API's bundle), resolved by the boot model from the memory the kernel registered with
     /// GSP (gspmem.rs `registered_target`), with the GPGet the guest left in it.
@@ -360,6 +362,7 @@ impl Dispatcher {
             handle_gen: BTreeMap::new(),
             client_handle_gen: 0,
             deferred_context: deferred_context::State::default(),
+            listeners: Default::default(),
             migration_userd: None,
             pci_device_id: id.pci.device_id(),
             pci_sub_device_id: id.pci.sub_device_id(),
@@ -895,6 +898,20 @@ impl Dispatcher {
             notes.push(format!(
                 "chid {chid}: enabled again, its held doorbell runs now [guest channel]"
             ));
+            notes.extend(self.doorbell_chid(gm, chid, chid, false));
+        }
+        notes
+    }
+
+    /// The mirrored channels of a TSG the guest enabled again (rc.rs `RcState::resumed`):
+    /// started on the host and rung. Called after the request (boot.rs), with guest memory.
+    pub fn start_resumed(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
+        let chids = std::mem::take(&mut self.dstate.rc.resumed);
+        let Some(m) = self.mirror.as_mut().filter(|_| !chids.is_empty()) else {
+            return Vec::new();
+        };
+        let (started, mut notes) = m.start_again(&self.channels, gm, &chids);
+        for chid in started {
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
         }
         notes
@@ -2195,7 +2212,18 @@ impl Dispatcher {
             gm.fb.unwatch_tables(crate::fb::Target::Fb(r));
         }
         Self::rc_exhausted(m, reg, dstate, notes);
-        m.take_committed()
+        let committed = m.take_committed();
+        // A channel the guest switched off while its host channel was being built.
+        let off: Vec<(u32, u32)> = committed
+            .iter()
+            .filter_map(|(chid, _)| reg.channel(*chid))
+            .map(|c| (c.h_client, c.h_object))
+            .filter(|key| dstate.rc.disabled.contains(key))
+            .collect();
+        if !off.is_empty() {
+            notes.extend(m.set_scheduling(reg, &off, true, false).map(|(_, note)| note));
+        }
+        committed
     }
 
     /// An RC for every channel the host refused or the device stopped.
@@ -2391,6 +2419,9 @@ impl Dispatcher {
         };
         let mut note =
             format!("alloc {name} {h_class:#x} object {h_object:#x} under {h_parent:#x}");
+        if let Some(index) = self.listeners.record(h_client, h_object, h_class, params) {
+            note.push_str(&format!("; event on notifier {index}"));
+        }
         // cl0070.h: NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS is {u64 offset, u64
         // limit (IN/OUT), NvHandle hVASpace}, padded to 24 bytes in both ABIs.
         // Log the existing echo precisely; this diagnostic does not implement or
@@ -2463,6 +2494,7 @@ impl Dispatcher {
         self.deferred_context.prune(&self.channels);
         self.guest_attrs.free(h_client, h_object);
         self.dstate.rc.forget(h_client, h_object);
+        self.listeners.forget(h_client, h_object);
         self.families.free(h_client, h_object);
         if h_object == h_client {
             self.objects.retain(|(c, _), _| *c != h_client);
@@ -3277,7 +3309,11 @@ impl Dispatcher {
                 Answer::ok(params.to_vec(), "guest (RUSD page recorded)", format!("init user shared data: pa {pa:#x}"))
             }
             CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL => Answer::ok(params.to_vec(), "synthesized", "user shared data poll: ok"),
-            CMD_EVENT_SET_NOTIFICATION => Answer::ok(params.to_vec(), "synthesized (event registered, never raised yet)", "event set notification: ok"),
+            CMD_EVENT_SET_NOTIFICATION => Answer::ok(
+                params.to_vec(),
+                "synthesized (event registered)",
+                format!("event set notification: notifier {} action {}", get32(params, 0) & 0xFFFF, get32(params, 4)),
+            ),
             CMD_INTERNAL_GMMU_GET_STATIC_INFO => {
                 // ctrl2080internal.h:1417-1426: four u32 sizes; N entries of the chip's
                 // fault packet size, non-zero.

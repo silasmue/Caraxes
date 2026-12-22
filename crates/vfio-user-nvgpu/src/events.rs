@@ -210,6 +210,57 @@ pub fn post_event(h_client: u32, h_event: u32) -> Vec<u8> {
     b
 }
 
+/// [`post_event`] for subdevice notifier `index`, with the event's data for every listener on
+/// the notifier's list (`bNotifyList` 1: kernel_gsp.c:709-718 of 620.85.02 hands `eventData` to
+/// `gpuNotifySubDeviceEvent`; `h_event` only names the list).
+pub fn post_notifier(h_client: u32, h_event: u32, index: u32, data: &[u8]) -> Vec<u8> {
+    let mut b = post_event(h_client, h_event);
+    put32(&mut b, 8, index);
+    put32(&mut b, 24, data.len() as u32);
+    b[28] = 1;
+    b.truncate(29);
+    b.extend_from_slice(data);
+    b.resize(b.len().next_multiple_of(4).max(32), 0);
+    b
+}
+
+/// The guest's event objects on notifiers, from their allocation: `NV0005_ALLOC_PARAMETERS`
+/// {hParentClient @0, hSrcResource @4, hClass @8, notifyIndex @12, data @16}, the index in the
+/// low 16 bits of notifyIndex, flags above (cl0005.h:40-58).
+#[derive(Default, Debug)]
+pub struct Listeners(std::collections::BTreeMap<(u32, u32), u32>);
+
+impl Listeners {
+    /// NV01_EVENT, _KERNEL_CALLBACK, _OS_EVENT, _KERNEL_CALLBACK_EX.
+    const CLASSES: [u32; 4] = [0x05, 0x78, 0x79, 0x7E];
+
+    /// Remember event object `(h_client, h_object)`; the notifier index it listens to.
+    pub fn record(&mut self, h_client: u32, h_object: u32, class: u32, params: &[u8]) -> Option<u32> {
+        self.0.remove(&(h_client, h_object));
+        if !Self::CLASSES.contains(&class) || params.len() < 16 {
+            return None;
+        }
+        let index = u32::from_le_bytes(params[12..16].try_into().unwrap()) & 0xFFFF;
+        self.0.insert((h_client, h_object), index);
+        Some(index)
+    }
+
+    /// `h_object` of `h_client` is freed; the client itself with everything it owns.
+    pub fn forget(&mut self, h_client: u32, h_object: u32) {
+        if h_client == h_object {
+            self.0.retain(|(c, _), _| *c != h_client);
+        } else {
+            self.0.remove(&(h_client, h_object));
+        }
+    }
+
+    /// The event of notifier `index` with `data`, if anyone listens to it.
+    pub fn wake(&self, index: u32, data: &[u8]) -> Option<Unsolicited> {
+        let ((c, e), _) = self.0.iter().find(|(_, i)| **i == index)?;
+        Some(Unsolicited::Event(EV_POST_EVENT, post_notifier(*c, *e, index, data)))
+    }
+}
+
 /// One unsolicited message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsolicited {
@@ -290,6 +341,34 @@ mod tests {
         assert_eq!(b.len(), 32);
         assert_eq!(&b[0..8], &[0x07, 0x00, 0xe0, 0xc1, 0x10, 0x00, 0xf0, 0xca]);
         assert!(b[8..].iter().all(|&x| x == 0), "notifyIndex 0, no data, bNotifyList 0");
+    }
+
+    /// An event object is woken by its notifier's index alone, flags aside, until it is freed.
+    #[test]
+    fn a_notifier_wakes_its_listeners() {
+        let params = |index: u32| {
+            let mut p = vec![0u8; 24];
+            p[12..16].copy_from_slice(&index.to_le_bytes());
+            p
+        };
+        let mut l = Listeners::default();
+        assert_eq!(l.record(1, 0x10, 0x78, &params(0x0100_008A)), Some(138));
+        assert_eq!(l.record(1, 0x11, 0x7E, &params(139)), Some(139));
+        assert_eq!(l.record(2, 0x10, 0x79, &params(138)), Some(138));
+        assert_eq!(l.record(1, 0x12, 0x80, &params(138)), None, "no event class");
+        assert_eq!(l.record(1, 0x13, 0x78, &[0; 8]), None, "short parameters");
+        let Some(Unsolicited::Event(EV_POST_EVENT, p)) = l.wake(139, &[7; 8]) else {
+            panic!("a listener");
+        };
+        assert_eq!((p.len(), &p[..4], &p[4..8], p[8]), (40, &[1, 0, 0, 0][..], &[0x11, 0, 0, 0][..], 139));
+        assert_eq!((p[24], p[28], &p[29..37], &p[37..]), (8, 1, &[7; 8][..], &[0; 3][..]));
+        l.forget(1, 0x10);
+        assert!(l.wake(138, &[]).is_some());
+        l.forget(2, 2);
+        assert!(l.wake(138, &[]).is_none() && l.wake(7, &[]).is_none());
+        // A handle allocated again as something else listens no more.
+        l.record(1, 0x11, 0x80, &params(139));
+        assert!(l.wake(139, &[]).is_none());
     }
 
     #[test]

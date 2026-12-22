@@ -2154,7 +2154,8 @@ pub struct HostChannel {
     context_ready: bool,
     /// Its scheduling is off on the host for the guest or by a limit (`schedule_hosts`): the
     /// BAR1 pool's barrier neither stops nor starts it ([`Mirror::stoppable`]).
-    sched_off: std::sync::atomic::AtomicBool,
+    /// Shared with the worker's jobs, which must not start a channel switched off meanwhile.
+    sched_off: Arc<std::sync::atomic::AtomicBool>,
     /// A failed build is teardown-only, even after its GFXP backing is detached.
     cleanup_quarantined: bool,
     /// The host error notifier when the guest's could not be mirrored (a guest notifier in
@@ -3557,20 +3558,28 @@ impl Mirror {
     ) -> ((u64, u64), Arc<Mutex<Option<u32>>>) {
         let slot = Arc::new(Mutex::new(None));
         let out = slot.clone();
-        let hosts: Vec<(u32, u32)> = hosts
+        let hosts: Vec<(u32, u32, Arc<std::sync::atomic::AtomicBool>)> = hosts
             .iter()
-            .filter(|(chid, handle)| {
-                self.channels.get(chid).is_some_and(|hc| {
-                    hc.handle == *handle && !hc.sched_off.load(std::sync::atomic::Ordering::Relaxed)
-                })
+            .filter_map(|(chid, handle)| {
+                let hc = self.channels.get(chid).filter(|hc| hc.handle == *handle)?;
+                Some((*chid, *handle, hc.sched_off.clone()))
             })
-            .copied()
+            .filter(|(_, _, off)| !off.load(std::sync::atomic::Ordering::Relaxed))
             .collect();
         let call: HostCall = Box::new(move |hm: &Mutex<HostMemory>| {
-            let (mut st, mut note) = Self::switch_scheduling(hm, &hosts, disable, true);
+            // Under the host connection's lock: `schedule_hosts` sets the mark before it takes
+            // that lock to switch a channel off, so either the mark is seen here or its call
+            // comes after this one.
+            let h = hm.lock().unwrap();
+            let hosts: Vec<(u32, u32)> = hosts
+                .iter()
+                .filter(|(_, _, off)| disable || !off.load(std::sync::atomic::Ordering::Relaxed))
+                .map(|(chid, handle, _)| (*chid, *handle))
+                .collect();
+            let (mut st, mut note) = Self::switch_scheduling(&h, &hosts, disable, true);
             if st != sys::NV_OK && !disable {
-                for h in &hosts {
-                    let (one, line) = Self::switch_scheduling(hm, std::slice::from_ref(h), false, true);
+                for one in &hosts {
+                    let (one, line) = Self::switch_scheduling(&h, std::slice::from_ref(one), false, true);
                     if one == sys::NV_OK {
                         continue;
                     }
@@ -3584,6 +3593,52 @@ impl Mirror {
         });
         self.submit_call(root, call, None);
         ((root, self.worker.seqs.last_of(root)), slot)
+    }
+
+    /// Start the host channels of `chids` the guest switched off and on again (rc.rs
+    /// `switch_group`), in order with their roots' plans: what the guest changed in its page
+    /// tables while they were off is planned first. Returns those channels; the caller rings
+    /// them (a channel stopped with work left does not look at its ring by itself).
+    pub fn start_again(
+        &mut self,
+        reg: &Registry,
+        gm: &mut GpuMem,
+        chids: &BTreeSet<u32>,
+    ) -> (Vec<u32>, Vec<String>) {
+        let mut by_root: BTreeMap<Option<u64>, Vec<(u32, u32)>> = BTreeMap::new();
+        for chid in chids {
+            if let Some(hc) = self.channels.get(chid).filter(|hc| {
+                hc.sched_off.load(std::sync::atomic::Ordering::Relaxed)
+                    && !hc.cleanup_quarantined
+                    && !self.gfxp_quarantined(hc.tsg)
+            }) {
+                by_root.entry(hc.shadow_root).or_default().push((*chid, hc.handle));
+            }
+        }
+        let mut notes = Vec::new();
+        if by_root.is_empty() {
+            return (Vec::new(), notes);
+        }
+        notes.extend(self.flush_lazy(reg, gm));
+        let mut started = Vec::new();
+        for (root, hosts) in by_root {
+            started.extend(hosts.iter().map(|(chid, _)| *chid));
+            let Some(root) = root else {
+                notes.push(self.schedule_hosts(&hosts, false, false).1);
+                continue;
+            };
+            notes.extend(self.shadow_resync(reg, gm, Some(root)));
+            for hc in hosts.iter().filter_map(|(chid, _)| self.channels.get(chid)) {
+                hc.sched_off.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.submit_scheduling(root, &hosts, false);
+            notes.push(format!(
+                "shadow: {} host channel(s) of root {root:#x} start again after its jobs: chids {:?} [host]",
+                hosts.len(),
+                hosts.iter().map(|(chid, _)| chid).collect::<Vec<_>>()
+            ));
+        }
+        (started, notes)
     }
 
     /// Ring host channels `hosts` once `root`'s jobs submitted so far are applied and no hold
@@ -7436,17 +7491,35 @@ impl Mirror {
                 "owned GFXP cleanup is quarantined; scheduling enable refused".into()));
         }
         // Taking the channels off their engines waits as a PREEMPT does: in steps first
-        // (limits.rs).
+        // (limits.rs). The control without bOnlyDisableScheduling preempts once more: only for a
+        // group that did not leave.
         let step = crate::limits::preempt_step();
         if disable && !only_scheduling && !step.is_zero() {
-            self.schedule_hosts(&hosts, true, true);
-            let tsgs: std::collections::BTreeSet<u32> = hosts
+            let t0 = Instant::now();
+            let (st, note) = self.schedule_hosts(&hosts, true, true);
+            let switched = t0.elapsed();
+            let tsgs: BTreeSet<u32> = hosts
                 .iter()
                 .filter_map(|(chid, _)| self.tsgs.get(&self.channels.get(chid)?.tsg).map(|t| t.handle))
                 .collect();
-            for t in tsgs {
-                self.preempt_host_tsg(t, crate::limits::PREEMPT_LIMIT, step);
+            let (mut left, mut calls) = (st == sys::NV_OK, 0);
+            for t in &tsgs {
+                let w = self.preempt_host_tsg(*t, crate::limits::PREEMPT_LIMIT, step);
+                left &= w.status == sys::NV_OK;
+                calls += w.calls;
             }
+            let note = format!(
+                "{note} in {} us; {} TSG(s) preempted in {calls} step(s), {} us",
+                switched.as_micros(),
+                tsgs.len(),
+                (t0.elapsed() - switched).as_micros()
+            );
+            if left {
+                return Some((st, note));
+            }
+            let t1 = Instant::now();
+            let (st, last) = self.schedule_hosts(&hosts, true, false);
+            return Some((st, format!("{note}; not all left: {last} in {} us", t1.elapsed().as_micros())));
         }
         Some(self.schedule_hosts(&hosts, disable, only_scheduling))
     }
@@ -7456,17 +7529,16 @@ impl Mirror {
         for hc in hosts.iter().filter_map(|(chid, _)| self.channels.get(chid)) {
             hc.sched_off.store(disable, std::sync::atomic::Ordering::Relaxed);
         }
-        Self::switch_scheduling(&self.hm, hosts, disable, only_scheduling)
+        Self::switch_scheduling(&self.hm.lock().unwrap(), hosts, disable, only_scheduling)
     }
 
     /// The host calls of [`Self::schedule_hosts`], also for a worker job.
     fn switch_scheduling(
-        hm: &Mutex<HostMemory>,
+        h: &HostMemory,
         hosts: &[(u32, u32)],
         disable: bool,
         only_scheduling: bool,
     ) -> (u32, String) {
-        let h = hm.lock().unwrap();
         let mut worst = sys::NV_OK;
         let mut parts = Vec::new();
         for batch in hosts.chunks(DISABLE_MAX_ENTRIES) {
