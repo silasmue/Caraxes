@@ -2165,6 +2165,12 @@ impl Device {
                 return Err(error);
             }
         }
+        // A raise the display clock decided on for the old model may still be on its way: its
+        // vector would pend in the fresh tree without a cause (C64). It carries the generation
+        // it was decided in; the new model's sources start in the next one.
+        if let Some(s) = self.intr.as_ref().filter(|_| remote.is_none()) {
+            s.advance_producer_generation();
+        }
         // The model first (its old interrupt sources stop with it: the mirror's host event
         // thread is joined when the old mirror drops), then what they raised goes.
         if let Err(error) = self.bar0.reset() {
@@ -3546,6 +3552,36 @@ mod tests {
         let f = unsafe { File::from_raw_fd(fd) };
         f.set_len(32 << 20).unwrap();
         f
+    }
+
+    /// A raise decided on before a reset and delivered after it (the display clock's) leaves
+    /// the fresh interrupt tree alone (C64); the next one arrives.
+    #[test]
+    fn a_raise_decided_before_a_reset_does_not_reach_the_fresh_tree() {
+        const VECTOR: u32 = 76;
+        let f = crate::fixture::rtx2070();
+        let shared = crate::intr::IntrShared::new();
+        let page = crate::intr_page::IntrPage::create(
+            16 << 20,
+            0xb8_1000,
+            f.chip.data().identity,
+            shared.clone(),
+            crate::intr_page::Config::default(),
+        )
+        .unwrap();
+        let (_hook, wake) = crate::intr_page::PageHook::new(page.clone()).unwrap();
+        shared.attach_page(wake);
+        assert!(shared.attach_direct(&page));
+        let mut d = rtx2070_device().with_intr_shared(shared.clone());
+        d.bar0 = Bar0::new(f.chip, Vec::new(), None).with_intr_page(page.clone());
+        for _ in 0..2 {
+            let decided = shared.producer_generation();
+            assert!(shared.raise_in_generation(decided, VECTOR));
+            assert_ne!(page.model().leaf, [0; crate::intr::LEAVES]);
+            d.reset_model().unwrap();
+            assert!(!shared.raise_in_generation(decided, VECTOR));
+            assert_eq!(page.model().leaf, [0; crate::intr::LEAVES]);
+        }
     }
 
     #[test]
