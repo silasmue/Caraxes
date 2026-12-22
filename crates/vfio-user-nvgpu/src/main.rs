@@ -193,6 +193,38 @@ fn requested_display_window_ro() -> Result<Option<u64>> {
     parse_display_window_ro(value.as_deref()).map_err(anyhow::Error::msg)
 }
 
+/// What the read-only display pages need: `mode` is the display page's, `window` the one
+/// window page of `CARAXES_DISPLAY_WINDOW_RO`; `complete` says whether the host execution,
+/// the boot model and the display are on.
+fn check_read_only_display(
+    mode: Option<fe_page::Mode>,
+    window: Option<u64>,
+    complete: bool,
+) -> std::result::Result<(), String> {
+    let all = mode.is_some_and(|m| m.window_pages());
+    let setting = match (all, window) {
+        (false, None) => return Ok(()),
+        (true, None) => format!("{}=ro", fe_page::DISPLAY_PAGE_ENV),
+        (false, Some(_)) => DISPLAY_WINDOW_RO_ENV.to_string(),
+        (true, Some(_)) => {
+            return Err(format!(
+                "{}=ro has every window's page: unset {DISPLAY_WINDOW_RO_ENV}",
+                fe_page::DISPLAY_PAGE_ENV
+            ))
+        }
+    };
+    if !complete {
+        return Err(format!("{setting} needs --host-exec, --boot-model and --display"));
+    }
+    if mode.is_some_and(|m| m.automatic_kicks()) {
+        return Err(format!(
+            "{setting} overlaps the legacy writable display kick page; use {}=ro, exact-ro or 0",
+            fe_page::DISPLAY_PAGE_ENV
+        ));
+    }
+    Ok(())
+}
+
 fn parse_guest_token_extras(value: Option<&str>) -> std::result::Result<Vec<(u32, u32)>, String> {
     let Some(value) = value.filter(|v| *v != "0") else {
         return Ok(Vec::new());
@@ -346,6 +378,29 @@ mod vfio_idle_poll_tests {
         assert_eq!(parse_display_window_ro(Some("window:31")).unwrap(), Some(0x6af000));
         for bad in ["", "4", "on", "window:", "window:-1", "window:32", "window:0x4", "window:4 ", " window:4", "window:18446744073709551616"] {
             assert!(parse_display_window_ro(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_display_refuses_incomplete_and_conflicting_settings() {
+        use fe_page::Mode::*;
+        let window = Some(0x69_0000);
+        for (mode, window, complete, refused) in [
+            (None, None, false, None),
+            (Some(LegacyTagged), None, false, None),
+            (Some(ReadOnlyDisplay), None, true, None),
+            (Some(ExactReadOnly), window, true, None),
+            (None, window, true, None),
+            (Some(ReadOnlyDisplay), None, false, Some("needs --host-exec")),
+            (None, window, false, Some("needs --host-exec")),
+            (Some(LegacyTagged), window, true, Some("overlaps")),
+            (Some(ReadOnlyDisplay), window, true, Some("unset CARAXES_DISPLAY_WINDOW_RO")),
+        ] {
+            let r = check_read_only_display(mode, window, complete);
+            match refused {
+                None => assert_eq!(r, Ok(()), "{mode:?} {window:?} {complete}"),
+                Some(why) => assert!(r.unwrap_err().contains(why), "{mode:?} {window:?} {complete}"),
+            }
         }
     }
 
@@ -860,16 +915,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     let vfio_idle_poll = requested_vfio_idle_poll()?;
     let guest_token_extras = requested_guest_token_extras()?;
     let ro_window_base = requested_display_window_ro()?;
-    if ro_window_base.is_some() {
-        if !a.host_exec || !a.boot_model || !a.display {
-            bail!("{DISPLAY_WINDOW_RO_ENV} needs --host-exec, --boot-model and --display");
-        }
-        if fe_page::requested_mode(true, true).map_err(anyhow::Error::msg)?
-            .is_some_and(|mode| mode.automatic_kicks())
-        {
-            bail!("{DISPLAY_WINDOW_RO_ENV} overlaps the legacy writable display kick page; use {}=exact-ro or 0", fe_page::DISPLAY_PAGE_ENV);
-        }
-    }
+    let display_page_asked = fe_page::requested_mode(true, true).map_err(anyhow::Error::msg)?;
+    check_read_only_display(display_page_asked, ro_window_base, a.host_exec && a.boot_model && a.display)
+        .map_err(anyhow::Error::msg)?;
     if !guest_token_extras.is_empty() && !a.boot_model {
         bail!("{GUEST_TOKEN_EXTRAS_ENV} needs --boot-model");
     }
@@ -1050,7 +1098,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     // raise through the ticker in the new epoch. Exact FE callbacks finish
     // under the current display slot guard; the clock captures its source.
     if local_irq && display_page_mode.is_some_and(|mode| mode.automatic_kicks()) {
-        bail!("CARAXES_LOCAL_IRQ=1 requires CARAXES_DISPLAY_PAGE=exact-ro or 0");
+        bail!("CARAXES_LOCAL_IRQ=1 requires CARAXES_DISPLAY_PAGE=ro, exact-ro or 0");
     }
     if ["CARAXES_SHADOW_USERD", "CARAXES_DEFERRED_API_CAPTURE", "CARAXES_DEFERRED_CONTEXT"].iter()
         .any(|key| std::env::var(key).as_deref() == Ok("1"))
@@ -1587,7 +1635,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             }
             bar0 = bar0.with_fe_page(fe.clone());
             if fe.exact_readonly() {
-                eprintln!("vfio-user-nvgpu: display page mode=exact-ro: BAR0 [{:#x}, {:#x}) ordinary FE values; synchronous trapped W1C/enables; requires read-only VMM mapping; no markers/watchdog/kick page", fe_page::FE_PAGE, fe_page::FE_PAGE + intr_page::PAGE);
+                eprintln!("vfio-user-nvgpu: display page mode={}: BAR0 [{:#x}, {:#x}) ordinary FE values; synchronous trapped W1C/enables; read-only for the guest: its file cannot be mapped writable; no markers/watchdog/kick page", mode.name(), fe_page::FE_PAGE, fe_page::FE_PAGE + intr_page::PAGE);
             } else {
             eprintln!(
                 "vfio-user-nvgpu: display page: BAR0 [{:#x}, {:#x}) (the display front-end interrupt status) offered as a third sparse mmap area; the display clock advances the engine at every tick, the reactor applies the guest's acks and enables, window AWAKENs are acknowledged by the CORE marker ({}=1, docs/caraxes/intr-page.md §10)",
@@ -1640,12 +1688,18 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     } else {
         None
     };
-    let ro_window = if let Some(base) = ro_window_base {
+    let ro_all = display_page_mode.is_some_and(|mode| mode.window_pages());
+    let ro_window = if ro_all || ro_window_base.is_some() {
+        use vfio_user_nvgpu::display::ro_chan_page::RoChanPage;
         let intr = intr_page.as_ref().context("read-only window page needs the interrupt memfd")?;
-        let page = Arc::new(vfio_user_nvgpu::display::ro_chan_page::RoChanPage::create(intr, base)
-            .map_err(anyhow::Error::msg)?);
+        let page = match ro_window_base {
+            Some(base) => RoChanPage::create(intr, base),
+            None => RoChanPage::create_all(intr),
+        };
+        let page = Arc::new(page.map_err(anyhow::Error::msg)?);
         bar0 = bar0.with_ro_chan_page(page.clone()).map_err(anyhow::Error::msg)?;
-        eprintln!("vfio-user-nvgpu: read-only window page: BAR0 [{base:#x}, {:#x}) exact emulated values; incremental publication, every store remains trapped; requires matching read-only VMM area; reconnect requires backend restart ({DISPLAY_WINDOW_RO_ENV})", base + intr_page::PAGE);
+        let (base, len) = page.area();
+        eprintln!("vfio-user-nvgpu: read-only window page: BAR0 [{base:#x}, {:#x}) exact emulated values; incremental publication, every store remains trapped; its file cannot be mapped writable, and every client gets a new one", base + len);
         Some(page)
     } else {
         None
@@ -1741,18 +1795,34 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         fd: e.raw_fd(),
         len: e.len,
     });
-    let bar0_areas = intr_page.as_ref().map(|p| Bar0Areas {
-        fd: p.raw_fd(),
-        areas: p
-            .areas()
-            .into_iter()
-            .chain(fe.as_ref().map(|f| f.area()))
-            .chain(inv.as_ref().map(|i| i.area()))
-            .chain(um.as_ref().map(|u| u.area()))
-            .chain(kicks.as_ref().map(|k| k.area()))
-            .chain(ro_window.as_ref().map(|p| p.area()))
-            .collect(),
-    });
+    let bar0_areas = match &intr_page {
+        Some(p) => {
+            let (fe_ro, fe_rw): (Vec<_>, Vec<_>) = fe.iter().partition(|f| f.exact_readonly());
+            let ro_areas: Vec<_> = fe_ro
+                .iter()
+                .map(|f| f.area())
+                .chain(ro_window.as_ref().map(|p| p.area()))
+                .collect();
+            let read_only = if ro_areas.is_empty() {
+                None
+            } else {
+                Some((p.seal_ro().map_err(anyhow::Error::msg)?, ro_areas))
+            };
+            Some(Bar0Areas {
+                fd: p.raw_fd(),
+                areas: p
+                    .areas()
+                    .into_iter()
+                    .chain(fe_rw.iter().map(|f| f.area()))
+                    .chain(inv.as_ref().map(|i| i.area()))
+                    .chain(um.as_ref().map(|u| u.area()))
+                    .chain(kicks.as_ref().map(|k| k.area()))
+                    .collect(),
+                read_only,
+            })
+        }
+        None => None,
+    };
     for l in config_block(&ConfigView {
         a,
         env: &env,

@@ -30,7 +30,7 @@ use vfio_bindings::bindings::vfio::{
 };
 use vfio_user::{
     DmaMapFlags, DmaUnmapFlags, IoEventFdSubRegion, IrqInfo, ServerBackend, ServerRegion,
-    SparseArea,
+    SparseArea, SparseAreaFd,
 };
 
 use crate::bar0::{Bar0, WriteEffect};
@@ -909,6 +909,10 @@ pub struct Bar0Areas {
     pub fd: std::os::fd::RawFd,
     /// (offset, size): the interrupt page's two pages, and the display page when on.
     pub areas: Vec<(u64, u64)>,
+    /// The pages the guest may only read: their file, sealed against writable mappings
+    /// (`IntrPage::seal_ro`), and their areas, each at its BAR0 offset in that file too. A
+    /// client that takes one file for all areas is not told of them; they stay trapped.
+    pub read_only: Option<(std::os::fd::RawFd, Vec<(u64, u64)>)>,
 }
 
 /// The region table with the P21 BAR1 area and the interrupt page's BAR0 areas, each when
@@ -923,20 +927,19 @@ pub fn regions_with_pages(
     let mut r = regions_with_bar2(board, bar1, bar2);
     if let Some(a) = bar0 {
         let size = region_size(board, VFIO_PCI_BAR0_REGION_INDEX);
-        if a.areas.iter().all(|&(o, l)| l > 0 && o + l <= size) {
+        let (ro_fd, ro_areas) = a.read_only.unwrap_or_default();
+        if a.areas.iter().chain(&ro_areas).all(|&(o, l)| l > 0 && o + l <= size) {
+            let area = |(offset, size), fd| SparseArea {
+                area: vfio_bindings::bindings::vfio::vfio_region_sparse_mmap_area { offset, size },
+                fd,
+            };
             let b0 = &mut r[VFIO_PCI_BAR0_REGION_INDEX as usize];
             b0.region_info.flags |= VFIO_REGION_INFO_FLAG_MMAP;
             b0.region_info.offset = 0;
-            b0.sparse_areas = a
-                .areas
-                .iter()
-                .map(|&(offset, size)| SparseArea {
-                    area: vfio_bindings::bindings::vfio::vfio_region_sparse_mmap_area {
-                        offset,
-                        size,
-                    },
-                })
-                .collect();
+            b0.sparse_areas = a.areas.into_iter().map(|a| area(a, None)).collect();
+            b0.sparse_areas.extend(ro_areas.into_iter().map(|a| {
+                area(a, Some(SparseAreaFd { fd: ro_fd, offset: a.0 }))
+            }));
             b0.mmap_fd = Some(a.fd);
         }
     }
@@ -994,6 +997,7 @@ pub fn regions_with_bar2(
                                     offset,
                                     size,
                                 },
+                                fd: None,
                             })
                             .collect(),
                         mmap_fd: Some(b.fd),
@@ -1016,6 +1020,7 @@ pub fn regions_with_bar2(
                                 offset: 0,
                                 size: a.len,
                             },
+                            fd: None,
                         }],
                         mmap_fd: Some(a.fd),
                     };
@@ -2070,17 +2075,22 @@ impl Device {
                 .map_err(|e| format!("IRQ index {index}: {e}"))?;
             }
         }
-        if self.bar0.has_ro_chan_page() || self.bar0.chan_page().is_some() {
-            // The departing VMM may retain its display mmap after closing
-            // the socket. Reusing this memfd for another client would let it
-            // observe or modify that client's display state. Drain readers, erase
-            // the image and stop the old host producers before ending the backend.
-            let error = if self.bar0.chan_page().is_some() {
-                "writable display kick page requires a new backend/memfd for a new VFIO client"
-            } else {
-                "read-only window page requires a new backend/memfd for a new VFIO client"
-            }
-            .to_string();
+        // The departing VMM may retain its display mmap after closing the socket. Reusing
+        // the memfd for another client would let it observe that client's display state,
+        // and modify it through the writable kick page. The read-only pages move to a new
+        // file, while nobody writes them; the kick page ends the backend: drain readers,
+        // erase the image and stop the old host producers.
+        let renewed = {
+            let mut slot = self.display_slot.write().unwrap_or_else(PoisonError::into_inner);
+            *slot = None;
+            self.bar0.renew_read_only_pages()
+        };
+        let refused = if self.bar0.chan_page().is_some() {
+            Err("writable display kick page requires a new backend/memfd for a new VFIO client".to_string())
+        } else {
+            renewed
+        };
+        if let Err(error) = refused {
             self.terminal_fault.store(true, Ordering::Release);
             self.reset_error = Some(error.clone());
             self.stop_terminal_irqs();
@@ -3444,9 +3454,15 @@ mod tests {
         assert!(device.lock().unwrap().bar0.boot().is_none());
     }
 
-    #[test]
-    fn ro_window_mapping_refuses_memfd_reuse_for_a_later_client() {
-        use crate::display::ro_chan_page::RoChanPage;
+    /// A device with the read-only display pages of every window, a word the old guest left
+    /// in one of them, and that page as the old client maps it.
+    fn device_with_read_only_windows() -> (
+        Device,
+        Arc<crate::intr_page::IntrPage>,
+        Arc<crate::display::ro_chan_page::RoChanPage>,
+        std::os::fd::RawFd,
+        &'static std::sync::atomic::AtomicU32,
+    ) {
         let f = crate::fixture::rtx2070();
         let intr = crate::intr_page::IntrPage::create(
             16 << 20,
@@ -3456,8 +3472,8 @@ mod tests {
             crate::intr_page::Config::default(),
         )
         .unwrap();
-        let base = crate::display::WIN_USERD + 4 * crate::intr_page::PAGE;
-        let ro = Arc::new(RoChanPage::create(&intr, base).unwrap());
+        let ro = Arc::new(crate::display::ro_chan_page::RoChanPage::create_all(&intr).unwrap());
+        let fd = intr.seal_ro().unwrap();
         let board = crate::board::Board::load("rtx2070").unwrap();
         let mut boot = crate::boot::BootModel::new(
             f.chip,
@@ -3476,20 +3492,43 @@ mod tests {
             .with_intr_page(intr.clone())
             .with_ro_chan_page(ro.clone())
             .unwrap();
-        let off = base + 0x100;
         assert_eq!(
-            device.bar0.write(&mut device.cfg, &device.mem, off, &0x1234_5678u32.to_le_bytes()),
+            device.bar0.write(&mut device.cfg, &device.mem, RO_WORD, &0x1234_5678u32.to_le_bytes()),
             WriteEffect::Model
         );
-        let mut image = [0; 4];
-        assert!(ro.read(off, &mut image));
-        assert_eq!(u32::from_le_bytes(image), 0x1234_5678);
+        (device, intr, ro, fd, map_ro_word(fd))
+    }
+
+    const RO_WORD: u64 = crate::display::WIN_USERD + 4 * crate::intr_page::PAGE + 0x100;
+
+    /// [`RO_WORD`] in a client's mapping of `fd`, which stays until the process ends.
+    fn map_ro_word(fd: std::os::fd::RawFd) -> &'static std::sync::atomic::AtomicU32 {
+        let page = RO_WORD & !(crate::intr_page::PAGE - 1);
+        // SAFETY: a new shared mapping of one page, checked, never unmapped; the word lies
+        // in it and the device writes it atomically.
+        unsafe {
+            let m = libc::mmap(
+                std::ptr::null_mut(), crate::intr_page::PAGE as usize, libc::PROT_READ,
+                libc::MAP_SHARED, fd, page as libc::off_t,
+            );
+            assert_ne!(m, libc::MAP_FAILED);
+            &*m.cast::<u8>().add((RO_WORD - page) as usize).cast()
+        }
+    }
+
+    /// The display setup is off in the tests, so the reset for the next client fails: the
+    /// session ends with the images erased and nothing left that writes them.
+    #[test]
+    fn a_failed_reset_for_a_later_client_ends_the_session_with_erased_pages() {
+        let (mut device, intr, ro, _, old) = device_with_read_only_windows();
+        assert_eq!(old.load(Ordering::Acquire), 0x1234_5678);
         let slot = device.display_slot();
         assert!(slot.read().unwrap().is_some());
         let error = device.client_gone().unwrap_err();
-        assert!(error.contains("new backend/memfd"), "{error}");
-        assert!(device.bar0.has_ro_chan_page());
-        assert!(ro.read(off, &mut image));
+        assert!(error.contains("enabled display"), "{error}");
+        assert_eq!(old.load(Ordering::Acquire), 0);
+        let mut image = [0xff; 4];
+        assert!(ro.read(RO_WORD, &mut image));
         assert_eq!(image, [0; 4]);
         assert!(slot.read().unwrap().is_none(), "exact display producers must be detached");
         assert!(device.terminal_fault.load(Ordering::Acquire));
@@ -3499,7 +3538,34 @@ mod tests {
             Routes { intr_page: Some(intr), ..Routes::default() },
         );
         assert!(ServerBackend::region_read(&mut shared, VFIO_PCI_BAR0_REGION_INDEX, 0, &mut image).is_err());
-        assert!(ServerBackend::region_write(&mut shared, VFIO_PCI_BAR0_REGION_INDEX, off, &image).is_err());
+        assert!(ServerBackend::region_write(&mut shared, VFIO_PCI_BAR0_REGION_INDEX, RO_WORD, &image).is_err());
+    }
+
+    /// This changes the process-global display Setup, so run it alone:
+    /// `cargo test -p vfio-user-nvgpu a_later_client_gets_its_own --lib -- --ignored`.
+    #[test]
+    #[ignore = "mutates process-global display setup; run alone"]
+    fn a_later_client_gets_its_own_read_only_pages() {
+        crate::display::configure(crate::display::Setup {
+            enabled: true,
+            chip: "tu106".into(),
+            board: crate::board::Board::load("rtx2070").unwrap().display,
+        });
+        let (mut device, _intr, ro, fd, old) = device_with_read_only_windows();
+        device.client_gone().unwrap();
+        assert!(!device.terminal_fault.load(Ordering::Acquire));
+        let new = map_ro_word(fd);
+        assert_eq!((old.load(Ordering::Acquire), new.load(Ordering::Acquire)), (0, 0));
+        assert_eq!(
+            device.bar0.write(&mut device.cfg, &device.mem, RO_WORD, &0x8765_4321u32.to_le_bytes()),
+            WriteEffect::Model
+        );
+        assert_eq!(new.load(Ordering::Acquire), 0x8765_4321);
+        assert_eq!(old.load(Ordering::Acquire), 0, "the old client sees nothing of the new one");
+        let mut image = [0; 4];
+        assert!(ro.read(RO_WORD, &mut image));
+        assert_eq!(u32::from_le_bytes(image), 0x8765_4321);
+        crate::display::configure(crate::display::Setup::default());
     }
 
     fn guest_ram_file() -> File {
@@ -4320,6 +4386,7 @@ mod tests {
         let areas = Bar0Areas {
             fd: 9,
             areas: vec![(0, 0x1000), (0xb8_1000, 0x1000)],
+            read_only: None,
         };
         let r = regions_with_pages(&board, None, None, Some(areas.clone()));
         let b0 = &r[VFIO_PCI_BAR0_REGION_INDEX as usize];
@@ -4342,9 +4409,16 @@ mod tests {
         let bad = Bar0Areas {
             fd: 9,
             areas: vec![(0, 0x1000), (16 << 20, 0x1000)],
+            read_only: None,
         };
         let r = regions_with_pages(&board, None, None, Some(bad));
         assert!(r[0].mmap_fd.is_none());
+        let bad = Bar0Areas {
+            read_only: Some((8, vec![(16 << 20, 0x1000)])),
+            ..areas.clone()
+        };
+        let r = regions_with_pages(&board, None, None, Some(bad));
+        assert!(r[0].mmap_fd.is_none() && r[0].sparse_areas.is_empty());
         // The doorbell's sub-regions still declare next to the areas.
         let path = std::env::temp_dir().join(format!("nvgpu-intrpage-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -4355,6 +4429,61 @@ mod tests {
         }
         drop(server);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The read-only pages reach a client over the socket: their areas come with a file of
+    /// their own that maps read-only only, the writable pages with the interrupt page's.
+    #[test]
+    fn read_only_pages_reach_the_client_in_a_file_it_cannot_map_writable() {
+        use crate::display::fe_page::{FePage, Mode, FE_PAGE};
+        use crate::display::ro_chan_page::RoChanPage;
+        let intr = crate::intr_page::IntrPage::create(
+            16 << 20, 0xb8_1000, crate::fixture::rtx2070().chip.data().identity,
+            crate::intr::IntrShared::new(), crate::intr_page::Config::default(),
+        ).unwrap();
+        let fe = FePage::create_with_mode(&intr, Mode::ReadOnlyDisplay, Box::new(|| {})).unwrap();
+        let windows = RoChanPage::create_all(&intr).unwrap();
+        let board = crate::board::Board::load("rtx2070").unwrap();
+        let path = std::env::temp_dir().join(format!("nvgpu-ropages-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let areas = Bar0Areas {
+            fd: intr.raw_fd(),
+            areas: intr.areas().to_vec(),
+            read_only: Some((intr.seal_ro().unwrap(), vec![fe.area(), windows.area()])),
+        };
+        let r = regions_with_pages(&board, None, None, Some(areas));
+        let server = vfio_user::Server::new(&path, false, irqs(), r).unwrap();
+        let mut device = rtx2070_device();
+        let thread = std::thread::spawn(move || server.run(&mut device).map_err(|e| e.to_string()));
+        let client = vfio_user::Client::new(&path).unwrap();
+        let bar0 = client.region(VFIO_PCI_BAR0_REGION_INDEX).unwrap();
+        let expected = [
+            (0, 0x1000, true),
+            (0xb8_1000, 0x1000, true),
+            (FE_PAGE, 0x1000, false),
+            (crate::display::WIN_USERD, 0x2_0000, false),
+        ];
+        assert_eq!(bar0.sparse_areas.len(), expected.len());
+        for (i, (offset, size, writable)) in expected.into_iter().enumerate() {
+            assert_eq!((bar0.sparse_areas[i].offset, bar0.sparse_areas[i].size), (offset, size));
+            let file = bar0.sparse_area_file(i).unwrap();
+            assert_eq!(file.start(), offset);
+            for (prot, works) in [(libc::PROT_READ, true), (libc::PROT_READ | libc::PROT_WRITE, writable)] {
+                // SAFETY: a fresh shared mapping of `size` bytes, released below.
+                unsafe {
+                    let m = libc::mmap(
+                        std::ptr::null_mut(), size as usize, prot, libc::MAP_SHARED,
+                        std::os::fd::AsRawFd::as_raw_fd(file.file()), offset as libc::off_t,
+                    );
+                    assert_eq!(m != libc::MAP_FAILED, works, "{offset:#x} prot {prot}");
+                    if works {
+                        libc::munmap(m, size as usize);
+                    }
+                }
+            }
+        }
+        client.shutdown().unwrap();
+        thread.join().unwrap().unwrap();
     }
 
     #[test]

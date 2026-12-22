@@ -9,6 +9,12 @@
 
 ## Added
 
+- Support the `sparse_mmap_fds` capability and
+  `VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS`, one file descriptor per sparse mmap
+  area: `SparseArea::fd` on the server, `Region::sparse_area_file()` on the
+  client. A client without the capability is only told of the areas in the
+  region's own file.
+
 - `Server::add_ioeventfd()` accepts several sub-regions at one offset told
   apart by datamatch, checks that a datamatch fits the access size, and refuses
   a sub-region that `KVM_IOEVENTFD` would refuse as a duplicate. The server

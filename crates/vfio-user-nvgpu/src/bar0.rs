@@ -197,8 +197,8 @@ pub struct Bar0 {
     um_page: Option<std::sync::Arc<crate::um_page::UmPage>>,
     /// The display kick page (`CARAXES_DISPLAY_KICK_PAGE=1`, display/chan_page.rs).
     chan_page: Option<std::sync::Arc<crate::display::chan_page::ChanPage>>,
-    /// An optional exact read-only window USERD page. Unlike `chan_page`, every
-    /// guest write to this page stays on the ordinary trapped BAR0 path.
+    /// The optional exact read-only window USERD pages. Unlike `chan_page`, every
+    /// guest write to them stays on the ordinary trapped BAR0 path.
     ro_chan_page: Option<std::sync::Arc<crate::display::ro_chan_page::RoChanPage>>,
 }
 
@@ -278,15 +278,18 @@ impl Bar0 {
         Ok(self)
     }
 
-    pub fn has_ro_chan_page(&self) -> bool {
-        self.ro_chan_page.is_some()
-    }
-
     /// Erase the old client's mapped register image before ending its backend.
     pub fn clear_ro_chan_page(&self) {
         if let Some(page) = &self.ro_chan_page {
             page.clear();
         }
+    }
+
+    /// Give the next client a file of its own for the pages the guest may only read
+    /// (`IntrPage::renew_ro`), before the reset that fills them again.
+    pub fn renew_read_only_pages(&self) -> Result<(), String> {
+        self.clear_ro_chan_page();
+        self.page.as_ref().map_or(Ok(()), |page| page.renew_ro())
     }
 
     /// End model activity after a terminal RO-page error. The caller keeps the
