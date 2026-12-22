@@ -98,6 +98,16 @@
 //!   64 KiB and tried again, at most [`SPARSE_REFUSALS_PER_SYNC`] times per sync; what
 //!   stays refused is not mirrored and faults, as every sparse range did before. Set-B
 //!   ranges and VA the layout cannot mirror are left out the same way.
+//!
+//! **ZCULL save buffers (zcull.rs, docs/research/zcull-bind-2026-10-13.md, 2026-10-13).** A
+//! host GR context may save its ZCULL tables into a guest buffer of this VA space at every
+//! context switch. The leases ([`ShadowVas::zcull`]) bind a context only while every byte of
+//! the buffer is a mirrored leaf ([`ShadowVas::covered`]), and every path that takes a host
+//! mapping away (a leaf's unmap, the whole run of a refused split, a region, sparse or run
+//! object freed whole, the teardown) takes the binding back first
+//! ([`ShadowVas::zcull_before_unmap`]): a save into an unmapped VA would be a GR MMU fault of
+//! that context on the host. Sparse VA is no leaf: a buffer with a sparse page is not bound,
+//! because its save would be dropped and its restore would load zeros.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -322,8 +332,10 @@ impl Layout {
 }
 
 /// The host RM calls the shadow makes, behind a trait so the plan logic runs against a fake
-/// host in the unit tests. [`HostMemory`] implements it with the RM escapes.
-pub trait ShadowHost {
+/// host in the unit tests. [`HostMemory`] implements it with the RM escapes. The ZCULL
+/// binding of a host GR context into this VA space is among them (zcull.rs): the shadow
+/// takes it back before it unmaps its range.
+pub trait ShadowHost: crate::zcull::Host {
     /// `NV50_MEMORY_VIRTUAL` fixed at `va` (hostmem.rs `alloc_virtual_fixed`).
     fn alloc_virtual_fixed(
         &mut self,
@@ -1413,6 +1425,36 @@ pub struct ShadowVas {
     /// comes and goes (a Windows process writes one 64 KiB PTE three times in half a
     /// second) replaces a region object once, not every time.
     sparse_units: BTreeSet<u64>,
+    /// The host GR contexts that save ZCULL into a guest buffer of this VAS (zcull.rs).
+    pub zcull: crate::zcull::Leases,
+    /// Lines of the leases for the next sync's notes.
+    zcull_notes: Vec<String>,
+}
+
+/// Whether the mirrored leaves `mapped` cover every byte of `[lo, hi)`: `Ok` describes them
+/// (count, the first leaf, how many are guest RAM); `Err(va)`: the first VA no host mapping
+/// of the shadow backs.
+fn covered_in(mapped: &BTreeMap<u64, MappedLeaf>, lo: u64, hi: u64) -> Result<String, u64> {
+    let mut at = lo;
+    let (mut leaves, mut sys, mut first) = (0usize, 0usize, None);
+    while at < hi {
+        match mapped.range(..=at).next_back() {
+            Some((va, m)) if at < va.saturating_add(m.leaf.size) => {
+                at = va.saturating_add(m.leaf.size);
+                leaves += 1;
+                sys += usize::from(matches!(m.leaf.target, Target::Sys(_)));
+                first.get_or_insert(m.leaf);
+            }
+            _ => return Err(at),
+        }
+    }
+    Ok(match first {
+        Some(l) => format!(
+            "{leaves} leaf/leaves, {sys} in guest RAM, first {:x?} size {:#x} kind {:#x}",
+            l.target, l.size, l.kind
+        ),
+        None => "empty".into(),
+    })
 }
 
 impl ShadowVas {
@@ -1671,6 +1713,8 @@ impl ShadowVas {
             gather_holds: Vec::new(),
             run_objs: BTreeMap::new(),
             sparse_units: BTreeSet::new(),
+            zcull: crate::zcull::Leases::default(),
+            zcull_notes: Vec::new(),
         }
     }
 
@@ -1721,6 +1765,7 @@ impl ShadowVas {
     /// object's VA range. The shadow forgets the region's runs and leaves. The owed
     /// invalidate of deferred calls is paid first ([`Self::free_virtual`]).
     fn free_region_whole<H: ShadowHost>(&mut self, h: &mut H, u: u64, hd: u32) -> usize {
+        self.zcull_before_unmap(&*h, u, u + REGION);
         let runs: Vec<u64> = self.runs.range(u..u + REGION).map(|(v, _)| *v).collect();
         for v in &runs {
             if let Some(r) = self.runs.remove(v) {
@@ -1912,8 +1957,11 @@ impl ShadowVas {
     }
 
     /// `RM_FREE` of virtual object `handle` over `[lo, end)` with the mappings made into it:
-    /// the shadow forgets its runs and leaves and returns the leaves as they were mapped.
+    /// the shadow forgets its runs and leaves and returns the leaves as they were mapped. A
+    /// ZCULL binding into the range is taken back first, also when the leaves come back later
+    /// in the sync: the context may run in between.
     fn free_with_mappings<H: ShadowHost>(&mut self, h: &mut H, lo: u64, end: u64, handle: u32, hold: bool) -> Vec<ToMap> {
+        self.zcull_before_unmap(&*h, lo, end);
         let o = SparseObj { end, handle };
         let runs: Vec<(u64, Run)> = self
             .runs
@@ -2140,6 +2188,29 @@ impl ShadowVas {
         )
     }
 
+    /// Whether every byte of `[lo, hi)` is a mirrored guest leaf (set A, mapped on the host);
+    /// `Err(va)`: the first gap.
+    pub fn covered(&self, lo: u64, hi: u64) -> Result<(), u64> {
+        covered_in(&self.mapped, lo, hi).map(|_| ())
+    }
+
+    /// Before host mappings in `[lo, hi)` go: the ZCULL bindings into the range are taken
+    /// back first (zcull.rs), under the host lock the unmap runs under.
+    fn zcull_before_unmap<H: ShadowHost>(&mut self, h: &H, lo: u64, hi: u64) {
+        if !self.zcull.is_empty() {
+            let n = self.zcull.before_unmap(h, lo, hi);
+            self.zcull_notes.extend(n);
+        }
+    }
+
+    /// A ZCULL request of the mirror (mirror.rs `Job::Zcull`), in order with this root's
+    /// plans: bound now when its range is mirrored, else by the plan that completes it.
+    pub fn zcull_request<H: ShadowHost>(&mut self, hm: &std::sync::Mutex<H>, op: crate::zcull::Op) -> Vec<String> {
+        let h = hm.lock().unwrap();
+        let mapped = &self.mapped;
+        self.zcull.request(&*h, op, &|lo, hi| covered_in(mapped, lo, hi))
+    }
+
     /// Unmap the mirrored leaves at `vas` (ascending): one NVOS47 per contiguous piece of
     /// a run; a piece that is not the whole run splits it (the RM keeps the rest mapped).
     /// A partial unmap the RM refuses unmaps the whole run; its other leaves are then no
@@ -2186,6 +2257,7 @@ impl ShadowVas {
         };
         let run_end = run_va + run.size;
         let whole = s == run_va && e == run_end;
+        self.zcull_before_unmap(&*hm, s, e);
         let st = self.rm_unmap(&*hm, &run, s, e - s);
         if st == sys::NV_OK && whole {
             self.drop_run(hm, run_va, run);
@@ -2233,6 +2305,7 @@ impl ShadowVas {
             if !whole {
                 // The RM refused the split: take the whole run down; the caller maps its
                 // other leaves again.
+                self.zcull_before_unmap(&*hm, run_va, run_end);
                 let st2 = self.rm_unmap(&*hm, &run, run_va, run.size);
                 if st2 != sys::NV_OK {
                     self.stats.unmap_failed += 1;
@@ -3036,6 +3109,13 @@ impl ShadowVas {
             let h = hm.lock().unwrap();
             self.settle(&*h);
         }
+        // A ZCULL lease that waited for its range is bound once this plan mapped it.
+        if self.zcull.waiting() {
+            let h = hm.lock().unwrap();
+            let mapped = &self.mapped;
+            let n = self.zcull.settle(&*h, &|lo, hi| covered_in(mapped, lo, hi));
+            self.zcull_notes.extend(n);
+        }
         if self.budget.live() < self.budget.limit {
             self.budget_logged = false;
         }
@@ -3068,6 +3148,7 @@ impl ShadowVas {
         self.stats.total_sync_us += us;
         let mut settle_notes = std::mem::take(&mut self.settle_notes);
         settle_notes.append(&mut self.fence_notes);
+        settle_notes.append(&mut self.zcull_notes);
         let changed = n_unmap > 0
             || n_map > 0
             || n_fail > 0
@@ -3319,6 +3400,9 @@ impl ShadowVas {
         if self.teardown_calls0.is_none() {
             self.teardown_calls0 = Some(self.calls);
         }
+        // No host context may still save into this VAS (its channels were freed before; a
+        // lease left over is taken back before the first mapping goes).
+        self.zcull_before_unmap(&*h, 0, u64::MAX);
         if !self.sparse.is_empty() {
             // Sparse objects whole, with the mappings made into them: about TEARDOWN_BATCH
             // mappings or objects per step.
@@ -3732,6 +3816,19 @@ mod tests {
         sparse_asked: Vec<(u64, u64)>,
         sparse_refuse: Vec<((u64, u64), u32)>,
         map_refuse: Vec<u64>,
+        /// The ZCULL BINDs: `(RM calls seen before it, channel, VA, mode)`.
+        zcull: RefCell<Vec<(usize, u32, u64, u32)>>,
+    }
+
+    impl crate::zcull::Host for FakeHost {
+        fn zcull_bind(&self, channel: u32, va: u64, mode: u32) -> u32 {
+            let at = self.seen.borrow().len();
+            self.zcull.borrow_mut().push((at, channel, va, mode));
+            sys::NV_OK
+        }
+        fn zcull_mode(&self, _channel: u32) -> (u32, u32) {
+            (sys::NV_OK, self.zcull.borrow().last().map_or(crate::zcull::MODE_NO_CTXSW, |b| b.3))
+        }
     }
 
     impl FakeHost {
@@ -4509,6 +4606,271 @@ mod tests {
     // ---- Gather descriptors for scattered sysmem stretches. ----
 
     const SYS: u64 = 0x7fff_0000_0000;
+
+    // ---- ZCULL save buffers (zcull.rs): bound while mirrored, taken back before an unmap. ----
+
+    use crate::zcull::{Op as ZOp, Request as ZRequest, State as ZState, MODE_NO_CTXSW, MODE_SEPARATE_BUFFER};
+
+    const Z_TSG: u32 = 0x8000_0010;
+    const Z_CH: u32 = 0x8000_0020;
+    /// The Windows guest's buffer VA (C151) and the TU106's save size.
+    const Z_VA: u64 = 0xbf000;
+    const Z_SIZE: u64 = 0x78600;
+
+    fn zreq(va: u64) -> ZRequest {
+        ZRequest { tsg: Z_TSG, channel: Z_CH, va, size: Z_SIZE, align: 0x1000, chid: 44 }
+    }
+
+    /// `pages` 4 KiB leaves from `va`, contiguous in the reservation.
+    fn zleaves(va: u64, pages: u64) -> Vec<(u64, u64, u64, u8)> {
+        (0..pages).map(|i| (va + i * 0x1000, BASE + va + i * 0x1000, 0x1000, 6)).collect()
+    }
+
+    /// The whole save extent must be mirrored before the host context is bound: a lease
+    /// that came first (a bind before the map, lazy plans) waits and the plan that completes
+    /// its range binds it, after the plan's maps.
+    #[test]
+    fn a_zcull_lease_is_bound_by_the_plan_that_maps_its_whole_range() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, false);
+        let n = s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+        assert!(n[0].contains("not bound yet: the shadow does not mirror 0xbf000"), "{n:?}");
+        // A mapped prefix (64 KiB of 0x79 pages) is not enough.
+        let (_, lines) = s.apply(&host, &plan_of(&zleaves(Z_VA, 0x10), &[]), &[]);
+        assert_eq!(s.covered(Z_VA, Z_VA + Z_SIZE), Err(0xcf000));
+        assert!(host.lock().unwrap().zcull.borrow().is_empty());
+        assert!(!lines.iter().any(|l| l.contains("zcull")), "one waiting line per request: {lines:?}");
+        let (changed, lines) = s.apply(&host, &plan_of(&zleaves(Z_VA, 0x79), &[]), &[]);
+        assert_eq!(s.covered(Z_VA, Z_VA + Z_SIZE), Ok(()));
+        let h = host.lock().unwrap();
+        // One BIND, with the guest's VA, after every RM call of the plan.
+        assert_eq!(h.zcull.borrow().as_slice(), &[(h.seen.borrow().len(), Z_CH, Z_VA, MODE_SEPARATE_BUFFER)]);
+        assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::Bound);
+        assert!(
+            changed
+                && lines.iter().any(|l| l.contains(
+                    "SEPARATE_BUFFER bound on the guest's buffer (121 leaf/leaves, 0 in guest RAM, first Fb(1000bf000) size 0x1000 kind 0x6)"
+                )),
+            "{lines:?}"
+        );
+    }
+
+    /// A lease whose range is mirrored already is bound at the request, and an unmap outside
+    /// the range leaves it alone.
+    #[test]
+    fn a_zcull_lease_on_a_mapped_range_is_bound_at_once_and_survives_other_unmaps() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, false);
+        let mut leaves = zleaves(Z_VA, 0x79);
+        leaves.push((0x1000, BASE + 0x1000, 0x1000, 6));
+        leaves.push((REGION + 0x1000, BASE + 0x40_0000, 0x1000, 6));
+        s.apply(&host, &plan_of(&leaves, &[]), &[]);
+        let n = s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+        assert!(n[0].contains("bound"), "{n:?}");
+        // The guest unmaps a page below the buffer and one in another region.
+        s.apply(&host, &plan_of(&zleaves(Z_VA, 0x79), &[0, REGION]), &[]);
+        let h = host.lock().unwrap();
+        assert_eq!(h.calls(Call::Unmap).len(), 2);
+        assert_eq!(h.zcull.borrow().len(), 1, "still bound");
+        assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::Bound);
+    }
+
+    /// The guest changes a leaf of the buffer (here: unmaps its last page): the host context
+    /// is taken back to NO_CTXSW before the RM unmap, and is not bound again when the page
+    /// comes back (its buffer then holds an older image).
+    #[test]
+    fn a_zcull_binding_is_taken_back_before_the_unmap_of_a_leaf_in_its_range() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, false);
+        s.apply(&host, &plan_of(&zleaves(Z_VA, 0x79), &[]), &[]);
+        s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+        let (changed, lines) = s.apply(&host, &plan_of(&zleaves(Z_VA, 0x78), &[]), &[]);
+        {
+            let h = host.lock().unwrap();
+            let z = h.zcull.borrow();
+            let seen = h.seen.borrow();
+            assert_eq!(z.len(), 2);
+            let (at, ch, va, mode) = z[1];
+            assert_eq!((ch, va, mode), (Z_CH, 0, MODE_NO_CTXSW));
+            // The next host call after the take-back is the unmap of the buffer's last page.
+            assert_eq!((seen[at].call, seen[at].va, seen[at].len), (Call::Unmap, 0x137000, 0x1000));
+            assert_eq!(seen.iter().filter(|c| c.call == Call::Unmap).count(), 1);
+        }
+        assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::TakenBack);
+        assert!(changed && lines.iter().any(|l| l.contains("taken back to NO_CTXSW before the shadow unmaps [0x137000, 0x138000)")), "{lines:?}");
+        // Mapped again: no new BIND for the same request.
+        s.apply(&host, &plan_of(&zleaves(Z_VA, 0x79), &[]), &[]);
+        assert_eq!(s.covered(Z_VA, Z_VA + Z_SIZE), Ok(()));
+        assert_eq!(host.lock().unwrap().zcull.borrow().len(), 2);
+    }
+
+    /// A partial unmap outside the buffer that the RM refuses takes the whole run down, the
+    /// buffer's leaves with it: the take-back comes before that second unmap.
+    #[test]
+    fn a_refused_split_takes_the_zcull_binding_back_before_the_whole_run_goes() {
+        let host = Mutex::new(FakeHost {
+            fail_unmap: vec![0x8f000],
+            ..Default::default()
+        });
+        let mut s = sv(false, false);
+        // One run of 0x80 pages from 0x10000; the buffer is its first 0x79 pages.
+        s.apply(&host, &plan_of(&zleaves(0x10000, 0x80), &[]), &[]);
+        assert_eq!(s.live_maps(), 1);
+        s.zcull_request(&host, ZOp::Want(zreq(0x10000)));
+        s.apply(&host, &plan_of(&zleaves(0x10000, 0x7f), &[]), &[]);
+        let h = host.lock().unwrap();
+        let z = h.zcull.borrow();
+        let seen = h.seen.borrow();
+        let unmaps: Vec<usize> = (0..seen.len()).filter(|i| seen[*i].call == Call::Unmap).collect();
+        assert_eq!(unmaps.len(), 2);
+        assert_eq!((seen[unmaps[0]].va, seen[unmaps[1]].va, seen[unmaps[1]].len), (0x8f000, 0x10000, 0x80000));
+        assert_eq!(z.len(), 2);
+        // Not before the refused unmap of the page outside the buffer, but before the run's.
+        assert_eq!((z[1].0, z[1].3), (unmaps[1], MODE_NO_CTXSW));
+        assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::TakenBack);
+    }
+
+    /// The guest empties the buffer's region and the shadow frees the region object with its
+    /// mappings in one call: the take-back comes before that free.
+    #[test]
+    fn a_region_freed_whole_takes_the_zcull_binding_back_first() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, false);
+        s.bulk_on = true;
+        s.coalesce = false;
+        s.apply(&host, &plan_of(&zleaves(Z_VA, 0x79), &[]), &[]);
+        assert_eq!(s.live_maps(), 0x79);
+        s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+        s.apply(&host, &plan_of(&[], &[0]), &[]);
+        let h = host.lock().unwrap();
+        let z = h.zcull.borrow();
+        let seen = h.seen.borrow();
+        assert_eq!(z.len(), 2);
+        assert_eq!((z[1].1, z[1].2, z[1].3), (Z_CH, 0, MODE_NO_CTXSW));
+        assert_eq!(seen[z[1].0].call, Call::ObjectFree);
+        assert!(seen.iter().all(|c| c.call != Call::Unmap), "one free, no per-run unmap");
+        assert!(h.live.borrow().is_empty());
+    }
+
+    /// A lease left on a VA space that is torn down (the mirror takes it back before it frees
+    /// the TSG's last host channel) is taken back before the teardown's first unmap.
+    #[test]
+    fn the_teardown_takes_a_left_over_zcull_binding_back_first() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, false);
+        s.apply(&host, &plan_of(&zleaves(Z_VA, 0x79), &[]), &[]);
+        s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+        let before = host.lock().unwrap().seen.borrow().len();
+        s.free(&host);
+        let h = host.lock().unwrap();
+        let z = h.zcull.borrow();
+        assert_eq!(z.len(), 2, "taken back once, not at every step");
+        assert_eq!((z[1].0, z[1].3), (before, MODE_NO_CTXSW));
+        assert_eq!(h.seen.borrow()[before].call, Call::Unmap);
+    }
+
+    /// The mirror's drop (the guest's unbind, the last host channel's free) and a new buffer
+    /// reach the host in order with the plans.
+    #[test]
+    fn a_zcull_drop_and_a_rebind_go_through_the_shadow() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, false);
+        let mut leaves = zleaves(Z_VA, 0x79);
+        leaves.extend(zleaves(REGION, 0x79));
+        s.apply(&host, &plan_of(&leaves, &[]), &[]);
+        s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+        s.zcull_request(&host, ZOp::Want(zreq(REGION)));
+        s.zcull_request(&host, ZOp::Drop { tsg: Z_TSG, why: "at the guest's unbind" });
+        let modes: Vec<(u64, u32)> = host.lock().unwrap().zcull.borrow().iter().map(|z| (z.2, z.3)).collect();
+        assert_eq!(
+            modes,
+            vec![(Z_VA, MODE_SEPARATE_BUFFER), (0, MODE_NO_CTXSW), (REGION, MODE_SEPARATE_BUFFER), (0, MODE_NO_CTXSW)]
+        );
+        assert!(s.zcull.is_empty());
+        // Nothing is left to take back when the buffer is unmapped afterwards.
+        s.apply(&host, &plan_of(&[], &[0, REGION]), &[]);
+        assert_eq!(host.lock().unwrap().zcull.borrow().len(), 4);
+    }
+
+    /// A buffer the guest mapped over sparse VA lives in the sparse object. When the object
+    /// goes (part of its range is no longer sparse) the buffer's leaves lose their host
+    /// mappings with it and come back later in the same sync: the binding is taken back
+    /// before that free, and stays taken back.
+    #[test]
+    fn a_zcull_binding_is_taken_back_before_the_sparse_object_under_it_is_freed() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        let (lo, hi) = (Z_VA, Z_VA + 0x79000);
+        let range = [(0x1_0000, REGION)];
+        s.apply(&host, &sparse_plan(&[], &[], &range), &[]);
+        // The guest maps its buffer into the range: into the object, no object made.
+        let around = [(0x1_0000, lo), (hi, REGION)];
+        s.apply(&host, &sparse_plan(&zleaves(lo, 0x79), &[], &around), &[]);
+        let obj = s.sparse_container(lo, hi).map(|(_, hd, sparse)| (hd, sparse)).unwrap();
+        assert!(obj.1);
+        s.zcull_request(&host, ZOp::Want(zreq(lo)));
+        assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::Bound);
+        // The last page of the range turns invalid in the guest; the buffer's unit has no
+        // change of its own.
+        let less = [(0x1_0000, lo), (hi, REGION - 0x1000)];
+        let (_, lines) = s.apply(&host, &sparse_plan(&[], &[], &less), &[]);
+        let h = host.lock().unwrap();
+        let (z, seen) = (h.zcull.borrow(), h.seen.borrow());
+        assert_eq!(z.len(), 2, "taken back once: {z:?}");
+        assert_eq!((z[1].1, z[1].2, z[1].3), (Z_CH, 0, MODE_NO_CTXSW));
+        assert_eq!(seen[z[1].0].call, Call::ObjectFree, "the next host call is the object's free");
+        assert_eq!(s.covered(lo, hi), Ok(()), "the leaves are mapped again");
+        assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::TakenBack);
+        assert!(lines.iter().any(|l| l.contains("taken back to NO_CTXSW before the shadow unmaps")), "{lines:?}");
+    }
+
+    /// A sparse page arrives beside the buffer (the region object is replaced by run
+    /// objects), then inside the VA of the run that holds the buffer (the run object is
+    /// replaced): the first takes the binding back before the region object goes. A buffer
+    /// with a sparse page in it is never bound: its save would be dropped there.
+    #[test]
+    fn a_zcull_binding_does_not_survive_a_region_or_run_object_replaced_for_sparse_va() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        // The buffer and 7 pages behind it, one run.
+        s.apply(&host, &plan_of(&zleaves(Z_VA, 0x80), &[]), &[]);
+        s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+        s.apply(&host, &sparse_plan(&[], &[], &[(0x1f_0000, REGION)]), &[]);
+        {
+            let h = host.lock().unwrap();
+            let (z, seen) = (h.zcull.borrow(), h.seen.borrow());
+            assert_eq!((z.len(), z[1].3), (2, MODE_NO_CTXSW));
+            assert_eq!((seen[z[1].0].call, s.sparse_stats.converted), (Call::ObjectFree, 1));
+        }
+        // A new guest request for the same buffer (it rebinds): bound on the run object.
+        s.zcull_request(&host, ZOp::Drop { tsg: Z_TSG, why: "at the guest's unbind" });
+        s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+        assert_eq!((s.zcull.get(Z_TSG).unwrap().state, s.run_objs.len()), (ZState::Bound, 1));
+        // The last page of the run (outside the buffer) turns sparse: the run object goes.
+        let gone = Z_VA + 0x7f000;
+        let more = [(gone, gone + 0x1000), (0x1f_0000, REGION)];
+        s.apply(&host, &sparse_plan(&zleaves(Z_VA, 0x7f), &[], &more), &[]);
+        {
+            let h = host.lock().unwrap();
+            let (z, seen) = (h.zcull.borrow(), h.seen.borrow());
+            assert_eq!((z.len(), z[3].3), (4, MODE_NO_CTXSW), "{z:?}");
+            assert_eq!(seen[z[3].0].call, Call::ObjectFree, "before the run object's free");
+            assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::TakenBack);
+            assert_eq!(s.covered(Z_VA, Z_VA + Z_SIZE), Ok(()));
+        }
+        // A page of the buffer sparse: a new request waits.
+        s.zcull_request(&host, ZOp::Drop { tsg: Z_TSG, why: "at the guest's unbind" });
+        let hole = Z_VA + 0x40000;
+        let leaves: Vec<_> = zleaves(Z_VA, 0x7f).into_iter().filter(|l| l.0 != hole).collect();
+        let more = [(hole, hole + 0x1000), more[0], more[1]];
+        s.apply(&host, &sparse_plan(&leaves, &[], &more), &[]);
+        s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+        assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::Waiting);
+        assert_eq!(host.lock().unwrap().zcull.borrow().len(), 4, "no BIND");
+        // The guest maps the page: that plan binds.
+        s.apply(&host, &sparse_plan(&zleaves(Z_VA, 0x7f), &[], &more[1..]), &[]);
+        assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::Bound);
+    }
 
     /// Sysmem 4 KiB leaves `(va, iova)` of registered descriptor 7 (IOVA base `SYS`).
     fn splan_of(leaves: &[(u64, u64)], units: &[u64]) -> Plan {

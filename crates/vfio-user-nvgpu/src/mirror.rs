@@ -31,6 +31,12 @@
 //! c1 of cuda-path.md §4.1): the host RM builds the GR context of a mirror channel from
 //! its own golden image.
 //!
+//! The guest's ZCULL context-switch binding (`GR_CTXSW_ZCULL_BIND`, zcull.rs) is applied to
+//! the host GR context of its TSG: `zcull_sync` at the guest's control and at every build
+//! commit, as jobs of the shadow root (the worker binds while the shadow mirrors the whole
+//! buffer and takes the binding back before it unmaps any of it), and `zcull_before_free`
+//! before a host channel of that TSG is freed.
+//!
 //! Provenance: every host object is `host` (created here on the guest's behalf); every
 //! address handed to the host is the guest's, unchanged (`guest`), after the check that
 //! it lies inside the reservation.
@@ -1015,6 +1021,9 @@ struct HostTsg {
     gfxp: Option<OwnedGfxp>,
     /// Steps 0 and 1 of the GR preemption fix (preempt.rs) on a GR TSG.
     preempt: TsgPreempt,
+    /// The ZCULL lease the shadow worker holds for this TSG's GR context (zcull.rs); it
+    /// names a live host channel of the TSG, so it goes or moves before that channel does.
+    zcull: Option<crate::zcull::Sent>,
 }
 
 /// Apply the latest accepted request and schedule under the caller's HostMemory lock.
@@ -2472,6 +2481,20 @@ pub struct Mirror {
     pub gfxp_no_slot: u64,
     /// Steps 0 and 1 of the GR preemption fix (preempt.rs): the counters of the exit summary.
     preempt: crate::preempt::Stats,
+    /// `CARAXES_ZCULL_BIND=1` (zcull.rs [`crate::zcull::ENV`]): the guest's ZCULL binding is
+    /// applied to its host GR context. Off: recorded only, every host context stays in
+    /// NO_CTXSW (a Windows guest's Fire Strike ran into TDRs with it on, 2026-10-13).
+    zcull_on: bool,
+    /// The ZCULL leases' counters, shared with every shadow VAS on the worker (zcull.rs).
+    zcull_stats: Arc<crate::zcull::Stats>,
+    /// The host's ZCULL save size and alignment (`FIFO_GET_ENGINE_CONTEXT_PROPERTIES` of
+    /// engine 8), read once; `Some(None)`: the host did not answer.
+    zcull_props: Option<Option<(u64, u64)>>,
+    /// By guest GR context owner: the guest request (zcull.rs `Recorded::seq`) last handed
+    /// to a host context. A later host context of the same guest context is not bound to it.
+    zcull_applied: BTreeMap<(u32, u32), u64>,
+    /// Guest requests not applied to a rebuilt host context (the stale rule).
+    zcull_stale: u64,
     /// Guest roots whose shadow VAS was handed to the teardown: the FB store drops their
     /// cached walks ([`Mirror::take_reaped_roots`]; before, a walk cache of up to 4M leaves
     /// stayed for every context that ever ran).
@@ -2621,6 +2644,23 @@ impl Mirror {
             gfxp_bound: 0,
             gfxp_no_slot: 0,
             preempt: crate::preempt::Stats::default(),
+            zcull_on: {
+                let on = std::env::var(crate::zcull::ENV).as_deref() == Ok("1");
+                eprintln!(
+                    "vfio-user-nvgpu: zcull: the guest's GR_CTXSW_ZCULL_BIND is {} [{}]",
+                    if on {
+                        "applied to its host GR context while the shadow mirrors the buffer"
+                    } else {
+                        "recorded only (off): host contexts stay in NO_CTXSW"
+                    },
+                    crate::zcull::ENV
+                );
+                on
+            },
+            zcull_stats: Default::default(),
+            zcull_props: None,
+            zcull_applied: BTreeMap::new(),
+            zcull_stale: 0,
             reaped_roots: Vec::new(),
             released_roots: Vec::new(),
             exhausted: Default::default(),
@@ -3924,6 +3964,7 @@ impl Mirror {
             match crate::shadow::ShadowVas::new(&mut h, self.map_budget.clone(), &layout) {
                 Ok(mut sv) => {
                     sv.comp = self.comp.clone();
+                    sv.zcull = crate::zcull::Leases::new(self.zcull_stats.clone());
                     notes.push(format!(
                         "shadow: host-managed VAS {:#x} for guest root {root:#x}, VAS start {:#x}{}{}{} in {} us [host]",
                         sv.vas,
@@ -4471,6 +4512,7 @@ impl Mirror {
                 timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
+                zcull: None,
             });
             if made && t.handle != handle {
                 notes.push(format!(
@@ -4587,9 +4629,12 @@ impl Mirror {
         }
         // The ring: after the root's jobs up to its newest doorbell (plans submitted during
         // the build) and while no hold names the root, as for a built channel.
+        // Also after the jobs this commit submitted for the root: a ZCULL binding recorded
+        // before the build is on the host context before its first work (zcull.rs).
+        let ring_seq = pb.ring_seq.max(self.worker.seqs.last_of(pb.root));
         let ring = crate::ringgate::HeldRing {
             root: Some(pb.root),
-            target: crate::invgate::Target::Roots(vec![(pb.root, pb.ring_seq)]),
+            target: crate::invgate::Target::Roots(vec![(pb.root, ring_seq)]),
             since: Instant::now(),
             doorbells: pb.doorbells,
         };
@@ -4773,6 +4818,9 @@ impl Mirror {
         {
             notes.extend(self.guest_preemption_set(reg, pb.tsg_guest));
         }
+        // The guest's ZCULL binding of this TSG's GR context (zcull.rs): a BIND before the
+        // host context existed is applied now.
+        notes.extend(self.zcull_sync(reg, key));
         // Engine objects the guest allocated during the build.
         for (handle, class, params) in &pb.late_objects {
             notes.extend(self.add_engine_object(chid, *handle, *class, params));
@@ -5393,6 +5441,232 @@ impl Mirror {
         self.preempt.summary()
     }
 
+    /// The host's ZCULL save size and alignment (zcull.rs [`crate::zcull::ENGINE_ID`]):
+    /// what a host context writes from the bound VA at a context switch. Read once.
+    fn zcull_props(&mut self) -> Option<(u64, u64)> {
+        if let Some(p) = self.zcull_props {
+            return p;
+        }
+        let (status, size, align) = {
+            let h = self.hm.lock().unwrap();
+            let mut p = [0u8; 12];
+            p[..4].copy_from_slice(&crate::zcull::ENGINE_ID.to_le_bytes());
+            let status = h.control(h.device(), 0x0080_1707, &mut p);
+            (
+                status,
+                u64::from(u32::from_le_bytes(p[8..12].try_into().unwrap())),
+                u64::from(u32::from_le_bytes(p[4..8].try_into().unwrap())),
+            )
+        };
+        eprintln!(
+            "vfio-user-nvgpu: zcull: host save area (FIFO_GET_ENGINE_CONTEXT_PROPERTIES engine {:#x}): status {status:#x}, size {size:#x}, alignment {align:#x} [host read]",
+            crate::zcull::ENGINE_ID
+        );
+        let props = (status == sys::NV_OK && size != 0 && align != 0).then_some((size, align));
+        // A refusal may be transient (as the global sizes): asked again at the next use.
+        if status == sys::NV_OK || status == sys::NV_ERR_NOT_SUPPORTED {
+            self.zcull_props = Some(props);
+        }
+        props
+    }
+
+    /// The live host channels of host TSG `key` that run on a shadow root, as the lease's
+    /// candidates, and that root.
+    fn zcull_members(&self, reg: &Registry, key: TsgKey) -> (Vec<crate::zcull::Member>, Option<u64>) {
+        let mut root = None;
+        let members = self
+            .channels
+            .iter()
+            .filter(|(_, hc)| hc.tsg == key && hc.shadow_root.is_some())
+            .map(|(chid, hc)| {
+                root = root.or(hc.shadow_root);
+                crate::zcull::Member {
+                    chid: *chid,
+                    h_channel: reg
+                        .channel(*chid)
+                        .filter(|c| c.generation == hc.generation)
+                        .map_or(0, |c| c.h_object),
+                    host: hc.handle,
+                }
+            })
+            .collect();
+        (members, root)
+    }
+
+    /// Bring the ZCULL lease of host TSG `key` in line with the guest's record (zcull.rs
+    /// [`crate::zcull::sync_step`]): at the guest's BIND ([`Self::guest_zcull_bind`], which
+    /// waits for the worker) and at every build commit of the TSG (the channel's first ring
+    /// waits for the job, [`Self::commit_build`]). The job goes to the shadow worker in order
+    /// with the root's plans. A take-back is waited for here (the guest's unbind, or another
+    /// buffer in place of a lease): when the guest's control returns, the host context no
+    /// longer saves into the old buffer, as on the card; the guest may free and reuse its
+    /// memory at once.
+    fn zcull_sync(&mut self, reg: &Registry, key: TsgKey) -> Option<String> {
+        use crate::zcull::{Op, Sent, Step};
+        if !self.zcull_on {
+            return None;
+        }
+        let gr = v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1);
+        let t = self.tsgs.get(&key).filter(|t| t.engine == gr)?;
+        let (tsg, guest, lease) = (t.handle, t.guest, t.zcull);
+        let record = reg.zcull(guest);
+        if record.is_none() {
+            self.zcull_applied.remove(&guest);
+        }
+        let (members, root) = self.zcull_members(reg, key);
+        let applied = self.zcull_applied.get(&guest).copied();
+        // The size is asked only when a binding is wanted.
+        let props = match record.and_then(|r| r.bind.separate()) {
+            Some(_) if !members.is_empty() => self.zcull_props(),
+            _ => None,
+        };
+        match crate::zcull::sync_step(tsg, record, &members, lease, applied, props) {
+            Step::Keep => None,
+            Step::Want(req, seq) => {
+                let root = root?;
+                // A lease on another root (the TSG's channels moved): taken back there.
+                if let Some(old) = lease.filter(|s| s.root != root) {
+                    self.worker.submit(Job::Zcull(old.root, Op::Drop { tsg, why: "for another shadow root" }));
+                    self.worker.wait_root(old.root);
+                }
+                self.worker.submit(Job::Zcull(root, Op::Want(req)));
+                // In place of a lease: the old buffer is released before the guest goes on.
+                if lease.is_some() {
+                    self.worker.wait_root(root);
+                }
+                self.zcull_applied.insert(guest, seq);
+                if let Some(t) = self.tsgs.get_mut(&key) {
+                    t.zcull = Some(Sent { seq, req, root });
+                }
+                Some(format!(
+                    "zcull: tsg {key} (guest {:#x}/{:#x}, host TSG {tsg:#x}): request {seq} for [{:#x}, {:#x}) through chid {} (host {:#x}) handed to the shadow worker of root {root:#x}: bound while the shadow mirrors the range [host]",
+                    guest.0,
+                    guest.1,
+                    req.va,
+                    req.va.saturating_add(req.size),
+                    req.chid,
+                    req.channel
+                ))
+            }
+            Step::Drop(why) => {
+                let old = self.tsgs.get_mut(&key).and_then(|t| t.zcull.take())?;
+                let t0 = Instant::now();
+                self.worker.submit(Job::Zcull(old.root, Op::Drop { tsg, why }));
+                self.worker.wait_root(old.root);
+                Some(format!(
+                    "zcull: tsg {key} (guest {:#x}/{:#x}, host TSG {tsg:#x}): taken back {why}, applied by the shadow worker of root {:#x} in {} us before the guest's control returns [host]",
+                    guest.0,
+                    guest.1,
+                    old.root,
+                    t0.elapsed().as_micros()
+                ))
+            }
+            Step::Stale(seq) => {
+                self.zcull_stale += 1;
+                let line = format!(
+                    "zcull: tsg {key} (guest {:#x}/{:#x}, host TSG {tsg:#x}): request {seq} was handed to an earlier host context; this one stays in NO_CTXSW (the buffer holds that context's image) until the guest binds anew [host]",
+                    guest.0, guest.1
+                );
+                eprintln!("vfio-user-nvgpu: {line}");
+                Some(line)
+            }
+            Step::NoSize => Some(format!(
+                "zcull: tsg {key} (guest {:#x}/{:#x}, host TSG {tsg:#x}): the host's ZCULL save size is unknown; NO_CTXSW kept [host]",
+                guest.0, guest.1
+            )),
+        }
+    }
+
+    /// The guest's `GR_CTXSW_ZCULL_BIND` was recorded for guest TSG (or bare channel)
+    /// `guest` (ctrl.rs): apply it to its host GR context. `None` when no host TSG stands
+    /// for it yet: its first build commit applies the record.
+    ///
+    /// Synchronous, as on the card: the guest mapped its buffer before the BIND, so the
+    /// root is planned first, and the worker has applied the plan and the lease when this
+    /// returns. The guest's next work then runs with the binding (or the take-back) in place.
+    pub fn guest_zcull_bind(&mut self, reg: &Registry, gm: &mut GpuMem, guest: (u32, u32)) -> Option<String> {
+        if !self.zcull_on {
+            return None;
+        }
+        let key = self.tsg_standing_for(guest)?;
+        let root = self.zcull_members(reg, key).1;
+        let t0 = Instant::now();
+        let mut notes = Vec::new();
+        if let Some(r) = root.filter(|_| reg.zcull(guest).is_some_and(|z| z.bind.separate().is_some())) {
+            notes.extend(self.shadow_resync(reg, gm, Some(r)));
+        }
+        let line = self.zcull_sync(reg, key);
+        if let Some(r) = root {
+            self.worker.wait_root(r);
+        }
+        line.map(|l| format!("{l}; applied in {} us before the reply", t0.elapsed().as_micros()))
+    }
+
+    /// Before host channel `chid` is freed: the ZCULL lease of its TSG moves to another
+    /// live member, or the binding is taken back with the TSG's last host channel (zcull.rs
+    /// [`crate::zcull::free_step`]). The worker is waited for: afterwards nothing names the
+    /// dying handle, and the host context no longer saves into the guest's buffer.
+    fn zcull_before_free(&mut self, chid: u32, notes: &mut Vec<String>) {
+        use crate::zcull::{FreeStep, Op};
+        let Some(hc) = self.channels.get(&chid) else {
+            return;
+        };
+        let (key, dying) = (hc.tsg, hc.handle);
+        let Some(lease) = self.tsgs.get(&key).and_then(|t| t.zcull) else {
+            return;
+        };
+        let others: Vec<crate::zcull::Member> = self
+            .channels
+            .iter()
+            .filter(|(c, o)| **c != chid && o.tsg == key && o.shadow_root == Some(lease.root))
+            .map(|(c, o)| crate::zcull::Member { chid: *c, h_channel: 0, host: o.handle })
+            .collect();
+        let tsg = lease.req.tsg;
+        match crate::zcull::free_step(&lease, dying, &others) {
+            FreeStep::Keep => return,
+            FreeStep::Move(req) => {
+                self.worker.submit(Job::Zcull(lease.root, Op::Want(req)));
+                if let Some(t) = self.tsgs.get_mut(&key) {
+                    t.zcull = Some(crate::zcull::Sent { req, ..lease });
+                }
+                notes.push(format!(
+                    "zcull: tsg {key} (host TSG {tsg:#x}): lease moved from host channel {dying:#x} (chid {chid}) to {:#x} (chid {}) before its free [host]",
+                    req.channel, req.chid
+                ));
+            }
+            FreeStep::Drop => {
+                self.worker.submit(Job::Zcull(
+                    lease.root,
+                    Op::Drop { tsg, why: "before the TSG's last host channel is freed" },
+                ));
+                if let Some(t) = self.tsgs.get_mut(&key) {
+                    t.zcull = None;
+                }
+                notes.push(format!(
+                    "zcull: tsg {key} (host TSG {tsg:#x}): taken back before host channel {dying:#x} (chid {chid}), its last, is freed [host]"
+                ));
+            }
+        }
+        self.worker.wait_root(lease.root);
+    }
+
+    /// Whether the guest's ZCULL binding is applied to host contexts ([`crate::zcull::ENV`]).
+    pub fn zcull_enabled(&self) -> bool {
+        self.zcull_on
+    }
+
+    /// The exit summary's ZCULL line of the host contexts (zcull.rs).
+    pub fn zcull_summary(&self) -> String {
+        if !self.zcull_on {
+            return format!("zcull, host GR contexts: binding off ({}=1 applies the guest's)", crate::zcull::ENV);
+        }
+        format!(
+            "{}; {} request(s) not applied to a rebuilt host context (NO_CTXSW kept)",
+            self.zcull_stats.summary(),
+            self.zcull_stale
+        )
+    }
+
     /// RM teardown idles the exact mirrored target, harvests its final GPGet and releases
     /// its host-owned context. Once eviction starts, an error leaves the context present
     /// but not ready, so no new guest work can be published to it.
@@ -5845,6 +6119,7 @@ impl Mirror {
                 timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
+                zcull: None,
             },
         );
         Ok(handle)
@@ -6902,6 +7177,9 @@ impl Mirror {
         self.settle_build(chid, notes);
         // Step 0 at teardown (preempt.rs): the live modes, before an owned GFXP set unbinds.
         self.preempt_teardown_read(chid, notes);
+        // The TSG's ZCULL lease names a live host channel: taken back, or moved to another
+        // member, before this one goes (zcull.rs).
+        self.zcull_before_free(chid, notes);
         // The owned-GFXP set belongs to the TSG's context: it goes with the TSG's last host
         // channel (or its 3D object, `free_host_objects`).
         if let Some(key) = self.channels.get(&chid).map(|hc| hc.tsg) {
@@ -7426,6 +7704,9 @@ enum Job {
     /// A host RM call in order with root's plans, then the release of a ring hold
     /// (ringgate.rs `RingGate::hold`).
     Call(u64, HostCall, Option<u64>),
+    /// A ZCULL lease request for a host GR context on root's shadow VAS (zcull.rs), in
+    /// order with root's plans: the worker knows what the shadow maps.
+    Zcull(u64, crate::zcull::Op),
 }
 
 /// A host RM call the worker runs ([`Job::Call`]): its trace lines.
@@ -7435,7 +7716,8 @@ impl Job {
     /// The shadow root the job belongs to.
     fn root(&self) -> u64 {
         match self {
-            Job::Create(r, _) | Job::Free(r) | Job::Coverage(r, _, _, _) | Job::Call(r, _, _) => *r,
+            Job::Create(r, _) | Job::Free(r) | Job::Coverage(r, _, _, _) | Job::Call(r, _, _)
+            | Job::Zcull(r, _) => *r,
             Job::Apply(plan, _) => plan.root,
         }
     }
@@ -7679,6 +7961,12 @@ impl ShadowWorker {
                             }
                             lines
                         }
+                        Job::Zcull(root, op) => match spaces.get_mut(&root) {
+                            Some(sv) => sv.zcull_request(&hm, op),
+                            None => vec![format!(
+                                "zcull: {op:x?} for shadow root {root:#x} dropped: its VAS is gone [host]"
+                            )],
+                        },
                         Job::Coverage(root, start, end, reply) => {
                             let answer = spaces.get(&root).map_or_else(
                                 || format!("unknown shadow root {root:#x}"),
@@ -8668,7 +8956,7 @@ mod tests {
     fn timeslice_host(reg: &Registry, guest: (u32, u32)) -> HostTsg {
         HostTsg { handle: 0x700, vas: (1, 0x20), engine: 1, guest,
             generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None,
-            gfxp: None, preempt: TsgPreempt::default() }
+            gfxp: None, preempt: TsgPreempt::default(), zcull: None }
     }
 
     #[test]
@@ -8875,6 +9163,44 @@ mod tests {
     /// The video engines by `NV2080_ENGINE_TYPE` (NVDEC0 0x13, NVENC0 0x1b on 610 and
     /// 615) and the chip's video classes: TU106 has NVC4B0 and NVC4B7, and the copy and
     /// compute classes are no video classes (fail closed on the channel).
+    /// The guest's ZCULL BIND names an application's client and channel in its payload (the
+    /// RPC's caller is the guest kernel's client): it is recorded for the GR context owner of
+    /// that channel, the TSG (zcull.rs), and goes with it.
+    #[test]
+    fn a_guest_zcull_bind_is_recorded_for_the_gr_context_of_its_channel() {
+        use crate::zcull::{bind_params, Bind, MODE_NO_CTXSW, MODE_SEPARATE_BUFFER};
+        let gpfifo = crate::fixture::rtx2070().chip.data().channel.gpfifo;
+        let bind = |channel: u32, va: u64, mode: u32| Bind::decode(&bind_params(1, channel, va, mode)).unwrap();
+        let mut reg = registry();
+        reg.record_alloc(1, 0x10, 0x30, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(Some(22)));
+        reg.record_alloc(1, 0x30, 0x40, gpfifo, &channel_params(24, None));
+        reg.record_alloc(1, 0x30, 0x41, gpfifo, &channel_params(25, None));
+        reg.record_alloc(1, 0x10, 0x50, gpfifo, &channel_params(4, Some(7))); // bare
+        let (_, _, guest) = tsg_key_of(&reg, reg.channel(24).unwrap());
+        assert_eq!(reg.zcull(guest), None);
+        let (g, rec, new) = reg.record_zcull(&bind(0x40, 0xbf000, MODE_SEPARATE_BUFFER)).unwrap();
+        assert_eq!((g, new, rec.bind.separate()), (guest, true, Some(0xbf000)));
+        // The TSG's other channel names the same context: the same request.
+        let (g, again, new) = reg.record_zcull(&bind(0x41, 0xbf000, MODE_SEPARATE_BUFFER)).unwrap();
+        assert_eq!((g, new, again.seq), (guest, false, rec.seq));
+        // A bare channel is its own context owner.
+        let (_, _, bare) = tsg_key_of(&reg, reg.channel(4).unwrap());
+        let (g, _, _) = reg.record_zcull(&bind(0x50, 0x1e6000, MODE_SEPARATE_BUFFER)).unwrap();
+        assert_eq!(g, bare);
+        // The cleanup's unbind replaces the record; an unknown channel records nothing.
+        let (_, unbound, new) = reg.record_zcull(&bind(0x40, 0, MODE_NO_CTXSW)).unwrap();
+        assert!(new && unbound.bind.separate().is_none());
+        assert!(reg.record_zcull(&bind(0x99, 0xbf000, MODE_SEPARATE_BUFFER)).is_none());
+        let s = reg.zcull_summary().unwrap();
+        assert!(s.contains("4 SEPARATE_BUFFER, 1 NO_CTXSW, 0 GLOBAL (1 unresolved); 2 guest record(s)"), "{s}");
+        // Freed with the guest objects.
+        reg.record_free(1, 0x30);
+        assert_eq!(reg.zcull(guest), None);
+        assert!(reg.zcull(bare).is_some());
+        reg.record_free(1, 0x50);
+        assert_eq!(reg.zcull(bare), None);
+    }
+
     #[test]
     fn video_engines_and_classes() {
         let chip = crate::fixture::rtx2070().chip.data();
@@ -9228,6 +9554,7 @@ mod tests {
                 timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
+                zcull: None,
             })]);
             let plan = reg.vas_rehomes_for_free(OWNER.0, freed_object);
             assert_eq!(plan, vec![(OWNER, vec![FIRST_HEIR, LAST_HEIR])]);

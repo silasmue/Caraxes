@@ -1165,9 +1165,13 @@ impl BootModel {
         if let Some(m) = &self.ctrl.mirror {
             s.push(m.summary());
             s.push(m.preemption_summary());
+            s.push(m.zcull_summary());
         }
         if let Some(p) = self.ctrl.channels.preemption_summary() {
             s.push(p);
+        }
+        if let Some(z) = self.ctrl.channels.zcull_summary() {
+            s.push(z);
         }
         if let Some(p) = &self.ctrl.channels.tokens {
             s.push(p.summary());
@@ -3049,6 +3053,12 @@ impl BootModel {
                         if cmd == crate::recorded::FIFO_WINDOWS_1111 {
                             let line = self.kmd_runlist_note(mem, w(v::RM_CONTROL_H_CLIENT), params);
                             notes.push(line);
+                        }
+                        // A recorded ZCULL BIND is on the host context (or taken back from
+                        // it) before the reply, as on the card (zcull.rs).
+                        if cmd == v::CMD_GR_CTXSW_ZCULL_BIND {
+                            let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+                            notes.extend(self.ctrl.zcull_apply(&mut gm));
                         }
                         if self.rusd.enabled() && a.status == rpc::NV_OK {
                             if cmd == v::CMD_INTERNAL_INIT_USER_SHARED_DATA {

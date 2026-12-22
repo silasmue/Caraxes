@@ -67,6 +67,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_DEFERRED_CONTEXT", Open, "off", "1: deferred context execution (Windows)"),
     var("CARAXES_FB_ZERO_BASED", Open, "off", "1: the guest FB starts at 0 as on the card (Windows)"),
     var("CARAXES_SHADOW_FENCE", Open, "off", "1: shadow VA spaces fence the guest RM's kernel range (Windows)"),
+    var("CARAXES_ZCULL_BIND", Open, "off", "1: the guest's ZCULL context-switch binding applied to its host GR context (Windows Fire Strike: TDRs, zcull-bind-2026-10-13.md)"),
     var("CARAXES_WIN_ACKS", Open, "off", "1: four controls the KMD needs acknowledged (Windows)"),
     var("CARAXES_WIN_DISPLAY_QUERIES", Open, "off", "1: the KMD's display queries answered (Windows)"),
     var("CARAXES_RUSD", Open, "off", "1: the RM user shared data page kept as GSP-RM keeps it (Windows)"),
