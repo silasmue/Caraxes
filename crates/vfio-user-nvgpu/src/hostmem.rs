@@ -1372,9 +1372,9 @@ impl HostMemory {
             params.as_mut_ptr() as usize as sys::NvP64
         };
         p.pRightsRequested = 0usize as sys::NvP64;
-        // SAFETY: NVOS64 is the escape ABI; `params` is the class's parameter block as
-        // the guest sent it (validated by the guest RM) or as this crate built it, and
-        // RM derives the size from the class.
+        // SAFETY: NVOS64 is the escape ABI; `params` is the class's whole parameter block,
+        // which this crate built (the guest's: `alloc_engine_object`), and RM derives the
+        // size from the class.
         if unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_ALLOC, &mut p) }.is_err() {
             return Err(0xFFFF_FFFF);
         }
@@ -1385,6 +1385,20 @@ impl HostMemory {
         self.gpa_mappings_frozen |= !matches!(what, "os-event" | "usermode");
         self.live.push((parent, h, what));
         Ok(h)
+    }
+
+    /// An engine object of the guest's `class` on host channel `channel`, with the guest's
+    /// parameters in a block of the host class's size (classes.rs `engine_params`).
+    pub fn alloc_engine_object(
+        &mut self,
+        channel: u32,
+        class: u32,
+        params: &[u8],
+        what: &'static str,
+    ) -> Result<u32, Status> {
+        let class = crate::board::host_class_of(class);
+        let mut p = crate::classes::engine_params(class, params)?;
+        self.alloc_object(channel, class, &mut p, what)
     }
 
     /// `alloc_object` inside one CAP_SYS_ADMIN window (D12). Turing derives a channel's

@@ -1874,8 +1874,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
         let mut engine_map = BTreeMap::new();
         let mut refused = None;
         for (guest_handle, class, params) in &b.objects {
-            let mut p = params.clone();
-            let r = lock().alloc_object(channel, crate::board::host_class_of(*class), &mut p, "shadow-engine");
+            let r = lock().alloc_engine_object(channel, *class, params, "shadow-engine");
             match r {
                 Ok(oh) => {
                     notes.push(format!(
@@ -6035,8 +6034,7 @@ impl Mirror {
             let mut objects = Vec::new();
             let mut engine_map = BTreeMap::new();
             for (guest_handle, class, params) in ch.engine_objects_with_handles() {
-                let mut p = params.to_vec();
-                match h.alloc_object(handle, crate::board::host_class_of(class), &mut p, "engine-object") {
+                match h.alloc_engine_object(handle, class, params, "engine-object") {
                     Ok(oh) => {
                         notes.push(format!(
                             "chid {chid}: host object class {class:#x}{} {oh:#x} ({} bytes of the guest's params) [host]",
@@ -6254,12 +6252,11 @@ impl Mirror {
                 "chid {chid}: video object {class:#x} deferred until the guest's context page has left the shadow [host]"
             ));
         }
-        let mut p = params.to_vec();
         let r = self
             .hm
             .lock()
             .unwrap()
-            .alloc_object(hc.handle, crate::board::host_class_of(class), &mut p, "engine-object");
+            .alloc_engine_object(hc.handle, class, params, "engine-object");
         Some(match r {
             Ok(oh) => {
                 hc.objects.push((class, oh));
@@ -6318,8 +6315,7 @@ impl Mirror {
                 true,
             );
         }
-        let mut p = params;
-        let oh = match h.alloc_object(handle, crate::board::host_class_of(class), &mut p, "video-object") {
+        let oh = match h.alloc_engine_object(handle, class, &params, "video-object") {
             Ok(oh) => oh,
             Err(e) => {
                 return (

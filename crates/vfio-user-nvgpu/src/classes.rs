@@ -32,6 +32,7 @@
 
 use crate::chip::ChipData;
 use crate::gspmem::{NV_ERR_INVALID_CLASS, NV_ERR_NOT_SUPPORTED};
+use crate::msgq::NV_ERR_INVALID_PARAM_STRUCT;
 
 /// Classes of the database the device refuses, with the status and the reason.
 pub const REFUSED: &[(u32, u32, &str)] = &[
@@ -78,9 +79,73 @@ pub fn refusal(chip: &ChipData, class: u32, under_channel: bool) -> Option<(u32,
     ))
 }
 
+/// Bytes of the parameter block the host RM reads for an engine object of `class` under a
+/// channel: RM takes the size from the class and is not told the caller's
+/// (rmapi/param_copy.c:302-323, resource_list.h of 620.85.02). `None`: no class the mirror
+/// allocates on a host channel for the guest.
+fn engine_params_size(class: u32) -> Option<usize> {
+    match (class, class & 0xFF) {
+        // FERMI_TWOD_A, KEPLER_ and BLACKWELL_INLINE_TO_MEMORY: NV_GR_ALLOCATION_PARAMETERS.
+        (0x902D | 0xA140 | 0xCD40, _) => Some(16),
+        // GF100_DISP_SW (NV9072_ALLOCATION_PARAMETERS), GF100_TIMED_SEMAPHORE_SW (none),
+        // NV50_DEFERRED_API_CLASS (NV5080_ALLOC_PARAMS).
+        (0x9072, _) => Some(12),
+        (0x9074, _) => Some(0),
+        (0x5080, _) => Some(1),
+        // Every generation numbers its engines alike. 3D and compute: NV_GR_ALLOCATION_PARAMETERS;
+        // copy: NVB0B5_ALLOCATION_PARAMETERS; NVDEC, NVENC, NVJPG and OFA: three words each.
+        (0xB000.., 0x97 | 0xC0) => Some(16),
+        (0xB000.., 0xB5) => Some(8),
+        (0xB000.., 0xB0 | 0xB7 | 0xD1 | 0xFA) | (0xCED0, _) => Some(12),
+        _ => None,
+    }
+}
+
+/// The guest's parameters of an engine object as the host RM reads them: the class's whole
+/// block, zeros after a shorter one; none stay none (RM takes its defaults). A class that is
+/// no engine object, and a block longer than the class's, is refused.
+pub fn engine_params(class: u32, guest: &[u8]) -> Result<Vec<u8>, u32> {
+    let size = engine_params_size(class).ok_or(NV_ERR_INVALID_CLASS)?;
+    if guest.len() > size {
+        return Err(NV_ERR_INVALID_PARAM_STRUCT);
+    }
+    let mut p = guest.to_vec();
+    if !p.is_empty() {
+        p.resize(size, 0);
+    }
+    Ok(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parameter block handed to the host RM is always the class's size.
+    #[test]
+    fn engine_parameters_have_the_class_size() {
+        for (class, size) in [
+            (0xC597, 16), (0xC5C0, 16), (0x902D, 16), (0xA140, 16), (0xC5B5, 8), (0xC4B0, 12),
+            (0xC4B7, 12), (0x9072, 12), (0x5080, 1), (0xCEC0, 16), (0xCAB5, 8), (0xCFFA, 12),
+        ] {
+            assert_eq!(engine_params(class, &[]), Ok(vec![]), "{class:#x}");
+            let full = vec![7u8; size];
+            assert_eq!(engine_params(class, &full), Ok(full.clone()), "{class:#x}");
+            let short = engine_params(class, &full[..size.div_ceil(2)]).unwrap();
+            assert_eq!(short.len(), size, "{class:#x}");
+            assert!(short[size.div_ceil(2)..].iter().all(|b| *b == 0));
+            assert_eq!(
+                engine_params(class, &vec![7u8; size + 1]),
+                Err(NV_ERR_INVALID_PARAM_STRUCT),
+                "{class:#x}"
+            );
+        }
+        assert_eq!(engine_params(0x9074, &[]), Ok(vec![]));
+        assert_eq!(engine_params(0x9074, &[0]), Err(NV_ERR_INVALID_PARAM_STRUCT));
+        // Context DMAs, events, memory, the software test class: no engine objects.
+        for class in [0x0002, 0x0005, 0x0078, 0x0079, 0x007D, 0x007E, 0x0040, 0x90CC, 0xA06C, 0xC46F, 0xC076] {
+            assert_eq!(engine_params(class, &[0; 8]), Err(NV_ERR_INVALID_CLASS), "{class:#x}");
+        }
+    }
 
     fn tu106() -> &'static ChipData {
         crate::fixture::rtx2070().chip.data()
