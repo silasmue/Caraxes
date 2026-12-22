@@ -525,6 +525,14 @@ impl FePage {
         })
     }
 
+    /// Whether the reactor must look for the guest's stores: a marker waits for its
+    /// `CORE_RESET`, or the page is mapped writable (none of its accesses trapped yet).
+    pub fn expects_a_store(&self) -> bool {
+        !self.exact_readonly()
+            && (self.stats.routed.load(Ordering::Relaxed) == 0
+                || self.marker_ns.load(Ordering::Relaxed) != 0)
+    }
+
     /// Whether the reactor should keep spinning: a marker is outstanding and recent, so
     /// the guest's `CORE_RESET` is seen within one iteration.
     pub fn busy(&self, now: Instant) -> bool {

@@ -99,6 +99,8 @@ pub struct Device {
     guest_token_writes: u64,
     /// MSI re-arm ioeventfd (`CARAXES_MSI_REARM_IOEVENTFD=1`): wakeups and guest writes.
     rearm_wakeups: u64,
+    /// The display clock takes the kicks of the kick page ([`Device::set_clock_kicks`]).
+    clock_kicks: bool,
     /// Posted doorbells are being rung (`ring_posted`): a guest-signal handler reached from
     /// one of them does not ring the newer ones before the older ones left.
     ringing_posted: bool,
@@ -1087,6 +1089,7 @@ impl Device {
             guest_token_rings: 0,
             guest_token_writes: 0,
             rearm_wakeups: 0,
+            clock_kicks: false,
             ringing_posted: false,
             rearm_writes: 0,
             mirror_writes_unsynced: 0,
@@ -2378,6 +2381,20 @@ impl Device {
         crate::display::chan_page::poll(&page, |base, put| self.display_kick_from_page(base, put))
     }
 
+    /// The display clock takes the kicks from now on (engine.rs `KICKS_ENV`).
+    pub fn set_clock_kicks(&mut self) {
+        self.clock_kicks = true;
+    }
+
+    /// Before a trapped BAR0 write: the flips the guest wrote to memory before it. With the
+    /// reactor they waited at most a millisecond, with the display clock up to a frame, and
+    /// a core UPDATE or a control request must find them done.
+    fn take_display_kicks(&mut self) {
+        if self.clock_kicks && self.bar0.chan_page().is_some_and(|p| p.waiting()) {
+            self.poll_display_kicks();
+        }
+    }
+
     /// The display kick page's reactor found a `PUT` change (display/chan_page.rs,
     /// docs/caraxes/intr-page.md §12.3): run the kick as the trapped write did, then the
     /// steps after a BAR0 write. Returns the channel's `GET`.
@@ -2647,6 +2664,7 @@ impl ServerBackend for Device {
                 None
             }
             VFIO_PCI_BAR0_REGION_INDEX => {
+                self.take_display_kicks();
                 self.poll_rpc_ioeventfd(offset);
                 match self.bar0.write(&mut self.cfg, &self.mem, offset, data) {
                     WriteEffect::Mirror => {
@@ -3184,6 +3202,25 @@ mod tests {
                 Some(0xcf)
             );
         }
+    }
+
+    /// With the display clock taking the kicks, a trapped BAR0 write finds the flips the
+    /// guest wrote before it done; without, they wait for the reactor as before.
+    #[test]
+    fn a_trapped_write_takes_the_flips_before_it() {
+        use crate::display::WIN_USERD;
+        let f = LegacyKickFixture::new("ordered");
+        f.page.write(WIN_USERD, &8u32.to_le_bytes());
+        let mut d = f.device.lock().unwrap();
+        d.region_write(VFIO_PCI_BAR0_REGION_INDEX, 0x70_0000, &[0; 4]).unwrap();
+        assert_eq!(f.page.read32(WIN_USERD + 4), 0, "the reactor's");
+        d.set_clock_kicks();
+        d.region_write(VFIO_PCI_BAR0_REGION_INDEX, 0x70_0000, &[0; 4]).unwrap();
+        assert_eq!(f.page.read32(WIN_USERD + 4), 8);
+        assert!(!f.page.waiting());
+        d.region_write(VFIO_PCI_BAR0_REGION_INDEX, 0x70_0000, &[0; 4]).unwrap();
+        assert_eq!(d.bar0.boot().unwrap().ctrl.display.channels[&WIN_USERD].kicks, 1, "once");
+        drop(d);
     }
 
     #[test]

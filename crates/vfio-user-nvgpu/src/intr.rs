@@ -214,7 +214,8 @@ impl IntrShared {
         self.signal_msi_locked()
     }
 
-    fn wake_reactor(&self) {
+    /// Wake the interrupt page's reactor from a blocking wait.
+    pub fn wake_reactor(&self) {
         use std::io::Write;
         if let Some(w) = self.page.lock().unwrap().as_mut() {
             let _ = w.write_all(&1u64.to_ne_bytes());

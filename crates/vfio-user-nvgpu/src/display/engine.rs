@@ -216,6 +216,54 @@ pub struct Ticker {
     raise_for_ack: AtomicU64,
     raise_for_wake: AtomicU64,
     next_due: AtomicU64,
+    /// The flips the guest wrote to memory ([`KICKS_ENV`]).
+    kicks: Mutex<Option<Arc<Kicks>>>,
+    /// [`now_ns`] of the last immediate (tearing) flip, 0 for none.
+    immediate_ns: AtomicU64,
+    /// Times the clock took waiting flips, and times it left them to the reactor because
+    /// the device lock stayed taken.
+    pub kicks_taken: AtomicU64,
+    pub kicks_left: AtomicU64,
+}
+
+/// `1`: the display clock takes the flips the guest wrote to the kick page (chan_page.rs)
+/// before its tick, and the reactor sleeps longer while it expects no store of the
+/// guest (intr_page.rs `PageHook::max_block_ms`). Off, the reactor looks for both at least
+/// every millisecond.
+pub const KICKS_ENV: &str = "CARAXES_CLOCK_KICKS";
+
+/// `CARAXES_CLOCK_KICKS`; refused without the interrupt page, whose reactor it relieves.
+pub fn clock_kicks_requested(v: Option<&str>, page_on: bool) -> Result<bool, String> {
+    match v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("0") {
+        "0" | "off" => Ok(false),
+        "1" | "on" if page_on => Ok(true),
+        "1" | "on" => Err(format!("{KICKS_ENV}=1 needs the interrupt page (--host-exec)")),
+        v => Err(format!("{KICKS_ENV}={v:?}: 0 or 1")),
+    }
+}
+
+/// The reactor's longest wait then, in milliseconds: the period of the interrupt page's
+/// watchdog (intr_page.rs `Config::retrigger`).
+pub const RELAXED_WAIT_MS: i32 = 10;
+
+/// The clock looks for waiting flips half a period, a quarter and this long before a tick
+/// (`Ticker::next_look`). The last look leaves time for the kick, which held the device for
+/// 161 to 426 us on average (runs of 2026-12-22); a flip written after it is latched one tick
+/// later. The earlier ones take most flips while there is time: with the last one alone, the
+/// scheduler made the clock pay for that work with a late tick.
+const KICK_LEAD_NS: u64 = 1_000_000;
+/// The pause between two tries for the device lock.
+const KICK_RETRY: Duration = Duration::from_micros(50);
+/// An immediate flip completes when it is taken, not at a tick: this long after one the
+/// reactor keeps looking for the next every millisecond ([`Ticker::paced`]).
+const IMMEDIATE_HOLD_NS: u64 = 100_000_000;
+
+/// The flips waiting in the window channels' USERD pages.
+pub struct Kicks {
+    /// Whether one waits; takes no lock.
+    pub waiting: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Run the waiting ones; false when the device lock is taken.
+    pub take: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// A log2 histogram of microseconds: bucket `b` holds values in `[2^(b-1), 2^b)`, bucket 0
@@ -270,11 +318,13 @@ impl Hist {
     }
 }
 
-/// The display clock's own timing: how late each firing tick ran against the tick it
-/// served, and how long the driver held it.
+/// The display clock's own timing: how late it woke for each tick it waited for, and how
+/// long the driver held it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickTiming {
     pub late: Hist,
+    /// Ticks that passed while no head had work, fired when work came: not late wake-ups.
+    pub caught_up: u64,
     pub driver: Hist,
     /// The engine's catch-up inside the driver (display/mod.rs `Display::tick`); the
     /// rest of the driver's time is the wait for the device lock and the trace.
@@ -333,6 +383,57 @@ impl Ticker {
 
     pub fn set_scoped_driver(&self, driver: Arc<ScopedDriver>) {
         *self.driver.lock().unwrap() = Some(driver);
+    }
+
+    /// Look for the guest's flips in memory before every tick from now on.
+    pub fn set_kicks(&self, kicks: Kicks) {
+        *self.kicks.lock().unwrap() = Some(Arc::new(kicks));
+    }
+
+    /// Whether the guest's flips can wait for a tick: a head scans out and no immediate flip
+    /// came lately.
+    pub fn paced(&self) -> bool {
+        let immediate = self.immediate_ns.load(Ordering::Relaxed);
+        self.heads.iter().any(|t| t.period_ns.load(Ordering::SeqCst) != 0)
+            && (immediate == 0 || now_ns().saturating_sub(immediate) > IMMEDIATE_HOLD_NS)
+    }
+
+    /// The first look for waiting flips after `now`, over the ticks of every active head,
+    /// and until when the clock may try to take them (the last look's end is its tick).
+    fn next_look(&self, now: u64) -> Option<(u64, u64)> {
+        let look = |t: &TickHead| {
+            let (p, t0) = (t.period_ns.load(Ordering::SeqCst), t.t0_ns.load(Ordering::SeqCst));
+            let past = now.saturating_sub(t0).checked_div(p)?;
+            let tick = if now < t0 { t0 } else { t0 + (past + 1) * p };
+            let lead = KICK_LEAD_NS.min(p / 8);
+            let before = |ns| tick.saturating_sub(ns);
+            [before(p / 2), before(p / 4), before(lead), tick + p / 2]
+                .into_iter()
+                .find(|&l| l > now)
+                .map(|l| (l, l + lead))
+        };
+        self.heads.iter().filter_map(look).min()
+    }
+
+    /// Take the waiting flips. While the device lock is taken the clock tries again until
+    /// `by`, then leaves them to the reactor, which waits for the lock. Returns whether flips
+    /// were taken.
+    fn take_kicks(&self, kicks: &Kicks, by: u64) -> bool {
+        if !(kicks.waiting)() {
+            return false;
+        }
+        while !(kicks.take)() {
+            if now_ns() + KICK_RETRY.as_nanos() as u64 >= by {
+                self.kicks_left.fetch_add(1, Ordering::Relaxed);
+                if let Some(intr) = self.intr() {
+                    intr.wake_reactor();
+                }
+                return false;
+            }
+            std::thread::sleep(KICK_RETRY);
+        }
+        self.kicks_taken.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Vblank enabled or disabled on head `h` by a guest store in the display page.
@@ -407,6 +508,9 @@ impl Ticker {
             "display clock: ticks fired late against their due time: {}",
             t.late.describe()
         );
+        if t.caught_up > 0 {
+            s.push_str(&format!("; {} passed without work and fired when some came", t.caught_up));
+        }
         if t.driver.n > 0 {
             s.push_str(&format!(
                 "; driver (device lock and catch-up): {}",
@@ -415,6 +519,13 @@ impl Ticker {
         }
         if t.catch_up.n > 0 {
             s.push_str(&format!("; catch-up alone: {}", t.catch_up.describe()));
+        }
+        if self.kicks.lock().unwrap().is_some() {
+            s.push_str(&format!(
+                "; flips taken from memory {} time(s), left to the reactor {} time(s)",
+                self.kicks_taken.load(Ordering::Relaxed),
+                self.kicks_left.load(Ordering::Relaxed)
+            ));
         }
         s
     }
@@ -507,6 +618,8 @@ impl Ticker {
     fn run(&self) {
         let mut last = [u64::MAX; MAX_HEADS];
         let mut polled = 0u64;
+        // The next look for waiting flips (`next_look`).
+        let mut look: Option<(u64, u64)> = None;
         loop {
             let now = now_ns();
             if now >= polled + 100_000_000 {
@@ -515,7 +628,6 @@ impl Ticker {
             }
             let mut next: Option<u64> = None;
             let mut fire = false;
-            let mut due = 0u64;
             for (h, t) in self.heads.iter().enumerate() {
                 let p = t.period_ns.load(Ordering::SeqCst);
                 let work = t.want.load(Ordering::SeqCst) || t.vblank.load(Ordering::SeqCst);
@@ -532,7 +644,6 @@ impl Ticker {
                     // A tick passed since the last raise for this head.
                     if last[h] != u64::MAX || n > 0 {
                         fire = true;
-                        due = due.max(t0 + n * p);
                     }
                     last[h] = n;
                 }
@@ -540,12 +651,29 @@ impl Ticker {
                 next = Some(next.map_or(d, |x: u64| x.min(d)));
             }
             if fire {
-                let late = now.saturating_sub(due) / 1000;
-                self.timing.lock().unwrap().late.add(late);
+                let planned = self.next_due.load(Ordering::Relaxed);
+                let mut timing = self.timing.lock().unwrap();
+                if planned != 0 && planned <= now {
+                    timing.late.add((now - planned) / 1000);
+                } else {
+                    timing.caught_up += 1;
+                }
+                drop(timing);
                 self.fire();
             }
-            let now = now_ns();
             self.next_due.store(next.unwrap_or(0), Ordering::Release);
+            let kicks = self.kicks.lock().unwrap().clone();
+            if let Some(kicks) = kicks {
+                let now = now_ns();
+                let due = look.filter(|l| l.0 <= now);
+                look = self.next_look(now);
+                if due.is_some_and(|(_, by)| self.take_kicks(&kicks, by)) {
+                    // The flips are the next tick's work: plan again.
+                    continue;
+                }
+                next = next.into_iter().chain(look.map(|l| l.0)).min();
+            }
+            let now = now_ns();
             match next {
                 Some(d) if d > now => std::thread::park_timeout(Duration::from_nanos(d - now)),
                 Some(_) => {}
@@ -1735,6 +1863,9 @@ impl Engine {
         win.updates += 1;
         win.pending.push_back(flip);
         let live = win.head.is_some_and(|h| self.heads[h].active);
+        if immediate && live {
+            ticker().immediate_ns.store(now_ns(), Ordering::Relaxed);
+        }
         if immediate || !live {
             let tick = win.head.map_or(0, |h| self.heads[h].ticks);
             let io = &mut DeviceIo { fb: &mut *fb, mem };
@@ -2732,6 +2863,179 @@ mod tests {
         }
         assert!(n.load(Ordering::Relaxed) >= 5);
         assert_eq!(t.driven.load(Ordering::Relaxed), n.load(Ordering::Relaxed));
+    }
+
+    /// A clock that takes waiting flips, over a head with a 20 ms period: the flips waiting
+    /// now, whether the device lock is taken, and what happened when, in order.
+    struct KickClock {
+        clock: Arc<Ticker>,
+        waiting: Arc<AtomicBool>,
+        locked: Arc<AtomicBool>,
+        log: Arc<Mutex<Vec<(&'static str, u64)>>>,
+    }
+
+    fn kick_clock(intr: Option<Arc<IntrShared>>) -> KickClock {
+        let clock = Arc::new(Ticker::default());
+        *clock.intr.lock().unwrap() = intr;
+        let (waiting, locked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (w, w2, d, l) = (waiting.clone(), waiting.clone(), locked.clone(), log.clone());
+        let me = Arc::downgrade(&clock);
+        clock.set_kicks(Kicks {
+            waiting: Box::new(move || w.load(Ordering::SeqCst)),
+            take: Box::new(move || {
+                if d.load(Ordering::SeqCst) {
+                    return false;
+                }
+                l.lock().unwrap().push(("take", now_ns()));
+                w2.store(false, Ordering::SeqCst);
+                // What `Engine::sync_ticker` does for a queued flip.
+                me.upgrade().unwrap().set_want(0, true);
+                true
+            }),
+        });
+        let (l, me) = (log.clone(), Arc::downgrade(&clock));
+        clock.set_driver(Arc::new(move || {
+            l.lock().unwrap().push(("tick", now_ns()));
+            me.upgrade().unwrap().set_want(0, false);
+            false
+        }));
+        clock.set_head(0, 20_000_000, now_ns());
+        let me = clock.clone();
+        std::thread::spawn(move || me.run());
+        KickClock { clock, waiting, locked, log }
+    }
+
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The clock takes a flip the guest wrote to memory on a head with nothing else to do,
+    /// and runs a tick after it. Nobody has to wake the clock for it, and it does not touch
+    /// the device without one.
+    #[test]
+    fn the_clock_takes_waiting_flips_before_its_tick() {
+        let k = kick_clock(None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(k.log.lock().unwrap().is_empty(), "no flip, no work");
+        for n in 1..=5 {
+            k.waiting.store(true, Ordering::SeqCst);
+            let ticks = |l: &[(&str, u64)]| l.iter().filter(|e| e.0 == "tick").count();
+            eventually("the flip was not taken", || {
+                let l = k.log.lock().unwrap();
+                k.clock.kicks_taken.load(Ordering::Relaxed) == n && l.last().is_some_and(|e| e.0 == "tick")
+            });
+            let l = k.log.lock().unwrap();
+            assert!(ticks(&l) >= n as usize);
+            let takes: Vec<u64> = l.iter().filter(|e| e.0 == "take").map(|e| e.1).collect();
+            assert_eq!(takes.len(), n as usize);
+            assert!(l.last().unwrap().1 >= takes[n as usize - 1], "the tick follows");
+        }
+        assert_eq!(k.clock.kicks_left.load(Ordering::Relaxed), 0);
+    }
+
+    /// While someone holds the device the clock does not wait for it: the flips go to
+    /// the reactor, which is woken for them, and the ticks go on.
+    #[test]
+    fn a_taken_device_leaves_the_flips_to_the_reactor() {
+        use std::io::Read;
+        let intr = IntrShared::new();
+        let page = crate::intr_page::IntrPage::create(
+            16 << 20,
+            0x00B8_1000,
+            crate::fixture::rtx2070().chip.data().identity,
+            intr.clone(),
+            crate::intr_page::Config::default(),
+        )
+        .unwrap();
+        let (mut hook, wake) = crate::intr_page::PageHook::new(page).unwrap();
+        intr.attach_page(wake.try_clone().unwrap());
+        let mut wake = wake;
+        let k = kick_clock(Some(intr));
+        k.clock.set_vblank(0, true);
+        k.locked.store(true, Ordering::SeqCst);
+        k.waiting.store(true, Ordering::SeqCst);
+        eventually("the flips stay with the clock", || {
+            k.clock.kicks_left.load(Ordering::Relaxed) >= 2
+        });
+        let mut b = [0u8; 8];
+        assert_eq!(wake.read(&mut b).unwrap(), 8, "the reactor wakes for them");
+        crate::poll::Hook::drain_wake(&mut hook);
+        let driven = k.clock.driven.load(Ordering::Relaxed);
+        eventually("the clock stopped", || k.clock.driven.load(Ordering::Relaxed) > driven + 1);
+        assert!(k.log.lock().unwrap().iter().all(|e| e.0 == "tick"));
+        // The lock is free again: the clock takes them.
+        k.locked.store(false, Ordering::SeqCst);
+        eventually("never taken", || k.clock.kicks_taken.load(Ordering::Relaxed) >= 1);
+    }
+
+    /// Without an active head there is no tick to take flips for, and while immediate flips
+    /// come they do not wait for one: the reactor keeps looking every millisecond.
+    #[test]
+    fn flips_are_paced_by_an_active_head_without_immediate_flips() {
+        let t = Ticker::default();
+        assert!(!t.paced());
+        assert_eq!(t.next_look(5), None);
+        // Ticks at 1000, 16001000, ...: a look 8, 4 and 1 ms before each.
+        t.set_head(1, 16_000_000, 1_000);
+        assert!(t.paced());
+        assert_eq!(t.next_look(500), Some((8_001_000, 9_001_000)), "none before the first tick");
+        assert_eq!(t.next_look(1_000), Some((8_001_000, 9_001_000)));
+        assert_eq!(t.next_look(8_001_000), Some((12_001_000, 13_001_000)));
+        assert_eq!(t.next_look(12_001_001), Some((15_001_000, 16_001_000)), "until the tick");
+        assert_eq!(t.next_look(15_001_000), Some((24_001_000, 25_001_000)));
+        assert_eq!(t.next_look(16_001_000), Some((24_001_000, 25_001_000)));
+        // The earliest of two heads; a short period shortens the last look.
+        t.set_head(0, 1_000_000, 0);
+        assert_eq!(t.next_look(8_600_000), Some((8_750_000, 8_875_000)));
+        assert_eq!(t.next_look(8_750_000), Some((8_875_000, 9_000_000)));
+        t.immediate_ns.store(now_ns().max(1), Ordering::Relaxed);
+        assert!(!t.paced());
+        t.immediate_ns.store(now_ns().saturating_sub(2 * IMMEDIATE_HOLD_NS).max(1), Ordering::Relaxed);
+        assert!(t.paced() || now_ns() < 2 * IMMEDIATE_HOLD_NS);
+        t.set_head(0, 0, 0);
+        t.set_head(1, 0, 0);
+        assert!(!t.paced());
+
+        assert_eq!(clock_kicks_requested(None, true), Ok(false));
+        assert_eq!(clock_kicks_requested(Some("0"), false), Ok(false));
+        assert_eq!(clock_kicks_requested(Some("1"), true), Ok(true));
+        assert!(clock_kicks_requested(Some("1"), false).unwrap_err().contains("needs"));
+        assert!(clock_kicks_requested(Some("2"), true).is_err());
+    }
+
+    /// An immediate flip on a live head tells the clock (process-wide), a paced one does not.
+    #[test]
+    fn an_immediate_flip_keeps_the_reactor_looking() {
+        let mut fb = FakeFb::new(16 << 20);
+        let mut e = engine_with_head(&mut fb);
+        let mem = GuestMemory::new();
+        let t = e.heads[0].t0_ns + 1_000;
+        e.window_method(0, W_SET_PRESENT_CONTROL, 1 << 4);
+        e.window_update(0, t, &mut fb, &mem);
+        assert!(!e.window_busy(0));
+        assert_ne!(ticker().immediate_ns.load(Ordering::Relaxed), 0);
+    }
+
+    /// Only a tick the clock waited for counts as late; one that passed before the work
+    /// came is counted apart.
+    #[test]
+    fn a_tick_without_work_is_not_a_late_one() {
+        let t = Arc::new(Ticker::default());
+        t.set_driver(Arc::new(|| false));
+        // Tick 1 passed a third of the clock's age ago, tick 2 comes a third of it from now.
+        eventually("the clock runs", || now_ns() > 300_000_000);
+        t.set_head(0, now_ns() / 3 * 2, 0);
+        t.set_want(0, true);
+        let me = t.clone();
+        std::thread::spawn(move || me.run());
+        eventually("no tick", || t.driven.load(Ordering::Relaxed) > 0);
+        let timing = t.timing();
+        assert_eq!((timing.late.n, timing.caught_up), (0, 1));
     }
 
     /// With a driver, a tick raises the vector only while the display's interrupt line is

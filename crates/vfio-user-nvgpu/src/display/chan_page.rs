@@ -159,6 +159,15 @@ impl ChanPage {
         }
     }
 
+    /// Whether the next drain finds something. Takes no lock: the drain samples again
+    /// under the Device lock.
+    pub fn waiting(&self) -> bool {
+        (0..PAGES).any(|i| {
+            self.maps[i].word(0).load(Ordering::Acquire) != self.seen[i].load(Ordering::Acquire)
+                || self.maps[i].word(4).load(Ordering::Acquire) != self.get[i].load(Ordering::Acquire)
+        })
+    }
+
     /// Called only within the Device-locked drain. A GET the guest stored is
     /// restored and counted; captured PUTs never leave that drain.
     fn scan(&self) -> Vec<Kick> {
@@ -243,7 +252,7 @@ impl ChanPage {
         }
         let k = l(&s.kicks);
         format!(
-            "display kick page: BAR0 [{:#x}, {:#x}); {} kick(s) run by the reactor, mean {} us, max {} us; {} PUT write(s) in a page without a channel; inconsistencies: {}\n",
+            "display kick page: BAR0 [{:#x}, {:#x}); {} kick(s) run, mean {} us, max {} us; {} PUT write(s) in a page without a channel; inconsistencies: {}\n",
             BASE,
             BASE + PAGES as u64 * PAGE,
             k,
@@ -315,20 +324,25 @@ mod tests {
             (b == w6).then_some(put)
         };
         assert!(!poll(&p, &driver));
+        assert!(!p.waiting());
         p.write(w6, &0x140u32.to_le_bytes());
+        assert!(p.waiting());
         p.write(w6, &0x180u32.to_le_bytes());
         assert!(poll(&p, &driver));
         assert_eq!(seen.lock().unwrap().as_slice(), &[(w6, 0x180)]);
         assert_eq!(p.read32(w6 + 4), 0x180);
+        assert!(!p.waiting());
         assert!(!poll(&p, &driver));
         // A GET store is restored.
         p.write(w6 + 4, &0u32.to_le_bytes());
+        assert!(p.waiting());
         assert!(!poll(&p, &driver));
         assert_eq!(p.read32(w6 + 4), 0x180);
         // A page without a channel.
         p.write(0x69_7000, &0x40u32.to_le_bytes());
         assert!(poll(&p, &driver));
         assert_eq!(p.stats.no_channel.load(Ordering::Relaxed), 1);
+        assert!(!p.waiting(), "left for the channel's allocation");
         assert!(p.summary().contains("1 guest store(s) to GET restored"));
         assert!(p.summary().contains("2 kick(s) run") || p.summary().contains("1 kick(s) run"));
     }

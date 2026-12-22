@@ -1470,6 +1470,9 @@ pub struct PageHook {
         Arc<crate::display::chan_page::ChanPage>,
         Arc<crate::display::chan_page::Driver>,
     )>,
+    /// The longest blocking wait while no store of the guest is expected, and whether the
+    /// display lets it (`CARAXES_CLOCK_KICKS=1`, display/engine.rs `Ticker::paced`).
+    relaxed: Option<(i32, Box<dyn Fn() -> bool + Send>)>,
     /// From a display raise to the reactor's wake-up for it (a blocked reactor only).
     pub raise_wake: Arc<Mutex<crate::display::engine::Hist>>,
     wake: File,
@@ -1496,6 +1499,7 @@ impl PageHook {
                 inv: None,
                 um: None,
                 kicks: None,
+                relaxed: None,
                 raise_wake: Arc::new(Mutex::new(Default::default())),
                 wake,
                 iterations: 0,
@@ -1539,6 +1543,23 @@ impl PageHook {
         self
     }
 
+    /// Block up to `ms` while no store of the guest is expected and `paced` holds: the
+    /// display clock takes the kicks then.
+    pub fn with_relaxed_wait(mut self, ms: i32, paced: Box<dyn Fn() -> bool + Send>) -> Self {
+        self.relaxed = Some((ms, paced));
+        self
+    }
+
+    /// Whether the guest may be about to store what must be seen within a millisecond: the
+    /// ack or re-enable of a pending vector, a trigger or doorbell in a page, an enable in a
+    /// display page whose stores do not trap.
+    fn expects_a_store(&self) -> bool {
+        self.inv.is_some()
+            || self.um.is_some()
+            || self.page.lock().model.leaf.iter().any(|&l| l != 0)
+            || self.fe.as_ref().is_some_and(|f| f.expects_a_store())
+    }
+
     /// Own the usermode page: publish its clock every iteration, scan the channels for
     /// each doorbell written to it (`driver`).
     pub fn with_usermode(
@@ -1575,9 +1596,12 @@ impl crate::poll::Hook for PageHook {
         if let Some((p, d)) = &self.um {
             work |= crate::um_page::poll(p, d.as_ref());
         }
-        if let Some((_, d)) = &self.kicks {
-            // The driver locks the device before sampling any guest PUT.
-            work |= d();
+        if let Some((p, d)) = &self.kicks {
+            // The driver locks the device before sampling any guest PUT. Relaxed, only for
+            // one that waits, so that a spinning reactor leaves the device to the vCPUs.
+            if self.relaxed.is_none() || p.waiting() {
+                work |= d();
+            }
         }
         self.iterations = self.iterations.wrapping_add(1);
         if woken || self.iterations % TICK_ITERATIONS == 0 {
@@ -1597,7 +1621,10 @@ impl crate::poll::Hook for PageHook {
     }
 
     fn max_block_ms(&self) -> i32 {
-        self.page.config.sleep_ms
+        match &self.relaxed {
+            Some((ms, paced)) if paced() && !self.expects_a_store() => *ms,
+            _ => self.page.config.sleep_ms,
+        }
     }
 
     fn wake_fd(&self) -> Option<RawFd> {
@@ -2412,6 +2439,72 @@ mod tests {
         let n = msis.into_inner();
         assert!(n <= 4 * ROUNDS, "{mode:?}: {n} MSIs for {} raises", 4 * ROUNDS);
         assert_eq!(shared.direct_scans.load(Ordering::Relaxed), 4 * ROUNDS);
+    }
+
+    /// The relaxed wait (`CARAXES_CLOCK_KICKS=1`): long only while the display clock paces
+    /// the flips, no vector waits for the guest's ack and the display page's stores trap;
+    /// without the switch it is the page's own millisecond.
+    #[test]
+    fn the_reactor_sleeps_longer_while_it_expects_no_store() {
+        use crate::display::fe_page::FePage;
+        use crate::poll::Hook;
+        let (p, shared, _msi, _wake) = page(Config::default());
+        let fe = FePage::create_with(&p, Box::new(|| {})).unwrap();
+        let paced = Arc::new(AtomicBool::new(true));
+        let hook = PageHook::new(p.clone()).unwrap().0;
+        assert_eq!(hook.max_block_ms(), 1, "the switch is off");
+        let on = paced.clone();
+        let hook = hook.with_relaxed_wait(10, Box::new(move || on.load(Ordering::Relaxed)));
+        assert_eq!(hook.max_block_ms(), 10);
+        paced.store(false, Ordering::Relaxed);
+        assert_eq!(hook.max_block_ms(), 1, "no active head, or immediate flips");
+        paced.store(true, Ordering::Relaxed);
+        // A pending vector: its ack is a store nobody signals.
+        shared.raise(4);
+        p.scan();
+        assert_eq!(hook.max_block_ms(), 1);
+        store(&p, LEAF, 0x10);
+        p.scan();
+        assert_eq!(hook.max_block_ms(), 10);
+        // A writable display page: the guest's vblank enable is a store too.
+        let hook = hook.with_display(fe.clone());
+        assert_eq!(hook.max_block_ms(), 1);
+        fe.stats.routed.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(hook.max_block_ms(), 10, "its stores trap");
+        fe.update(|i| i.awaken_win = 1);
+        assert_eq!(hook.max_block_ms(), 1, "a marker waits for its CORE_RESET");
+    }
+
+    /// The relaxed reactor calls the kick driver, which locks the device, only for a flip
+    /// that waits; without the switch at every iteration, as before.
+    #[test]
+    fn a_relaxed_reactor_leaves_the_device_lock_alone_without_a_flip() {
+        use crate::display::chan_page::{ChanPage, BASE as WINDOW};
+        use crate::poll::Hook;
+        let (p, _shared, _msi, _wake) = page(Config::default());
+        let kicks = ChanPage::create(&p).unwrap();
+        for relaxed in [false, true] {
+            let calls = Arc::new(AtomicU64::new(0));
+            let (c, k) = (calls.clone(), kicks.clone());
+            let mut hook = PageHook::new(p.clone()).unwrap().0.with_kicks(
+                kicks.clone(),
+                Arc::new(move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    crate::display::chan_page::poll(&k, |_, put| Some(put))
+                }),
+            );
+            if relaxed {
+                hook = hook.with_relaxed_wait(10, Box::new(|| true));
+            }
+            assert!(!hook.poll(false));
+            assert!(!hook.poll(false));
+            assert_eq!(calls.load(Ordering::Relaxed), if relaxed { 0 } else { 2 });
+            let put = 0x40 + 0x40 * u32::from(relaxed);
+            kicks.write(WINDOW, &put.to_le_bytes());
+            assert!(hook.poll(false));
+            assert_eq!(kicks.read32(WINDOW + 4), put);
+            assert!(!hook.poll(false));
+        }
     }
 
     /// The leaf enables are reported, not modelled: the guest's per-vector enable loop

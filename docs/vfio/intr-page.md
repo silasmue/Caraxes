@@ -1184,6 +1184,29 @@ than at the poll (the J/K A/B, §12.6).
 - Latency: a kick waits for the reactor's next iteration, up to its 1 ms sleep bound when it
   blocks. The latch is at the next tick; a flip that came less than a millisecond before it
   can slip one frame.
+- `CARAXES_CLOCK_KICKS=1` (2026-12-22, off, no run on the card yet): the display clock takes the
+  flips itself. It looks 8.3, 4.2 and 1 ms before each tick of an active head at 60 Hz (engine.rs
+  `Ticker::next_look`), so the reactor need not wake 800 times per second for them. What the
+  reactor looked for in every millisecond, and what stays:
+
+  | Reason | With the switch |
+  |---|---|
+  | flips in the kick page | the clock, before the tick; the reactor too whenever it is awake |
+  | acks and enables in a tagged tree | 1 ms while a vector is pending; otherwise no store is urgent |
+  | acks and enables in a writable display page, an AWAKEN marker | 1 ms, as before |
+  | the invalidate and usermode pages | 1 ms, as before |
+  | the watchdogs of the tree and the display page | 1 ms while something is pending |
+  | boot constants and holes restored in the pages | within 10 ms |
+
+  Everything else wakes the reactor through its eventfds. It waits up to 10 ms then, and only
+  while a head is active and no immediate (tearing) flip came in the last 100 ms: those complete
+  when they are taken, not at a tick.
+- Order: a trapped BAR0 write (a core `UPDATE`, a control request) first takes the flips written
+  before it (`Device::take_display_kicks`). A clock that finds the device lock taken tries for a
+  millisecond, then wakes the reactor, which waits for the lock.
+- Cost: a flip written in the last millisecond before a tick shows one frame later. `GET` follows
+  `PUT` up to half a frame later (now 1 ms), so a guest that waits for an empty window channel
+  waits that long.
 
 ### 12.4 The host BAR1 floor
 
