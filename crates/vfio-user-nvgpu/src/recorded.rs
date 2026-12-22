@@ -222,8 +222,9 @@ const FB_ZERO_BASES: [u32; 3] = [0x11, 0x13, 0x1E];
 /// SUSPEND_RESUME_RSVD_SIZE (bytes, not KiB): the chip's share of the emulated FB
 /// (`fb_suspend_resume_rsvd_div`), not the card's absolute size.
 const FB_SUSPEND_RESUME_RSVD: u32 = 0x29;
-/// BUS info indices of the host's PCI topology (ctrl2080bus.h:348-350): not the guest's.
-const BUS_TOPOLOGY: [u32; 3] = [0x0F, 0x10, 0x11];
+/// BUS info indices of the host's PCI address (`BUS_NUMBER`, `DEVICE_NUMBER`,
+/// `DOMAIN_NUMBER`; ctrl2080bus.h:348, :349, :377): not the guest's.
+const BUS_TOPOLOGY: [u32; 3] = [0x0F, 0x10, 0x2C];
 
 #[derive(Debug)]
 struct Entry {

@@ -408,6 +408,7 @@ impl BootModel {
         // The device's private pages (the owned-GFXP slots and devce.rs `PRIVATE_AT`) are no
         // guest memory for BAR accesses either, as for the software CE and the shadow.
         self.fb.set_private(self.layout.private_ranges());
+        self.fb.set_carve_out(self.layout.carve_out());
         let r = self.regs;
         self.intr = IntrTree::new(r.intr_tree, r.intr_tree_size).with_shared(shared.clone());
         let clock = hm.lock().unwrap().gpu_clock().map_err(|e| format!("physical GPU clock: {e}"))?;
@@ -922,7 +923,7 @@ impl BootModel {
                     .unwrap_or(1);
                 if eng == gr0 {
                     if let Some(line) = self.ctrl.gr_rc_push_note(&gm, chid, xid) {
-                        eprintln!("vfio-user-nvgpu: {line}");
+                        crate::guest_log!("{line}");
                         notes.push(line);
                     }
                     // GPGet-1 is often the trailing semaphore rather than the work that
@@ -930,12 +931,12 @@ impl BootModel {
                     // and MME draws; this runs only after the host has already RC'd the TSG.
                     if xid == crate::gspmem::XID_MMU_FAULT {
                         for line in self.ctrl.gr_rc_history_notes(&gm, chid, xid) {
-                            eprintln!("vfio-user-nvgpu: {line}");
+                            crate::guest_log!("{line}");
                             notes.push(line);
                         }
                         if let Some(mirror) = self.ctrl.mirror.as_ref() {
                             for line in mirror.gr_capture_notes(&gm, chid) {
-                                eprintln!("vfio-user-nvgpu: {line}");
+                                crate::guest_log!("{line}");
                                 notes.push(line);
                             }
                         }
@@ -1687,6 +1688,25 @@ impl BootModel {
         *self = fresh;
     }
 
+    /// After [`Self::reset`], before another client is served: what the old client's guest left
+    /// in the VRAM slot and in the BAR2 memfd goes. The reset freed every host channel, so
+    /// nothing runs on the slot. Returns the log line of the slot's clear, with one.
+    pub fn wipe_for_next_client(&mut self) -> Result<Option<String>, String> {
+        self.fb.wipe_bar2_area();
+        let Some((hm, _)) = &self.exec else {
+            return Ok(None);
+        };
+        let mut hm = hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A channel the host refused to free could still write to the slot.
+        let left = hm.soak_held().objects.get("channel").copied().unwrap_or(0);
+        if left > 0 {
+            return Err(format!("{left} host channel(s) of the old client are still there"));
+        }
+        hm.clear_slice("for the next client")
+            .map(Some)
+            .map_err(|e| format!("the VRAM slot could not be cleared for the next client: {e}"))
+    }
+
     pub fn with_host_control(mut self, service: crate::host_control::Service) -> Self {
         self.host_control = Some(service);
         self
@@ -2059,7 +2079,7 @@ impl BootModel {
                 let m = format!(
                     "l2 {op:?}: FB_FLUSH_GPU_CACHE flags {flags:#x} failed: status {st:#x}; reported complete"
                 );
-                eprintln!("vfio-user-nvgpu: {m}");
+                crate::guest_log!("{m}");
                 m
             }
             None => format!("l2 {op:?}: complete (no host RM connection)"),
@@ -2103,7 +2123,7 @@ impl BootModel {
             let mut b = [0u8; 4];
             if (self.bar0_window >> 24) & 3 == 0 {
                 let pa = self.pramin_pa(off);
-                if self.fb.private_overlaps(pa, 4) {
+                if self.fb.bar_private_overlaps(pa, 4) {
                     private_refused_line(self.fb.note_private_refused(), pa);
                 } else {
                     self.fb.read(pa, &mut b);
@@ -2188,7 +2208,7 @@ impl BootModel {
         if self.in_pramin(off) {
             if (self.bar0_window >> 24) & 3 == 0 {
                 let pa = self.pramin_pa(off);
-                if self.fb.private_overlaps(pa, 4) {
+                if self.fb.bar_private_overlaps(pa, 4) {
                     private_refused_line(self.fb.note_private_refused(), pa);
                     notes.push(format!(
                         "pramin write at {pa:#x} REFUSED: the device's private pages"
@@ -3759,7 +3779,7 @@ impl BootModel {
         if !keep {
             let before = crate::ver::set_guest(abi);
             if before != abi || self.transport != transport {
-                eprintln!("vfio-user-nvgpu: guest ABI {abi}: {why}");
+                crate::guest_log!("guest ABI {abi}: {why}");
             }
         }
         self.transport = transport;
@@ -3795,7 +3815,7 @@ impl BootModel {
         };
         // Once per link, in the device log too (the gates grep it).
         crate::ver::set_guest(abi);
-        eprintln!("vfio-user-nvgpu: guest ABI {abi}: the first queue element is framed {frame:?}");
+        crate::guest_log!("guest ABI {abi}: the first queue element is framed {frame:?}");
         notes.push(format!("guest ABI {abi}: the first command element is framed {frame:?}"));
     }
 
@@ -3807,7 +3827,7 @@ impl BootModel {
             return;
         };
         if self.auto_guest && abi.transport() == self.transport && crate::ver::set_guest(abi) != abi {
-            eprintln!("vfio-user-nvgpu: guest ABI {abi}: the guest announces driver {}", driver.unwrap_or("-"));
+            crate::guest_log!("guest ABI {abi}: the guest announces driver {}", driver.unwrap_or("-").escape_debug());
             notes.push(format!("guest ABI {abi}: the guest announces driver {driver:?}"));
         }
     }
@@ -4182,7 +4202,7 @@ impl BootModel {
             .filter(|w| !(slice && w.contains("RMDisableScrubOnFree")))
             .chain(compression)
         {
-            eprintln!("vfio-user-nvgpu: {w}");
+            crate::guest_log!("{w}");
             notes.push(w);
         }
     }
@@ -5834,6 +5854,25 @@ pub(crate) mod tests {
         assert!(b.fb.bar2_sync(Some(bar2), None));
         assert_eq!(b.fb.backing(x), crate::fb::Backing::Bar2Memfd(0x2000));
         (b, x, guest)
+    }
+
+    /// A new client finds nothing of the old one in the BAR2 memfd it maps: a reset leaves the
+    /// content (the same guest's), the wipe between two clients does not. The mapping of the
+    /// old client sees the zeros too, and the next guest's pages are loaded as before.
+    #[test]
+    fn the_bar2_memfd_is_wiped_between_two_clients() {
+        let (mut b, x, guest) = memfd_model(false);
+        guest.write(0x2000, &[0x5A; 8]);
+        guest.write(0x1_0000, &[0x5A; 8]);
+        b.reset();
+        let mut got = [0u8; 8];
+        guest.read(0x1_0000, &mut got);
+        assert_eq!(got, [0x5A; 8]);
+        assert_eq!(b.wipe_for_next_client(), Ok(None), "no slot without host execution");
+        let mut all = vec![0xFFu8; guest.len() as usize];
+        guest.read(0, &mut all);
+        assert!(all.iter().all(|b| *b == 0));
+        assert_eq!(b.fb.backing(x), crate::fb::Backing::Store);
     }
 
     /// The reads without the device lock (fastread.rs, execution.md §9.10): a locked read of

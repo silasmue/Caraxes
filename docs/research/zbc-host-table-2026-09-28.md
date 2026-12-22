@@ -22,17 +22,17 @@ Scope: the host's ZBC clear table under real compression per VM slice ([compress
 `CARAXES_COMPRESSION=slice` (zbc.rs `SliceZbc`); without it the local table answers as before, byte for byte.
 
 - Setters: colour, depth and stencil go to the host's table on the device's own client, through a `GF100_ZBC_CLEAR` object that takes only those three and the two getters (hostrm.rs `ZBC_CONTROLS`). `bSkipL2Table` is cleared; format INVALID is refused. The device reads the table before (15 GET_ENTRY) and, for a new entry, after the set to learn the index.
-- Cap: `CARAXES_ZBC_MAX` (default 4, 0-15) new slots per table and VM; at the cap the answer is 0x80, not forwarded. An entry the host already holds costs nothing.
-- Full host table: the host's 0x80 reaches the guest unchanged; its clears of that value stay non-ZBC, as on a full card.
+- Cap: `CARAXES_ZBC_MAX` (default 4, 0-15) entries per table and VM beside the chip defaults; at the cap the answer is 0x80, not forwarded. An entry the host already holds counts too since 2026-12 (only a default or the VM's own costs nothing), so the answer does not tell a present value from a new one.
+- Full host table: 0x80, also for a value somebody else's entry has; the VM's clears of that value stay non-ZBC, as on a full card.
 - Indexed setter: NOT_SUPPORTED and never forwarded, as on a vGPU guest.
-- Guest view: GET_ZBC_CLEAR_TABLE_ENTRY and GET_ZBC_CLEAR_TABLE answer the chip defaults and this VM's entries at their host indices, without a host call; the desktop's and other VMs' entries read as empty; TABLE_SIZE stays the chip row (1-15).
+- Guest view: GET_ZBC_CLEAR_TABLE_ENTRY and GET_ZBC_CLEAR_TABLE answer the chip defaults and this VM's entries in the next free slots, without a host call; the desktop's and other VMs' entries do not show; TABLE_SIZE stays the chip row (1-15).
 - `SET_ZBC_REFERENCED`: recorded per VM, NV_OK, not forwarded.
 - VM exit: the device log lists the host slots the VM used and filled; no entry can be released.
 
 ## What a guest can learn
 
 - No other tenant's value is read out.
-- Left: whether the table has a free slot (0x80, one bit per setter); where its own new entries land, and so which lower slots are taken; whether a guessed value is present (placement without a new slot). A guess of a present value costs no cap slot.
+- Left: whether the table has a free slot (0x80). Where its entries land and whether a value was already present are not told.
 - Between two VMs this is a low-rate covert channel (one setter per bit, 15 slots).
 
 ## Open

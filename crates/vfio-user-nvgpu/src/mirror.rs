@@ -1897,8 +1897,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
         let mut engine_map = BTreeMap::new();
         let mut refused = None;
         for (guest_handle, class, params) in &b.objects {
-            let mut p = params.clone();
-            let r = lock().alloc_object(channel, crate::board::host_class_of(*class), &mut p, "shadow-engine");
+            let r = lock().alloc_engine_object(channel, *class, params, "shadow-engine");
             match r {
                 Ok(oh) => {
                     notes.push(format!(
@@ -2243,7 +2242,7 @@ impl GlobalExtents {
                 ),
                 GlobalClip::Full => unreachable!(),
             };
-            eprintln!("vfio-user-nvgpu: {line}");
+            crate::guest_log!("{line}");
             self.clip_notes.borrow_mut().push(line);
         }
         Some(end - va)
@@ -4577,7 +4576,7 @@ impl Mirror {
             Some(Err((kept, why))) => {
                 let state = if kept.is_some() { "cleanup quarantined; no scheduling" } else { "stays in graphics WFI" };
                 let line = format!("WARNING gfxp: tsg {key} (guest chid {chid}) {state}: {why}");
-                eprintln!("vfio-user-nvgpu: {line}");
+                crate::guest_log!("{line}");
                 notes.push(line);
                 self.gfxp_no_slot += 1;
                 if let (Some(set), Some(t)) = (kept, self.tsgs.get_mut(&key)) {
@@ -5352,10 +5351,10 @@ impl Mirror {
             request.map_or("no guest SET".into(), |r| r.describe()),
             a.describe()
         );
-        eprintln!("vfio-user-nvgpu: {line}");
+        crate::guest_log!("{line}");
         if a.refused() {
-            eprintln!(
-                "vfio-user-nvgpu: WARN preemption: tsg {key}: {}; the guest's SET was answered NV_OK [host]",
+            crate::guest_log!(
+                "WARN preemption: tsg {key}: {}; the guest's SET was answered NV_OK [host]",
                 a.outcome.describe()
             );
         }
@@ -5393,7 +5392,7 @@ impl Mirror {
             m.describe(),
             outcome.map_or(String::new(), |o| format!("; earlier: {}", o.describe()))
         );
-        eprintln!("vfio-user-nvgpu: {line}");
+        crate::guest_log!("{line}");
         notes.push(line);
     }
 
@@ -5460,11 +5459,11 @@ impl Mirror {
             a.outcome,
             crate::preempt::Outcome::NoRequest | crate::preempt::Outcome::Already(_)
         ) {
-            eprintln!("vfio-user-nvgpu: {line}");
+            crate::guest_log!("{line}");
         }
         if a.refused() {
-            eprintln!(
-                "vfio-user-nvgpu: WARN preemption: tsg {key}: {}; the guest's SET was answered NV_OK [host]",
+            crate::guest_log!(
+                "WARN preemption: tsg {key}: {}; the guest's SET was answered NV_OK [host]",
                 a.outcome.describe()
             );
         }
@@ -5978,7 +5977,7 @@ impl Mirror {
             }
         }
         for l in &lines {
-            eprintln!("vfio-user-nvgpu: mirror: {l}");
+            crate::guest_log!("mirror: {l}");
         }
         notes.extend(lines);
         let stop = Arc::new(AtomicBool::new(false));
@@ -6342,8 +6341,7 @@ impl Mirror {
             let mut objects = Vec::new();
             let mut engine_map = BTreeMap::new();
             for (guest_handle, class, params) in ch.engine_objects_with_handles() {
-                let mut p = params.to_vec();
-                match h.alloc_object(handle, crate::board::host_class_of(class), &mut p, "engine-object") {
+                match h.alloc_engine_object(handle, class, params, "engine-object") {
                     Ok(oh) => {
                         notes.push(format!(
                             "chid {chid}: host object class {class:#x}{} {oh:#x} ({} bytes of the guest's params) [host]",
@@ -6561,12 +6559,11 @@ impl Mirror {
                 "chid {chid}: video object {class:#x} deferred until the guest's context page has left the shadow [host]"
             ));
         }
-        let mut p = params.to_vec();
         let r = self
             .hm
             .lock()
             .unwrap()
-            .alloc_object(hc.handle, crate::board::host_class_of(class), &mut p, "engine-object");
+            .alloc_engine_object(hc.handle, class, params, "engine-object");
         Some(match r {
             Ok(oh) => {
                 hc.objects.push((class, oh));
@@ -6625,8 +6622,7 @@ impl Mirror {
                 true,
             );
         }
-        let mut p = params;
-        let oh = match h.alloc_object(handle, crate::board::host_class_of(class), &mut p, "video-object") {
+        let oh = match h.alloc_engine_object(handle, class, &params, "video-object") {
             Ok(oh) => oh,
             Err(e) => {
                 return (
@@ -6732,7 +6728,7 @@ impl Mirror {
         match built {
             Ok((ce, notes)) => {
                 for n in notes {
-                    eprintln!("vfio-user-nvgpu: {n}");
+                    crate::guest_log!("{n}");
                     self.intr.note(n);
                 }
                 let ce = Arc::new(Mutex::new(ce));
@@ -6742,7 +6738,7 @@ impl Mirror {
             }
             Err(e) => {
                 let line = format!("device CE: not built ({e}); the software CE stays on the CPU");
-                eprintln!("vfio-user-nvgpu: {line}");
+                crate::guest_log!("{line}");
                 self.intr.note(line);
             }
         }
@@ -8276,7 +8272,7 @@ impl Drop for Mirror {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(id, _, _)| *id != self.watch_id);
         for n in self.reset() {
-            eprintln!("vfio-user-nvgpu: mirror: {n}");
+            crate::guest_log!("mirror: {n}");
         }
     }
 }
@@ -8377,7 +8373,7 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
                             what.join("; ")
                         }
                     );
-                    eprintln!("vfio-user-nvgpu: mirror: {line}");
+                    crate::guest_log!("mirror: {line}");
                     intr.note(line);
                 }
             }

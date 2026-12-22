@@ -1669,7 +1669,7 @@ impl Device {
 
     /// Log to the trace and to the device log (gpu.log).
     fn note(&mut self, s: &str) {
-        eprintln!("vfio-user-nvgpu: {s}");
+        crate::guest_log!("{s}");
         self.trace.event(s);
     }
 
@@ -1883,6 +1883,10 @@ impl Device {
             .unwrap_or_default();
         for l in zbc_log {
             self.note(&l);
+        }
+        let sessions = self.bar0.boot_mut().map_or(0, |b| b.ctrl.close_video_sessions());
+        if sessions > 0 {
+            self.note(&format!("{sessions} video session(s) the guest left open closed on the host"));
         }
         if let Some(b) = self.bar0.boot_mut() {
             // The display core's FB record windows go with the store's own (their BAR1
@@ -2119,6 +2123,11 @@ impl Device {
         for (address, size) in maps {
             ServerBackend::dma_unmap(self, DmaUnmapFlags::empty(), address, size)
                 .map_err(|e| format!("DMA_UNMAP {address:#x}+{size:#x}: {e}"))?;
+        }
+        if let Some(boot) = self.bar0.boot_mut() {
+            if let Some(line) = boot.wipe_for_next_client()? {
+                self.trace.event(&format!("client gone: {line}"));
+            }
         }
         self.sync_msi_enabled();
         self.trace

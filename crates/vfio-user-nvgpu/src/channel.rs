@@ -323,6 +323,50 @@ pub fn l2_maintenance_line() -> String {
     )
 }
 
+/// The pauses of the `ce-slices` clock between two passes, during which the accesses that wait
+/// for the device lock take it (Windows C81: the KMD's paging channel is the critical path of
+/// a context creation; a 1 ms pause after every 2 ms run idled a third of it).
+///
+/// Software work without an end must not keep a host core busy: the passes draw on a credit of
+/// [`RUN_CREDIT`], the short pauses give their own length back, and with nothing left the pause
+/// is as long as the last pass. So the thread takes at most half a core in the long run,
+/// however the guest cuts its work into runs.
+pub struct SlicePace {
+    /// `CARAXES_SLICE_REST=0`: never the longer pause.
+    rest: bool,
+    credit: std::time::Duration,
+}
+
+/// Software work without a rest. In the Windows runs with 3D load the continued runs of a whole
+/// session took 2.1 s in 17,000 passes.
+pub const RUN_CREDIT: std::time::Duration = std::time::Duration::from_secs(1);
+pub const SLICE_REST_ENV: &str = "CARAXES_SLICE_REST";
+
+impl SlicePace {
+    pub fn from_env() -> Self {
+        Self::new(std::env::var(SLICE_REST_ENV).map_or(true, |v| v != "0"))
+    }
+
+    pub fn new(rest: bool) -> Self {
+        SlicePace { rest, credit: RUN_CREDIT }
+    }
+
+    /// The pause after a pass that continued a run for `took` (`None`: nothing was pending).
+    pub fn pause(&mut self, took: Option<std::time::Duration>) -> std::time::Duration {
+        let short = std::time::Duration::from_micros(50);
+        if let Some(took) = took {
+            self.credit = self.credit.saturating_sub(took);
+            if self.rest && self.credit.is_zero() {
+                // This pause pays for the pass itself and gives nothing back.
+                return took.max(short);
+            }
+        }
+        let pause = if took.is_some() { short } else { std::time::Duration::from_millis(1) };
+        self.credit = (self.credit + pause).min(RUN_CREDIT);
+        pause
+    }
+}
+
 /// A software channel waits on a semaphore acquire ([`AcquireWait`]): the `ce-slices` clock
 /// re-reads the semaphore ([`Registry::ready_acquires`]).
 static ACQUIRE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4988,6 +5032,41 @@ mod tests {
             done = now;
         }
         std::fs::remove_file(path).ok();
+    }
+
+    /// Endless software work: a second of it runs with the short pauses, then the clock rests as
+    /// long as it works; idle time gives the credit back. Short runs between the long ones do
+    /// not get more than half a core either.
+    #[test]
+    fn the_slice_clock_rests_when_its_credit_is_used_up() {
+        use std::time::Duration;
+        let short = Duration::from_micros(50);
+        let run = RUN_BUDGET;
+        let mut p = SlicePace::new(true);
+        assert_eq!(p.pause(None), Duration::from_millis(1));
+        for _ in 0..2 {
+            // Each pass takes 2 ms and gives 50 us back: 1 s is gone after 513.
+            for k in 0..512 {
+                assert_eq!(p.pause(Some(run)), short, "pass {k}");
+            }
+            assert_eq!(p.pause(Some(run)), run);
+            assert_eq!(p.pause(Some(run)), run);
+            for _ in 0..1000 {
+                assert_eq!(p.pause(None), Duration::from_millis(1));
+            }
+            assert_eq!(p.credit, RUN_CREDIT);
+        }
+        for cut in [1, 10, 100] {
+            let (mut p, mut worked, mut rested) = (SlicePace::new(true), Duration::ZERO, Duration::ZERO);
+            for k in 0..20_000 {
+                let took = if k % cut == 0 { run / 4 } else { run };
+                worked += took;
+                rested += p.pause(Some(took));
+            }
+            assert!(worked <= rested + RUN_CREDIT + run, "{cut}: {worked:?} of work, {rested:?} of rest");
+        }
+        let mut off = SlicePace::new(false);
+        assert!((0..2000).all(|_| off.pause(Some(run)) == short));
     }
 
     /// A sliced copy and a sliced fill end exactly as a whole one: every byte once, the fill

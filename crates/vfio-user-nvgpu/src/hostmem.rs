@@ -693,6 +693,45 @@ pub fn count_pattern(buf: &[u8]) -> (u64, u64) {
     (records, nonzero)
 }
 
+/// `=0`: an uncompressed slot is not cleared by the device ([`HostMemory::clear_slice`]).
+pub const SLOT_CLEAR_ENV: &str = "CARAXES_SLOT_CLEAR";
+
+fn slot_clear(set: Option<&str>) -> bool {
+    set != Some("0")
+}
+
+/// The host driver's options, readable by everyone.
+const HOST_PARAMS: &str = "/proc/driver/nvidia/params";
+
+/// Whether the host driver scrubs the VRAM it frees, by its options (`text`): what this VM's
+/// channels had in the host's own buffers goes back to the host's heap at their free, and
+/// from there to the desktop or another VM. `Err` with `RMDisableScrubOnFree` set
+/// (`NV_REG_STR_RM_DISABLE_SCRUB_ON_FREE`, nvrm_registry.h); a warning line for a registry
+/// file, whose content the options do not show.
+fn host_scrubs(text: &str) -> Result<Option<String>, String> {
+    let value = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .map_or("", |v| v.trim().trim_matches('"'))
+    };
+    for option in ["RegistryDwords", "RegistryDwordsPerDevice"] {
+        for entry in value(option).split([';', ',']) {
+            let Some((key, v)) = entry.split_once('=') else { continue };
+            let v = v.trim();
+            let zero = v.trim_start_matches("0x").trim_start_matches("0X").bytes().all(|b| b == b'0');
+            if key.trim().eq_ignore_ascii_case("RMDisableScrubOnFree") && !zero {
+                return Err(format!(
+                    "the host driver runs with {}={v} ({option}): freed VRAM keeps its content for the next owner; remove the option",
+                    key.trim()
+                ));
+            }
+        }
+    }
+    Ok(Some(value("RegistryBinaryFilePerDevice")).filter(|v| !v.is_empty()).map(|v| {
+        format!("WARNING the host driver has a registry file per device ({v}); whether it turns off the scrub of freed VRAM is not visible here")
+    }))
+}
+
 /// The BAR1 windows of the slice clear (`HostMemory::clear_slice`, D16b invariant (d)):
 /// `[0, size)` in back-to-back pieces of at most `step` bytes, every byte once.
 fn clear_windows(size: u64, step: u64) -> impl Iterator<Item = (u64, usize)> {
@@ -700,9 +739,51 @@ fn clear_windows(size: u64, step: u64) -> impl Iterator<Item = (u64, usize)> {
     (0..size.div_ceil(step)).map(move |i| (i * step, step.min(size - i * step) as usize))
 }
 
+/// Clear `[0, size)` through windows of `step` bytes, a refused one again in pieces of 2 MiB:
+/// the host's BAR1 is shared and may have no room for a whole window. Returns the windows, or
+/// the piece that was refused too.
+fn clear_pieces(
+    size: u64,
+    step: u64,
+    mut clear: impl FnMut(u64, usize) -> Result<(), Status>,
+) -> Result<u32, (u64, usize, Status)> {
+    let mut windows = 0;
+    for (at, len) in clear_windows(size, step) {
+        if clear(at, len).is_ok() {
+            windows += 1;
+            continue;
+        }
+        for (off, len) in clear_windows(len as u64, HUGE) {
+            clear(at + off, len).map_err(|st| (at + off, len, st))?;
+            windows += 1;
+        }
+    }
+    Ok(windows)
+}
+
 #[cfg(test)]
 mod clear_tests {
     use super::*;
+
+    #[test]
+    fn the_slot_is_cleared_unless_switched_off() {
+        assert!(slot_clear(None) && slot_clear(Some("1")) && slot_clear(Some("")));
+        assert!(!slot_clear(Some("0")));
+    }
+
+    /// The host's options as `/proc/driver/nvidia/params` prints them.
+    #[test]
+    fn a_host_that_does_not_scrub_is_refused() {
+        let params = |dwords: &str, per: &str, file: &str| {
+            format!("RegisterPCIDriver: 1\nRegistryDwords: \"{dwords}\"\nRegistryDwordsPerDevice: \"{per}\"\nRegistryBinaryFilePerDevice: \"{file}\"\nRmMsg: \"\"\n")
+        };
+        assert_eq!(host_scrubs(&params("", "", "")), Ok(None));
+        assert_eq!(host_scrubs(""), Ok(None));
+        assert_eq!(host_scrubs(&params("RMDisableScrubOnFree=0;PeerMappingOverride=1", "", "")), Ok(None));
+        assert!(host_scrubs(&params("PeerMappingOverride=1; rmdisablescrubonfree=0x1", "", "")).is_err());
+        assert!(host_scrubs(&params("", "pci=0000:01:00.0;RMDisableScrubOnFree=1", "")).is_err());
+        assert!(host_scrubs(&params("", "", "reg.bin")).unwrap().unwrap().contains("reg.bin"));
+    }
 
     /// Invariant (d), the device's part: the clear writes every byte of the slice once.
     #[test]
@@ -717,6 +798,27 @@ mod clear_tests {
             assert_eq!(last.0 + last.1 as u64, size);
             assert!(w.iter().all(|&(_, l)| l as u64 <= step.max(HUGE) && l > 0));
         }
+    }
+
+    /// A window the host has no room for is cleared in small ones; a small one refused ends it.
+    #[test]
+    fn a_refused_clear_window_is_cleared_in_pieces() {
+        let run = |room: usize, broken: u64| {
+            let mut done = 0;
+            let r = clear_pieces(40 * MIB, 16 * MIB, |off, len| {
+                if len > room || off == broken {
+                    return Err(0x1A);
+                }
+                assert_eq!(off, done, "every byte once, in order");
+                done += len as u64;
+                Ok(())
+            });
+            (r, done / MIB)
+        };
+        assert_eq!(run(16 << 20, u64::MAX), (Ok(3), 40));
+        assert_eq!(run(8 << 20, u64::MAX), (Ok(8 + 8 + 1), 40));
+        assert_eq!(run(2 << 20, 18 * MIB), (Err((18 * MIB, 2 << 20, 0x1A)), 18));
+        assert_eq!(run(0, u64::MAX), (Err((0, 2 << 20, 0x1A)), 0));
     }
 }
 
@@ -1451,9 +1553,9 @@ impl HostMemory {
             params.as_mut_ptr() as usize as sys::NvP64
         };
         p.pRightsRequested = 0usize as sys::NvP64;
-        // SAFETY: NVOS64 is the escape ABI; `params` is the class's parameter block as
-        // the guest sent it (validated by the guest RM) or as this crate built it, and
-        // RM derives the size from the class.
+        // SAFETY: NVOS64 is the escape ABI; `params` is the class's whole parameter block,
+        // which this crate built (the guest's: `alloc_engine_object`), and RM derives the
+        // size from the class.
         if unsafe { self.rm.ctl().ioctl_raw(sys::NV_ESC_RM_ALLOC, &mut p) }.is_err() {
             return Err(0xFFFF_FFFF);
         }
@@ -1464,6 +1566,20 @@ impl HostMemory {
         self.gpa_mappings_frozen |= !matches!(what, "os-event" | "usermode");
         self.live.push((parent, h, what));
         Ok(h)
+    }
+
+    /// An engine object of the guest's `class` on host channel `channel`, with the guest's
+    /// parameters in a block of the host class's size (classes.rs `engine_params`).
+    pub fn alloc_engine_object(
+        &mut self,
+        channel: u32,
+        class: u32,
+        params: &[u8],
+        what: &'static str,
+    ) -> Result<u32, Status> {
+        let class = crate::board::host_class_of(class);
+        let mut p = crate::classes::engine_params(class, params)?;
+        self.alloc_object(channel, class, &mut p, what)
     }
 
     /// `alloc_object` inside one CAP_SYS_ADMIN window (D12). Turing derives a channel's
@@ -2175,30 +2291,33 @@ impl HostMemory {
     /// through its own BAR1 windows, one window at a time. The windows carry the
     /// reservation's kind 0x09 with physically based comptags, the kind the host scrubber
     /// writes with (compslice.rs), so every 64 KiB page ends up uncompressed zeros whatever
-    /// its compbits said before. The host's scrub-on-free does the same at the free; this
-    /// is the device's own guarantee, after the allocation and before the free. `Err` when
-    /// a window is refused.
+    /// its compbits said before. An uncompressed slot is cleared the same way in its own kind
+    /// (unless [`SLOT_CLEAR_ENV`] is 0): the host scrubs what it frees, but not what was never
+    /// freed since its driver loaded. The host's scrub-on-free does the same at the free; this
+    /// is the device's own guarantee, after the allocation, before the free and between two
+    /// clients of one process. `Err` when a window is refused.
     pub fn clear_slice(&mut self, when: &str) -> Result<String, String> {
         let r = self.reservation.clone().ok_or("no reservation")?;
-        if r.compression.is_none() {
-            return Ok(format!("compression: nothing to clear {when} (uncompressed reservation)"));
-        }
+        let (name, kind) = match r.compression {
+            Some(_) => ("compression: cleared the slice", " (kind 0x09, the slice's own comptag lines)"),
+            None if !slot_clear(std::env::var(SLOT_CLEAR_ENV).ok().as_deref()) => {
+                return Ok(format!("slot: not cleared {when} ({SLOT_CLEAR_ENV}=0)"));
+            }
+            None => ("slot: cleared", ""),
+        };
         let t = Instant::now();
         let step = crate::fb::bar1_budget().0 as u64;
-        let mut windows = 0u32;
-        for (off, len) in clear_windows(r.size, step) {
-            let w = self.map_reservation(off, len).map_err(|st| {
-                format!(
-                    "BAR1 window at slice offset {off:#x} (+{len:#x}) refused {st:#x} after {} MiB",
-                    off / MIB
-                )
-            })?;
-            w.fill_zero(off, len);
-            drop(w);
-            windows += 1;
-        }
+        let windows = clear_pieces(r.size, step, |off, len| {
+            self.map_reservation(off, len).map(|w| w.fill_zero(off, len))
+        })
+        .map_err(|(off, len, st)| {
+            format!(
+                "BAR1 window at slice offset {off:#x} (+{len:#x}) refused {st:#x} after {} MiB",
+                off / MIB
+            )
+        })?;
         Ok(format!(
-            "compression: cleared the slice [{:#x}, {:#x}) {when}: zeros through {windows} BAR1 window(s) of {} MiB (kind 0x09, the slice's own comptag lines) in {} ms",
+            "{name} [{:#x}, {:#x}) {when}: zeros through {windows} BAR1 window(s) of {} MiB{kind} in {} ms",
             r.base,
             r.end(),
             step / MIB,
@@ -2517,6 +2636,10 @@ impl HostMemory {
         if self.reservation.is_some() {
             bail!("a reservation is already held");
         }
+        match std::fs::read_to_string(HOST_PARAMS) {
+            Ok(text) => log.extend(host_scrubs(&text).map_err(|e| anyhow::anyhow!("refused: {e}"))?),
+            Err(e) => log.push(format!("WARNING {HOST_PARAMS}: {e}; whether the host scrubs freed VRAM is not checked")),
+        }
         let s = size.div_ceil(HUGE) * HUGE;
         let regions = self.fb_regions()?;
         log.push(format!(
@@ -2640,15 +2763,13 @@ impl HostMemory {
             alloc_ms,
             compression,
         });
-        if compressed {
-            // D16b (d): the device's own clear, before anything else uses the slice.
-            match self.clear_slice("after the allocation") {
-                Ok(l) => log.push(l),
-                Err(e) => {
-                    let _ = self.rm.free(h);
-                    self.reservation = None;
-                    bail!("refused: the compressed slice could not be cleared after the allocation ({e}); freed");
-                }
+        // D16b (d): the device's own clear, before anything else uses the slot.
+        match self.clear_slice("after the allocation") {
+            Ok(l) => log.push(l),
+            Err(e) => {
+                let _ = self.rm.free(h);
+                self.reservation = None;
+                bail!("refused: the slot could not be cleared after the allocation ({e}); freed");
             }
         }
         if let Some(l) = self.scan_reservation("after the reservation") {
@@ -3541,16 +3662,14 @@ impl TeardownOps for HostMemory {
         if let Some(l) = self.scan_reservation("before the free") {
             log.push(l);
         }
-        if r.compression.is_some() {
-            // D16b (d): the device's own clear before the pages go back to the host. A
-            // refused window does not stop the free: the host's scrub-on-free writes every
-            // page through its kind-0x09 alias anyway (compslice.rs).
-            match self.clear_slice("before the free") {
-                Ok(l) => log.push(l),
-                Err(e) => log.push(format!(
-                    "ERROR compression: the slice clear before the free failed ({e}); the host's scrub-on-free still writes every freed page through its kind-0x09 alias"
-                )),
-            }
+        // D16b (d): the device's own clear before the pages go back to the host. A refused
+        // window does not stop the free: the host's scrub-on-free writes every page anyway
+        // (a compressed one through its kind-0x09 alias, compslice.rs).
+        match self.clear_slice("before the free") {
+            Ok(l) => log.push(l),
+            Err(e) => log.push(format!(
+                "ERROR the slot clear before the free failed ({e}); the host's scrub-on-free still writes every freed page"
+            )),
         }
         let t = Instant::now();
         match self.rm.free(r.handle) {

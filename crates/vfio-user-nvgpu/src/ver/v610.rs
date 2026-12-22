@@ -998,7 +998,6 @@ pub const FORWARD: &[(u32, &str)] = &[
     (0x2080_1361, "FB_GET_REMAPPED_BANKS"),
     (0x2080_1813, "BUS_GET_PEX_COUNTERS"),
     (0x2080_1819, "BUS_GET_PEX_UTIL_COUNTERS"),
-    (0x2080_1823, "BUS_GET_INFO_V2"),
     (0x2080_1829, "BUS_GET_PCIE_REQ_ATOMICS_CAPS"),
     (0x2080_1830, "BUS_GET_PCIE_CPL_ATOMICS_CAPS"),
     // cuInit (the CUDA gate, 2026-09-23) dies on NOT_SUPPORTED here; the real card answers
@@ -1040,7 +1039,6 @@ pub const FORWARD: &[(u32, &str)] = &[
     (0x2080_3401, "ECC_GET_VOLATILE_COUNTS"),
     (0x2080_3404, "ECC_GET_REPAIR_STATUS"),
     (0x2080_3406, "ECC_GET_UNREPAIRABLE_MEMORY_FLAG"),
-    (0x2080_3604, "GSP_GET_LIBOS_HEAP_STATS"),
     (0x2080_81F3, "GPU_IS_RESET_COUPLED"),
     // Unanswered in the guest control sweep of 2026-09-25 (caraxes/runs/coverage-2026-09-25/
     // extra/work/ctlsweep-table-out.txt; docs/caraxes/coverage-map.md §3). NON_PRIVILEGED
@@ -1069,6 +1067,23 @@ pub const FORWARD: &[(u32, &str)] = &[
     // Falcon or RISC-V per engine (ctrl2080flcn.h:128-154).
     (0x2080_3118, "FLCN_GET_ENGINE_ARCH"),
 ];
+
+/// Answered index by index (nvml.rs `bus_get_info_v2`).
+pub const CMD_BUS_GET_INFO_V2: u32 = 0x2080_1823;
+
+/// The params sizes of [`BINAPI`], from the firmware's control table (gsp/tu10x-controls-615.71.09.tsv)
+/// and every guest's request; 0x20810108 has another size in 620.85.02.
+pub const BINAPI_SIZES: &[(u32, usize)] = &[
+    (0x2081_0107, 2),
+    (CMD_BINAPI_0108, 992),
+    (CMD_BINAPI_0108, 1376),
+    (0x2081_0110, 1),
+    (0x2081_0111, 4),
+];
+
+/// The [`LEGACY`] rows whose size is another one in the 620.85.02 firmware (its control
+/// table in gsp_tu10x.bin; every other row has the same size there).
+pub const LEGACY_SIZES_620: &[(u32, usize)] = &[(0x2080_853A, 17392), (0x2080_A61A, 13876)];
 
 /// GSS-legacy controls (NV2080 categories 0x85 THERMAL, 0x90 CLK, 0xA0 PERF, 0xA6
 /// PMGR, all `_LEGACY_NON_PRIVILEGED`, ctrl2080base.h:37-96). Their numbers are not

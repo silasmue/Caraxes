@@ -1564,7 +1564,7 @@ pub fn poll_model(b: &mut crate::boot::BootModel, mem: &GuestMemory, merge: bool
     if before > 0 && held(&b.fb) == 0 {
         if let Some(s) = b.fb.bar1_pool_summary() {
             let hold = b.ctrl.mirror.as_ref().map(|m| m.hold_summary()).unwrap_or_default();
-            eprintln!("vfio-user-nvgpu: at {} pool empty: {s}; {hold}", crate::untrapped::wall());
+            crate::guest_log!("at {} pool empty: {s}; {hold}", crate::untrapped::wall());
         }
     }
     ran
@@ -2805,8 +2805,8 @@ fn refuse_barrier(fb: &mut FakeFb, gpu: &mut dyn PoolGpu, b: &mut Batch, st: Sta
         crate::profile::window("bar1 pool: barriers refused", 0);
         // Every refusal, with the wall time, for the reader of the host kernel log (a
         // refused barrier moves nothing; the pages stay and are retried).
-        eprintln!(
-            "vfio-user-nvgpu: bar1 pool: at {} barrier {} refused for {} page(s) of root(s) {roots:x?} (first g {:#x} FB {:#x}): {e}; nothing moved, retried",
+        crate::guest_log!(
+            "bar1 pool: at {} barrier {} refused for {} page(s) of root(s) {roots:x?} (first g {:#x} FB {:#x}): {e}; nothing moved, retried",
             crate::untrapped::wall(),
             pool.stats.barriers_refused,
             st.warm.len(),
@@ -2966,7 +2966,7 @@ fn settle(fb: &mut FakeFb, b: Batch, t_hold: Instant) {
     }
     for n in notes {
         if n.contains("REFUSED") || n.contains("ERROR") {
-            eprintln!("vfio-user-nvgpu: bar1 pool: {n}");
+            crate::guest_log!("bar1 pool: {n}");
         }
     }
     pace_retry(fb, retry, before, moved);

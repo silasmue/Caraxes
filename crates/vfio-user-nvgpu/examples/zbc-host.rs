@@ -244,7 +244,7 @@ fn main() -> anyhow::Result<()> {
     );
     if let Some(r) = s.refs.first().cloned() {
         let mut g = [0u8; 56];
-        wr(&mut g, 44, r.index);
+        wr(&mut g, 44, r.shown);
         wr(&mut g, 52, COLOR);
         let calls = h.calls;
         let a = zbc::slice_control(
@@ -256,7 +256,7 @@ fn main() -> anyhow::Result<()> {
         .expect("a ZBC control");
         println!(
             "guest view: GET_ZBC_CLEAR_TABLE_ENTRY index {}: {} [{}] ({} host call(s))",
-            r.index,
+            r.shown,
             describe(CMD_GET_ZBC_CLEAR_TABLE_ENTRY, &a.params, true),
             a.label,
             h.calls - calls

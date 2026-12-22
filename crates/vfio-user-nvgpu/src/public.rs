@@ -734,6 +734,12 @@ fn device(ctx: &Ctx<'_>, row: &PublicControl, d: Dev, params: &[u8]) -> Answer {
             "synthesized (the device's own GSP heap view: no RM heap, all 0; the host GSP is never asked, decision D9/Q-B6)",
             "rm heap stats: zeros".into(),
         ),
+        Dev::LibosHeapStats => (
+            NV_OK,
+            vec![0u8; n],
+            "synthesized (the device's own GSP heap view: no pools, all 0; the host GSP is never asked, decision D9/Q-B6)",
+            "libos heap stats: zeros".into(),
+        ),
         Dev::TimeCorrelation => {
             // cpuClkId GSP_OS (0x14) names the emulated GSP OS clock, not host
             // CLOCK_MONOTONIC. GPU time must match physical query/semaphore
@@ -1364,10 +1370,11 @@ mod tests {
         assert_eq!(get32(&a.params, p::GPUMON_COUNT), 72);
     }
 
-    /// The RM heap stats are the device's: zeros, and the host is not asked.
+    /// The GSP heap stats are the device's: zeros, and the host is not asked.
     #[test]
-    fn rm_heap_stats_are_the_devices() {
-        let mut b = vec![0xEEu8; p::RM_HEAP_STATS_SIZE];
+    fn gsp_heap_stats_are_the_devices() {
+      for (cmd, size) in [(0x2080_3602, p::RM_HEAP_STATS_SIZE), (0x2080_3604, p::LIBOS_HEAP_STATS_SIZE)] {
+        let mut b = vec![0xEEu8; size];
         put32(&mut b, 0, 3); // gfid of a VF
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut h = Canned(vec![0x11; 8192], seen.clone());
@@ -1384,10 +1391,11 @@ mod tests {
             reg: None,
             link_control: 0,
         };
-        let a = answer(&mut ctx, 0x2080_3602, &b).unwrap();
+        let a = answer(&mut ctx, cmd, &b).unwrap();
         assert!(seen.lock().unwrap().is_empty());
         assert_eq!(a.status, NV_OK);
         assert!(a.params.iter().all(|&x| x == 0));
+      }
     }
 
     /// Guard (hostrm.rs:84 used to send any other class to the host root client): every
@@ -1451,7 +1459,8 @@ mod tests {
         }
     }
 
-    /// The 26 F1 rows of b-host-forwardable.md are plain forwards, among them the two
+    /// 25 of the 26 F1 rows of b-host-forwardable.md are plain forwards (the libos heap stats
+    /// are the device's own), among them the two
     /// illumination controls seen in the run logs.
     #[test]
     fn f1_rows_are_forwarded() {
@@ -1461,9 +1470,9 @@ mod tests {
             0x2080_0809, 0x2080_1037, 0x2080_1120, 0x2080_130C, 0x2080_1328, 0x2080_1347,
             0x2080_1355, 0x2080_1358, 0x2080_1816, 0x2080_1817, 0x2080_200B, 0x2080_205A,
             0x2080_206E, 0x2080_3101, 0x2080_3400, 0x2080_3401, 0x2080_3404, 0x2080_3406,
-            0x2080_3604, 0x2080_81F3,
+            0x2080_81F3,
         ];
-        assert_eq!(f1.len(), 26);
+        assert_eq!(f1.len(), 25);
         for id in f1 {
             assert!(FORWARD.iter().any(|(c, _)| *c == id), "{id:#x}");
         }
