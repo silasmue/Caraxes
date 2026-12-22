@@ -33,10 +33,23 @@
 //! qword, no other register model may answer in the page ([`UmPage::check`]), and the
 //! switch needs the interrupt page (its memfd and reactor) and the boot model. A store to
 //! TIME_0/1 is overwritten at the next publish and counted as an inconsistency.
+//!
+//! # The card's own page (`CARAXES_USERMODE_PAGE=gpu`)
+//!
+//! NVIDIA's driver maps this page of the card into any process that asks
+//! (`MEMDESC_FLAGS_SKIP_REGMEM_PRIV_CHECK`), and the guest's GPU time is the card's already (gpuclock.rs). So the VMM maps the card's page read-only where the guest's
+//! is ([`gpu_views`]): `TIME` reads reach the hardware, nothing is published, no thread runs.
+//! A store still exits, as in every read-only KVM slot, so the doorbell keeps its trap and
+//! its ioeventfds and never reaches the card. The PTIMER words have no page a client may map;
+//! the VMM answers them from the same page. A VMM that does not know the views capability
+//! traps as before.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use vfio_bindings::bindings::vfio::VFIO_PCI_BAR0_REGION_INDEX;
+use vfio_user::RegionView;
 
 use crate::intr_page::{IntrPage, Mapping, PAGE};
 
@@ -53,8 +66,29 @@ pub const FOLLOW_UP: Duration = Duration::from_micros(100);
 /// Minimum spacing between publications; this does not bound clock freshness.
 pub const TIME_EVERY: Duration = Duration::from_micros(1);
 
-/// `CARAXES_USERMODE_PAGE`: off, or on with the interrupt page and the boot model.
-pub fn requested(intr_page: bool, boot_model: bool) -> Result<bool, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Every access traps.
+    Off,
+    /// The page is memory the reactor owns.
+    Memory,
+    /// Reads go to the card's page, stores trap.
+    Gpu,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Memory => "on",
+            Mode::Gpu => "gpu",
+        }
+    }
+}
+
+/// `CARAXES_USERMODE_PAGE`: off, on with the interrupt page and the boot model, or the card's
+/// page with the boot model.
+pub fn requested(intr_page: bool, boot_model: bool) -> Result<Mode, String> {
     parse(
         std::env::var(USERMODE_PAGE_ENV).ok().as_deref(),
         intr_page,
@@ -62,23 +96,51 @@ pub fn requested(intr_page: bool, boot_model: bool) -> Result<bool, String> {
     )
 }
 
-pub fn parse(v: Option<&str>, intr_page: bool, boot_model: bool) -> Result<bool, String> {
-    let on = match v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("0") {
-        "0" | "off" => false,
-        "1" | "on" => true,
-        v => return Err(format!("{USERMODE_PAGE_ENV}={v:?}: 0 or 1")),
+pub fn parse(v: Option<&str>, intr_page: bool, boot_model: bool) -> Result<Mode, String> {
+    let mode = match v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("0") {
+        "0" | "off" => Mode::Off,
+        "1" | "on" => Mode::Memory,
+        "gpu" => Mode::Gpu,
+        v => return Err(format!("{USERMODE_PAGE_ENV}={v:?}: 0, 1 or gpu")),
     };
-    if on && !intr_page {
+    if mode == Mode::Memory && !intr_page {
         return Err(format!(
             "{USERMODE_PAGE_ENV}=1 needs the interrupt page, which host execution runs (its memfd and its reactor)"
         ));
     }
-    if on && !boot_model {
+    if mode != Mode::Off && !boot_model {
         return Err(format!(
-            "{USERMODE_PAGE_ENV}=1 needs the boot model (it rings the channels)"
+            "{USERMODE_PAGE_ENV}={} needs the boot model (it rings the channels and owns the clock)",
+            mode.name()
         ));
     }
-    Ok(on)
+    Ok(mode)
+}
+
+/// `TIME_0` in the card's usermode page (clc361.h `NVC361_TIME_0`); `TIME_1` follows it.
+const GPU_TIME_0: u64 = 0x80;
+
+/// What of BAR0 the guest reads from the card's page: the usermode page itself and the two
+/// PTIMER words, which show the same time. `time` is boot.rs `time_registers`.
+pub fn gpu_views(layout: Layout, time: [u64; 4]) -> Result<Vec<RegionView>, String> {
+    if layout.time_0 - layout.base != GPU_TIME_0 {
+        return Err(format!(
+            "TIME_0 {:#x} is not where the card's usermode page has it",
+            layout.time_0
+        ));
+    }
+    let view = |offset, size, source| RegionView {
+        target: VFIO_PCI_BAR0_REGION_INDEX,
+        reserved: 0,
+        offset,
+        size,
+        source,
+    };
+    Ok(vec![
+        view(layout.base, PAGE, 0),
+        view(time[0], 4, GPU_TIME_0),
+        view(time[1], 4, GPU_TIME_0 + 4),
+    ])
 }
 
 /// Where the words are.
@@ -111,6 +173,19 @@ impl Layout {
             time_0: r.usermode_time_0,
             doorbell: r.usermode_doorbell,
         })
+    }
+
+    /// Every register model answering a dword of the page must be one of the three words.
+    pub fn check(&self, owns: &dyn Fn(u64) -> bool) -> Result<(), String> {
+        for off in (self.base..self.base + PAGE).step_by(4) {
+            let ours = off == self.time_0 || off == self.time_0 + 4 || off == self.doorbell;
+            if owns(off) && !ours {
+                return Err(format!(
+                    "BAR0 {off:#x} has a register model the usermode page does not take over"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -182,20 +257,6 @@ impl UmPage {
         p.clock = Some(clock);
         p.reset();
         Ok(page)
-    }
-
-    /// Every register model answering a dword of the page must be one of the three words.
-    pub fn check(&self, owns: &dyn Fn(u64) -> bool) -> Result<(), String> {
-        let l = self.layout;
-        for off in (l.base..l.base + PAGE).step_by(4) {
-            let ours = off == l.time_0 || off == l.time_0 + 4 || off == l.doorbell;
-            if owns(off) && !ours {
-                return Err(format!(
-                    "BAR0 {off:#x} has a register model the usermode page does not take over"
-                ));
-            }
-        }
-        Ok(())
     }
 
     pub fn area(&self) -> (u64, u64) {
@@ -435,11 +496,42 @@ mod tests {
 
     #[test]
     fn switch_needs_the_interrupt_page_and_the_boot_model() {
-        assert_eq!(parse(None, false, false), Ok(false));
-        assert_eq!(parse(Some("1"), true, true), Ok(true));
+        assert_eq!(parse(None, false, false), Ok(Mode::Off));
+        assert_eq!(parse(Some("1"), true, true), Ok(Mode::Memory));
         assert!(parse(Some("1"), false, true).is_err());
         assert!(parse(Some("1"), true, false).is_err());
         assert!(parse(Some("fast"), true, true).is_err());
+        assert_eq!(parse(Some("gpu"), false, true), Ok(Mode::Gpu));
+        assert!(parse(Some("gpu"), true, false).is_err());
+    }
+
+    /// The views are exactly the registers the clock's trapped paths answer: the page once,
+    /// and each PTIMER word at the word of the card's page with its half of the time.
+    #[test]
+    fn gpu_views_cover_every_time_register() {
+        let f = crate::fixture::rtx2070();
+        let model = crate::boot::BootModel::new(
+            f.chip,
+            crate::fb::FbLayout::plain(4 << 30),
+            f.identity(4 << 30),
+        );
+        let time = model.time_registers();
+        let views = gpu_views(layout(), time).unwrap();
+        assert!(views.iter().all(|v| v.target == VFIO_PCI_BAR0_REGION_INDEX));
+        for (i, reg) in time.into_iter().enumerate() {
+            let v = views
+                .iter()
+                .find(|v| (v.offset..v.offset + v.size).contains(&reg))
+                .unwrap();
+            assert_eq!(reg - v.offset + v.source, 0x80 + 4 * (i as u64 % 2));
+        }
+        let page = views.iter().find(|v| v.size == PAGE).unwrap();
+        assert_eq!((page.offset, page.source), (0xBB_0000, 0));
+        assert_eq!(views.len(), 3);
+        // A chip with TIME elsewhere in the page would read another register.
+        let mut moved = layout();
+        moved.time_0 += 8;
+        assert!(gpu_views(moved, time).is_err());
     }
 
     /// TU106: the page is 0xBB0000 with TIME at 0x80 and the doorbell at 0x90; the boot
@@ -462,8 +554,8 @@ mod tests {
             crate::fb::FbLayout::plain(4 << 30),
             f.identity(4 << 30),
         );
-        assert_eq!(p.check(&|off| model.owns_register(off)), Ok(()));
-        assert!(p.check(&|off| off == 0xBB_0100).is_err());
+        assert_eq!(l.check(&|off| model.owns_register(off)), Ok(()));
+        assert!(l.check(&|off| off == 0xBB_0100).is_err());
         let mut r = f.chip.data().registers;
         r.usermode_time_0 = 0xBB_0084;
         r.usermode_time_1 = 0xBB_0088;

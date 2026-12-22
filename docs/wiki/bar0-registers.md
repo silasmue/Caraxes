@@ -47,7 +47,8 @@ comes.
   `chips/tu106/regmap.toml` and `boot.toml` hold the per-chip map.
 - Memory: page 0 and page 0xb81000 with `--host-exec` (the interrupt page); 0x611000 and the
   window USERD pages with `CARAXES_DISPLAY_PAGE=1`. Opt-in and not GPU-validated: page 0xb83000
-  (`CARAXES_INVALIDATE_PAGE=1`) and page 0xbb0000 (`CARAXES_USERMODE_PAGE=1`).
+  (`CARAXES_INVALIDATE_PAGE=1`) and page 0xbb0000 (`CARAXES_USERMODE_PAGE=1`, or `=gpu`: the
+  card's own page read-only, which also answers PTIMER).
 - ioeventfds: the doorbell at 0xbb0090 (guest tokens with `--boot-model`, the token pool with
   `CARAXES_DOORBELL_TOKENS=N`), the re-arm at 0x88704 (`CARAXES_MSI_REARM_IOEVENTFD=1`), the
   GSP queue head (`CARAXES_RPC_IOEVENTFD=1`).

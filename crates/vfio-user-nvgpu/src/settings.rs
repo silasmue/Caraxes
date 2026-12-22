@@ -74,7 +74,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_LPWR_2806_OK", Open, "off", "1: LPWR 0x2806 answered NV_OK (Windows)"),
     var("CARAXES_EMU_GR", Open, "off", "1: GR static info in pure emulation (Windows; breaks Linux emu-boot)"),
     var("CARAXES_PREFER_RECORDED", Open, "off", "1: recorded answers before the fallbacks in pure emulation (Windows)"),
-    var("CARAXES_USERMODE_PAGE", Open, "off", "1: the usermode page as memory (-40 % on 2026-09-28, reactor fixed since)"),
+    var("CARAXES_USERMODE_PAGE", Open, "off", "1: the usermode page as memory (-40 % on 2026-09-28, reactor fixed since); gpu: the card's own page, read-only"),
     var("CARAXES_INVALIDATE_PAGE", Open, "off", "1: the MMU invalidate page as memory (fixed since, not GPU-validated)"),
     var("CARAXES_SYSMEM_GPU_CACHE", Open, "0", "1: guest RAM is mapped GPU cacheable where the guest PTE is not volatile, and the guest's L2 write-backs and invalidates on software channels reach the card (A/B open; each cacheable map evicts the card's whole L2)"),
     var("CARAXES_BAR2_FLUSH_PAGE", Open, "trap", "memory: the BAR2 flush page untrapped (needs a GPU run)"),

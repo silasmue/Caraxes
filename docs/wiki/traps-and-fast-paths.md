@@ -66,7 +66,8 @@ defaults are those of 2026-09-30 ([device-configuration](device-configuration.md
   eventfds: Linux B has 64 pool and 144 guest tokens (runlists 0, 1, 7), Windows 240 guest
   tokens (0, 1, 7, 2, 3). A value outside the set traps and is posted.
 - Built, opt-in, not GPU-validated: `CARAXES_RPC_IOEVENTFD=1` (the GSP queue head),
-  `CARAXES_INVALIDATE_PAGE=1`, `CARAXES_USERMODE_PAGE=1` (gives up the doorbell ioeventfds),
+  `CARAXES_INVALIDATE_PAGE=1`, `CARAXES_USERMODE_PAGE=1` (gives up the doorbell ioeventfds) or
+  `=gpu` (keeps them; [intr-page §12.2](../vfio/intr-page.md)),
   `CARAXES_BAR2_FLUSH_PAGE=memory`.
 - In force: Linux B 615 runs every path but exact mode; nouveau the same without the display
   pages; Windows the exact page, the pool and the guest tokens; nova runs pure emulation,

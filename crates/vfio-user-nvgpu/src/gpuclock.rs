@@ -4,7 +4,10 @@
 //! No offset extrapolation or maximum-deviation guarantee is made here.
 use anyhow::{bail, Context, Result};
 use nvrm_abi::{sys, NvDevice};
-use nvrm_client::{mem::ReadOnlyTimer, RmClient};
+use nvrm_client::{
+    mem::{ReadOnlyTimer, TimerFile},
+    RmClient,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -31,8 +34,27 @@ fn coherent_read(mut read: impl FnMut(usize) -> u32) -> Option<u64> {
 /// its usermode/subdevice/device. No HostMemory shutdown can free this lease.
 struct PhysicalClock {
     map: ReadOnlyTimer,
-    _rm: RmClient,
-    _gpu: NvDevice,
+    rm: RmClient,
+    gpu: NvDevice,
+    subdevice: u32,
+    usermode: u32,
+}
+
+/// The physical timer page as a file for the VMM to map ([`GpuClock::page`]). Fields drop
+/// in declaration order: the RM mapping goes before the client that owns the object.
+pub struct ClockPage {
+    file: TimerFile,
+    _clock: Arc<PhysicalClock>,
+}
+
+impl ClockPage {
+    pub const SIZE: u64 = TimerFile::SIZE;
+}
+
+impl std::os::fd::AsRawFd for ClockPage {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
+    }
 }
 
 impl PhysicalClock {
@@ -70,8 +92,10 @@ impl PhysicalClock {
             .context("GPU timer read-only mapping")?;
         let clock = Self {
             map,
-            _rm: rm,
-            _gpu: gpu,
+            rm,
+            gpu,
+            subdevice,
+            usermode,
         };
         let first = clock
             .try_now()
@@ -111,10 +135,26 @@ impl GpuClock {
     pub fn emulated(epoch: Instant) -> Self {
         Self(Source::Emulated(epoch))
     }
-    pub(crate) fn physical(gpu_path: &str) -> Result<Self> {
+    pub fn physical(gpu_path: &str) -> Result<Self> {
         Ok(Self(Source::Physical(Arc::new(PhysicalClock::open(
             gpu_path,
         )?))))
+    }
+    /// The page behind the physical clock. The emulated clock has none: it must not show a
+    /// guest another time than its other paths do.
+    pub fn page(&self) -> Result<ClockPage> {
+        let Source::Physical(clock) = &self.0 else {
+            bail!("the emulated clock has no page");
+        };
+        // SAFETY: the clock owns the client and both objects, and `ClockPage` keeps it.
+        let file = unsafe {
+            nvrm_client::mem::timer_file(&clock.rm, &clock.gpu, clock.subdevice, clock.usermode)
+        }
+        .context("GPU timer page")?;
+        Ok(ClockPage {
+            file,
+            _clock: clock.clone(),
+        })
     }
     pub fn is_physical(&self) -> bool {
         !matches!(self.0, Source::Emulated(_))
@@ -180,6 +220,11 @@ mod tests {
             Some(0x1fff_ffff_ffff_ffe0)
         );
         assert_eq!(coherent_read(|_| 0), Some(0));
+    }
+    #[test]
+    fn only_the_physical_clock_has_a_page() {
+        assert!(GpuClock::emulated(Instant::now()).page().is_err());
+        assert!(GpuClock::for_test(1).0.page().is_err());
     }
     #[test]
     fn logical_cpu_clock_stays_separate_from_selected_gpu_clock() {

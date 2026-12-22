@@ -1209,6 +1209,34 @@ than at the poll (the J/K A/B, §12.6).
 - Tests: um_page.rs (layout and check, the clock never going back, doorbell coalescing and the
   watchdog), channel.rs `one_page_doorbell_rings_every_advanced_channel`.
 
+**The card's own page (`CARAXES_USERMODE_PAGE=gpu`, 2026-12-22).** No copy, no thread:
+
+- NVIDIA's driver maps the card's usermode page into any process that asks: RM marks the memory
+  `MEMDESC_FLAGS_SKIP_REGMEM_PRIV_CHECK` (kernel_fifo_tu102.c, mapping_cpu.c). The device maps it
+  for reading on a file opened `O_RDONLY` (`GpuClock::page`), so neither the VMM nor the guest can
+  make it writable, and hands the file to the VMM as region 9 with "views": the page at 0xbb0000,
+  PTIMER `TIME_0/1` at 0x9400/0x9410 (`um_page::gpu_views`; the capability is private,
+  `vendor/vfio-user-rs/README.caraxes.md`). The driver maps exactly 4 KiB at file offset 0, which
+  is why it cannot be a sparse area of BAR0.
+- What is in the page: every word was read once on the RTX 2070. 0x000 is the class id 0xc461,
+  0x080/0x084 are the time, the other 1021 words are 0, the doorbell too. So the guest sees what
+  any host process sees, and nothing of the host or of another guest.
+- A store exits as in every read-only KVM slot. So the doorbell keeps its trap, the token pool's
+  and the guest tokens' ioeventfds (Cloud Hypervisor has to register ioeventfds inside read-only
+  areas for that) and never reaches the card.
+- PTIMER has no page a client can map. The VMM answers the two words from the mapped page itself,
+  one 32-bit load and no message, except while the guest uses INTx. The torn-read guard
+  (`ptimer_word`) is not in that path: hi-lo-hi readers are right without it, as on the card.
+- The guest's other GPU times come from the same register (gpuclock.rs), so no path disagrees.
+  Without `--host-exec` the switch moves the emulated paths to the card's clock.
+- The driver takes the mapping back around a system suspend. A vCPU that reads it then gets EFAULT
+  from KVM; Cloud Hypervisor enters the guest again until the page is back.
+- A VMM without the capability ignores it and every read traps as before. `CARAXES_TRACE_ACCESSES`
+  and the `fastread.rs` counters no longer see the reads the page answers.
+- Measured with a driverless guest on a busy host (load 38), medians: `TIME_0` 47 us trapped,
+  0.70 us from the page; PTIMER 51 us, 8.7 us; a guest-token doorbell 2 to 4 us in both. 15000
+  times read in turn from the page and from PTIMER never went back. Not run with `--host-exec`.
+
 ### 12.3 The display kick page (`CARAXES_DISPLAY_KICK_PAGE=1`)
 
 - The window channels' USERD pages (NVC57E and NVC57B, 64 pages from 0x690000,

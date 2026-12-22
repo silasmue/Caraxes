@@ -326,7 +326,8 @@ answers `GetRegionIoFds` with `UnsupportedCommand`. Missing:
 areas from a region fd, at file offset `region_info.offset + sparse.offset`. The doorbell page
 is at BAR0 + 0xbb0000. `nvidia_mmap_helper` refuses any VMA with `vm_pgoff != 0` and needs the
 size to equal the RM mapping (nv-mmap.c). So the RM's usermode mapping cannot sit at a nonzero
-BAR0 offset.
+BAR0 offset. Since 2026-12-22 the page can be shown there read-only from a region of its own,
+for the clock and not for the doorbell ([intr-page.md](intr-page.md) §12.2).
 
 **What removing the doorbell trap alone buys.** One trap of four: about 100 us per launch
 instead of 125. The 30 us target needs the GPFIFO and GPPut writes to stop trapping. That is
