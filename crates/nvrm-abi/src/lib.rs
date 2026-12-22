@@ -164,7 +164,10 @@ pub struct NvDevice {
 
 impl NvDevice {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_with(path.as_ref(), libc::O_RDWR)
+    }
+
+    fn open_with(path: &Path, access: libc::c_int) -> Result<Self> {
         let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| {
             Error::Open {
                 path: path.display().to_string(),
@@ -172,7 +175,7 @@ impl NvDevice {
             }
         })?;
         // Do not inherit RM state across exec.
-        let raw = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        let raw = unsafe { libc::open(cpath.as_ptr(), access | libc::O_CLOEXEC) };
         if raw < 0 {
             return Err(Error::Open {
                 path: path.display().to_string(),
@@ -198,6 +201,14 @@ impl NvDevice {
     /// its own mmap context.
     pub fn open_for_mapping(&self, ctl: &NvDevice) -> Result<Self> {
         let fd = Self::open(&self.path)?;
+        fd.register_fd(ctl)?;
+        Ok(fd)
+    }
+
+    /// [`Self::open_for_mapping`] with `O_RDONLY`: whoever gets the FD, the kernel refuses
+    /// it a writable shared mapping.
+    pub fn open_for_reading(&self, ctl: &NvDevice) -> Result<Self> {
+        let fd = Self::open_with(Path::new(&self.path), libc::O_RDONLY)?;
         fd.register_fd(ctl)?;
         Ok(fd)
     }

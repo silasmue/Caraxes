@@ -531,6 +531,32 @@ impl Drop for ReadOnlyTimer {
     }
 }
 
+/// The first 4 KiB of the usermode page as a file: what another process needs to map the
+/// GPU timer. The file is open for reading only and RM's mapping behind it is read-only, so
+/// the doorbell in the same page cannot be written through it. Nothing is mapped here.
+pub struct TimerFile(ReadOnlyTimer);
+
+impl TimerFile {
+    /// The driver maps exactly this many bytes, at file offset 0.
+    pub const SIZE: u64 = 4096;
+}
+
+impl std::os::fd::AsRawFd for TimerFile {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0._fd.as_raw_fd()
+    }
+}
+
+/// Register the timer's first page for reading on a file of its own.
+///
+/// # Safety
+/// As [`map_timer_read_only`], until the returned file drops.
+pub unsafe fn timer_file(rm: &RmClient, gpu: &NvDevice, subdevice: u32, usermode: u32) -> Result<TimerFile> {
+    let fd = gpu.open_for_reading(rm.ctl())?;
+    // SAFETY: the caller's contract.
+    unsafe { rm_map_timer(rm, fd, subdevice, usermode, TimerFile::SIZE) }.map(TimerFile)
+}
+
 /// Map a separately allocated VOLTA_USERMODE_A with RM read-only access and
 /// PROT_READ. This never reuses the write-only doorbell mapping.
 ///
@@ -539,21 +565,9 @@ impl Drop for ReadOnlyTimer {
 /// until the returned map drops; callers must not explicitly FREE those objects.
 pub unsafe fn map_timer_read_only(rm: &RmClient, gpu: &NvDevice, subdevice: u32, usermode: u32) -> Result<ReadOnlyTimer> {
     use std::os::fd::AsRawFd;
-    let ctl = rm.ctl().try_clone().map_err(|source| nvrm_abi::Error::Open {
-        path: "clone private GPU timer control FD".into(), source,
-    })?;
     let fd = gpu.open_for_mapping(rm.ctl())?;
-    let mut params = sys::NVOS33_PARAMETERS::default();
-    params.hClient = rm.root(); params.hDevice = subdevice; params.hMemory = usermode;
-    params.length = nvrm_abi::doorbell::USERMODE_SIZE as u64;
-    params.flags = nvos33_flags::ACCESS.set(sys::NVOS33_FLAGS_ACCESS_READ_ONLY as u32)
-        | nvos33_flags::MEM_SPACE.set(nvos33_flags::MEM_SPACE_CLIENT);
-    let mut p = Nvos33WithFd::new(params, fd.as_raw_fd());
-    // SAFETY: fixed NVOS33WithFd ABI, no guest pointer or state.
-    unsafe { rm.ctl().ioctl_raw(sys::NV_ESC_RM_MAP_MEMORY, &mut p)? };
-    check_status(sys::NV_ESC_RM_MAP_MEMORY, p.params.status as u32)?;
-    let mut map = ReadOnlyTimer { _fd: fd, ctl, root: rm.root(), subdevice, usermode,
-        linear: p.params.pLinearAddress, ptr: std::ptr::null() };
+    // SAFETY: the caller's contract.
+    let mut map = unsafe { rm_map_timer(rm, fd, subdevice, usermode, nvrm_abi::doorbell::USERMODE_SIZE as u64)? };
     // SAFETY: registered mapping FD, requested region bounded to usermode size,
     // native mmap context uses offset zero; no writable permission.
     let ptr = unsafe { libc::mmap(std::ptr::null_mut(), nvrm_abi::doorbell::USERMODE_SIZE,
@@ -565,4 +579,27 @@ pub unsafe fn map_timer_read_only(rm: &RmClient, gpu: &NvDevice, subdevice: u32,
     }
     map.ptr = ptr.cast();
     Ok(map)
+}
+
+/// RM's half of a timer mapping: `length` bytes for reading, bound to `fd`, not yet mapped
+/// into any process.
+///
+/// # Safety
+/// As [`map_timer_read_only`].
+unsafe fn rm_map_timer(rm: &RmClient, fd: NvDevice, subdevice: u32, usermode: u32, length: u64) -> Result<ReadOnlyTimer> {
+    use std::os::fd::AsRawFd;
+    let ctl = rm.ctl().try_clone().map_err(|source| nvrm_abi::Error::Open {
+        path: "clone private GPU timer control FD".into(), source,
+    })?;
+    let mut params = sys::NVOS33_PARAMETERS::default();
+    params.hClient = rm.root(); params.hDevice = subdevice; params.hMemory = usermode;
+    params.length = length;
+    params.flags = nvos33_flags::ACCESS.set(sys::NVOS33_FLAGS_ACCESS_READ_ONLY as u32)
+        | nvos33_flags::MEM_SPACE.set(nvos33_flags::MEM_SPACE_CLIENT);
+    let mut p = Nvos33WithFd::new(params, fd.as_raw_fd());
+    // SAFETY: fixed NVOS33WithFd ABI, no guest pointer or state.
+    unsafe { rm.ctl().ioctl_raw(sys::NV_ESC_RM_MAP_MEMORY, &mut p)? };
+    check_status(sys::NV_ESC_RM_MAP_MEMORY, p.params.status as u32)?;
+    Ok(ReadOnlyTimer { _fd: fd, ctl, root: rm.root(), subdevice, usermode,
+        linear: p.params.pLinearAddress, ptr: std::ptr::null() })
 }

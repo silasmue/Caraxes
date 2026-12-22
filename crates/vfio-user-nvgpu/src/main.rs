@@ -560,7 +560,7 @@ struct ConfigView<'a> {
     intr_page: bool,
     display_page: bool,
     kick_page: bool,
-    usermode_page: bool,
+    usermode_page: vfio_user_nvgpu::um_page::Mode,
     invalidate_page: bool,
     bar2_memfd: bool,
     zero_fb: bool,
@@ -637,7 +637,7 @@ fn config_block(c: &ConfigView) -> Vec<String> {
         "display page {}, kick page {}, usermode page {}, invalidate page {}",
         on(c.display_page),
         on(c.kick_page),
-        on(c.usermode_page),
+        c.usermode_page.name(),
         on(c.invalidate_page)
     ));
     paths.push(format!("BAR2 memfd {}", on(c.bar2_memfd)));
@@ -875,8 +875,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     }
     if !guest_token_extras.is_empty()
         && vfio_user_nvgpu::um_page::requested(true, true).map_err(anyhow::Error::msg)?
+            == vfio_user_nvgpu::um_page::Mode::Memory
     {
-        bail!("{GUEST_TOKEN_EXTRAS_ENV} needs a trapped doorbell, incompatible with {}", vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV);
+        bail!("{GUEST_TOKEN_EXTRAS_ENV} needs a trapped doorbell, incompatible with {}=1", vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV);
     }
     let boost_policy = vfio_user_nvgpu::hostboost::requested_policy().map_err(anyhow::Error::msg)?;
     if !a.host_exec {
@@ -1652,9 +1653,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     };
     // The usermode page (um_page.rs, docs/caraxes/intr-page.md §12.2): a fifth area, the
     // clock and the doorbell as memory the reactor owns.
-    let um = if vfio_user_nvgpu::um_page::requested(intr_page.is_some(), bar0.boot().is_some())
-        .map_err(anyhow::Error::msg)?
-    {
+    let um_mode = vfio_user_nvgpu::um_page::requested(intr_page.is_some(), bar0.boot().is_some())
+        .map_err(anyhow::Error::msg)?;
+    let um = if um_mode == vfio_user_nvgpu::um_page::Mode::Memory {
         let env = vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV;
         let page = intr_page.as_ref().expect("checked by requested");
         let layout = vfio_user_nvgpu::um_page::Layout::of(&chip.data().registers)
@@ -1662,7 +1663,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         let clock = bar0.boot().expect("checked by requested").ctrl.channels.gpu_clock();
         let um = vfio_user_nvgpu::um_page::UmPage::create_with_clock(page, layout, clock)
             .map_err(|e| anyhow::anyhow!("{env}=1: {e}"))?;
-        um.check(&|off| bar0.boot().is_some_and(|b| b.owns_register(off)))
+        layout.check(&|off| bar0.boot().is_some_and(|b| b.owns_register(off)))
             .map_err(|e| anyhow::anyhow!("{env}=1: {e}"))?;
         bar0 = bar0.with_um_page(um.clone());
         let (base, len) = um.area();
@@ -1672,6 +1673,33 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             vfio_user_nvgpu::um_page::WATCHDOG.as_millis()
         );
         Some(um)
+    } else {
+        None
+    };
+    // Or the card's own usermode page (um_page.rs): a file the VMM maps read-only and the
+    // bytes of BAR0 it answers.
+    let gpu_page = if um_mode == vfio_user_nvgpu::um_page::Mode::Gpu {
+        let env = vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV;
+        let layout = vfio_user_nvgpu::um_page::Layout::of(&chip.data().registers)
+            .map_err(|e| anyhow::anyhow!("{env}=gpu: {e}"))?;
+        let model = bar0.boot_mut().expect("checked by requested");
+        layout.check(&|off| model.owns_register(off))
+            .map_err(|e| anyhow::anyhow!("{env}=gpu: {e}"))?;
+        let mut clock = model.ctrl.channels.gpu_clock();
+        if !clock.is_physical() {
+            // Without host execution every other time path has to move to the card's clock too.
+            clock = vfio_user_nvgpu::gpuclock::GpuClock::physical("/dev/nvidia0")
+                .with_context(|| format!("{env}=gpu"))?;
+            model.set_gpu_clock(clock.clone());
+        }
+        let views = vfio_user_nvgpu::um_page::gpu_views(layout, model.time_registers())
+            .map_err(|e| anyhow::anyhow!("{env}=gpu: {e}"))?;
+        let page = clock.page().with_context(|| format!("{env}=gpu"))?;
+        eprintln!(
+            "vfio-user-nvgpu: usermode page: the card's own page offered read-only at BAR0 {:#x} and for the PTIMER words; a VMM with the views capability answers TIME reads from it, stores trap and the doorbell ioeventfds stay ({env}=gpu, docs/caraxes/intr-page.md §12.2)",
+            layout.base
+        );
+        Some((page, views))
     } else {
         None
     };
@@ -1766,7 +1794,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         intr_page: intr_page.is_some(),
         display_page: fe.is_some(),
         kick_page: kicks.is_some(),
-        usermode_page: um.is_some(),
+        usermode_page: um_mode,
         invalidate_page: inv.is_some(),
         bar2_memfd: bar2_region.is_some(),
         zero_fb,
@@ -1785,6 +1813,12 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         irqs(),
         regions_with_pages(&a.board_data, bar1_area, bar2_region.as_ref(), bar0_areas),
     );
+    if let Some((page, views)) = &gpu_page {
+        use std::os::fd::AsRawFd;
+        server
+            .add_views(page.as_raw_fd(), vfio_user_nvgpu::gpuclock::ClockPage::SIZE, views.clone())
+            .map_err(|e| anyhow::anyhow!("{}=gpu: {e}", vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV))?;
+    }
     // The datamatch doorbell eventfds: the pool's first (registered first, so KVM passes
     // them first: Linux's libcuda rings pool tokens), then the guest tokens'. Both only
     // when the reactor reads them; with the usermode page the doorbell is memory, so no
