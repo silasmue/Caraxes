@@ -849,6 +849,34 @@ fn scan_line_never_runs_ahead_of_the_exact_display_page() {
     }
 }
 
+/// A read shows the scan line of the time the engine advanced to: a tick that comes while the
+/// read is served is not in the line, because its status is not in the page.
+#[test]
+fn a_scan_line_is_of_the_time_the_engine_reached() {
+    let mut disp = display();
+    let mut fb = FakeFb::new(1 << 20);
+    let mem = GuestMemory::new();
+    let intr = crate::intr_page::IntrPage::create(
+        16 << 20, 0xb8_1000, crate::fixture::rtx2070().chip.data().identity,
+        crate::intr::IntrShared::new(), crate::intr_page::Config::default(),
+    ).unwrap();
+    let mode = fe_page::Mode::ReadOnlyDisplay;
+    disp.eng().attach_page(fe_page::FePage::create_with_mode(&intr, mode, Box::new(|| {})).unwrap());
+    let mut armed = BTreeMap::new();
+    armed.insert(0x300, 0x1 | (8 << 8));
+    armed.insert(0x2000 + 0x64, 2200 | (1125 << 16));
+    armed.insert(0x2000 + 0x6C, 191 | (40 << 16));
+    armed.insert(0x2000 + 0x70, 2111 | (1120 << 16));
+    armed.insert(0x2000 + 0x0C, 148_500_000);
+    disp.eng().core_update(&armed, engine::now_ns(), &mut fb, &mem);
+    let t0 = disp.eng().heads[0].t0_ns;
+    let p = disp.eng().heads[0].period_ns;
+    for (now, ticks, line) in [(t0 + 3 * p - 1, 2, 1119), (t0 + 3 * p, 3, 1120 | 1 << 16)] {
+        let v = disp.read32_io_at(CORE_USERD + CORE_GET_RG_SCAN_LINE, now, &mut fb, &mem);
+        assert_eq!((disp.eng().heads[0].ticks, v), (ticks, Some(line)));
+    }
+}
+
 /// `dump auto`: window 0's scanout is written after a new latch, not again before the period,
 /// and the pixels come out of the pitch layout in the right order.
 #[test]
