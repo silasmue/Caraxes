@@ -739,6 +739,28 @@ fn clear_windows(size: u64, step: u64) -> impl Iterator<Item = (u64, usize)> {
     (0..size.div_ceil(step)).map(move |i| (i * step, step.min(size - i * step) as usize))
 }
 
+/// Clear `[0, size)` through windows of `step` bytes, a refused one again in pieces of 2 MiB:
+/// the host's BAR1 is shared and may have no room for a whole window. Returns the windows, or
+/// the piece that was refused too.
+fn clear_pieces(
+    size: u64,
+    step: u64,
+    mut clear: impl FnMut(u64, usize) -> Result<(), Status>,
+) -> Result<u32, (u64, usize, Status)> {
+    let mut windows = 0;
+    for (at, len) in clear_windows(size, step) {
+        if clear(at, len).is_ok() {
+            windows += 1;
+            continue;
+        }
+        for (off, len) in clear_windows(len as u64, HUGE) {
+            clear(at + off, len).map_err(|st| (at + off, len, st))?;
+            windows += 1;
+        }
+    }
+    Ok(windows)
+}
+
 #[cfg(test)]
 mod clear_tests {
     use super::*;
@@ -776,6 +798,27 @@ mod clear_tests {
             assert_eq!(last.0 + last.1 as u64, size);
             assert!(w.iter().all(|&(_, l)| l as u64 <= step.max(HUGE) && l > 0));
         }
+    }
+
+    /// A window the host has no room for is cleared in small ones; a small one refused ends it.
+    #[test]
+    fn a_refused_clear_window_is_cleared_in_pieces() {
+        let run = |room: usize, broken: u64| {
+            let mut done = 0;
+            let r = clear_pieces(40 * MIB, 16 * MIB, |off, len| {
+                if len > room || off == broken {
+                    return Err(0x1A);
+                }
+                assert_eq!(off, done, "every byte once, in order");
+                done += len as u64;
+                Ok(())
+            });
+            (r, done / MIB)
+        };
+        assert_eq!(run(16 << 20, u64::MAX), (Ok(3), 40));
+        assert_eq!(run(8 << 20, u64::MAX), (Ok(8 + 8 + 1), 40));
+        assert_eq!(run(2 << 20, 18 * MIB), (Err((18 * MIB, 2 << 20, 0x1A)), 18));
+        assert_eq!(run(0, u64::MAX), (Err((0, 2 << 20, 0x1A)), 0));
     }
 }
 
@@ -2161,18 +2204,15 @@ impl HostMemory {
         };
         let t = Instant::now();
         let step = crate::fb::bar1_budget().0 as u64;
-        let mut windows = 0u32;
-        for (off, len) in clear_windows(r.size, step) {
-            let w = self.map_reservation(off, len).map_err(|st| {
-                format!(
-                    "BAR1 window at slice offset {off:#x} (+{len:#x}) refused {st:#x} after {} MiB",
-                    off / MIB
-                )
-            })?;
-            w.fill_zero(off, len);
-            drop(w);
-            windows += 1;
-        }
+        let windows = clear_pieces(r.size, step, |off, len| {
+            self.map_reservation(off, len).map(|w| w.fill_zero(off, len))
+        })
+        .map_err(|(off, len, st)| {
+            format!(
+                "BAR1 window at slice offset {off:#x} (+{len:#x}) refused {st:#x} after {} MiB",
+                off / MIB
+            )
+        })?;
         Ok(format!(
             "{name} [{:#x}, {:#x}) {when}: zeros through {windows} BAR1 window(s) of {} MiB{kind} in {} ms",
             r.base,

@@ -1672,6 +1672,11 @@ impl BootModel {
             return Ok(None);
         };
         let mut hm = hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A channel the host refused to free could still write to the slot.
+        let left = hm.soak_held().objects.get("channel").copied().unwrap_or(0);
+        if left > 0 {
+            return Err(format!("{left} host channel(s) of the old client are still there"));
+        }
         hm.clear_slice("for the next client")
             .map(Some)
             .map_err(|e| format!("the VRAM slot could not be cleared for the next client: {e}"))
@@ -3802,7 +3807,7 @@ impl BootModel {
             return;
         };
         if self.auto_guest && abi.transport() == self.transport && crate::ver::set_guest(abi) != abi {
-            crate::guest_log!("guest ABI {abi}: the guest announces driver {}", driver.unwrap_or("-"));
+            crate::guest_log!("guest ABI {abi}: the guest announces driver {}", driver.unwrap_or("-").escape_debug());
             notes.push(format!("guest ABI {abi}: the guest announces driver {driver:?}"));
         }
     }
