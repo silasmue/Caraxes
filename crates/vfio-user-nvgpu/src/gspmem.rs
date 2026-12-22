@@ -278,6 +278,10 @@ pub const XID_GR_EXCEPTION: u32 = 13;
 /// `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL` (nverror.h): Xid 45, also the notice the kernel
 /// writes into a channel's error notifier after its `STOP_CHANNEL` (kernel_channel.c:1903).
 pub const XID_PREEMPTIVE_REMOVAL: u32 = 45;
+/// Xid 109, CTX SWITCH TIMEOUT: a group that did not leave its engine within the host's
+/// context-switch timeout. nverror.h does not name it; the host's RC carries the number
+/// (exceptType 0x6d, docs/research/gr-preemption-2026-09-29.md).
+pub const XID_CTXSW_TIMEOUT: u32 = 109;
 
 impl OpEvent {
     /// The event of an RC the device reports for a guest channel (events.md R1): an engine

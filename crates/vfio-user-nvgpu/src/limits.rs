@@ -69,7 +69,7 @@ impl Kind {
     /// `live`); `None` for the device's own objects and those only [`MAX_OBJECTS`] bounds.
     pub fn of(what: &str) -> Option<Kind> {
         Some(match what {
-            "shadow-channel" | "shadow-gr-channel" | "channel" => Kind::Channel,
+            "shadow-channel" | GR_CHANNEL | "channel" => Kind::Channel,
             "shadow-tsg" | "tsg" => Kind::Tsg,
             GR_GROUP => Kind::GrTsg,
             "shadow-vaspace" | "vaspace" => Kind::VaSpace,
@@ -106,14 +106,19 @@ impl Kind {
 /// `admit_class`), so builds in flight count and no path goes round it.
 #[derive(Default)]
 pub struct HostLimits {
-    /// Refusals per [`Kind`], and those of [`MAX_OBJECTS`].
-    refused: [Cell<u64>; KINDS + 1],
+    /// Refusals per [`Kind`], those of [`MAX_OBJECTS`] and those of a pause.
+    refused: [Cell<u64>; KINDS + 2],
+    /// Hung graphics work of this VM.
+    pub strikes: std::cell::RefCell<Strikes>,
 }
 
 impl HostLimits {
     /// Whether one more object `what` fits beside `live`. `Err(NO_MEMORY)` refuses it, the
     /// status of a host with nothing left.
     pub fn admit(&self, what: &str, live: &[(u32, u32, &'static str)]) -> Result<(), u32> {
+        if matches!(what, GR_GROUP | GR_CHANNEL) && self.strikes.borrow().paused(Instant::now()) {
+            return self.refuse_with(KINDS + 1, || "graphics work is paused; new graphics channels are refused".into());
+        }
         if live.len() >= MAX_OBJECTS {
             return self.refuse(KINDS, "host objects", MAX_OBJECTS);
         }
@@ -132,12 +137,14 @@ impl HostLimits {
     }
 
     fn refuse(&self, i: usize, name: &str, cap: usize) -> Result<(), u32> {
+        self.refuse_with(i, || format!("the VM holds {cap} {name} on the host; more are refused"))
+    }
+
+    fn refuse_with(&self, i: usize, line: impl FnOnce() -> String) -> Result<(), u32> {
         let n = &self.refused[i];
         n.set(n.get() + 1);
         if n.get() == 1 {
-            eprintln!(
-                "vfio-user-nvgpu: limit: the VM holds {cap} {name} on the host; more are refused [host protection]"
-            );
+            eprintln!("vfio-user-nvgpu: limit: {} [host protection]", line());
         }
         Err(NO_MEMORY)
     }
@@ -149,12 +156,20 @@ impl HostLimits {
 
     /// The exit summary's part.
     pub fn line(&self) -> String {
-        format!("host share: {} object(s) refused", self.refused())
+        let s = self.strikes.borrow();
+        format!(
+            "host share: {} object(s) refused; hung graphics groups: {}, {} pause(s)",
+            self.refused(),
+            s.count,
+            s.pauses
+        )
     }
 }
 
 /// A graphics group of the guest: its first object makes the host build a context in VRAM.
 pub const GR_GROUP: &str = "shadow-gr-tsg";
+/// A channel in one.
+pub const GR_CHANNEL: &str = "shadow-gr-channel";
 
 /// Host VRAM an allocation `what` may take outside the VM's slice, for the floor
 /// (hostfloor.rs), so that a burst inside one reading of the free size counts. Estimates
@@ -519,6 +534,87 @@ pub fn host_call<R>(call: impl FnOnce() -> R) -> R {
     r
 }
 
+// ---- hung graphics work ------------------------------------------------------------------
+
+/// How many hung graphics groups within [`STRIKE_WINDOW`] pause the VM's graphics work; 0:
+/// never, and the host writes a channel's errors into the guest's own page as before.
+pub const STRIKES_ENV: &str = "CARAXES_GR_STRIKES";
+/// One hang happens to a faulty application (seen in 107 real runs: none).
+pub const STRIKES: u64 = 2;
+pub const STRIKE_WINDOW: Duration = Duration::from_secs(60);
+/// The first pause; each further one is twice as long, up to [`STRIKE_PAUSE_MAX`].
+pub const STRIKE_PAUSE: Duration = Duration::from_secs(60);
+pub const STRIKE_PAUSE_MAX: Duration = Duration::from_secs(15 * 60);
+/// After this time without a hang the pauses start short again.
+pub const STRIKE_FORGOTTEN: Duration = Duration::from_secs(3600);
+/// A freed group that needs longer to leave the engine hung (mirror.rs `leave_graphics`).
+pub const LEAVE_MAX: Duration = Duration::from_millis(500);
+
+/// The VM's graphics groups that held the engine until the host took them off. Every client's
+/// graphics work waits meanwhile, up to the host's context-switch timeout for each. It lives
+/// with the host connection, so a guest reboot does not clear it.
+pub struct Strikes {
+    allowed: usize,
+    recent: VecDeque<Instant>,
+    last: Option<Instant>,
+    paused_until: Option<Instant>,
+    next_pause: Duration,
+    pub count: u64,
+    pub pauses: u64,
+}
+
+impl Default for Strikes {
+    fn default() -> Self {
+        Self::new(env_number(STRIKES_ENV, STRIKES) as usize)
+    }
+}
+
+impl Strikes {
+    pub fn new(allowed: usize) -> Self {
+        Strikes {
+            allowed,
+            recent: VecDeque::new(),
+            last: None,
+            paused_until: None,
+            next_pause: STRIKE_PAUSE,
+            count: 0,
+            pauses: 0,
+        }
+    }
+
+    /// Whether hangs count at all.
+    pub fn on(&self) -> bool {
+        self.allowed != 0
+    }
+
+    /// One group hung. The length of the pause it starts, if it does.
+    pub fn strike(&mut self, now: Instant) -> Option<Duration> {
+        if !self.on() {
+            return None;
+        }
+        self.count += 1;
+        if self.last.is_some_and(|t| now.saturating_duration_since(t) >= STRIKE_FORGOTTEN) {
+            self.next_pause = STRIKE_PAUSE;
+        }
+        self.last = Some(now);
+        self.recent.retain(|t| now.saturating_duration_since(*t) < STRIKE_WINDOW);
+        self.recent.push_back(now);
+        if self.recent.len() < self.allowed {
+            return None;
+        }
+        self.recent.clear();
+        self.pauses += 1;
+        let pause = self.next_pause;
+        self.next_pause = (pause * 2).min(STRIKE_PAUSE_MAX);
+        self.paused_until = Some(now + pause);
+        Some(pause)
+    }
+
+    pub fn paused(&self, now: Instant) -> bool {
+        self.paused_until.is_some_and(|t| now < t)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,5 +842,58 @@ mod tests {
         let h = HostTime::new(0);
         h.charge(t, Duration::from_secs(3600));
         assert_eq!(h.owed(t), Duration::ZERO, "off");
+    }
+
+    /// Hangs below the number in a minute do nothing, the last one pauses graphics work, the
+    /// pause ends by itself, repeats grow, and an hour without a hang forgets them.
+    #[test]
+    fn hung_groups_pause_graphics_work_for_a_time() {
+        let s = |n: u64| Duration::from_secs(n);
+        let t = Instant::now();
+        let mut k = Strikes::new(2);
+        assert_eq!(k.strike(t), None, "one hang");
+        assert!(!k.paused(t));
+        assert_eq!(k.strike(t + STRIKE_WINDOW), None, "the first one is a minute old");
+        let t1 = t + STRIKE_WINDOW + s(59);
+        assert_eq!(k.strike(t1), Some(STRIKE_PAUSE), "two within a minute");
+        assert!(k.paused(t1) && k.paused(t1 + STRIKE_PAUSE - s(1)));
+        assert!(!k.paused(t1 + STRIKE_PAUSE), "over");
+        // The next pair: twice as long, up to the longest.
+        let mut now = t1 + STRIKE_PAUSE;
+        for want in [120, 240, 480, 900, 900] {
+            assert_eq!(k.strike(now), None);
+            assert_eq!(k.strike(now), Some(s(want)));
+            now += s(want);
+            assert!(!k.paused(now));
+        }
+        now += STRIKE_FORGOTTEN;
+        assert_eq!(k.strike(now), None);
+        assert_eq!(k.strike(now), Some(STRIKE_PAUSE), "forgotten");
+        assert_eq!((k.count, k.pauses), (15, 7));
+        let mut k = Strikes::new(0);
+        assert!(!k.on() && (0..100).all(|_| k.strike(t).is_none()) && !k.paused(t));
+    }
+
+    /// During a pause new graphics groups and channels are refused, other work is not.
+    #[test]
+    fn a_pause_refuses_graphics_objects_only() {
+        let l = HostLimits::default();
+        let now = Instant::now();
+        assert_eq!(l.admit(GR_GROUP, &[]), Ok(()));
+        for _ in 0..STRIKES {
+            l.strikes.borrow_mut().strike(now);
+        }
+        assert_eq!((l.admit(GR_GROUP, &[]), l.admit(GR_CHANNEL, &[])), (Err(NO_MEMORY), Err(NO_MEMORY)));
+        for what in ["shadow-tsg", "shadow-channel", "shadow-vaspace", "shadow-engine"] {
+            assert_eq!(l.admit(what, &[]), Ok(()), "{what}");
+        }
+        assert_eq!(l.refused(), 2);
+        // The pause of a hang long ago is over.
+        *l.strikes.borrow_mut() = Strikes::new(1);
+        if let Some(past) = now.checked_sub(STRIKE_PAUSE) {
+            assert!(l.strikes.borrow_mut().strike(past).is_some());
+            assert_eq!(l.admit(GR_GROUP, &[]), Ok(()));
+        }
+        assert!(l.line().contains("2 object(s) refused"), "{}", l.line());
     }
 }

@@ -158,7 +158,7 @@ pub const NOTIFIER_INFO16: usize = 12;
 pub const NOTIFIER_STATUS: usize = 14;
 
 /// What the device knows about one mirrored channel's error notifier.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChannelWatch {
     /// The notifier as first seen: a write that changes it with a nonzero status is an
     /// error the host RM reported for this channel.
@@ -178,6 +178,18 @@ pub fn notifier_error(w: &mut ChannelWatch, now: &[u8; NOTIFIER_SIZE]) -> Option
     let info32 = u32::from_le_bytes(now[NOTIFIER_INFO32..NOTIFIER_INFO32 + 4].try_into().unwrap());
     let info16 = u16::from_le_bytes([now[NOTIFIER_INFO16], now[NOTIFIER_INFO16 + 1]]);
     Some((info32, info16))
+}
+
+/// Write the notifier entry `n` at `at` as the RM does: the status, which the reader waits
+/// for, last.
+pub fn write_notifier(gm: &mut crate::channel::GpuMem, at: crate::fb::Target, n: &[u8; NOTIFIER_SIZE]) -> bool {
+    use crate::fb::Target;
+    let status = match at {
+        Target::Fb(pa) => Target::Fb(pa + NOTIFIER_STATUS as u64),
+        Target::Sys(pa) => Target::Sys(pa + NOTIFIER_STATUS as u64),
+        other => other,
+    };
+    gm.write(at, &n[..NOTIFIER_STATUS]) && gm.write(status, &n[NOTIFIER_STATUS..])
 }
 
 /// `GmcApiGspResumeDoneParams` {u64 flags} (gmcapi_gsp.h:58-69): flags 0 unless the
@@ -294,5 +306,33 @@ mod tests {
         // A notifier that already held an error when first seen is not reported.
         let mut w = ChannelWatch { baseline: n, raised: false };
         assert_eq!(notifier_error(&mut w, &n), None);
+    }
+
+    /// The copy of an entry goes where the guest's notifier is and touches no other entry.
+    #[test]
+    fn a_copied_notifier_entry_is_the_hosts() {
+        use crate::channel::GpuMem;
+        use crate::fb::{FakeFb, Target};
+        let (sys, _, _, path) = crate::msgq::tests::queue_fixture("notifier-copy");
+        let mut fb = FakeFb::new(1 << 20);
+        let mut gm = GpuMem { fb: &mut fb, sys: &sys };
+        let mut n = [0u8; NOTIFIER_SIZE];
+        for (i, b) in n.iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        for page in [Target::Fb(0x2000), Target::Sys(0x4008_0000)] {
+            let at = |o: u64| match page {
+                Target::Fb(pa) => Target::Fb(pa + o),
+                Target::Sys(pa) => Target::Sys(pa + o),
+                other => other,
+            };
+            assert!(gm.write(page, &[0xAA; 48]));
+            assert!(write_notifier(&mut gm, at(16), &n));
+            let mut got = [0u8; 48];
+            assert!(gm.read(page, &mut got));
+            assert_eq!((&got[..16], &got[16..32], &got[32..]), (&[0xAA; 16][..], &n[..], &[0xAA; 16][..]));
+        }
+        assert!(!write_notifier(&mut gm, Target::Fb(1 << 20), &n), "beyond the FB");
+        std::fs::remove_file(path).ok();
     }
 }

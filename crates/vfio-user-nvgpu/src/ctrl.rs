@@ -2173,14 +2173,35 @@ impl Dispatcher {
         for r in m.take_reaped_roots() {
             gm.fb.unwatch_tables(crate::fb::Target::Fb(r));
         }
+        Self::rc_exhausted(m, reg, dstate, notes);
+        m.take_committed()
+    }
+
+    /// An RC for every channel the host refused or the device stopped.
+    fn rc_exhausted(
+        m: &mut crate::mirror::Mirror,
+        reg: &crate::channel::Registry,
+        dstate: &mut crate::dmodel::DState,
+        notes: &mut Vec<String>,
+    ) {
         for c in m.take_exhausted() {
             let engine = reg.channel(c).map_or(0, |ch| ch.engine_type);
             dstate.rc.host_refused(c, engine);
             notes.push(format!(
-                "shadow: chid {c} refused by the host for memory: RC queued (PREEMPTIVE_REMOVAL) [host protection]"
+                "shadow: chid {c} refused by the host: RC queued (PREEMPTIVE_REMOVAL) [host protection]"
             ));
         }
-        m.take_committed()
+    }
+
+    /// Hung graphics work of the guest, looked for ten times a second (mirror.rs
+    /// `guard_graphics`).
+    pub fn guard_graphics(&mut self) -> Vec<String> {
+        let Some(m) = self.mirror.as_mut() else {
+            return Vec::new();
+        };
+        let mut notes = m.guard_graphics();
+        Self::rc_exhausted(m, &self.channels, &mut self.dstate, &mut notes);
+        notes
     }
 
     /// The mirror's ring gate, when there is a mirror.

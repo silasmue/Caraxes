@@ -811,6 +811,15 @@ impl BootModel {
         goe_notes
     }
 
+    /// Hung graphics work of the guest (mirror.rs `guard_graphics`), and the errors the host
+    /// wrote into the device's own notifier pages: the guest gets both without a trapped
+    /// access or a display tick. On its own clock (main.rs).
+    pub fn guard_graphics(&mut self, mem: &GuestMemory) -> Vec<String> {
+        let mut notes = self.ctrl.guard_graphics();
+        notes.extend(self.scan_channel_errors(mem, true));
+        notes
+    }
+
     fn scan_channel_errors_inner(&mut self, mem: &GuestMemory, periodic: bool) -> Vec<String> {
         // The category D models' RCs (rc.rs: watchdog timeout, non-replayable fault reports)
         // go out first; the channel scan runs when there are none.
@@ -835,8 +844,9 @@ impl BootModel {
         let mut items = Vec::new();
         let mut notes = Vec::new();
         let mut live = std::collections::BTreeSet::new();
-        // Where each mirrored channel's RC shows: the device's own host notifier page when the
-        // guest's could not be mirrored (mirror.rs `rc_notifier`), else the guest's notifier.
+        // Where each mirrored channel's RC shows: the device's own host notifier page (every
+        // graphics channel, and where the guest's could not be mirrored, mirror.rs
+        // `rc_notifier`), else the guest's notifier.
         let mirror = self.ctrl.mirror.as_ref();
         let chans: Vec<_> = self
             .ctrl
@@ -859,7 +869,7 @@ impl BootModel {
         for (hc, ho, chid, eng, t, host, stopped) in chans {
             live.insert((hc, ho));
             let mut now = [0u8; crate::events::NOTIFIER_SIZE];
-            let gm = crate::channel::GpuMem {
+            let mut gm = crate::channel::GpuMem {
                 fb: &mut self.fb,
                 sys: mem,
             };
@@ -872,7 +882,8 @@ impl BootModel {
                 .watch
                 .entry((hc, ho))
                 .or_insert(crate::events::ChannelWatch {
-                    baseline: now,
+                    // The device's own page starts empty.
+                    baseline: if host.is_some() { Default::default() } else { now },
                     raised: false,
                 });
             if let Some((xid, info16)) = crate::events::notifier_error(w, &now) {
@@ -884,6 +895,10 @@ impl BootModel {
                         "chid {chid}: PREEMPTIVE_REMOVAL after the guest's STOP_CHANNEL, the kernel's own stop notice: no RC [guest channel]"
                     ));
                     continue;
+                }
+                // The guest's application reads the error in its own notifier.
+                if let (Some(_), Some(t)) = (host, t) {
+                    crate::events::write_notifier(&mut gm, t, &now);
                 }
                 let text = format!(
                     "Caraxes: channel {chid} (engine type {eng:#x}) error, info16 {info16:#x} (host mirror)"

@@ -2225,6 +2225,17 @@ impl Device {
         self.bar0.boot().is_some_and(|b| b.ctrl.display.line())
     }
 
+    /// Look for hung graphics work of the guest (mirror.rs `guard_graphics`).
+    pub fn guard_graphics(&mut self) {
+        let notes = match self.bar0.boot_mut() {
+            Some(b) => b.guard_graphics(&self.mem),
+            None => return,
+        };
+        for n in notes {
+            self.trace.event(&format!("boot: {n}"));
+        }
+    }
+
     /// The BAR2 memfd's owed flush (bar2area.rs `DeferredFlush`), for the flush clock.
     pub fn bar2_flush_clock(&self) -> Option<std::sync::Arc<crate::bar2area::DeferredFlush>> {
         self.bar0.boot()?.fb.bar2_area()?.deferred_flush()

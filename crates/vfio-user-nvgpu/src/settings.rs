@@ -83,6 +83,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_LEGACY_CACHEABLE", Open, "off", "1: experimental CACHEABLE on sampled GSS-legacy candidates"),
     var("CARAXES_TSG_SLICE_MAX_US", Open, "4000", "us: the longest time slice of a guest's graphics channel group (limits.rs); 0: the guest's own value"),
     var("CARAXES_PREEMPT_STEP_MS", Open, "50", "ms: the longest single host wait for a guest's channel group to leave its engine; 0: the host's own timeout in one call"),
+    var("CARAXES_GR_STRIKES", Open, "2", "hung graphics groups within a minute that pause the VM's graphics work (limits.rs); 0: never, and channel errors go straight into the guest's notifier page"),
     var("CARAXES_HOST_TIME_SHARE", Open, "50", "percent of the host driver's time the VM's calls may take over long; 0: no limit"),
     var("CARAXES_EXT_CONFIG", Open, "off", "1: the extended config space in the config region too"),
     // Diagnostics and overrides.
