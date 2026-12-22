@@ -181,6 +181,11 @@ struct Unit {
     sparse_low: u64,
     /// The VA ranges its PTEs make sparse, merged and ascending ([`unit_sparse_runs`]).
     sparse_runs: Vec<(u64, u64)>,
+    /// Its leaves by census slot ([`Census`]).
+    census: [u16; Census::SLOTS],
+    /// The VAs of its system-memory leaves whose PTE is not volatile, ascending
+    /// ([`WalkCache::unit_cached_sys`]).
+    cached_sys: Vec<u64>,
 }
 
 /// Qwords of a directory table of `level`.
@@ -332,6 +337,113 @@ impl Sparse {
     }
 }
 
+/// Diagnostic census of a cached tree's leaves: counts by page size (2 MiB, 64 KiB, 4 KiB),
+/// aperture (NV_MMU_VER2_PTE_APERTURE 2:1: video memory 0, system memory coherent 2 and
+/// non-coherent 3) and the guest's volatile (_VOL 3:3) and read-only (_READ_ONLY 6:6) bits.
+/// The card reads and writes a volatile page's memory on every access (gmmu_fmt.h
+/// `fldVolatile`); a page without the bit may be held in the card's L2 cache. The shadow
+/// keeps neither bit: a guest-RAM leaf is mapped with the host allocation's cache attribute
+/// and read-write (hostmem.rs `os_descriptor`, `map_dma_fixed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Census {
+    n: [u64; Census::SLOTS],
+}
+
+impl Default for Census {
+    fn default() -> Self {
+        Census { n: [0; Census::SLOTS] }
+    }
+}
+
+impl Census {
+    const SLOTS: usize = 36;
+    /// The page sizes, in slot order.
+    pub const SIZES: [(u64, &'static str); 3] = [(UNIT, "2M"), (0x1_0000, "64K"), (0x1000, "4K")];
+    /// The apertures, in slot order.
+    pub const APERTURES: [&'static str; 3] = ["vid", "sys-coh", "sys-ncoh"];
+
+    fn slot(size: usize, aperture: usize, vol: bool, ro: bool) -> usize {
+        ((size * 3 + aperture) * 2 + vol as usize) * 2 + ro as usize
+    }
+
+    /// The slot of valid PTE `pte` of `size` bytes (a peer PTE is never a leaf).
+    fn slot_of(pte: u64, size: u64) -> usize {
+        let size = Self::SIZES.iter().position(|(s, _)| *s == size).unwrap_or(2);
+        let aperture = ((pte >> 1) & 3).saturating_sub(1) as usize;
+        Self::slot(size, aperture, pte & 0x8 != 0, pte & 0x40 != 0)
+    }
+
+    fn add(&mut self, unit: &[u16; Self::SLOTS]) {
+        for (t, n) in self.n.iter_mut().zip(unit) {
+            *t += *n as u64;
+        }
+    }
+
+    fn sub(&mut self, unit: &[u16; Self::SLOTS]) {
+        for (t, n) in self.n.iter_mut().zip(unit) {
+            *t -= *n as u64;
+        }
+    }
+
+    /// Leaves of page size `size` and `aperture` (slot indices) with those bits.
+    pub fn leaves(&self, size: usize, aperture: usize, vol: bool, ro: bool) -> u64 {
+        self.n[Self::slot(size, aperture, vol, ro)]
+    }
+
+    /// Bytes of the video-memory (`sys` false) or system-memory leaves (both coherencies)
+    /// with volatile bit `vol`, every page size and access.
+    pub fn bytes(&self, sys: bool, vol: bool) -> u64 {
+        let mut total = 0;
+        for (size, (bytes, _)) in Self::SIZES.iter().enumerate() {
+            for aperture in 0..3 {
+                if (aperture > 0) == sys {
+                    total += bytes * (self.leaves(size, aperture, vol, false) + self.leaves(size, aperture, vol, true));
+                }
+            }
+        }
+        total
+    }
+
+    /// Bytes of every leaf.
+    pub fn total_bytes(&self) -> u64 {
+        self.bytes(false, false) + self.bytes(false, true) + self.bytes(true, false) + self.bytes(true, true)
+    }
+
+    /// The four byte totals of [`Self::bytes`]: video cached, video volatile, system
+    /// cached, system volatile.
+    fn classes(&self) -> [u64; 4] {
+        [self.bytes(false, false), self.bytes(false, true), self.bytes(true, false), self.bytes(true, true)]
+    }
+
+    /// Whether a class of [`Self::classes`] appeared, vanished, doubled or halved against `noted`.
+    pub fn moved(&self, noted: &Census) -> bool {
+        self.classes()
+            .iter()
+            .zip(noted.classes())
+            .any(|(&now, before)| (now == 0) != (before == 0) || (now != 0 && (now >= 2 * before || 2 * now <= before)))
+    }
+
+    /// One line: per aperture and page size with a leaf, the leaves as cached read-write,
+    /// cached read-only, volatile read-write and volatile read-only; then the byte totals.
+    pub fn describe(&self) -> String {
+        let mut out = Vec::new();
+        for (aperture, name) in Self::APERTURES.iter().enumerate() {
+            for (size, (_, label)) in Self::SIZES.iter().enumerate() {
+                let n = [(false, false), (false, true), (true, false), (true, true)]
+                    .map(|(vol, ro)| self.leaves(size, aperture, vol, ro));
+                if n.iter().any(|n| *n != 0) {
+                    out.push(format!("{name} {label} c/rw {} c/ro {} v/rw {} v/ro {}", n[0], n[1], n[2], n[3]));
+                }
+            }
+        }
+        let [vc, vv, sc, sv] = self.classes();
+        format!(
+            "leaves [{}]; bytes: vid cached {vc:#x} volatile {vv:#x}, sys cached {sc:#x} volatile {sv:#x}",
+            out.join("; ")
+        )
+    }
+}
+
 /// Whether a directory entry of `level` is malformed: bit 0 set above PD0.
 fn malformed_pde(level: u8, entry: u64) -> bool {
     level > 0 && entry & 1 == 1
@@ -345,11 +457,26 @@ fn malformed_leaf(&(_, t, size, kind): &Leaf) -> bool {
     kind == 0x07 || kind > 0x0f || pa & (size - 1) != 0
 }
 
-/// Add the leaf of `pte` to `leaves`, or count it in `bad` when it is malformed.
-fn take_leaf(pte: u64, va: u64, size: u64, leaves: &mut Vec<Leaf>, bad: &mut usize) {
+/// Add the leaf of `pte` to `leaves` and to `census`, or count it in `bad` when it is
+/// malformed; a system-memory leaf without the volatile bit is noted in `cached_sys`.
+fn take_leaf(
+    pte: u64,
+    va: u64,
+    size: u64,
+    leaves: &mut Vec<Leaf>,
+    bad: &mut usize,
+    census: &mut [u16; Census::SLOTS],
+    cached_sys: &mut Vec<u64>,
+) {
     match leaf(pte, va, size) {
         Some(l) if malformed_leaf(&l) => *bad += 1,
-        Some(l) => leaves.push(l),
+        Some(l) => {
+            census[Census::slot_of(pte, size)] += 1;
+            if matches!(l.1, Target::Sys(_)) && pte & 0x8 == 0 {
+                cached_sys.push(va);
+            }
+            leaves.push(l)
+        }
         None => {}
     }
 }
@@ -417,6 +544,9 @@ pub struct WalkCache {
     /// and whether the running update met such a change.
     sparse_generation: u64,
     sparse_touched: bool,
+    /// The cached leaves by size, aperture and the guest's volatile and read-only bits
+    /// ([`Census`]).
+    census: Census,
     /// Leaves cached at most (a guest cannot make the device hold unbounded state);
     /// units past the cap are not cached and `truncated` is set.
     pub max_leaves: usize,
@@ -490,6 +620,7 @@ impl WalkCache {
             sparse: Sparse::default(),
             sparse_generation: fresh_generation(),
             sparse_touched: false,
+            census: Census::default(),
             max_leaves,
             truncated: false,
             reads: 0,
@@ -596,6 +727,25 @@ impl WalkCache {
         merge_ranges(v)
     }
 
+    /// The census of the cached leaves (diagnostic).
+    pub fn census(&self) -> Census {
+        self.census
+    }
+
+    /// Where the system-memory leaves with volatile bit `vol` lie (diagnostic): the units
+    /// holding one, and the first and the last such unit's VA.
+    pub fn census_sys_span(&self, vol: bool) -> Option<(usize, u64, u64)> {
+        let holds = |u: &Unit| {
+            (0..3).any(|size| {
+                (1..3).any(|ap| (0..2).any(|ro| u.census[Census::slot(size, ap, vol, ro == 1)] != 0))
+            })
+        };
+        let mut units = self.units.iter().filter(|(_, u)| holds(u)).map(|(va, _)| *va);
+        let first = units.next()?;
+        let (n, last) = units.fold((1, first), |(n, _), va| (n + 1, va));
+        Some((n, first, last))
+    }
+
     /// The lowest VA a sparse entry covers, `None` without one.
     pub fn sparse_lowest(&self) -> Option<u64> {
         let dir = self.dirs.iter().filter(|(_, d)| d.sparse > 0).filter_map(|((level, va), d)| {
@@ -661,6 +811,13 @@ impl WalkCache {
     /// The cached leaves of the unit at `va` (2 MiB aligned).
     pub fn unit_leaves(&self, va: u64) -> &[Leaf] {
         self.units.get(&va).map_or(&[], |u| &u.leaves)
+    }
+
+    /// The VAs of the unit's system-memory leaves whose guest PTE is not volatile
+    /// (NV_MMU_VER2_PTE_VOL 3:3 clear), ascending: the pages the guest lets the card's L2
+    /// cache hold (shadow.rs `Leaf::cached`).
+    pub fn unit_cached_sys(&self, va: u64) -> &[u64] {
+        self.units.get(&va).map_or(&[], |u| &u.cached_sys)
     }
 
     /// Every unit with at least one leaf.
@@ -761,6 +918,7 @@ impl WalkCache {
             self.leaves = 0;
             self.malformed = 0;
             self.sparse = Sparse::default();
+            self.census = Census::default();
             self.truncated = false;
             self.sys_tables = false;
             self.sys_uses.clear();
@@ -923,9 +1081,11 @@ impl WalkCache {
         let mut sparse = [0u32; 3];
         let mut sparse_low = u64::MAX;
         let mut sparse_runs = Vec::new();
+        let mut census = [0u16; Census::SLOTS];
+        let mut cached_sys = Vec::new();
         if lo & 1 == 1 {
             // A 2 MiB page: the low qword is a PTE.
-            take_leaf(lo, va, UNIT, &mut leaves, &mut bad);
+            take_leaf(lo, va, UNIT, &mut leaves, &mut bad, &mut census, &mut cached_sys);
         } else {
             let bt = big_table(lo);
             let st = next_table(hi);
@@ -945,7 +1105,7 @@ impl WalkCache {
             });
             if let Some(b) = &big {
                 for (i, pte) in b.iter().enumerate() {
-                    take_leaf(*pte, va | ((i as u64) << 16), 0x1_0000, &mut leaves, &mut bad);
+                    take_leaf(*pte, va | ((i as u64) << 16), 0x1_0000, &mut leaves, &mut bad, &mut census, &mut cached_sys);
                     if sparse_pte(*pte) {
                         sparse[1] += 1;
                         sparse_low = sparse_low.min(va | ((i as u64) << 16));
@@ -967,7 +1127,7 @@ impl WalkCache {
                         if big.as_ref().is_some_and(|b| b[i >> 4] & 1 == 1) {
                             continue;
                         }
-                        take_leaf(*pte, va | ((i as u64) << 12), 0x1000, &mut leaves, &mut bad);
+                        take_leaf(*pte, va | ((i as u64) << 12), 0x1000, &mut leaves, &mut bad, &mut census, &mut cached_sys);
                         if sparse_pte(*pte) {
                             sparse[2] += 1;
                             sparse_low = sparse_low.min(va | ((i as u64) << 12));
@@ -980,7 +1140,10 @@ impl WalkCache {
         if self.leaves + leaves.len() > self.max_leaves {
             self.truncated = true;
             leaves.clear();
+            census = [0; Census::SLOTS];
+            cached_sys.clear();
         }
+        cached_sys.sort_unstable();
         pages.sort_unstable();
         pages.dedup();
         for p in &pages {
@@ -1000,6 +1163,7 @@ impl WalkCache {
             *total += n as usize;
         }
         self.sparse_touched |= !sparse_runs.is_empty();
+        self.census.add(&census);
         let replaced = self.units.insert(
             va,
             Unit {
@@ -1012,6 +1176,8 @@ impl WalkCache {
                 sparse,
                 sparse_low,
                 sparse_runs,
+                census,
+                cached_sys,
             },
         );
         // Every caller drops the unit first; a replaced one still counts as removed.
@@ -1021,6 +1187,7 @@ impl WalkCache {
             for (total, n) in self.sparse.ptes.iter_mut().zip(u.sparse) {
                 *total -= n as usize;
             }
+            self.census.sub(&u.census);
         }
     }
 
@@ -1040,6 +1207,7 @@ impl WalkCache {
                 *total -= n as usize;
             }
             self.sparse_touched |= !u.sparse_runs.is_empty();
+            self.census.sub(&u.census);
         }
     }
 
@@ -1054,10 +1222,11 @@ impl WalkCache {
         let old: Vec<Leaf> = self.unit_leaves(va).to_vec();
         let old_sparse = self.units.get(&va).map(|u| u.sparse_runs.clone()).unwrap_or_default();
         let touched = self.sparse_touched;
+        let old_cached: Vec<u64> = self.unit_cached_sys(va).to_vec();
         let mut scratch = BTreeSet::new();
         self.drop_unit(va, &mut scratch);
         self.build_unit(r, va, lo, hi, &mut scratch);
-        if self.unit_leaves(va) != old.as_slice() {
+        if self.unit_leaves(va) != old.as_slice() || self.unit_cached_sys(va) != old_cached.as_slice() {
             changed.insert(va);
         }
         // The same sparse runs as before: nothing for the shadow to list again.
@@ -1707,6 +1876,89 @@ mod tests {
         let mut full = WalkCache::new(Target::Fb(0x10000), 1 << 20);
         full.update(&m, true);
         assert_eq!(c.sparse_ranges(), full.sparse_ranges());
+    }
+
+    /// Diagnostic census: the leaves by page size, aperture and the guest's volatile and
+    /// read-only bits; it follows updates and equals a full walk's; malformed, hidden, peer
+    /// and sparse entries are not in it.
+    #[test]
+    fn the_leaf_census_counts_by_size_aperture_volatile_and_read_only() {
+        const VOL: u64 = 1 << 3;
+        const RO: u64 = 1 << 6;
+        let spte = |pa: u64, ap: u64| ((pa >> 12) << 8) | (0x06 << 56) | (ap << 1) | 1;
+        let m = tree();
+        // Unit 0 holds a video 4 KiB leaf (VA 0x3000) and a video 64 KiB leaf (VA 0x10000).
+        // 4 KiB guest-RAM leaves: coherent cached, coherent volatile, non-coherent volatile
+        // read-only, coherent cached read-only; a peer PTE and a sparse PTE (no leaves).
+        m.w(0x14000 + 8 * 4, spte(0x5000, 2));
+        m.w(0x14000 + 8 * 5, spte(0x6000, 2) | VOL);
+        m.w(0x14000 + 8 * 6, spte(0x7000, 3) | VOL | RO);
+        m.w(0x14000 + 8 * 7, spte(0x8000, 2) | RO);
+        m.w(0x14000 + 8 * 8, spte(0x9000, 1));
+        m.w(0x14000 + 8 * 9, VOL);
+        // A 4 KiB PTE hidden under the valid 64 KiB PTE at VA 0x10000, and a volatile
+        // guest-RAM 64 KiB leaf at VA 0x20000.
+        m.w(0x14000 + 8 * 16, spte(0xA000, 2));
+        m.w(0x15000 + 16, spte(0x50000, 2) | VOL);
+        // Unit 1: a volatile video 2 MiB leaf. Unit 2: a 2 MiB PTE off its alignment.
+        m.w(0x13000 + 16, pte(0x60_0000) | VOL);
+        m.w(0x13000 + 32, spte(0x61_0000, 2));
+        let mut c = WalkCache::new(Target::Fb(0x10000), 1 << 20);
+        c.update(&m, false);
+        let n = c.census();
+        assert_eq!(c.leaf_count(), 8);
+        assert_eq!(n.leaves(0, 0, true, false), 1, "2 MiB video volatile");
+        assert_eq!(n.leaves(1, 0, false, false), 1, "64 KiB video cached");
+        assert_eq!(n.leaves(1, 1, true, false), 1, "64 KiB coherent volatile");
+        assert_eq!(n.leaves(2, 0, false, false), 1, "4 KiB video cached");
+        assert_eq!(n.leaves(2, 1, false, false), 1, "4 KiB coherent cached");
+        assert_eq!(n.leaves(2, 1, true, false), 1, "4 KiB coherent volatile");
+        assert_eq!(n.leaves(2, 2, true, true), 1, "4 KiB non-coherent volatile read-only");
+        assert_eq!(n.leaves(2, 1, false, true), 1, "4 KiB coherent cached read-only");
+        assert_eq!(n.bytes(false, false), 0x1_1000);
+        assert_eq!(n.bytes(false, true), UNIT);
+        assert_eq!(n.bytes(true, false), 0x2000);
+        assert_eq!(n.bytes(true, true), 0x1_2000);
+        assert_eq!(n.total_bytes(), UNIT + 0x2_5000);
+        assert_eq!(
+            n.describe(),
+            "leaves [vid 2M c/rw 0 c/ro 0 v/rw 1 v/ro 0; vid 64K c/rw 1 c/ro 0 v/rw 0 v/ro 0; \
+             vid 4K c/rw 1 c/ro 0 v/rw 0 v/ro 0; sys-coh 64K c/rw 0 c/ro 0 v/rw 1 v/ro 0; \
+             sys-coh 4K c/rw 1 c/ro 1 v/rw 1 v/ro 0; sys-ncoh 4K c/rw 0 c/ro 0 v/rw 0 v/ro 1]; \
+             bytes: vid cached 0x11000 volatile 0x200000, sys cached 0x2000 volatile 0x12000"
+        );
+        // The guest clears the volatile bit of one leaf, drops another and the 2 MiB leaf.
+        m.w(0x14000 + 8 * 5, spte(0x6000, 2));
+        m.w(0x14000 + 8 * 6, 0);
+        m.w(0x13000 + 16, 0);
+        c.mark_dirty(0x14);
+        c.mark_dirty(0x13);
+        c.update(&m, false);
+        let n2 = c.census();
+        assert_eq!(n2.leaves(2, 1, false, false), 2);
+        assert_eq!(n2.bytes(true, true), 0x1_0000);
+        assert_eq!(n2.bytes(false, true), 0);
+        assert!(n2.moved(&n), "a class vanished and one doubled");
+        assert_eq!(c.census_sys_span(false), Some((1, 0, 0)));
+        // The cached guest-RAM leaves by VA; a change of the volatile bit alone changes the unit.
+        assert_eq!(c.unit_cached_sys(0), &[0x4000, 0x5000, 0x7000]);
+        m.w(0x14000 + 8 * 4, spte(0x5000, 2) | VOL);
+        c.mark_dirty(0x14);
+        assert_eq!(c.update(&m, false).changed, vec![0]);
+        assert_eq!(c.unit_cached_sys(0), &[0x5000, 0x7000]);
+        m.w(0x14000 + 8 * 4, spte(0x5000, 2));
+        c.mark_dirty(0x14);
+        c.update(&m, false);
+        assert_eq!(c.census_sys_span(true), Some((1, 0, 0)));
+        assert!(!n2.moved(&n2));
+        let mut full = WalkCache::new(Target::Fb(0x10000), 1 << 20);
+        full.update(&m, true);
+        assert_eq!(c.census(), full.census());
+        assert_eq!(c.all_leaves(), full.all_leaves());
+        // Past the leaf cap nothing is cached, and nothing counted.
+        let mut small = WalkCache::new(Target::Fb(0x10000), 1);
+        small.update(&m, false);
+        assert_eq!(small.census(), Census::default());
     }
 
     #[test]

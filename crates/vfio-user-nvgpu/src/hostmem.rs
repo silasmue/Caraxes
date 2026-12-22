@@ -946,6 +946,11 @@ pub struct HostMemory {
     gather_cache: GatherCache,
     /// Gathers taken from the cache, made anew, and evicted from it.
     pub gather_cache_stats: [u64; 3],
+    /// GPU cacheable maps of guest RAM made since the card's L2 was last known to hold
+    /// none of it ([`Self::l2_may_hold_guest_ram`]).
+    cacheable_maps: std::sync::atomic::AtomicU64,
+    /// L2 evicts before a descriptor free ([`Self::free_descriptor`]), and the failed ones.
+    pub l2_evicts: (u64, u64),
     /// Guest RAM zones mapped by the client but not registered yet (the linear
     /// registration waits for all of them, `CARAXES_GUEST_RAM_BYTES`).
     pending: Vec<(u64, u64, usize)>,
@@ -1309,6 +1314,8 @@ impl HostMemory {
             gather_keys: std::collections::HashMap::new(),
             gather_cache: GatherCache::new(GATHER_CACHE_MAX),
             gather_cache_stats: [0; 3],
+            cacheable_maps: std::sync::atomic::AtomicU64::new(0),
+            l2_evicts: (0, 0),
             pending: Vec::new(),
             live: Vec::new(),
             gpa_mappings_frozen: false,
@@ -1740,7 +1747,11 @@ impl HostMemory {
     /// `RM_MAP_MEMORY_DMA` (NVOS46) of `h_mem` at `[offset, offset+length)` into `h_dma`
     /// (a virtual reservation, or a VA space) at the **fixed** VA `va`, with the given
     /// `page_size` flag (`nvos46_flags::PAGE_SIZE_*`). Snoop for sysmem, off for vidmem.
-    /// Read/write; GPU caching inherits the allocation. `defer` sets
+    /// Read/write; GPU caching inherits the allocation (volatile for guest RAM) unless
+    /// `cache` asks for `NVOS46_FLAGS_GPU_CACHEABLE_YES` (nvos.h:2104-2113; the map's own
+    /// volatile bit, virt_mem_allocator_gm107.c:1394-1408). The card's L2 then holds lines of
+    /// that memory, and RM neither writes them back nor invalidates them at an unmap or a
+    /// free on this chip: the device owes that ([`Self::flush_gpu_cache`]). `defer` sets
     /// `NVOS46_FLAGS_DEFER_TLB_INVALIDATION` (nvos.h:2151,
     /// bit 31): RM then skips its flush and VAS TLB invalidate after the PTE writes
     /// (`dmaUpdateVASpace_GF100`, virt_mem_allocator_gm107.c:2567-2577), and the caller owes
@@ -1757,6 +1768,7 @@ impl HostMemory {
         snoop: bool,
         kind: Option<u8>,
         defer: bool,
+        cache: bool,
     ) -> Status {
         use nvrm_abi::nvgpu::nvos46_flags as f;
         let mut p = sys::NVOS46_PARAMETERS::default();
@@ -1775,6 +1787,10 @@ impl HostMemory {
             })
             | f::DMA_OFFSET_FIXED.set(f::DMA_OFFSET_FIXED_TRUE)
             | f::DEFER_TLB_INVALIDATION.set(u32::from(defer));
+        if cache {
+            p.flags |= f::GPU_CACHEABLE.set(f::GPU_CACHEABLE_YES);
+            self.cacheable_maps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // A guest kind (shadow.rs `kind_override`): NVOS46_FLAGS_PAGE_KIND_OVERRIDE
         // (nvos.h:2114) with `kindOverride` (nvos.h:2178).
         if let Some(k) = kind {
@@ -1801,6 +1817,21 @@ impl HostMemory {
         };
         self.guard.note_status("shadow map", st, Instant::now());
         st
+    }
+
+    /// Whether a GPU cacheable map of guest RAM was ever made: the card's L2 may hold lines
+    /// of it.
+    pub fn l2_may_hold_guest_ram(&self) -> bool {
+        self.cacheable_maps.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    /// `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` on the device's own subdevice: the whole cache,
+    /// system-memory aperture, write-back or invalidate (which the host RM promotes to
+    /// write-back plus invalidate, kern_mem_sys_gm200.c:83-112). NON_PRIVILEGED (hostabi.rs
+    /// `CMD_FB_FLUSH_GPU_CACHE`). Returns the status.
+    pub fn flush_gpu_cache(&self, op: crate::hostabi::L2Flush) -> Status {
+        let mut p = crate::hostabi::current().flush_gpu_cache(op);
+        self.control(self.subdevice, crate::hostabi::CMD_FB_FLUSH_GPU_CACHE, &mut p)
     }
 
     /// `NV0080_CTRL_CMD_DMA_INVALIDATE_TLB` (ctrl0080dma.h:467-495) on the device for the VA
@@ -2751,6 +2782,18 @@ impl HostMemory {
     }
 
     fn free_descriptor(&mut self, h: u32) -> Result<()> {
+        // A descriptor's pages lose their IOVAs with it. After a GPU cacheable map the card's
+        // L2 may hold dirty lines of them, which RM does not write back at the free
+        // (mem_desc.c:1466, osmemdesc.c:1185-1232): write back and invalidate first.
+        if self.l2_may_hold_guest_ram() {
+            let st = self.flush_gpu_cache(crate::hostabi::L2Flush::Invalidate);
+            self.l2_evicts.0 += 1;
+            self.l2_evicts.1 += u64::from(st != sys::NV_OK);
+            // Without a host mirror object no engine can fill the cache from guest RAM again.
+            if st == sys::NV_OK && self.live.is_empty() {
+                self.cacheable_maps.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let mut p = sys::NVOS00_PARAMETERS::default();
         p.hRoot = self.rm.root();
         p.hObjectParent = self.device;
@@ -3289,6 +3332,12 @@ impl HostMemory {
         self.closed = true;
         let p1 = foll_pins();
         let freed = n - self.descriptors.len();
+        if self.l2_evicts.0 > 0 {
+            log.push(format!(
+                "L2 written back and invalidated before {} descriptor free(s), {} failed (GPU cacheable guest RAM maps)",
+                self.l2_evicts.0, self.l2_evicts.1
+            ));
+        }
         if freed > 0 {
             log.push(format!(
                 "freed {freed} guest RAM descriptor(s), {} MiB unpinned; host foll_pin released +{} during the free (since open: acquired +{}, released +{})",
