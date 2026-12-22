@@ -56,6 +56,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_BAR2_MEMFD", Open, "off", "1: guest BAR2 as a memfd (Linux B, nouveau; Windows A/B open)"),
     var("CARAXES_MSI_REARM_IOEVENTFD", Open, "off", "1: the MSI re-arm as an ioeventfd (Linux B, nouveau; Windows A/B open)"),
     var("CARAXES_DISPLAY_PAGE", Open, "off", "1: legacy tagged FE page; exact-ro: ordinary FE values, requires read-only VMM mapping (unqualified)"),
+    var("CARAXES_DISPLAY_SINGLE_ACK", Open, "off", "1: with CARAXES_DISPLAY_PAGE=1 and a read-only VMM mapping of the page, one trapped ack per flip instead of two (A/B open)"),
     var("CARAXES_DISPLAY_WINDOW_RO", Open, "0", "window:0..31: one exact read-only window USERD page; matching read-only VMM area required; no legacy kick page; restart on reconnect"),
     var("CARAXES_LOCAL_IRQ", Open, "0", "1: require negotiated VMM-owned exact interrupt tree; fresh boot only; restart backend after disconnect"),
     var("CARAXES_BAR_SHMEM", Open, "0", "1: experimental synchronous BAR0 shared-memory transport; fresh TU106 host execution with local IRQ only; default off"),

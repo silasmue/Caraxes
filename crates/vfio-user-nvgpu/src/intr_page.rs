@@ -64,6 +64,9 @@ pub struct Config {
     pub retrigger: Option<Duration>,
     /// The tagged display answers the guest's MSI re-arm ([`TAGGED_REARM_ENV`]).
     pub tagged_rearm: bool,
+    /// The display page drops its marker once the guest's window acks trap
+    /// (display/fe_page.rs `SINGLE_ACK_ENV`).
+    pub display_single_ack: bool,
 }
 
 impl Default for Config {
@@ -72,6 +75,7 @@ impl Default for Config {
             sleep_ms: 1,
             retrigger: Some(Duration::from_millis(10)),
             tagged_rearm: false,
+            display_single_ack: false,
         }
     }
 }

@@ -1054,6 +1054,14 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     // The display front-end page (display/fe_page.rs): a third area of the same memfd.
     let display_page_mode =
         fe_page::requested_mode(intr_page_config.is_some(), a.display).map_err(anyhow::Error::msg)?;
+    let display_single_ack = fe_page::single_ack_requested(
+        std::env::var(fe_page::SINGLE_ACK_ENV).ok().as_deref(),
+        display_page_mode,
+    )
+    .map_err(anyhow::Error::msg)?;
+    if let Some(c) = intr_page_config.as_mut() {
+        c.display_single_ack = display_single_ack;
+    }
     // The legacy writable FE reactor can finish an old scan after reset and
     // raise through the ticker in the new epoch. Exact FE callbacks finish
     // under the current display slot guard; the clock captures its source.

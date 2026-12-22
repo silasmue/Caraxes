@@ -448,6 +448,7 @@ Pass criteria:
 | `CARAXES_DISPLAY_PAGE` | off | `1`: offer the display front-end page 0x611000 as memory too (needs `CARAXES_INTR_PAGE=1` and `--display`, §10) |
 | `CARAXES_MSI_REARM_IOEVENTFD` | off | `1`: the MSI re-arm write (`NV_XVE_CYA_2`, BAR0 0x88704) as an ioeventfd read by the token pool's reactor (needs `CARAXES_DOORBELL_TOKENS=N`, §4) |
 | `CARAXES_INTR_TAGGED_REARM` | off | `1`: the tagged page sends the MSI of a vector left pending at the guest's re-arm instead of at the watchdog's next period (needs `--host-exec`, §4) |
+| `CARAXES_DISPLAY_SINGLE_ACK` | off | `1`: no marker once the window acks trap, one trapped ack per flip instead of two (needs `CARAXES_DISPLAY_PAGE=1` and a read-only mapping of the page, §10.2) |
 | `CARAXES_BAR2_FLUSH_DEFER_US` | off | microseconds (2 to 5000, `on` = 2000): a BAR2 flush read owes its memfd sync instead of running it; paid by the next consumer or by the reactor at the bound (needs `CARAXES_BAR2_MEMFD=1` and `CARAXES_INTR_PAGE=1`, §11.2) |
 | `CARAXES_INVALIDATE_PAGE` | off | `1`: offer the VF MMU invalidate page 0xb83000 as memory; the reactor runs each `TRIGGER` (needs `CARAXES_INTR_PAGE=1` and the boot model, §11.3) |
 | `CARAXES_INTR_PAGE_VBLANK_SPIN_US` | 0 | microseconds (0 to 16000): the reactor spins from this long before each display tick (display page only, §11.4; no measured gain) |
@@ -653,6 +654,17 @@ needed between these writes. Partial write-one-to-clear transactions preserve un
 bits. The writable mapping still uses the observer described above and retains its race.
 This requires both the backend change and VMM mapping support; a backend update alone
 does not protect direct guest stores.
+
+**One ack per flip with the read-only page (`CARAXES_DISPLAY_SINGLE_ACK=1`, 2026-12-22).** Every
+Linux flip traps twice there: the `AWAKEN_WIN` echo and the marker's `CORE_RESET` (rate1: 922
+markers, 1825 trapped accesses; the difference is the core notifier's own awakens, which trap
+once). The interrupt tree's ack does not trap, its page is writable. The marker only exists to
+make the echo visible, and a trapped echo is visible. So with the switch the first trapped
+`AWAKEN_WIN` store ends the markers: the page shows the awakens as they are, each cleared by its
+own ack, and the reactor no longer spins while an ack is out (`FePage::busy`). A device reset or
+a store that did not trap brings the markers back. Only for a VMM that maps the page read-only.
+`CARAXES_DISPLAY_PAGE=exact-ro` has no marker either, but gives up the kick page (§12.3), so there
+the flip's `PUT` write traps instead.
 
 For the experimental path, apply Cloud Hypervisor patches 0005 and 0007 and
 set `CARAXES_DISPLAY_PAGE_READONLY=1` alongside `CARAXES_HOST_EXEC=1`, `CARAXES_DISPLAY_PAGE=1`,

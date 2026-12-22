@@ -75,7 +75,8 @@ page: a Linux guest stores to it as memory (tagged mode), a Windows guest's stor
   the other acks trap to a route served off the device lock. They are no BAR1 pool sync point
   ([research: vblank-path-2026-09-29](../research/vblank-path-2026-09-29.md)).
 - The window AWAKEN, whose ack is an echo memory cannot see, is published with a CORE marker
-  whose `CORE_RESET` acknowledges exactly the bits shown.
+  whose `CORE_RESET` acknowledges exactly the bits shown. That is a second trap per flip on the
+  read-only page; `CARAXES_DISPLAY_SINGLE_ACK=1` (opt-in) drops the marker there.
 - The display vector is raised only while the front end's interrupt line is asserted after a
   tick: a raise with nothing pending made the KMD's handler leave the leaf, and exact mode then
   re-sent the MSI at every re-arm (windows-findings, Cloud Hypervisor step 11).
