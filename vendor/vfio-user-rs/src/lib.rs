@@ -624,6 +624,27 @@ pub struct Region {
     pub size: u64,
     pub file_offset: Option<FileOffset>,
     pub sparse_areas: Vec<vfio_region_sparse_mmap_area>,
+    /// Read-only views of this region in another one ([`RegionView`]).
+    pub views: Vec<RegionView>,
+}
+
+/// Private region capability (not in the vfio-user specification): reads of parts of
+/// another region return what this region holds.
+pub const REGION_INFO_CAP_VIEWS: u16 = 0x8001;
+
+/// `[offset, offset + size)` of region `target` reads as `[source, source + size)` of the
+/// region that carries the view, without side effects the server would miss. So a client may
+/// show the page there read-only, or answer the read itself. Writes still go to the
+/// server. It is for pages that cannot sit in the mmap file of `target`, for example those
+/// of a device file that only maps at offset 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegionView {
+    pub target: u32,
+    pub reserved: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub source: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -698,7 +719,10 @@ struct CapabilityHeader {
     next: u32,
 }
 
-/// Fixed-size header at the start of a sparse mmap capability.
+/// What a region's capabilities say: the mmap-able areas and the views.
+type RegionCaps = (Vec<vfio_region_sparse_mmap_area>, Vec<RegionView>);
+
+/// Fixed-size header at the start of a sparse mmap or views capability.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 struct SparseMmapHeader {
@@ -710,6 +734,8 @@ struct SparseMmapHeader {
 unsafe impl ByteValued for CapabilityHeader {}
 // SAFETY: data structure only contain a series of integers
 unsafe impl ByteValued for SparseMmapHeader {}
+// SAFETY: data structure only contain a series of integers
+unsafe impl ByteValued for RegionView {}
 
 /// Error encountered while walking a region's capability list.
 #[derive(Debug, Error)]
@@ -724,7 +750,7 @@ enum CapabilityError {
         #[source]
         source: std::io::Error,
     },
-    #[error("sparse mmap capability at offset {offset} claims {count} areas, which do not fit")]
+    #[error("capability at offset {offset} claims {count} entries, which do not fit")]
     AreaCount {
         offset: usize,
         count: usize,
@@ -1084,13 +1110,14 @@ impl Client {
         let num_regions = reply.num_regions;
         let mut regions = Vec::new();
         for index in 0..num_regions {
-            let (region_info, fd, sparse_areas) = self.get_region_info(index)?;
+            let (region_info, fd, (sparse_areas, views)) = self.get_region_info(index)?;
             regions.push(Region {
                 flags: region_info.flags,
                 index: region_info.index,
                 size: region_info.size,
                 file_offset: fd.map(|fd| FileOffset::new(fd, region_info.offset)),
                 sparse_areas,
+                views,
             });
         }
 
@@ -1100,14 +1127,7 @@ impl Client {
     fn get_region_info(
         &mut self,
         index: u32,
-    ) -> Result<
-        (
-            vfio_region_info,
-            Option<File>,
-            Vec<vfio_region_sparse_mmap_area>,
-        ),
-        Error,
-    > {
+    ) -> Result<(vfio_region_info, Option<File>, RegionCaps), Error> {
         // Retrieve the region info without capability
         let mut get_region_info = DeviceGetRegionInfo {
             header: Header {
@@ -1164,27 +1184,28 @@ impl Client {
                 .read_exact(cap_data.as_mut_slice())
                 .map_err(Error::StreamRead)?;
 
-            let sparse_areas = Self::parse_region_caps(&cap_data, &reply.region_info)
+            let caps = Self::parse_region_caps(&cap_data, &reply.region_info)
                 .inspect_err(|error| warn!("Region {index}: {error}"))
                 .map_err(|_| Error::InvalidInput)?;
 
-            Ok((reply.region_info, fd, sparse_areas))
+            Ok((reply.region_info, fd, caps))
         } else {
-            Ok((reply.region_info, fd, Vec::new()))
+            Ok((reply.region_info, fd, RegionCaps::default()))
         }
     }
 
-    /// Collects the mmap-able areas of every sparse mmap capability in the
-    /// list that follows `vfio_region_info` in a `DEVICE_GET_REGION_INFO`
-    /// reply.
+    /// Collects the mmap-able areas of every sparse mmap capability and the
+    /// views of every [`REGION_INFO_CAP_VIEWS`] in the list that follows
+    /// `vfio_region_info` in a `DEVICE_GET_REGION_INFO` reply.
     ///
     /// Offsets in the list are relative to the start of the
     /// `vfio_region_info` structure, which `cap_data` does not include.
     fn parse_region_caps(
         cap_data: &[u8],
         region_info: &vfio_region_info,
-    ) -> Result<Vec<vfio_region_sparse_mmap_area>, CapabilityError> {
+    ) -> Result<RegionCaps, CapabilityError> {
         let mut sparse_areas = Vec::new();
+        let mut views = Vec::new();
         let mut next = region_info.cap_offset as usize;
         let mut previous = 0;
 
@@ -1206,6 +1227,23 @@ impl Client {
             let header = CapabilityHeader::read_exact_from(&mut capability)
                 .map_err(|source| CapabilityError::Truncated { offset, source })?;
             next = header.next as usize;
+
+            if header.id == REGION_INFO_CAP_VIEWS {
+                // The same fixed part as a sparse mmap capability: a count.
+                let count = SparseMmapHeader::read_exact_from(&mut capability)
+                    .map_err(|source| CapabilityError::Truncated { offset, source })?
+                    .nr_areas as usize;
+                for _ in 0..count {
+                    views.push(RegionView::read_exact_from(&mut capability).map_err(
+                        |source| CapabilityError::AreaCount {
+                            offset,
+                            count,
+                            source,
+                        },
+                    )?);
+                }
+                continue;
+            }
 
             if u32::from(header.id) != VFIO_REGION_INFO_CAP_SPARSE_MMAP {
                 warn!(
@@ -1239,7 +1277,7 @@ impl Client {
             }
         }
 
-        Ok(sparse_areas)
+        Ok((sparse_areas, views))
     }
 
     pub fn region_read(&mut self, region: u32, offset: u64, data: &mut [u8]) -> Result<(), Error> {
@@ -1594,6 +1632,10 @@ impl Client {
             .find(|&region| region.index == region_index)
     }
 
+    pub fn regions(&self) -> &[Region] {
+        &self.regions
+    }
+
     pub fn resettable(&self) -> bool {
         self.resettable
     }
@@ -1692,6 +1734,8 @@ pub struct Server {
     regions: Vec<ServerRegion>,
     /// Sub-regions offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS, by region.
     io_fds: Vec<(u32, IoEventFdSubRegion)>,
+    /// The views of each region added by [`Server::add_views`].
+    views: Vec<(u32, Vec<RegionView>)>,
     /// The client's max_msg_fds capability; 1 until it says otherwise
     /// (vfio-user.rst, "VFIO_USER_VERSION": "If not specified then the receiver
     /// must assume a value of 1").
@@ -1816,6 +1860,7 @@ impl Server {
             irqs,
             regions,
             io_fds: Vec::new(),
+            views: Vec::new(),
             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
         })
     }
@@ -1835,6 +1880,7 @@ impl Server {
             irqs,
             regions,
             io_fds: Vec::new(),
+            views: Vec::new(),
             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
         }
     }
@@ -1894,6 +1940,69 @@ impl Server {
         }
         self.io_fds.push((index, sub_region));
         Ok(())
+    }
+
+    /// Add a read-only region of `size` bytes, mmap-able from `fd` at offset 0, whose only
+    /// use is its `views` in other regions ([`RegionView`]). Returns its index, behind the
+    /// PCI ones. A client that does not know the capability keeps sending the reads, so
+    /// `region_read` must still answer them. `fd` must stay open while the server runs.
+    ///
+    /// A view must lie in this region and in its target, and clear of the target's own
+    /// mmap-able areas and of earlier views: one byte must not have two sources.
+    pub fn add_views(
+        &mut self,
+        fd: RawFd,
+        size: u64,
+        views: Vec<RegionView>,
+    ) -> Result<u32, Error> {
+        let index = self.regions.len() as u32;
+        for (i, view) in views.iter().enumerate() {
+            let target = self
+                .regions
+                .get(view.target as usize)
+                .ok_or(Error::InvalidInput)?;
+            let within = |start: u64, limit: u64| {
+                start.checked_add(view.size).is_some_and(|end| end <= limit)
+            };
+            if view.size == 0
+                || !within(view.source, size)
+                || !within(view.offset, target.region_info.size)
+            {
+                return Err(Error::InvalidInput);
+            }
+            let areas = target
+                .sparse_areas
+                .iter()
+                .map(|a| (a.area.offset, a.area.size));
+            let earlier = self
+                .views
+                .iter()
+                .flat_map(|(_, v)| v)
+                .chain(&views[..i])
+                .filter(|v| v.target == view.target)
+                .map(|v| (v.offset, v.size));
+            if areas
+                .chain(earlier)
+                .any(|(offset, size)| view.offset < offset + size && offset < view.offset + view.size)
+            {
+                return Err(Error::InvalidInput);
+            }
+        }
+        self.regions.push(ServerRegion {
+            region_info: vfio_region_info {
+                argsz: size_of::<vfio_region_info>() as u32,
+                flags: VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_MMAP,
+                index,
+                size,
+                ..Default::default()
+            },
+            sparse_areas: vec![SparseArea {
+                area: vfio_region_sparse_mmap_area { offset: 0, size },
+            }],
+            mmap_fd: Some(fd),
+        });
+        self.views.push((index, views));
+        Ok(index)
     }
 
     /// The reply payload and file descriptors for a `VFIO_USER_DEVICE_GET_REGION_IO_FDS`
@@ -2289,6 +2398,30 @@ impl Server {
                     for sparse_area in sparse_areas {
                         cap_data.extend_from_slice(sparse_area.area.offset.as_slice());
                         cap_data.extend_from_slice(sparse_area.area.size.as_slice());
+                    }
+                }
+                if let Some((_, views)) = self
+                    .views
+                    .iter()
+                    .find(|(index, _)| *index == cmd.region_info.index)
+                {
+                    // Behind the sparse mmap capability `add_views` gave the region.
+                    let next = (size_of::<vfio_region_info>() + cap_data.len()) as u32;
+                    let next_at = std::mem::offset_of!(CapabilityHeader, next);
+                    cap_data[next_at..next_at + 4].copy_from_slice(&next.to_ne_bytes());
+                    let header = CapabilityHeader {
+                        id: REGION_INFO_CAP_VIEWS,
+                        version: 1,
+                        next: 0,
+                    };
+                    cap_data.extend_from_slice(header.as_slice());
+                    let count = SparseMmapHeader {
+                        nr_areas: views.len() as u32,
+                        reserved: 0,
+                    };
+                    cap_data.extend_from_slice(count.as_slice());
+                    for view in views {
+                        cap_data.extend_from_slice(view.as_slice());
                     }
                 }
 
@@ -2834,7 +2967,7 @@ mod tests {
                 cap_offset,
                 ..Default::default()
             };
-            Client::parse_region_caps(cap_data, &region_info)
+            Client::parse_region_caps(cap_data, &region_info).map(|(areas, _)| areas)
         }
 
         #[test]
@@ -2921,6 +3054,68 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// The views of a region reach the client with the region's file; what would give one
+    /// byte two sources, or lies outside either region, is refused by the server.
+    #[test]
+    fn views_reach_the_client_with_their_file() {
+        use std::os::unix::fs::FileExt;
+        let path = std::env::temp_dir().join(format!("vfio-user-views-{}.sock", std::process::id()));
+        let mut regions = vec![region(0, 0x10_0000), region(1, 0)];
+        regions[0].sparse_areas.push(SparseArea {
+            area: vfio_region_sparse_mmap_area {
+                offset: 0x1000,
+                size: 0x1000,
+            },
+        });
+        let mut server = Server::new(&path, false, Vec::new(), regions).unwrap();
+        // SAFETY: a valid name; the new descriptor is owned by the File alone.
+        let file = unsafe { File::from_raw_fd(libc::memfd_create(c"views".as_ptr(), 0)) };
+        file.write_all_at(&[0x5a; 0x1000], 0).unwrap();
+        let view = |target, offset, size, source| RegionView {
+            target,
+            offset,
+            size,
+            source,
+            ..Default::default()
+        };
+        let fd = file.as_raw_fd();
+        for bad in [
+            view(0, 0x8000, 0, 0),
+            view(0, 0x8000, 0x1000, 4),
+            view(0, 0x8000, 4, u64::MAX),
+            view(0, 0xf_f004, 0x1000, 0),
+            view(0, u64::MAX, 4, 0),
+            view(1, 0, 4, 0),
+            view(2, 0, 4, 0),
+            view(0, 0x1ffc, 8, 0),
+        ] {
+            let r = server.add_views(fd, 0x1000, vec![bad]);
+            assert!(matches!(r, Err(Error::InvalidInput)), "{bad:?}");
+        }
+        let twice = vec![view(0, 0x9000, 0x1000, 0), view(0, 0x9400, 4, 0x80)];
+        assert!(server.add_views(fd, 0x1000, twice).is_err());
+        let views = vec![view(0, 0x8000, 0x1000, 0), view(0, 0x9400, 4, 0x80)];
+        assert_eq!(server.add_views(fd, 0x1000, views.clone()).unwrap(), 2);
+        let again = server.add_views(fd, 0x1000, vec![view(0, 0x9400, 4, 0x84)]);
+        assert!(again.is_err(), "taken by another region's view");
+
+        let thread = std::thread::spawn(move || server.run(&mut NullBackend));
+        let client = Client::new(&path).unwrap();
+        assert!(client.region(0).unwrap().views.is_empty());
+        let r = client.region(2).unwrap();
+        assert_eq!(r.views, views);
+        assert_eq!((r.size, r.sparse_areas.len()), (0x1000, 1));
+        assert_eq!(r.flags & VFIO_REGION_INFO_FLAG_WRITE, 0);
+        let mut first = [0u8; 1];
+        let received = r.file_offset.as_ref().unwrap();
+        assert_eq!(received.start(), 0);
+        received.file().read_exact_at(&mut first, 0).unwrap();
+        assert_eq!(first, [0x5a]);
+        assert!(client.regions().iter().map(|r| r.index).eq(0..3));
+        client.shutdown().unwrap();
+        thread.join().unwrap().unwrap();
     }
 
     /// One Sub-Region IO FD info entry, byte by byte as vfio-user.rst, "Sub-Region
@@ -3325,7 +3520,7 @@ mod tests {
                 prepared.request_fd.as_raw_fd(),wrong.as_raw_fd()]).unwrap(),bytes.len());
         });
         let mut client=Client{stream,next_message_id:Wrapping(0),num_irqs:0,resettable:false,
-            regions:vec![Region{flags:0,index:0,size:4096,file_offset:None,sparse_areas:Vec::new()}],
+            regions:vec![Region{flags:0,index:0,size:4096,file_offset:None,sparse_areas:Vec::new(),views:Vec::new()}],
             local_irq_negotiated:true,bar_shmem_negotiated:true,bar_shmem:None,bar_shmem_faulted:false};
         assert!(matches!(client.bar_shmem_prepare(),Err(Error::InvalidReply(Command::BarShmem,"prepare descriptors"))));
         assert!(client.bar_shmem_faulted);
