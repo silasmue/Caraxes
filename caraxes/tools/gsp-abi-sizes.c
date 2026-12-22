@@ -28,11 +28,16 @@
  * where the message queue, the queue element, the GSP arguments and the
  * GSP-FMC boot parameters were redesigned and GSP_SET_SYSTEM_INFO was replaced
  * by GMCAPI_CMD_GSP_INIT (docs/caraxes/blackwell-gb206.md section 3).
- * 595 (any major below 610) drops what 610.57.04 added: the MCTP/NVDM
+ * 595 (595 to 609) drops what 610.57.04 added: the MCTP/NVDM
  * element header and GSP_MSG_QUEUE_ENCRYPTION_TAG (the element then carries
  * authTagBuffer, aadBuffer, elemCount and the RPC header), vbiosRevision,
  * vbiosOemRevision, bSysL2CacheCoherentMode, bBusResetRequired, regionTag,
  * bIsCxlDevice and bindataArgs (docs/caraxes/guest-driver-versions.md).
+ * 580 (580 to 594; 580.178.04 is the firmware nvdriver loads) is between the two:
+ * GspStaticConfigInfo as 570 (with bSystemRebootRequired at its end), the control
+ * header, the VA space parameters and GspSystemInfo as 595 but without the PCIe power
+ * control fields, GSP_ARGUMENTS_CACHED with sysmemHeapArgs but without
+ * rmStateMonitorBufferArgs, and no extended element-size fields.
  * 570 (any major below 580; 570.144 is the firmware Linux 7.2's nova-core
  * speaks) drops in addition what 595 has over r570: bPdiValid/pdi, the
  * extended element-size fields of MESSAGE_QUEUE_INIT_ARGUMENTS,
@@ -419,7 +424,7 @@ int main(void)
     F(rpc_gsp_rm_control_v03_00, cmd);
     F(rpc_gsp_rm_control_v03_00, status);
     F(rpc_gsp_rm_control_v03_00, paramsSize);
-#if GSP_ABI >= 595
+#if GSP_ABI >= 580
     F(rpc_gsp_rm_control_v03_00, rmapiRpcFlags);
     F(rpc_gsp_rm_control_v03_00, rmctrlFlags);
     F(rpc_gsp_rm_control_v03_00, rmctrlAccessRight);
@@ -503,7 +508,7 @@ int main(void)
     F(NV_VASPACE_ALLOCATION_PARAMETERS, vaLimitInternal);
     F(NV_VASPACE_ALLOCATION_PARAMETERS, bigPageSize);
     F(NV_VASPACE_ALLOCATION_PARAMETERS, vaBase);
-#if GSP_ABI >= 595
+#if GSP_ABI >= 580
     F(NV_VASPACE_ALLOCATION_PARAMETERS, pasid);
 #endif
 
@@ -687,6 +692,9 @@ int main(void)
     F(GspStaticConfigInfo, fwWprLayoutOffset); /* struct */
     F(GspStaticConfigInfo, fwWprLayoutOffset.nonWprHeapOffset);
     F(GspStaticConfigInfo, fwWprLayoutOffset.frtsOffset);
+#if GSP_ABI == 580
+    F(GspStaticConfigInfo, bSystemRebootRequired);
+#endif
 #if GSP_ABI >= 610
     F(GspStaticConfigInfo, bBusResetRequired);
 #endif
@@ -768,7 +776,7 @@ int main(void)
     F(GspSystemInfo, acpiMethodData.capsMethodData.status);
     F(GspSystemInfo, acpiMethodData.capsMethodData.optimusCaps);
     F(GspSystemInfo, hypervisorType);
-#if GSP_ABI >= 595
+#if GSP_ABI >= 580
     F(GspSystemInfo, virtualConfigBits);
 #endif
     /* 570.144: no virtualConfigBits, bIsUnixHdmiFrlComplianceEnabled,
@@ -786,7 +794,7 @@ int main(void)
     F(GspSystemInfo, gspVFInfo.b64bitBar1);
     F(GspSystemInfo, gspVFInfo.b64bitBar2);
     F(GspSystemInfo, bIsPrimary);
-#if GSP_ABI >= 595
+#if GSP_ABI >= 580
     F(GspSystemInfo, bIsUnixHdmiFrlComplianceEnabled);
 #endif
     F(GspSystemInfo, isGridBuild);
@@ -798,15 +806,17 @@ int main(void)
     F(GspSystemInfo, bFeatureStretchVblankCapable);
     F(GspSystemInfo, bEnableDynamicGranularityPageArrays);
     F(GspSystemInfo, bClockBoostSupported);
-#if GSP_ABI < 595
+#if GSP_ABI < 580
     F(GspSystemInfo, bRouteDispIntrsToCPU);
 #endif
     F(GspSystemInfo, hostPageSize);
-#if GSP_ABI >= 595
+#if GSP_ABI >= 580
     F(GspSystemInfo, bIsCmcBasedHws);
     F(GspSystemInfo, bGspNocatEnabled);
     F(GspSystemInfo, bS0ixSupport);
     F(GspSystemInfo, bWindowChannelAlwaysMapped);
+#endif
+#if GSP_ABI >= 595
     F(GspSystemInfo, pciePowerControlValue);
     F(GspSystemInfo, bPciePowerControlPresent);
     F(GspSystemInfo, pf0DeviceControl2Reg);
@@ -858,15 +868,18 @@ int main(void)
     F(GSP_ARGUMENTS_CACHED, profilerArgs); /* struct */
     F(GSP_ARGUMENTS_CACHED, profilerArgs.pa);
     F(GSP_ARGUMENTS_CACHED, profilerArgs.size);
-#if GSP_ABI >= 595
+#if GSP_ABI >= 580
     F(GSP_ARGUMENTS_CACHED, sysmemHeapArgs); /* struct */
     F(GSP_ARGUMENTS_CACHED, sysmemHeapArgs.pa);
     F(GSP_ARGUMENTS_CACHED, sysmemHeapArgs.size);
+#endif
+#if GSP_ABI >= 595
     F(GSP_ARGUMENTS_CACHED, rmStateMonitorBufferArgs); /* struct */
     F(GSP_ARGUMENTS_CACHED, rmStateMonitorBufferArgs.pa);
     F(GSP_ARGUMENTS_CACHED, rmStateMonitorBufferArgs.size);
 #else
-    /* 570.144: ends after profilerArgs (gpu/gsp/gsp_init_args.h:45-57) */
+    /* 570.144: ends after profilerArgs (gpu/gsp/gsp_init_args.h:45-57), 580.178.04 after
+     * sysmemHeapArgs (:48-67) */
 #endif
 #if GSP_ABI >= 610
     F(GSP_ARGUMENTS_CACHED, bindataArgs); /* struct */
