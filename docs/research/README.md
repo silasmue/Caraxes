@@ -39,6 +39,7 @@ in [docs/vfio](../vfio/README.md); records under `caraxes/runs`. The target driv
 | [stability-results-2026-09-27.md](stability-results-2026-09-27.md) | Stability checks across Windows B11, Linux L6 and the v1 import trials: no new host Xid, confirmed improvements, open items |
 | [linux-graphics-optimization-2026-09-27.md](linux-graphics-optimization-2026-09-27.md) | Linux desktop B alone: stability and the hybrid-poll comparison |
 | [wayland-multiguest-2026-09-27.md](wayland-multiguest-2026-09-27.md) | The stock 615 Wayland desktop and two guests with concurrent NVENC, NVDEC and Vulkan: configuration, rates, limits |
+| [guest-boots-620-2026-12-22.md](guest-boots-620-2026-12-22.md) | Which current guest drivers start on the emulated TU106: Linux 620.85.02, nova, nvdriver, Windows 621.47, and where Windows stops without a graphics engine |
 | [windows-2026-09-27.md](windows-2026-09-27.md) | Windows bring-up under QEMU: the driver's path to Code 43 and the first fixes |
 | [nova-transport-compatibility-2026-09-27.md](nova-transport-compatibility-2026-09-27.md) | nova-core's transport and RPC separation series against the device's GSP model |
 | [virtio-nvgpu-comparison-2026-09-27.md](virtio-nvgpu-comparison-2026-09-27.md) | Source review of nestrilabs/virtio-nvgpu, an API-forwarding relative of v1: what it does, what it reports, what that implies for v2 |
