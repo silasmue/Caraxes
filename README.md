@@ -32,7 +32,7 @@ Every isolation run used a stock driver; no adversarial guest has been tested
 | What crosses the boundary | about 290 ioctl shapes; every RM call is a round trip; submissions through a shared window | PCI config space, BAR0/1/2 accesses (trapped or mapped), the GSP message queues in guest RAM; RM calls stay in the guest kernel |
 | Isolation | validated ioctl envelopes, pointers and FDs; a VRAM ledger; no partition of the card | a fixed VRAM slice, registered guest RAM only, shadow page tables that admit validated leaves, no guest compression state |
 | Display | NVIDIA's displayless class with a generated EDID and guest timers | an emulated DisplayPort monitor with vblank and flips on the device's clock |
-| Hypervisor | Cloud Hypervisor v55.0 with patches 0001 and 0003 | Cloud Hypervisor v55.0 with patches 0005, 0007 and 0009 |
+| Hypervisor | Cloud Hypervisor v55.0 with patches 0001 and 0003 | Cloud Hypervisor v55.0 with patches 0005, 0007, 0009 and 0010 |
 | Shared code | the RM translation tables and bindings (`nvrm-abi`, `nvrm-sys`), the host RM client (`nvrm-client`), the tracer, the naming model, the test gates and their verdict rules | |
 
 ## Status (2026-09-30)
@@ -129,8 +129,8 @@ on the branch `windows-3dmark-2026-10-04`.
   serves the guest's driver version independently of it. v1's guest user space must match a
   compiled host ABI entry ([abi-versions.md](docs/virtio/abi-versions.md)).
 - Cloud Hypervisor [v55.0](CH_VERSION) with the [patches](patches/README.md): 0001 and 0003
-  (vhost-user shared memory) for v1; 0005, 0007 and 0009 (vfio-user region I/O fds, read-only
-  mmap areas, region accesses through shared memory) for v2.
+  (vhost-user shared memory) for v1; 0005, 0007, 0009 and 0010 (vfio-user region I/O fds,
+  read-only mmap areas, region accesses through shared memory, INTx unmask) for v2.
 - The pinned [Rust toolchain](rust-toolchain.toml); Python 3, a C compiler and clang for the
   tools and the ABI checks. [DRIVER_VERSION](DRIVER_VERSION) names the build default of the
   shared crates.

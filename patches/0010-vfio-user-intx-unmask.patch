@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Tue, 22 Dec 2026 15:52:44 +0100
+Subject: [PATCH] pci: vfio-user: Unmask INTx only if the server masks it
+
+While a device uses INTx, every trapped BAR access ends with an unmask
+of the interrupt, because the access may have been the acknowledgment.
+For a vfio-user device that is a VFIO_USER_DEVICE_SET_IRQS message with
+a reply, which doubles the cost of each access.
+
+VFIO asks for an unmask only if the interrupt has the AUTOMASKED flag
+(linux/vfio.h, struct vfio_irq_info). Read the flags once and skip the
+message for a server that does not set it. If the query fails, keep
+sending the message.
+
+Assisted-by: Claude:Opus-5.6
+---
+ pci/src/vfio_user.rs | 90 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 87 insertions(+), 3 deletions(-)
+
+diff --git a/pci/src/vfio_user.rs b/pci/src/vfio_user.rs
+index 27982020b..2b15f6143 100644
+--- a/pci/src/vfio_user.rs
++++ b/pci/src/vfio_user.rs
+@@ -213,9 +213,7 @@ pub fn new(
+             }
+         }
+ 
+-        let vfio_wrapper = VfioUserClientWrapper {
+-            client: Arc::clone(&client),
+-        };
++        let vfio_wrapper = VfioUserClientWrapper::new(Arc::clone(&client));
+ 
+         let common = VfioCommon::new(
+             msi_interrupt_manager,
+@@ -422,6 +420,18 @@ fn write(&mut self, base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>>
+ 
+ struct VfioUserClientWrapper {
+     client: Arc<Mutex<Client>>,
++    // Whether the server masks INTx when it signals it, and expects an unmask.
++    intx_automasked: bool,
++}
++
++impl VfioUserClientWrapper {
++    fn new(client: Arc<Mutex<Client>>) -> Self {
++        let intx = client.lock().unwrap().get_irq_info(VFIO_PCI_INTX_IRQ_INDEX);
++        Self {
++            client,
++            intx_automasked: !intx.is_ok_and(|i| i.flags & VFIO_IRQ_INFO_AUTOMASKED == 0),
++        }
++    }
+ }
+ 
+ impl Vfio for VfioUserClientWrapper {
+@@ -507,6 +517,12 @@ fn disable_irq(&self, irq_index: u32) -> Result<(), VfioError> {
+     }
+ 
+     fn unmask_irq(&self, irq_index: u32) -> Result<(), VfioError> {
++        // The caller unmasks INTx after every trapped access, so do not send
++        // a message that means nothing to the server.
++        if irq_index == VFIO_PCI_INTX_IRQ_INDEX && !self.intx_automasked {
++            return Ok(());
++        }
++
+         info!("Unmasking IRQ {irq_index:x}");
+         self.client
+             .lock()
+@@ -727,8 +743,76 @@ fn unmap(&self, iova: u64, size: u64) -> result::Result<(), ExternalDmaMappingEr
+ 
+ #[cfg(test)]
+ mod tests {
++    use std::fs::File;
++    use std::sync::mpsc::{Sender, channel};
++    use std::thread;
++
++    use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, Server, ServerBackend};
++    use vmm_sys_util::tempdir::TempDir;
++
+     use super::*;
+ 
++    // Reports the flags of each VFIO_USER_DEVICE_SET_IRQS.
++    struct IrqBackend(Sender<u32>);
++
++    impl ServerBackend for IrqBackend {
++        fn region_read(&mut self, _: u32, _: u64, _: &mut [u8]) -> io::Result<()> {
++            Ok(())
++        }
++        fn region_write(&mut self, _: u32, _: u64, _: &[u8]) -> io::Result<()> {
++            Ok(())
++        }
++        fn dma_map(
++            &mut self,
++            _: DmaMapFlags,
++            _: u64,
++            _: u64,
++            _: u64,
++            _: Option<File>,
++        ) -> io::Result<()> {
++            Ok(())
++        }
++        fn dma_unmap(&mut self, _: DmaUnmapFlags, _: u64, _: u64) -> io::Result<()> {
++            Ok(())
++        }
++        fn reset(&mut self) -> io::Result<()> {
++            Ok(())
++        }
++        fn set_irqs(&mut self, _: u32, flags: u32, _: u32, _: u32, _: Vec<File>) -> io::Result<()> {
++            self.0.send(flags).unwrap();
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn unmask_reaches_only_a_server_that_masks() {
++        const UNMASK: u32 = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_UNMASK;
++        const DISABLE: u32 = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER;
++        let masks = VFIO_IRQ_INFO_EVENTFD | VFIO_IRQ_INFO_MASKABLE | VFIO_IRQ_INFO_AUTOMASKED;
++        for (flags, expected) in [
++            (VFIO_IRQ_INFO_EVENTFD, vec![DISABLE]),
++            (masks, vec![UNMASK, DISABLE]),
++        ] {
++            let dir = TempDir::new().unwrap();
++            let path = dir.as_path().join("socket");
++            let intx = IrqInfo {
++                index: VFIO_PCI_INTX_IRQ_INDEX,
++                flags,
++                count: 1,
++            };
++            let server = Server::new(&path, true, vec![intx], Vec::new()).unwrap();
++            let (sender, received) = channel();
++            let server = thread::spawn(move || server.run(&mut IrqBackend(sender)));
++            let client = Arc::new(Mutex::new(Client::new(&path).unwrap()));
++            let wrapper = VfioUserClientWrapper::new(client);
++            wrapper.unmask_irq(VFIO_PCI_INTX_IRQ_INDEX).unwrap();
++            wrapper.disable_irq(VFIO_PCI_INTX_IRQ_INDEX).unwrap();
++            drop(wrapper);
++            server.join().unwrap().unwrap();
++            assert_eq!(received.iter().collect::<Vec<_>>(), expected);
++        }
++    }
++
+     #[test]
+     fn readonly_mmap_areas_keep_sparse_offsets() {
+         let page = get_page_size();
+-- 
+2.56.1
+
