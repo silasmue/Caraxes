@@ -69,9 +69,11 @@ guest's GSP boot, before any queue links, and answers with that generation's lay
   3 `ALLOC_MEMORY`; [research: astra-review](../research/astra-review-2026-09-26.md)).
 - Allocates class 0xB297 (no public header) under its subdevice; refused, the start ended in
   Code 43, so the device records it (`WINDOWS_ONLY` in `classes.rs`). FIFO control 0x20801111,
-  absent from the 615 export tables, carries two 0xB297 handles and an 8-page sysmem
-  allocation; the device acknowledges it (`recorded.rs`). Its meaning is unknown; it comes
-  at teardown and twice per frame in an NVENC stream
+  absent from the 615 export tables, carries one 0xB297 handle, a number and the handle of an
+  8-page sysmem allocation that holds a table of TSGs and an index list; the device
+  acknowledges it (`recorded.rs`). It is the KMD's runlist update for one engine
+  ([research: silent-acknowledgements](../research/silent-acknowledgements-2026-10-13.md));
+  it comes at context setup and teardown and twice per frame in an NVENC stream
   (`caraxes/runs/win11-2026-09-25/night-2026-09-25/WINDOWS-LOOP.md` Y8 to Y10,
   `caraxes/runs/codec-2026-09-30/NOTE.md`).
 - Needs the GR preemption pool controls (`GR_GFX_POOL_QUERY_SIZE` 0x2080121F and three more)

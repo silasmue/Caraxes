@@ -169,7 +169,7 @@ driver's vocabulary, then the device's.
 - **Message queue v0, pre-610 element**: the transport nova-core and nouveau use with GSP-RM 570: pointers in the queue headers, a checksummed element with a sequence number, four init RPCs and `GSP_INIT_DONE`.
 - **`GSP_RUN_CPU_SEQUENCER`**: the 570 boot's request that the CPU run a register script on GSP-RM's behalf; part of the nova and nouveau exchange.
 - **Code 43**: Windows' Device Manager status for a display adapter whose driver failed to start; the Windows bring-up's first wall.
-- **GFXP pool**: the graphics-preemption context buffers; on the device an owned GFXP slot per mirrored GR TSG inside the VM's slice.
+- **GFXP pool**: the graphics-preemption context buffers. The device has code for an owned GFXP slot per mirrored GR TSG inside the VM's slice, but it is switched off (`gfxpslot::ENABLED`): every mirrored GR context runs in graphics WFI, and the Windows KMD's pool controls and GFXP binds are acknowledged without effect.
 - **Tagged mode**: the interrupt page mapped read-write; the reactor sees the guest's stores through tag bits and sentinels (Linux).
 - **Exact mode**: the interrupt tree page mapped read-only (patch 0007); each guest store traps and is applied at once (Windows).
 - **Guest tokens**: datamatch ioeventfds on the driver's own `runlist << 16 | chid` doorbell values, beside the device's token pool.

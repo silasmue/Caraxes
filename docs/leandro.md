@@ -406,8 +406,11 @@ Wiki: [execution-mirror](wiki/execution-mirror.md), [software-executor](wiki/sof
   the lock. Mirror builds and shadow work moved to the worker, the display got its own lock,
   and the MMU invalidate is held only for the invalidated root's own plans.
 - **Preemption.** SotTR's host Xid 109 came from a host GR context in graphics WFI mode
-  while the driver asked for compute CTA/CILP; the mirrored GR TSG now gets an owned GFXP
-  buffer in the VM's slice (6.63 MiB per GR TSG).
+  while the driver asked for compute CTA/CILP. The compute mode the guest asks for is now
+  bound on the mirrored GR TSG. Graphics stays WFI: the owned GFXP buffers in the VM's slice
+  (6.63 MiB per GR TSG) are built but switched off (`gfxpslot::ENABLED`), because they have
+  no VA below 2^47 that a guest cannot take
+  ([research/silent-acknowledgements-2026-10-13.md](research/silent-acknowledgements-2026-10-13.md)).
 - **The isolation rules.** D11: a fixed slice, refused when the host would run short. D16: no
   guest comptag line reaches the host, by policy in every answer, by a PTE filter and by an
   audit after each gate; D16b: real compression whose comptags belong to the slice's own

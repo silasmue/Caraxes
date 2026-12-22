@@ -1920,10 +1920,10 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                 video_engine(engine).unwrap_or("copy engine")
             ));
         }
-        // Owned GFXP (gfxpslot.rs): a new host TSG with a 3D object gets a slot of the VM's
-        // slice bound before its first schedule, for every guest (NVIDIA's vGPU binds GFXP
-        // for every 3D object of a Unix guest, rpc.c:3951-3956 of 615). No slot: the
-        // context stays in graphics WFI.
+        // Owned GFXP (gfxpslot.rs): with `gfxpslot::ENABLED` a new host TSG with a 3D object
+        // gets a slot of the VM's slice bound before its first schedule, for every guest
+        // (NVIDIA's vGPU binds GFXP for every 3D object of a Unix guest, rpc.c:3951-3956 of
+        // 615). The switch is off: no slot is reserved, every context stays in graphics WFI.
         let three_d = objects
             .iter()
             .any(|(class, _)| crate::board::host_class_of(*class) == HOST_3D_CLASS);
@@ -6575,6 +6575,12 @@ impl Mirror {
                 status_name(st)
             ),
         ))
+    }
+
+    /// The host TSG handle of guest TSG `(hClient, hTsg)`, `None` when it has no mirror
+    /// (read only; the KMD runlist diagnostic, boot.rs).
+    pub fn host_tsg_of(&self, reg: &Registry, guest: (u32, u32)) -> Option<u32> {
+        tsg_key_of_guest(reg, guest).and_then(|k| self.tsgs.get(&k)).map(|t| t.handle)
     }
 
     /// The host channel handle of guest channel `(hClient, hChannel)`: the mirror's own

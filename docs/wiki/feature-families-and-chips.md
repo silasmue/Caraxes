@@ -56,10 +56,12 @@ GB206 needs beyond Turing.
   ([device-configuration](device-configuration.md)).
 - The card answers every OS alike, so each needs an A/B on Linux before it becomes a default
   (`caraxes/runs/flags-2026-09-30/NOTE.md`).
-- `0x20801111`, a FIFO control without a public header, comes with two handles of the KMD's class
-  0xB297 objects, twice per frame in NVENC mode. The KMD unloads GSP-RM when it is refused, so the
-  device acknowledges it and executes nothing (`crates/vfio-user-nvgpu/src/recorded.rs`
-  `FIFO_WINDOWS_1111`); its meaning is unknown (`caraxes/runs/codec-2026-09-30/matrix.md`).
+- `0x20801111`, a FIFO control without a public header, comes with one handle of the KMD's class
+  0xB297 objects, a number and a memory handle, twice per frame in NVENC mode. The KMD unloads
+  GSP-RM when it is refused, so the device acknowledges it and executes nothing
+  (`crates/vfio-user-nvgpu/src/recorded.rs` `FIFO_WINDOWS_1111`). It is the KMD's runlist update
+  for one engine ([research: silent-acknowledgements](../research/silent-acknowledgements-2026-10-13.md);
+  `caraxes/runs/codec-2026-09-30/matrix.md`).
 
 ## What a second chip needs (GB206 from the lab capture)
 

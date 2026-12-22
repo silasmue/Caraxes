@@ -66,6 +66,7 @@ in [docs/vfio](../vfio/README.md); records under `caraxes/runs`. The target driv
 | [vblank-path-2026-09-29.md](vblank-path-2026-09-29.md) | Why a display-page write cost 147 to 180 us and an invalidate trigger 267 to 279 us; the fixes and where each is |
 | [ctxcreate-2026-09-29.md](ctxcreate-2026-09-29.md) | cuCtxCreate, cuCtxDestroy, cuMemAlloc and cuMemFree against native: where the time goes, fixes ranked, the gather cache and mirrored admin copy channels with their A/B |
 | [trap-census-2026-09-30.md](trap-census-2026-09-30.md) | Every trapped guest access per workload on Linux 615 and Windows (rates, cost, vCPU share), the fast paths and when they are on, the top ten sources with their spec-true elimination and the plan order |
+| [silent-acknowledgements-2026-10-13.md](silent-acknowledgements-2026-10-13.md) | Every guest request the device accepts without its effect on the mirrored host context: hits in a Windows and a Linux run, class, cost and fix path; why graphics preemption is off and the smallest design to bring it back |
 
 ## Format of a note
 
