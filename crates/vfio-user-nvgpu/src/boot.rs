@@ -2022,6 +2022,7 @@ impl BootModel {
         if !executing {
             return format!("l2 {op:?}: complete (no host execution, no cache behind the model)");
         }
+        crate::limits::host_time().pause();
         let t = std::time::Instant::now();
         match self.ctrl.host_flush_gpu_cache(flush) {
             Some((flags, 0)) => {
@@ -2855,6 +2856,10 @@ impl BootModel {
                         self.pending = Some((msg, needed));
                         continue;
                     }
+                }
+                // A VM that keeps the host driver busy waits here (limits.rs).
+                if self.exec.is_some() {
+                    crate::limits::host_time().pause();
                 }
                 let h = msg.header;
                 let sequence = msg

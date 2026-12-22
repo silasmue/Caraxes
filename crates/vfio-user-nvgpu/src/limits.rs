@@ -291,6 +291,234 @@ impl RaisePacer {
     }
 }
 
+// ---- the card's and the host driver's time -----------------------------------------------
+
+/// The number `env` holds, or `default`; a value that is no number is reported.
+fn env_number(env: &str, default: u64) -> u64 {
+    match std::env::var(env) {
+        Err(_) => default,
+        Ok(v) => v.trim().parse().unwrap_or_else(|_| {
+            eprintln!("vfio-user-nvgpu: ERROR: {env}={v:?} is no number; using {default}");
+            default
+        }),
+    }
+}
+
+/// The longest time slice in us of a guest's channel group on the graphics engine, which it
+/// shares with the desktop; 0: the guest's own value.
+pub const TSG_SLICE_ENV: &str = "CARAXES_TSG_SLICE_MAX_US";
+/// The host driver gives a group 1024 us, CUDA asks for 2048 us, a Windows guest for 400,
+/// 1000 and 16000 us.
+pub const GR_SLICE_MAX_US: u64 = 4000;
+/// The longest slice on every other engine (seen: 16000).
+pub const OTHER_SLICE_MAX_US: u64 = 16_000;
+/// The shortest slice (seen: 400): below it the engine mostly switches.
+pub const SLICE_MIN_US: u64 = 400;
+
+/// The time slice the host group on `engine` gets when the guest asks for `us`.
+pub fn host_timeslice(engine: u32, us: u64) -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    clamp_timeslice(engine, us, *MAX.get_or_init(|| env_number(TSG_SLICE_ENV, GR_SLICE_MAX_US)))
+}
+
+fn clamp_timeslice(engine: u32, us: u64, gr_max: u64) -> u64 {
+    if gr_max == 0 {
+        return us;
+    }
+    let max = if engine == nvrm_sys::NV2080_ENGINE_TYPE_GR0 { gr_max } else { gr_max.max(OTHER_SLICE_MAX_US) };
+    us.max(SLICE_MIN_US).min(max)
+}
+
+/// The longest single wait of the host driver for a guest's channel group to leave its
+/// engine, in ms; 0: the host's own timeout in one call. The driver holds its lock for the
+/// whole wait, so nothing else on the card can be allocated, freed or displayed meanwhile.
+pub const PREEMPT_STEP_ENV: &str = "CARAXES_PREEMPT_STEP_MS";
+/// As long as an idle request may take (gsprpc.rs `IDLE_WAIT_CAP`).
+pub const PREEMPT_STEP: Duration = Duration::from_millis(50);
+/// Between two such waits the lock is free.
+pub const PREEMPT_PAUSE: Duration = Duration::from_millis(10);
+/// All steps together: above the host's own context-switch timeout (4.29 s), after which it
+/// has taken a group off that does not leave.
+pub const PREEMPT_LIMIT: Duration = Duration::from_secs(5);
+/// The most a guest may ask for (`NVA06C_CTRL_CMD_PREEMPT_MAX_MANUAL_TIMEOUT_US`).
+const MANUAL_MAX_US: u32 = 1_000_000;
+
+/// The step from the environment, zero for none.
+pub fn preempt_step() -> Duration {
+    static STEP: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| Duration::from_millis(env_number(PREEMPT_STEP_ENV, PREEMPT_STEP.as_millis() as u64).min(1000)))
+}
+
+/// How long a guest's `NVA06C PREEMPT` {bWait @0, bManualTimeout @1, timeoutUs @4} may take in
+/// all; `None`: not its 8 bytes. Without bWait it gets one step: a second request before the
+/// first one ended is undefined (ctrla06c.h:186-189).
+pub fn preempt_limit(params: &[u8]) -> Option<Duration> {
+    let p: &[u8; 8] = params.try_into().ok()?;
+    let us = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+    Some(match (p[0] != 0, p[1] != 0) {
+        (false, _) => Duration::ZERO,
+        (true, true) => Duration::from_micros(us.min(MANUAL_MAX_US) as u64),
+        (true, false) => PREEMPT_LIMIT,
+    })
+}
+
+/// The parameters of a `PREEMPT` that waits for `t`.
+pub fn preempt_params(t: Duration) -> [u8; 8] {
+    let mut p = [1, 1, 0, 0, 0, 0, 0, 0];
+    p[4..].copy_from_slice(&(t.as_micros() as u32).clamp(1, MANUAL_MAX_US).to_le_bytes());
+    p
+}
+
+/// How a wait in steps ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Waited {
+    /// The last call's status.
+    pub status: u32,
+    pub calls: u32,
+    pub took: Duration,
+    /// The last call used up its step: the work did not leave the engine.
+    pub busy: bool,
+}
+
+/// Call the host with waits of at most `step` until it answers before the step is over or
+/// `limit` has passed (at least one call), with a pause between two calls. `call` gets the
+/// wait and returns the status and the time it took.
+pub fn in_steps(
+    limit: Duration,
+    step: Duration,
+    mut call: impl FnMut(Duration) -> (u32, Duration),
+    mut pause: impl FnMut(Duration),
+) -> Waited {
+    let mut w = Waited::default();
+    loop {
+        let wait = match limit.saturating_sub(w.took) {
+            Duration::ZERO => step,
+            left => left.min(step),
+        };
+        let (status, took) = call(wait);
+        w.status = status;
+        w.calls += 1;
+        w.took += took;
+        w.busy = status != 0 && took >= wait / 2;
+        if !w.busy || w.took >= limit {
+            return w;
+        }
+        pause(PREEMPT_PAUSE);
+        w.took += PREEMPT_PAUSE;
+    }
+}
+
+/// The share of the host driver's time in percent the VM's calls may take over long; 0: no
+/// limit.
+pub const HOST_TIME_ENV: &str = "CARAXES_HOST_TIME_SHARE";
+/// Seen: 17 % over a whole run (12.5 s of 72 s, a Linux guest).
+pub const HOST_TIME_SHARE: u64 = 50;
+/// Time that passes at once after a quiet time (seen: 12.5 s in a whole run).
+pub const HOST_TIME_BURST: Duration = Duration::from_secs(10);
+/// The longest pause at a time.
+const HOST_TIME_PAUSE_MAX: Duration = Duration::from_secs(2);
+
+/// The time this process's calls spent in the host driver, in a bucket that empties at the
+/// VM's share. The driver serializes most calls of all its clients.
+pub struct HostTime {
+    share: u64,
+    s: std::sync::Mutex<HostTimeState>,
+}
+
+#[derive(Default)]
+struct HostTimeState {
+    level: Duration,
+    at: Option<Instant>,
+    total: Duration,
+    calls: u64,
+    highest: Duration,
+    paused: Duration,
+    pauses: u64,
+}
+
+impl HostTime {
+    pub fn new(share: u64) -> Self {
+        HostTime { share: share.min(100), s: Default::default() }
+    }
+
+    fn state(&self, now: Instant) -> std::sync::MutexGuard<'_, HostTimeState> {
+        let mut s = self.s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gone = s.at.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        s.level = s.level.saturating_sub(gone * self.share as u32 / 100);
+        s.at = Some(s.at.map_or(now, |t| t.max(now)));
+        s
+    }
+
+    /// A host call that ended at `now` took `took`.
+    pub fn charge(&self, now: Instant, took: Duration) {
+        let mut s = self.state(now);
+        s.level += took;
+        s.total += took;
+        s.calls += 1;
+        s.highest = s.highest.max(s.level);
+    }
+
+    /// How long the caller waits before the VM's next host calls: until the bucket is down at
+    /// the burst again.
+    pub fn owed(&self, now: Instant) -> Duration {
+        if self.share == 0 {
+            return Duration::ZERO;
+        }
+        let over = self.state(now).level.saturating_sub(HOST_TIME_BURST);
+        (over * 100 / self.share as u32).min(HOST_TIME_PAUSE_MAX)
+    }
+
+    /// Wait for [`Self::owed`]. The caller holds no lock another VM or the host waits for.
+    pub fn pause(&self) {
+        let d = self.owed(Instant::now());
+        if d.is_zero() {
+            return;
+        }
+        let first = {
+            let mut s = self.state(Instant::now());
+            s.pauses += 1;
+            s.paused += d;
+            s.pauses == 1
+        };
+        if first {
+            eprintln!(
+                "vfio-user-nvgpu: limit: the VM's host calls took more than {} % of the time; its requests wait [host protection]",
+                self.share
+            );
+        }
+        std::thread::sleep(d);
+    }
+
+    /// The exit summary's line.
+    pub fn line(&self) -> String {
+        let s = self.state(Instant::now());
+        format!(
+            "host calls: {} in {} ms; at most {} ms of the {} ms that pass at once were used; waited {} time(s), {} ms",
+            s.calls,
+            s.total.as_millis(),
+            s.highest.as_millis(),
+            HOST_TIME_BURST.as_millis(),
+            s.pauses,
+            s.paused.as_millis()
+        )
+    }
+}
+
+/// This process's calls (one VM).
+pub fn host_time() -> &'static HostTime {
+    static T: std::sync::OnceLock<HostTime> = std::sync::OnceLock::new();
+    T.get_or_init(|| HostTime::new(env_number(HOST_TIME_ENV, HOST_TIME_SHARE)))
+}
+
+/// `call` with its time charged to [`host_time`].
+pub fn host_call<R>(call: impl FnOnce() -> R) -> R {
+    let t = Instant::now();
+    let r = call();
+    let now = Instant::now();
+    host_time().charge(now, now - t);
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +642,109 @@ mod tests {
             assert!(p.event(t3, 4), "{i}");
         }
         assert!(p.event(t3, 100), "a vector outside the mask passes");
+    }
+
+    /// The time slice below, at and above both ends, on the graphics engine and elsewhere.
+    #[test]
+    fn a_time_slice_stays_between_its_ends() {
+        let gr = nvrm_sys::NV2080_ENGINE_TYPE_GR0;
+        let on = |engine, us| clamp_timeslice(engine, us, GR_SLICE_MAX_US);
+        for (us, want) in [
+            (0, 400), (399, 400), (400, 400), (1024, 1024), (2048, 2048), (3999, 3999), (4000, 4000),
+            (4001, 4000), (16_000, 4000), (1 << 32, 4000), (u64::MAX, 4000),
+        ] {
+            assert_eq!(on(gr, us), want, "{us}");
+        }
+        for (us, want) in [(0, 400), (400, 400), (4001, 4001), (16_000, 16_000), (16_001, 16_000), (u64::MAX, 16_000)] {
+            assert_eq!(on(0xb, us), want, "{us}");
+        }
+        assert_eq!(clamp_timeslice(gr, 20_000, 20_000), 20_000, "a larger limit");
+        assert_eq!(clamp_timeslice(0xb, 20_000, 20_000), 20_000);
+        assert_eq!(clamp_timeslice(gr, 100, 100), 100, "a limit below the shortest slice");
+        assert_eq!(clamp_timeslice(gr, u64::MAX, 0), u64::MAX, "off");
+    }
+
+    #[test]
+    fn a_preemption_waits_as_asked_and_not_longer() {
+        let p = |wait: u8, manual: u8, us: u32| {
+            let mut p = vec![wait, manual, 0, 0];
+            p.extend_from_slice(&us.to_le_bytes());
+            preempt_limit(&p)
+        };
+        assert_eq!(p(1, 0, 7), Some(PREEMPT_LIMIT), "the driver's timeout");
+        assert_eq!(p(1, 1, 999_999), Some(Duration::from_micros(999_999)));
+        assert_eq!(p(1, 1, 1_000_000), Some(Duration::from_secs(1)));
+        assert_eq!(p(1, 1, u32::MAX), Some(Duration::from_secs(1)));
+        assert_eq!(p(0, 1, u32::MAX), Some(Duration::ZERO));
+        assert_eq!(p(0, 0, 0), Some(Duration::ZERO));
+        for n in [0, 7, 9, 64] {
+            assert_eq!(preempt_limit(&vec![1; n]), None, "{n}");
+        }
+        assert_eq!(preempt_params(PREEMPT_STEP), [1, 1, 0, 0, 0x50, 0xC3, 0, 0], "50000 us");
+        assert_eq!(preempt_params(Duration::from_secs(9))[4..], 1_000_000u32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_long_wait_is_cut_into_steps() {
+        const TIMEOUT: u32 = 0x65;
+        let step = PREEMPT_STEP;
+        let ms = Duration::from_millis;
+        // Work that leaves: one call.
+        let w = in_steps(PREEMPT_LIMIT, step, |t| { assert_eq!(t, step); (0, ms(3)) }, |_| panic!("no pause"));
+        assert_eq!(w, Waited { status: 0, calls: 1, took: ms(3), busy: false });
+        // An error at once is an answer, not a wait.
+        let w = in_steps(PREEMPT_LIMIT, step, |_| (0x40, ms(1)), |_| panic!("no pause"));
+        assert_eq!((w.status, w.calls, w.busy), (0x40, 1, false));
+        // Work that leaves in the third step.
+        let (mut n, mut pauses) = (0, 0);
+        let w = in_steps(PREEMPT_LIMIT, step, |t| { n += 1; if n < 3 { (TIMEOUT, t) } else { (0, ms(1)) } }, |_| pauses += 1);
+        assert_eq!((w, pauses), (Waited { status: 0, calls: 3, took: ms(121), busy: false }, 2));
+        // Work that never leaves: no call above the step, all of them end at the limit.
+        let w = in_steps(PREEMPT_LIMIT, step, |t| { assert!(t <= step); (TIMEOUT, t) }, |_| ());
+        assert!(w.busy && w.status == TIMEOUT);
+        assert!(w.took >= PREEMPT_LIMIT && w.took <= PREEMPT_LIMIT + step, "{w:?}");
+        // The guest's own shorter time, and none: one call each.
+        let w = in_steps(ms(20), step, |t| { assert_eq!(t, ms(20)); (TIMEOUT, t) }, |_| ());
+        assert_eq!((w.calls, w.busy), (1, true));
+        let w = in_steps(Duration::ZERO, step, |t| { assert_eq!(t, step); (TIMEOUT, t) }, |_| ());
+        assert_eq!((w.calls, w.busy), (1, true));
+    }
+
+    /// The bucket: nothing is owed up to the burst, above it the excess at the VM's share, and
+    /// time gives it back.
+    #[test]
+    fn host_time_above_the_burst_is_waited_for() {
+        let h = HostTime::new(50);
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        h.charge(t, HOST_TIME_BURST - ms(1));
+        assert_eq!(h.owed(t), Duration::ZERO, "below");
+        h.charge(t, ms(1));
+        assert_eq!(h.owed(t), Duration::ZERO, "at");
+        h.charge(t, ms(100));
+        assert_eq!(h.owed(t), ms(200), "above: 100 ms at a share of one half");
+        assert_eq!(h.owed(t + ms(200)), Duration::ZERO, "waited for");
+        h.charge(t + ms(200), Duration::from_secs(9));
+        assert_eq!(h.owed(t + ms(200)), HOST_TIME_PAUSE_MAX);
+        assert_eq!(h.owed(t + Duration::from_secs(120)), Duration::ZERO);
+        // At the share for an hour: never a wait.
+        let h = HostTime::new(50);
+        for i in 0..36_000u32 {
+            let now = t + ms(100) * i;
+            h.charge(now, ms(50));
+            assert_eq!(h.owed(now), Duration::ZERO, "{i}");
+        }
+        // Three quarters: a wait after the burst.
+        let h = HostTime::new(50);
+        let first = (0..36_000u32).find(|i| {
+            let now = t + ms(100) * *i;
+            h.charge(now, ms(75));
+            !h.owed(now).is_zero()
+        });
+        assert_eq!(first, Some(398), "10 s at 25 ms per 100 ms");
+        assert!(h.line().contains("waited 0 time(s)"), "{}", h.line());
+        let h = HostTime::new(0);
+        h.charge(t, Duration::from_secs(3600));
+        assert_eq!(h.owed(t), Duration::ZERO, "off");
     }
 }

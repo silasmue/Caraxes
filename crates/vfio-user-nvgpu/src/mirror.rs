@@ -1030,7 +1030,7 @@ fn first_schedule(
         return Err("TSG allocation changed before first host schedule".into());
     }
     if let Some(request) = desired.filter(|r| Some(*r) != tsg.timeslice_applied) {
-        let mut p = request.microseconds.to_le_bytes();
+        let mut p = crate::limits::host_timeslice(tsg.engine, request.microseconds).to_le_bytes();
         let st = control(tsg.handle, v::CMD_TSG_SET_TIMESLICE, &mut p);
         if st != sys::NV_OK {
             return Err(format!("host TSG SET_TIMESLICE before first schedule: {}", status_name(st)));
@@ -1058,10 +1058,23 @@ fn control_owned_timeslice(
             "host TSG belongs to another allocation; timeslice control refused".into());
     }
     let mut p = params.to_vec();
+    let value = u64::from_le_bytes(params.try_into().expect("validated timeslice size"));
+    // The host group gets the guest's value within the VM's limit (limits.rs); the guest reads
+    // its own value back.
+    if cmd == v::CMD_TSG_SET_TIMESLICE {
+        let mut host = crate::limits::host_timeslice(t.engine, value).to_le_bytes();
+        let st = control(t.handle, cmd, &mut host);
+        if st == sys::NV_OK {
+            t.timeslice_applied = reg.accept_timeslice(guest, value);
+        }
+        return (st, p, format!("timeslice {value} us on owned host TSG, {} us there: {} [host]",
+            u64::from_le_bytes(host), status_name(st)));
+    }
     let st = control(t.handle, cmd, &mut p);
-    if st == sys::NV_OK && cmd == v::CMD_TSG_SET_TIMESLICE {
-        let value = u64::from_le_bytes(params.try_into().expect("validated timeslice size"));
-        t.timeslice_applied = reg.accept_timeslice(guest, value);
+    if let Some(r) = t.timeslice_applied.filter(|r| {
+        st == sys::NV_OK && crate::limits::host_timeslice(t.engine, r.microseconds) != r.microseconds
+    }) {
+        p = r.microseconds.to_le_bytes().to_vec();
     }
     (st, p, format!("timeslice control {cmd:#x} on owned host TSG: {} [host]", status_name(st)))
 }
@@ -6575,7 +6588,50 @@ impl Mirror {
                 .map(|hc| ("channel", hc.handle))
         };
         let (kind, handle) = target?;
+        // A wait for the group to leave its engine holds the host driver's lock: in steps
+        // (limits.rs).
+        let step = crate::limits::preempt_step();
+        if cmd == v::CMD_TSG_PREEMPT && !step.is_zero() {
+            let Some(limit) = crate::limits::preempt_limit(params) else {
+                return Some((
+                    crate::msgq::NV_ERR_INVALID_PARAM_STRUCT,
+                    format!("TSG PREEMPT with {} bytes of parameters not forwarded", params.len()),
+                ));
+            };
+            let w = self.preempt_host_tsg(handle, limit, step);
+            return Some((
+                w.status,
+                format!(
+                    "TSG PREEMPT of the host {kind} {handle:#x} in {} step(s), {} ms: {} [host]",
+                    w.calls,
+                    w.took.as_millis(),
+                    status_name(w.status)
+                ),
+            ));
+        }
         let mut p = params.to_vec();
+        if cmd == v::CMD_CHANNEL_STOP && kind == "channel" && !step.is_zero() {
+            // STOP_CHANNEL without bImmediate waits for idle up to the driver's own timeout,
+            // and then takes the channel off: both waits happen here.
+            if params.first() == Some(&0) {
+                let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
+                    | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+                crate::limits::in_steps(
+                    crate::limits::PREEMPT_LIMIT,
+                    step,
+                    |t| {
+                        let t0 = Instant::now();
+                        let st = self.idle_host_channels(&[(0, handle)], flags, t.as_micros() as u32).0;
+                        (st, t0.elapsed())
+                    },
+                    std::thread::sleep,
+                );
+                p[0] = 1;
+            }
+            if let Some(t) = self.channels.values().find(|hc| hc.handle == handle).and_then(|hc| self.tsgs.get(&hc.tsg)) {
+                self.preempt_host_tsg(t.handle, crate::limits::PREEMPT_LIMIT, step);
+            }
+        }
         let st = self.hm.lock().unwrap().control(handle, cmd, &mut p);
         Some((
             st,
@@ -6584,6 +6640,23 @@ impl Mirror {
                 status_name(st)
             ),
         ))
+    }
+
+    /// Take host TSG `tsg` off its engine within `limit`, in host calls of at most `step`; the
+    /// host's memory and driver are free for others in between (limits.rs `in_steps`).
+    fn preempt_host_tsg(&self, tsg: u32, limit: Duration, step: Duration) -> crate::limits::Waited {
+        crate::limits::in_steps(
+            limit,
+            step,
+            |t| {
+                let mut p = crate::limits::preempt_params(t);
+                let h = self.hm.lock().unwrap();
+                let t0 = Instant::now();
+                let st = h.control(tsg, v::CMD_TSG_PREEMPT, &mut p);
+                (st, t0.elapsed())
+            },
+            std::thread::sleep,
+        )
     }
 
     /// The host TSG handle of guest TSG `(hClient, hTsg)`, `None` when it has no mirror
@@ -6906,6 +6979,31 @@ impl Mirror {
         true
     }
 
+    /// Before the free of a channel that ran on the graphics engine: its group off the engine
+    /// first, in steps. `RM_FREE` takes it off too, but in one wait under the driver's lock.
+    fn leave_graphics(&mut self, chid: u32, notes: &mut Vec<String>) {
+        let step = crate::limits::preempt_step();
+        let Some(tsg) = self
+            .channels
+            .get(&chid)
+            .filter(|hc| hc.doorbells > 0 && !step.is_zero())
+            .and_then(|hc| self.tsgs.get(&hc.tsg))
+            .filter(|t| t.engine == sys::NV2080_ENGINE_TYPE_GR0)
+            .map(|t| t.handle)
+        else {
+            return;
+        };
+        let w = self.preempt_host_tsg(tsg, crate::limits::PREEMPT_LIMIT, step);
+        if w.calls > 1 || w.busy {
+            notes.push(format!(
+                "chid {chid}: its host TSG {tsg:#x} left the graphics engine after {} step(s), {} ms: {} [host]",
+                w.calls,
+                w.took.as_millis(),
+                status_name(w.status)
+            ));
+        }
+    }
+
     fn free_channel(&mut self, chid: u32, notes: &mut Vec<String>) -> bool {
         // A build in flight is waited for and freed as a built channel (execution.md §9.2).
         self.settle_build(chid, notes);
@@ -6921,6 +7019,7 @@ impl Mirror {
         }
         self.exhausted.remove(&chid);
         self.exhausted_raised.remove(&chid);
+        self.leave_graphics(chid, notes);
         if self.held_rings.remove(&chid).is_some() {
             self.ring_stats.dropped += 1;
             self.update_waiting();
@@ -7633,6 +7732,8 @@ impl ShadowWorker {
                         }
                         continue;
                     };
+                    // A VM that keeps the host driver busy waits here (limits.rs).
+                    crate::limits::host_time().pause();
                     let lines: Vec<String> = match job {
                         Job::Create(root, sv) => {
                             spaces.insert(root, *sv);
@@ -8715,7 +8816,7 @@ mod tests {
         }
         assert_eq!(calls.iter().map(|c| c.1).collect::<Vec<_>>(),
             [v::CMD_TSG_SET_TIMESLICE, CMD_GPFIFO_SCHEDULE, CMD_GPFIFO_SCHEDULE]);
-        assert_eq!(calls[0].2, 0u64.to_le_bytes());
+        assert_eq!(calls[0].2, 400u64.to_le_bytes(), "the shortest slice (limits.rs)");
         assert_eq!(host.timeslice_applied, Some(latest));
         // Host eviction resets only the physical applied state, not guest policy.
         let mut rebuilt = timeslice_host(&reg, guest);
@@ -8745,7 +8846,7 @@ mod tests {
         host.timeslice_applied = None; // rebuilt host has not applied the accepted request
         let mut commands = Vec::new();
         assert!(first_schedule(&mut host, old.generation, reg.timeslice_desired(guest), 0x41,
-            |_, cmd, p| { commands.push(cmd); assert_eq!(p, u64::MAX.to_le_bytes());
+            |_, cmd, p| { commands.push(cmd); assert_eq!(p, 4000u64.to_le_bytes(), "the longest slice");
                 sys::NV_ERR_INVALID_STATE }).is_err());
         assert_eq!(commands, [v::CMD_TSG_SET_TIMESLICE]);
         assert_eq!(host.timeslice_applied, None);
@@ -8757,12 +8858,25 @@ mod tests {
             });
         assert_eq!((st, p), (sys::NV_ERR_INVALID_STATE, 77u64.to_le_bytes().to_vec()));
         assert_eq!(reg.timeslice_desired(guest), Some(old));
+        // A live SET beyond the limits: the host group gets the nearest slice, the guest its
+        // own value back, from the reply and from the GET.
+        for (us, there) in [(0u64, 400u64), (16_000, 4000), (4001, 4000), (u64::MAX, 4000)] {
+            let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+                v::CMD_TSG_SET_TIMESLICE, &us.to_le_bytes(), |_, _, p| {
+                    assert_eq!(p, there.to_le_bytes()); sys::NV_OK });
+            assert_eq!((st, p), (sys::NV_OK, us.to_le_bytes().to_vec()));
+            let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+                v::CMD_TSG_GET_TIMESLICE, &[0; 8], |_, _, p| {
+                    p.copy_from_slice(&there.to_le_bytes()); sys::NV_OK });
+            assert_eq!((st, p), (sys::NV_OK, us.to_le_bytes().to_vec()));
+        }
         // A successful live SET accepts the new exact input at a fresh revision.
         let (st, _, _) = control_owned_timeslice(&mut host, &mut reg, guest,
-            v::CMD_TSG_SET_TIMESLICE, &0u64.to_le_bytes(), |_, _, _| sys::NV_OK);
+            v::CMD_TSG_SET_TIMESLICE, &1000u64.to_le_bytes(), |_, _, p| {
+                assert_eq!(p, 1000u64.to_le_bytes()); sys::NV_OK });
         assert_eq!(st, sys::NV_OK);
         let accepted = reg.timeslice_desired(guest).unwrap();
-        assert_eq!(accepted.microseconds, 0);
+        assert_eq!(accepted.microseconds, 1000);
         assert!(accepted.revision > old.revision);
         assert_eq!(host.timeslice_applied, Some(accepted));
         let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
