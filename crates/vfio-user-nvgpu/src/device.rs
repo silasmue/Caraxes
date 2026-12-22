@@ -2914,10 +2914,12 @@ impl Device {
             // and out of the BAR1 pool.
             if let Some(b) = self.bar0.boot_mut() {
                 if b.fb.bar1_pool().is_some() {
-                    let merge = b.pool_merge_after(offset);
+                    let now = std::time::Instant::now();
+                    // The display reads the area's writes itself (bar1-pool.md §18).
+                    let merge = b.pool_merge_after(offset)
+                        && b.fb.pool_mut().as_ref().is_some_and(|p| p.has_replicas() && p.full_merge_due(now));
                     // Nothing due and no merge point: the poll would only find that out
                     // (docs/caraxes/bar1-pool.md §16; SotTR run E: 889501 polls, 87 us each).
-                    let now = std::time::Instant::now();
                     let skip = !merge && {
                         let mut g = b.fb.pool_mut();
                         match g.as_mut() {

@@ -1262,7 +1262,21 @@ impl BootModel {
         }
         crate::dlock::work("flush point", "BAR2 full sync".into(), t0.elapsed());
         let t1 = std::time::Instant::now();
-        crate::bar1pool::sync_untracked(&mut self.fb);
+        // The GSP command queue and an invalidate start no engine of the host card, unless
+        // its MMU walks the guest's own tables; an RPC that does start one merges before it
+        // runs (`service_queues`; docs/vfio/bar1-pool.md §18).
+        let paced = match point {
+            crate::bar2area::Point::GspQueueHead => true,
+            crate::bar2area::Point::MmuInvalidate => {
+                !self.ctrl.mirror.as_ref().is_some_and(|m| m.walks_guest_tables())
+            }
+            _ => false,
+        };
+        if paced {
+            crate::bar1pool::sync_untracked_paced(&mut self.fb);
+        } else {
+            crate::bar1pool::sync_untracked(&mut self.fb);
+        }
         crate::dlock::work("flush point", "BAR1 replica merges".into(), t1.elapsed());
         self.fb.bar2_flush_settled(point.settle());
     }
@@ -2983,6 +2997,11 @@ impl BootModel {
                         Err(e) => notes.push(format!("send: {e}")),
                     }
                     continue;
+                }
+                if rpc::may_start_an_engine(h.function, &msg.payload) {
+                    let t = std::time::Instant::now();
+                    crate::bar1pool::sync_untracked(&mut self.fb);
+                    crate::dlock::work("rpc", "BAR1 replica merges".into(), t.elapsed());
                 }
                 let reply: Option<(u32, Vec<u8>)> = match h.function {
                     rpc::FN_GSP_SET_SYSTEM_INFO => {
@@ -6324,10 +6343,15 @@ pub(crate) mod tests {
         reg.record_alloc(1, 0x10, 0x40, 0xC46F, &p).unwrap();
         // The guest writes through the replica's area page (its own mapping at 0x2000).
         b.fb.write_raw(pool0 + 0x2000, &0x22u64.to_le_bytes());
-        assert_eq!(b.fb.read_u64(x), Some(0x11), "not merged yet");
+        let home = |b: &BootModel| {
+            let mut w = [0u8; 8];
+            assert!(b.fb.read_home(x, &mut w));
+            u64::from_le_bytes(w)
+        };
+        assert_eq!(home(&b), 0x11, "not merged yet");
         let at = b.regs.usermode_doorbell;
         b.write32(at, 5, &mem).unwrap();
-        assert_eq!(b.fb.read_u64(x), Some(0x22), "the write reached the home before the ring");
+        assert_eq!(home(&b), 0x22, "the write reached the home before the ring");
         let s = b.fb.pool_mut().as_ref().unwrap().stats.clone();
         assert_eq!((s.ring_merges, s.ring_replicas, s.ring_to_home), (1, 1, 1));
         // The next doorbell reads the area again, finds nothing new.
@@ -6339,7 +6363,7 @@ pub(crate) mod tests {
         b.fb.walk_update(Some(&mem), Target::Fb(root), false, 1 << 16);
         b.fb.write_raw(pool0 + 0x2000, &0x33u64.to_le_bytes());
         b.write32(at, 5, &mem).unwrap();
-        assert_eq!(b.fb.read_u64(x), Some(0x22));
+        assert_eq!(home(&b), 0x22);
         assert_eq!(b.fb.pool_mut().as_ref().unwrap().stats.ring_replicas, 2);
     }
 

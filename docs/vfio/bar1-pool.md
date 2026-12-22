@@ -1112,3 +1112,50 @@ host RM and is exercised by the hang loop only.
 
 **Still open.** An install refused for another reason (a USERD, a failed preempt) keeps the gap of
 §4: the guest's writes through that area page are lost until it moves.
+
+## 18. Reads and writes of a replicated page by the device itself (2026-12-22)
+
+Records: 3DMark Time Spy and then Steel Nomad in one Windows VM (620.85.02, 96 replicas, a
+"full merge" reads 192 pages over PCIe and takes about 1.4 ms). The merges held the device lock
+for more than four minutes of the run:
+
+| Where | Merges | Time |
+|---|---|---|
+| flush points (GSP command queue, MMU invalidate) | 78,568 | 111 s |
+| poll after a BAR0 write that starts the display | 60,851 | 60 s |
+| doorbell, only the replicas its channel sees | 87,374 | 66 s |
+
+In a run of Time Spy Extreme 9 of 38,777 merges carried a change, and none of them an area write
+home.
+
+Two of the three places start no engine of the host card. What reads the guest's memory there is
+the device: its GSP-RM, its display, its software channels. So the device now does itself what
+the merge did for it.
+
+- **A read sees both mappings.** `FakeFb::read` lays what the guest wrote through the area page
+  since the last merge over the home's bytes (`Bar1Pool::overlay_replicas`): the bytes that
+  differ from the replica's snapshot.
+- **A write goes to both mappings.** `FakeFb::write` writes the same bytes to the area page and
+  the snapshot (`Bar1Pool::write_through_replicas`). The guest sees them at once through either
+  mapping. A later merge cannot carry an older guest write over them, as the bytes no longer
+  differ from the snapshot.
+- **The merge itself** uses `read_home` and `write_home`, the page without its replica.
+- **The full merge is paced** at a flush point of the GSP command queue, of an MMU invalidate
+  (unless the host's MMU walks the guest's own tables) and at a display start: only when the last
+  one lies 16 times its own length back (`MERGE_REST`), so these take at most a 17th of the time.
+  It is still needed there, because it brings the guest's two mappings together. Replicas of
+  page tables are merged every time.
+- **Still merged at once:** a doorbell (the replicas its channel sees), a preempt, a channel
+  start, and a request to GSP-RM that may start an engine (`rpc::may_start_an_engine`: every
+  request but the controls that are neither a channel's, a group's nor the FIFO's).
+
+**What changes for the guest.** A write through one mapping is seen by the CPU through the other
+mapping later than before, by at most 17 merge lengths while flush points come. On the card both
+mappings are the same memory, before and after this change not on the device.
+
+**Counters.** Exit summary: `N sync point(s) left the full merge to a later one (§18)`. A merge
+before a request is counted as `BAR1 replica merges` among the RPC work of the device lock.
+
+**Tests.** `bar1pool::tests::the_device_reads_and_writes_a_page_through_both_its_mappings`,
+`bar1pool::tests::a_paced_sync_point_leaves_the_data_replicas_to_a_later_one`,
+`rpc::tests::the_requests_that_may_start_an_engine`.

@@ -112,6 +112,19 @@ pub fn work_key(function: u32, payload: &[u8]) -> String {
     }
 }
 
+/// Whether an engine of the host card may start to read the guest's video memory because of
+/// this request, so the guest's writes through every BAR1 mapping must have reached it
+/// (docs/vfio/bar1-pool.md §18). Of the controls only those of a channel or a channel
+/// group (class 0x..6C and 0x..6F, bind and schedule among them) and those of the
+/// subdevice's FIFO (0x2080_11xx) can; every other request counts.
+pub fn may_start_an_engine(function: u32, payload: &[u8]) -> bool {
+    if function != FN_GSP_RM_CONTROL {
+        return true;
+    }
+    let cmd = u32_at(payload, v::RM_CONTROL_CMD);
+    matches!((cmd >> 16) & 0xFF, 0x6C | 0x6F) || cmd >> 8 == 0x2080_11
+}
+
 /// One line describing a request payload, for the trace.
 pub fn describe(function: u32, payload: &[u8]) -> String {
     match function {
@@ -797,6 +810,25 @@ pub(crate) mod tests {
 
     /// The 610 guest's registry reaches the device through SET_REGISTRY (the 615 guest's
     /// through GSP_INIT); the device reads its DWORD entries and checks the keys it needs.
+    /// The requests before which the guest's writes through every BAR1 mapping go home.
+    #[test]
+    fn the_requests_that_may_start_an_engine() {
+        let control = |cmd: u32| {
+            let mut p = vec![0u8; 64];
+            p[v::RM_CONTROL_CMD..v::RM_CONTROL_CMD + 4].copy_from_slice(&cmd.to_le_bytes());
+            may_start_an_engine(FN_GSP_RM_CONTROL, &p)
+        };
+        // Bind and schedule of a channel and a group, a preempt, the FIFO's channel switch.
+        for cmd in [0xA06F_0103, 0xA06F_0104, 0xA06C_0101, 0xA06C_0105, 0x2080_110B] {
+            assert!(control(cmd), "{cmd:#x}");
+        }
+        // The clock and power queries of the Windows driver, a display control.
+        for cmd in [0x2080_A613, 0x2080_A612, 0x2080_9004, 0x0073_0120, 0x5070_0117] {
+            assert!(!control(cmd), "{cmd:#x}");
+        }
+        assert!(may_start_an_engine(FN_GSP_RM_ALLOC, &[0; 64]));
+    }
+
     #[test]
     fn set_registry_entries() {
         use crate::gmcapi::RegValue;

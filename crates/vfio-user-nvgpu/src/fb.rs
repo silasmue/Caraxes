@@ -2216,7 +2216,21 @@ impl FakeFb {
     /// `Bar2Area::read_merged`, bar2-memfd.md §3 rule 5): a page behind BAR2 may also be
     /// written through the BAR1 pool or by a host engine (a channel's USERD: nouveau clears
     /// it through BAR2 and writes GPPut through BAR1, the host PBDMA writes GPGet).
+    ///
+    /// A page the guest also maps at a second BAR1 address is read with what it wrote there
+    /// since the last merge (bar1pool.rs `Bar1Pool::overlay_replicas`, bar1-pool.md §18).
     pub fn read(&self, pa: u64, buf: &mut [u8]) -> bool {
+        if !self.read_home(pa, buf) {
+            return false;
+        }
+        if let Some(p) = self.pool.borrow().as_ref().filter(|p| p.has_replicas()) {
+            p.overlay_replicas(&*self.store, pa, buf);
+        }
+        true
+    }
+
+    /// [`Self::read`] without the replicas' area writes: the page's own bytes, for the merge.
+    pub(crate) fn read_home(&self, pa: u64, buf: &mut [u8]) -> bool {
         self.read_with(pa, buf, false)
     }
 
@@ -2259,7 +2273,20 @@ impl FakeFb {
         true
     }
 
+    /// Write FB `[pa, pa + data.len())` as an engine would. A page the guest also maps at a
+    /// second BAR1 address gets the bytes there too (bar1-pool.md §18).
     pub fn write(&mut self, pa: u64, data: &[u8]) -> bool {
+        if !self.write_home(pa, data) {
+            return false;
+        }
+        if let Some(p) = self.pool.borrow_mut().as_mut().filter(|p| p.has_replicas()) {
+            p.write_through_replicas(&mut *self.store, pa, data);
+        }
+        true
+    }
+
+    /// [`Self::write`] of the page alone: what a merge carries home.
+    pub(crate) fn write_home(&mut self, pa: u64, data: &[u8]) -> bool {
         self.check('w', pa, data.len());
         if pa.saturating_add(data.len() as u64) > self.size {
             return false;
