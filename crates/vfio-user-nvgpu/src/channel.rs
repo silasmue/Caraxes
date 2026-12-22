@@ -691,6 +691,13 @@ fn rd64(b: &[u8], off: usize) -> u64 {
         .unwrap_or(0)
 }
 
+/// The channel ID a GSP client passes in its allocation's `flags`: USERD_INDEX_VALUE (10:8)
+/// and USERD_INDEX_PAGE_VALUE (20:12), 8 channels per page (kernel_channel.c:2704-2718,
+/// alloc_channel.h:184-205).
+fn chid_of(flags: u32) -> u32 {
+    ((flags >> 12) & 0x1FF) * 8 + ((flags >> 8) & 7)
+}
+
 /// `NV_MEMORY_DESC_PARAMS` {base u64, size u64, addressSpace u32, cacheAttrib u32}
 /// (`alloc_channel.h:51-56`) at `off`.
 fn mem_desc(b: &[u8], off: usize) -> Option<Target> {
@@ -1641,6 +1648,52 @@ impl Registry {
         self.gpu_clock = Some(clock);
     }
 
+    /// Whether an allocation this module would record is beyond what it keeps for a guest
+    /// (limits.rs; `channels`: the channel IDs the device announced). `None`: record it.
+    pub fn refuse_alloc(
+        &self,
+        h_client: u32,
+        h_parent: u32,
+        h_class: u32,
+        params: &[u8],
+        channels: u32,
+    ) -> Option<crate::limits::Refusal> {
+        use crate::hostfloor::INSUFFICIENT_RESOURCES;
+        use crate::limits::{Refusal, MAX_CHANNELS, MAX_ENGINE_OBJECTS_PER_CHANNEL, MAX_KEPT_PARAMS, NO_FREE_FIFOS};
+        let too_long = || {
+            (params.len() > MAX_KEPT_PARAMS).then(|| {
+                let why = format!("{} bytes of parameters, {MAX_KEPT_PARAMS} are kept", params.len());
+                Refusal::new(crate::msgq::NV_ERR_INVALID_PARAM_STRUCT, "allocation parameters", why)
+            })
+        };
+        match h_class {
+            FERMI_VASPACE_A => too_long(),
+            // A group without a channel is worth nothing: the channels' number does for both.
+            KEPLER_CHANNEL_GROUP_A => (self.tsgs.len() >= MAX_CHANNELS).then(|| {
+                Refusal::new(INSUFFICIENT_RESOURCES, "guest channel groups", format!("{MAX_CHANNELS} are live"))
+            }),
+            c if c == self.classes.gpfifo => {
+                let chid = chid_of(rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_flags));
+                if chid >= channels {
+                    return Some(Refusal::new(NO_FREE_FIFOS, "guest channel IDs", format!("chid {chid} of {channels}")));
+                }
+                (self.channels.len() >= MAX_CHANNELS && !self.channels.contains_key(&chid))
+                    .then(|| Refusal::new(NO_FREE_FIFOS, "guest channels", format!("{MAX_CHANNELS} are live")))
+            }
+            _ => {
+                let ch = self
+                    .channels
+                    .values()
+                    .find(|c| c.h_client == h_client && c.h_object == h_parent)?;
+                if ch.engine_objects.len() >= MAX_ENGINE_OBJECTS_PER_CHANNEL {
+                    let why = format!("chid {} has {MAX_ENGINE_OBJECTS_PER_CHANNEL}", ch.chid);
+                    return Some(Refusal::new(INSUFFICIENT_RESOURCES, "engine objects of a channel", why));
+                }
+                too_long()
+            }
+        }
+    }
+
     /// Record an allocation of one of the classes this module cares about.
     /// Returns a note for the trace, or `None` for other classes.
     pub fn record_alloc(
@@ -1730,10 +1783,7 @@ impl Registry {
                     .checked_add(1)
                     .expect("channel generation exhausted");
                 let flags = rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_flags);
-                // GSP clients pass their ChID as USERD_INDEX_VALUE (10:8) and
-                // USERD_INDEX_PAGE_VALUE (20:12), 8 channels per page
-                // (kernel_channel.c:2704-2718, alloc_channel.h:184-205).
-                let chid = ((flags >> 12) & 0x1FF) * 8 + ((flags >> 8) & 7);
+                let chid = chid_of(flags);
                 let own_vas = rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_hVASpace);
                 let ctxshare = rd32(
                     params,

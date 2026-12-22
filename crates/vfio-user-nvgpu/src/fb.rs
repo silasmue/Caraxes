@@ -1589,13 +1589,18 @@ impl FakeFb {
     ) -> crate::ptcache::Update {
         let reader = FbReader { fb: self, sys };
         let mut walks = self.walks.borrow_mut();
+        // What the other roots leave of the VM's cached leaves (limits.rs).
+        let key = Self::watch_key(root);
+        let others: usize = walks.iter().filter(|(k, _)| **k != key).map(|(_, c)| c.leaf_count()).sum();
+        let max_leaves = max_leaves.min(crate::limits::MAX_CACHED_LEAVES.saturating_sub(others));
         let c = walks
-            .entry(Self::watch_key(root))
+            .entry(key)
             .or_insert_with(|| {
                 let mut c = crate::ptcache::WalkCache::new(root, max_leaves);
                 c.reread = std::env::var("CARAXES_SHADOW_REREAD").as_deref() == Ok("1");
                 c
             });
+        c.max_leaves = max_leaves;
         let u = c.update(&reader, full);
         drop(walks);
         self.forget_victims(&u.left);
@@ -3818,6 +3823,36 @@ mod tests {
         // Not walked any more: leaving again keeps nothing.
         repoint(&mut fb, &guest, 0x60000);
         assert_eq!(stats(&fb).kept, 3);
+    }
+
+    /// A root may cache what the others leave of the VM's leaves (limits.rs).
+    #[test]
+    fn the_roots_share_the_cached_leaves() {
+        use crate::limits::MAX_CACHED_LEAVES;
+        let vid = |pa: u64| ((pa >> 12) << 8) | 2;
+        let mut fb = FakeFb::new(1 << 20);
+        for (root, leaves) in [(0x10000u64, 3u64), (0x20000, 5)] {
+            for i in 0..3 {
+                fb.write_u64(root + i * 0x1000, vid(root + (i + 1) * 0x1000));
+            }
+            fb.write_u64(root + 0x3008, vid(root + 0x4000));
+            for i in 0..leaves {
+                fb.write_u64(root + 0x4000 + 8 * i, ((0x50000 + 0x1000 * i) >> 12) << 8 | 1);
+            }
+        }
+        let (a, b) = (Target::Fb(0x10000), Target::Fb(0x20000));
+        let limit = |fb: &FakeFb, r| fb.with_walk(r, |c| c.max_leaves).unwrap();
+        fb.walk_update(None, a, false, usize::MAX);
+        assert_eq!((fb.with_walk(a, |c| c.leaf_count()), limit(&fb, a)), (Some(3), MAX_CACHED_LEAVES));
+        fb.walk_update(None, b, false, usize::MAX);
+        assert_eq!((fb.with_walk(b, |c| c.leaf_count()), limit(&fb, b)), (Some(5), MAX_CACHED_LEAVES - 3));
+        fb.walk_update(None, a, false, usize::MAX);
+        assert_eq!(limit(&fb, a), MAX_CACHED_LEAVES - 5);
+        fb.unwatch_tables(a);
+        fb.walk_update(None, b, false, usize::MAX);
+        assert_eq!(limit(&fb, b), MAX_CACHED_LEAVES, "a root that goes gives its leaves back");
+        fb.walk_update(None, b, false, 1 << 20);
+        assert_eq!(limit(&fb, b), 1 << 20, "a root's own limit stays");
     }
 
     /// The flush page as memory (`CARAXES_BAR2_FLUSH_PAGE=memory`, intr-page.md §12.1): no

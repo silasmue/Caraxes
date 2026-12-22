@@ -977,6 +977,8 @@ pub struct HostMemory {
     /// The host VRAM floor (hostfloor.rs): every host allocation and map outside the
     /// reservation is admitted here first.
     guard: crate::hostfloor::HostGuard,
+    /// The VM's share of the host's objects (limits.rs).
+    limits: crate::limits::HostLimits,
     /// BAR1 budget for private mappings made while holding `HostMemory`. Reservation
     /// windows use `ReservationMapper`'s equivalent guard because they map off-thread.
     userd_bar1: crate::hostfloor::HostGuard,
@@ -1319,6 +1321,7 @@ impl HostMemory {
             free_failures: Vec::new(),
             fail_closed: None,
             guard: crate::hostfloor::HostGuard::device(),
+            limits: crate::limits::HostLimits::default(),
             userd_bar1: crate::hostfloor::HostGuard::bar1_from_env(),
         })
     }
@@ -1444,13 +1447,23 @@ impl HostMemory {
         if class == sys::NV01_EVENT_OS_EVENT || class == sys::VOLTA_USERMODE_A {
             return Ok(());
         }
+        self.limits.admit(what, &self.live)?;
         self.admit(what)
+    }
+
+    /// The VM's share of the host (limits.rs).
+    pub fn limits(&self) -> &crate::limits::HostLimits {
+        &self.limits
     }
 
     /// Admit one host allocation or map outside the reservation (hostfloor.rs): the
     /// host's free VRAM, cached for a short TTL, against the floor.
     pub fn admit(&self, what: &str) -> Result<(), Status> {
-        self.guard.admit(what, 0, Instant::now(), || self.heap_free())
+        if what == crate::limits::GR_GROUP {
+            self.guard.refresh();
+        }
+        let need = crate::limits::vram_need(what);
+        self.guard.admit(what, need, Instant::now(), || self.heap_free())
     }
 
     /// The host's `HEAP_FREE` in bytes (read-only `FB_GET_INFO_V2`), `None` when the

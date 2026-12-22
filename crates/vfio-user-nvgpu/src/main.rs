@@ -2332,9 +2332,10 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         let h = hm.lock().unwrap_or_else(PoisonError::into_inner);
         let held = h.soak_held();
         eprintln!(
-            "vfio-user-nvgpu: {}; {}",
+            "vfio-user-nvgpu: {}; {}; {}",
             vfio_user_nvgpu::soak::line("after teardown", vfio_user_nvgpu::soak::rss_kib(), None, Some(&held), None),
-            h.guard().line()
+            h.guard().line(),
+            h.limits().line()
         );
     }
     eprint!("{}", device.summary());

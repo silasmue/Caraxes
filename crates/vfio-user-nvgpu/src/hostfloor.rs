@@ -91,6 +91,11 @@ pub struct HostGuard {
     env: &'static str,
     floor: u64,
     cached: Cell<Option<(Instant, Option<u64>)>>,
+    /// Bytes debited from the cached free size since it was read.
+    debited: Cell<u64>,
+    /// The needs are estimates (limits.rs `vram_need`): a refusal that rests on debits reads
+    /// the free size first.
+    estimates: bool,
     backoff_until: Cell<Option<Instant>>,
     last_log: Cell<Option<Instant>>,
     unlogged: Cell<u64>,
@@ -103,7 +108,10 @@ pub struct HostGuard {
 impl HostGuard {
     /// The host VRAM guard.
     pub fn new(floor: u64) -> Self {
-        Self::with("VRAM", VRAM_FLOOR, floor)
+        HostGuard {
+            estimates: true,
+            ..Self::with("VRAM", VRAM_FLOOR, floor)
+        }
     }
 
     /// A guard of `resource` (for the log) whose floor `env` sets.
@@ -113,6 +121,8 @@ impl HostGuard {
             env,
             floor,
             cached: Cell::new(None),
+            debited: Cell::new(0),
+            estimates: false,
             backoff_until: Cell::new(None),
             last_log: Cell::new(None),
             unlogged: Cell::new(0),
@@ -167,7 +177,7 @@ impl HostGuard {
     }
 
     /// The free size, from the cache while it is younger than [`FREE_TTL`].
-    fn free(&self, now: Instant, read: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    fn free(&self, now: Instant, read: impl Fn() -> Option<u64>) -> Option<u64> {
         if let Some((at, f)) = self.cached.get() {
             if now.saturating_duration_since(at) < FREE_TTL {
                 return f;
@@ -176,7 +186,13 @@ impl HostGuard {
         let f = read();
         self.bump(|s| s.reads += 1);
         self.cached.set(Some((now, f)));
+        self.debited.set(0);
         f
+    }
+
+    /// Forget the cached free size: the next admission reads it.
+    pub fn refresh(&self) {
+        self.cached.set(None);
     }
 
     /// The last free size read, if any (for the soak line; no RM call).
@@ -189,7 +205,7 @@ impl HostGuard {
     /// size minus `need` must stay at the floor. `Err(NO_MEMORY)` refuses it; the caller
     /// fails the guest-visible operation. An admitted `need` is debited from the cached
     /// free size.
-    pub fn admit(&self, what: &str, need: u64, now: Instant, read: impl FnOnce() -> Option<u64>) -> Result<(), u32> {
+    pub fn admit(&self, what: &str, need: u64, now: Instant, read: impl Fn() -> Option<u64>) -> Result<(), u32> {
         let r = self.resource;
         if let Some(until) = self.backoff_until.get() {
             if now < until {
@@ -203,11 +219,18 @@ impl HostGuard {
             self.bump(|s| s.admitted += 1);
             return Ok(());
         }
-        match self.free(now, read) {
-            Some(f) if f.saturating_sub(need) >= self.floor && f >= need => {
+        let fits = |f: u64| f.saturating_sub(need) >= self.floor && f >= need;
+        let mut free = self.free(now, &read);
+        if self.estimates && self.debited.get() > 0 && free.is_some_and(|f| !fits(f)) {
+            self.refresh();
+            free = self.free(now, &read);
+        }
+        match free {
+            Some(f) if fits(f) => {
                 self.bump(|s| s.admitted += 1);
                 if let Some((at, Some(c))) = self.cached.get() {
                     self.cached.set(Some((at, Some(c.saturating_sub(need)))));
+                    self.debited.set(self.debited.get().saturating_add(need));
                 }
                 Ok(())
             }
@@ -389,6 +412,36 @@ mod tests {
         let lines = g.lines.borrow();
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("event(s) since the last line"), "{}", lines[1]);
+    }
+
+    /// VRAM: what a burst takes inside the TTL is debited as an estimate, so the burst ends at
+    /// the floor; a refusal that rests on the debits reads the free size first.
+    #[test]
+    fn a_burst_is_debited_and_an_estimate_alone_never_refuses() {
+        let g = HostGuard::new(GIB);
+        let t = Instant::now();
+        let free = Cell::new(GIB + 64 * MIB);
+        let read = || Some(free.get());
+        // The host really gives 16 MiB to each: four fit, the fifth would pass the floor.
+        for i in 0..4 {
+            assert_eq!(g.admit("group", 16 * MIB, t, read), Ok(()), "{i}");
+            free.set(free.get() - 16 * MIB);
+        }
+        assert_eq!(g.admit("group", 16 * MIB, t, read), Err(NO_MEMORY));
+        // Exactly at the floor afterwards is enough, one byte more is not.
+        free.set(GIB + 16 * MIB);
+        g.refresh();
+        assert_eq!(g.admit("group", 16 * MIB + 1, t, read), Err(NO_MEMORY));
+        assert_eq!(g.admit("group", 16 * MIB, t, read), Ok(()));
+        // Estimates above what the host really took: read again, admitted.
+        let reads = g.stats().reads;
+        assert_eq!(g.admit("group", 16 * MIB, t, read), Ok(()));
+        assert_eq!(g.stats().reads, reads + 1);
+        // Freed memory is seen after the TTL as before.
+        free.set(GIB);
+        assert_eq!(g.admit("group", 16 * MIB, t + FREE_TTL, read), Err(NO_MEMORY));
+        free.set(GIB + 32 * MIB);
+        assert_eq!(g.admit("group", 16 * MIB, t + FREE_TTL * 2, read), Ok(()));
     }
 
     /// BAR1: a window is admitted only when the free size minus the window stays at the

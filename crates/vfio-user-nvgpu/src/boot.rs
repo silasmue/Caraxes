@@ -3317,7 +3317,13 @@ impl BootModel {
                         let w = |o: usize| {
                             u32::from_le_bytes(reply[o..o + 4].try_into().unwrap_or([0; 4]))
                         };
-                        let note = if reply.len() >= v::DUP_SIZE {
+                        let full = (reply.len() >= v::DUP_SIZE)
+                            .then(|| self.ctrl.handles_full(w(v::DUP_H_CLIENT), w(v::DUP_H_OBJECT)))
+                            .flatten();
+                        let status = full.as_ref().map_or(rpc::NV_OK, |r| r.status);
+                        let note = if let Some(r) = full {
+                            r.why
+                        } else if reply.len() >= v::DUP_SIZE {
                             self.ctrl.dup(
                                 (w(v::DUP_H_CLIENT), w(v::DUP_H_OBJECT)),
                                 (w(v::DUP_H_CLIENT_SRC), w(v::DUP_H_OBJECT_SRC)),
@@ -3327,10 +3333,13 @@ impl BootModel {
                         };
                         if reply.len() >= v::DUP_SIZE {
                             let st = v::DUP_STATUS;
-                            reply[st..st + 4].copy_from_slice(&0u32.to_le_bytes());
+                            reply[st..st + 4].copy_from_slice(&status.to_le_bytes());
                         }
-                        notes.push(format!("dup object: {note}: ok [guest, recorded]"));
-                        Some((rpc::NV_OK, reply))
+                        notes.push(format!(
+                            "dup object: {note}: {} [guest, recorded]",
+                            if status == rpc::NV_OK { "ok" } else { "refused" }
+                        ));
+                        Some((status, reply))
                     }
                     crate::gspmem::FN_ALLOC_MEMORY => {
                         // rpc_alloc_memory_v13_01: GSP-RM creates a memory-list object under

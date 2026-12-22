@@ -1741,13 +1741,16 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
     let t0 = Instant::now();
     let lock = || hm.lock().unwrap_or_else(PoisonError::into_inner);
     let chid = b.chid;
+    // On the graphics engine: a kind of its own in the VM's share (limits.rs).
+    let gr = b.preempt.is_some();
     let mut notes = Vec::new();
     let tsg = crate::mbuild::tsg_for_build(&b.cell, || {
         // The host driver's layout (hostabi.rs).
         let mut tp = crate::hostabi::current().tsg_params(b.vas_handle, b.engine_type);
         let mut h = lock();
         let device = h.device();
-        h.alloc_object(device, sys::KEPLER_CHANNEL_GROUP_A, &mut tp, "shadow-tsg")
+        let what = if gr { crate::limits::GR_GROUP } else { "shadow-tsg" };
+        h.alloc_object(device, sys::KEPLER_CHANNEL_GROUP_A, &mut tp, what)
     });
     let (tsg, made_tsg) = match tsg {
         Ok((t, made)) => {
@@ -1853,7 +1856,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
             ));
         }
         let channel = lock()
-            .alloc_object(tsg, b.gpfifo_class, as_bytes(&mut cp), "shadow-channel")
+            .alloc_object(tsg, b.gpfifo_class, as_bytes(&mut cp), if gr { "shadow-gr-channel" } else { "shadow-channel" })
             .map_err(|st| {
                 (
                     format!(
