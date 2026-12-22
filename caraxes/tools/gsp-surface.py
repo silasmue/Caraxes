@@ -748,6 +748,14 @@ def crate_handlers(consts):
                     handlers[val].append({"module": module, "provenance": prov,
                                           "labels": labels[:3], "guard": guard.strip(),
                                           "src": src})
+    # A control the dispatcher takes before its tables: `if cmd == v::CMD_X {` in ctrl.rs.
+    t = strip_tests(read(os.path.join(CRATE, "ctrl.rs")))
+    for m in re.finditer(r"\n        if cmd == v::(CMD_\w+) \{", t):
+        if m.group(1) in consts:
+            handlers[consts[m.group(1)]].append({
+                "module": "ctrl", "provenance": "echo", "labels": ["recorded, NV_OK echo"],
+                "guard": "", "src": "%s:%d" % (rel(os.path.join(CRATE, "ctrl.rs")),
+                                               t.count("\n", 0, m.start()) + 2)})
     # Functions the queue code compares against (continuation records).
     for f in ("boot.rs", "msgq.rs"):
         t = strip_tests(read(os.path.join(CRATE, f)))
