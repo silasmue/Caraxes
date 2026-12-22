@@ -628,9 +628,10 @@ pub struct Region {
     pub views: Vec<RegionView>,
 }
 
-/// Private region capability (not in the vfio-user specification): reads of parts of
+/// Private region capability (not in the vfio-user specification, whose own private
+/// range starts at 0x8001 with the sparse mmap fds capability): reads of parts of
 /// another region return what this region holds.
-pub const REGION_INFO_CAP_VIEWS: u16 = 0x8001;
+pub const REGION_INFO_CAP_VIEWS: u16 = 0xC001;
 
 /// `[offset, offset + size)` of region `target` reads as `[source, source + size)` of the
 /// region that carries the view, without side effects the server would miss. So a client may

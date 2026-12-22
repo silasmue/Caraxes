@@ -37,7 +37,7 @@ regression checks real `DEVICE_GET_INFO` replies with and without RESET support.
 `VFIO_USER_DEVICE_GET_REGION_INFO` carries one descriptor per region, and the mmap context of
 `/dev/nvidia0` accepts file offset 0 only, so an NVIDIA page cannot be an mmap area of a BAR
 that has another file or shows the page elsewhere. The private "views" capability (id
-`0x8001`, `RegionView`) closes that gap: `Server::add_views()` adds a read-only region behind
+`0xC001`, `RegionView`) closes that gap: `Server::add_views()` adds a read-only region behind
 the PCI ones, with its own descriptor, and names the bytes of other regions that read as
 bytes of it. A client may map a page-aligned view read-only or answer a small one itself;
 writes to a view still go to the server. `Client::regions()` returns the regions with their
