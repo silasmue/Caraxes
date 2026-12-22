@@ -592,6 +592,13 @@ const SETPD_ALL_CHANNELS: u32 = 1 << 3;
 const SETPD_SIZE: usize = 32;
 const CMD_GPFIFO_SCHEDULE: u32 = 0xA06F_0103;
 const CMD_GET_WORK_SUBMIT_TOKEN: u32 = 0xC36F_0108;
+/// `NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL` {tsgInterleaveLevel u32} and its lowest level
+/// (ctrla06c.h).
+const CMD_TSG_SET_INTERLEAVE_LEVEL: u32 = 0xA06C_0107;
+const INTERLEAVE_LEVEL_LOW: u32 = 0;
+/// `NV906F_CTRL_CMD_RESET_CHANNEL` {engineID @0, subdeviceInstance @4, resetReason @8 (0: the
+/// default), bIsRcPending @12} (ctrl906f.h:105-148; export flags 0x10008: NON_PRIVILEGED).
+const CMD_RESET_CHANNEL: u32 = 0x906F_0102;
 /// `NV0080_CTRL_CMD_DMA_INVALIDATE_TLB` (ctrl0080dma.h:484), NON_PRIVILEGED (0x10008):
 /// `{hVASpace, flags}`.
 const CMD_DMA_INVALIDATE_TLB: u32 = 0x0080_180C;
@@ -1791,6 +1798,10 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                     b.tsg_guest.1, b.tsg_key
                 )
             });
+            if made && gr && crate::limits::gr_low() {
+                let st = lock().control(t, CMD_TSG_SET_INTERLEAVE_LEVEL, &mut INTERLEAVE_LEVEL_LOW.to_le_bytes());
+                notes.push(format!("shadow: host TSG {t:#x} at interleave level LOW: {} [host]", status_name(st)));
+            }
             (t, made)
         }
         Err(st) => {
@@ -2523,6 +2534,9 @@ pub struct Mirror {
     /// sees an error instead of a channel that never runs.
     exhausted: std::collections::BTreeSet<u32>,
     exhausted_raised: std::collections::BTreeSet<u32>,
+    /// The guest's group that did not leave the graphics engine, and since when
+    /// ([`Self::probe_graphics`]).
+    gr_held: Option<(TsgKey, Instant)>,
     /// A pause of the graphics work may last (true at first: the host connection outlives a
     /// guest reboot, limits.rs `Strikes`).
     may_be_paused: bool,
@@ -2667,6 +2681,7 @@ impl Mirror {
             released_roots: Vec::new(),
             exhausted: Default::default(),
             exhausted_raised: Default::default(),
+            gr_held: None,
             may_be_paused: true,
         })
     }
@@ -4155,7 +4170,11 @@ impl Mirror {
             gfxp_slot: gfxp_slot.clone(),
             reservation: self.reservation,
             base: self.base,
-            preempt: (engine_type == gr_engine).then_some(preempt_request.and_then(|r| r.compute)),
+            preempt: (engine_type == gr_engine).then_some(if crate::limits::gr_cilp() {
+                Some(COMPUTE_CILP)
+            } else {
+                preempt_request.and_then(|r| r.compute)
+            }),
             sw_classes: [self.chip.channel.uvm_sw, 0x5080],
             diag: diag_gpfifo,
         };
@@ -6889,6 +6908,7 @@ impl Mirror {
         for key in hung {
             self.strike(key, TIMED_OUT, &mut notes);
         }
+        self.probe_graphics(&mut notes);
         // The host connection's lock only while a pause may last.
         self.may_be_paused = self.may_be_paused
             && self.hm.lock().unwrap().limits().strikes.borrow().paused(Instant::now());
@@ -6915,6 +6935,45 @@ impl Mirror {
             self.exhausted.insert(chid);
         }
         notes
+    }
+
+    /// With a limit set (limits.rs `gr_hang`): whether the group on the graphics engine is the
+    /// guest's and leaves it when asked. One that has not left for the limit is ended by a
+    /// reset of its channel, before the host's own timeout.
+    fn probe_graphics(&mut self, notes: &mut Vec<String>) {
+        let limit = crate::limits::gr_hang();
+        if limit.is_zero() {
+            return;
+        }
+        let on_engine = self
+            .resident_guest_chid(&[0; 24])
+            .and_then(|(_, chid, _)| chid)
+            .and_then(|chid| self.channels.get(&chid))
+            .and_then(|hc| self.tsgs.get(&hc.tsg).map(|t| (hc.tsg, t.handle, hc.handle, t.struck)));
+        let Some((key, tsg, channel, false)) = on_engine else {
+            self.gr_held = None;
+            return;
+        };
+        let now = Instant::now();
+        if !self.preempt_host_tsg(tsg, Duration::ZERO, crate::limits::PREEMPT_STEP).busy {
+            self.gr_held = None;
+            return;
+        }
+        let since = self.gr_held.filter(|(k, _)| *k == key).map_or(now, |(_, t)| t);
+        self.gr_held = Some((key, since));
+        if since.elapsed() < limit {
+            return;
+        }
+        self.gr_held = None;
+        let mut p = [0u8; 16];
+        p[..4].copy_from_slice(&sys::NV2080_ENGINE_TYPE_GR0.to_le_bytes());
+        let st = self.hm.lock().unwrap().control(channel, CMD_RESET_CHANNEL, &mut p);
+        notes.push(format!(
+            "tsg {key}: on the graphics engine for {} ms: RESET_CHANNEL of host channel {channel:#x}: {} [host protection]",
+            since.elapsed().as_millis(),
+            status_name(st)
+        ));
+        self.strike(key, "longer than the limit", notes);
     }
 
     /// A subdevice control that names guest channel `(h_client, h_channel)` in its

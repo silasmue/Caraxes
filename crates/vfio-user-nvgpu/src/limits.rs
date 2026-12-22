@@ -615,6 +615,34 @@ impl Strikes {
     }
 }
 
+/// End a guest's graphics group that has held the engine longer than this many ms without
+/// letting others in (mirror.rs `probe_graphics`); 0: wait for the host's own timeout. A
+/// legal computation in one long shader ends with it too.
+pub const GR_HANG_ENV: &str = "CARAXES_GR_HANG_MS";
+
+pub fn gr_hang() -> Duration {
+    static D: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *D.get_or_init(|| Duration::from_millis(env_number(GR_HANG_ENV, 0)))
+}
+
+/// 1: the guest's graphics groups at interleave level LOW, below the desktop's MEDIUM: the
+/// host runs the desktop between two of them.
+pub const GR_LOW_ENV: &str = "CARAXES_GR_INTERLEAVE_LOW";
+
+pub fn gr_low() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_number(GR_LOW_ENV, 0) != 0)
+}
+
+/// 1: every graphics context of the guest switches compute work at instruction level (CILP),
+/// whatever its driver asked for, so a compute shader without an end leaves the engine too.
+pub const GR_CILP_ENV: &str = "CARAXES_GR_CILP";
+
+pub fn gr_cilp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_number(GR_CILP_ENV, 0) != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
