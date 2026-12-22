@@ -20,7 +20,7 @@ Lead: Fire Strike in the Windows guest runs at a quarter of native, and the host
   - system memory: uncached. "GPU caching is different from the expected default memory model since it is not coherent. Clients must understand this and handle any coherency requirements explicitly" [RM src/kernel/mem_mgr/mem.c:1179-1198; src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c:412-425; nvos.h:1115-1128];
   - UVM maps CPU-resident pages volatile unless the platform is fully coherent; its switch to cache them is "experimental" and "may cause correctness issues" [kernel-open/nvidia-uvm/uvm_va_block.c:74-90, 128-151].
 - Who sets it: the allocation (`NVOS32_ATTR2_GPU_CACHEABLE` 3:2, `NVOS02_FLAGS_GPU_CACHEABLE`), or one mapping, in both directions, over any memory (`NVOS46_FLAGS_GPU_CACHEABLE` 18:17, YES clears the volatile bit, NO sets it) [nvos.h:1124-1128, 2104-2113; virt_mem_allocator_gm107.c:1394-1408]. So honouring a guest's bit per leaf needs no second descriptor and no re-registration.
-- The L2 is a write-back cache for system memory: FLUSH_DIRTY writes dirty lines back, and an invalidate is promoted to write-back plus invalidate [RM src/kernel/gpu/mem_sys/arch/maxwell/kern_mem_sys_gm200.c:33-37, 83-112; Turing uses `kmemsysCacheOp_GM200`, generated/g_kern_mem_sys_nvoc.c:402-420].
+- `kmemsysCacheOp_GM200` offers a write-back (FLUSH_DIRTY) and promotes an invalidate to write-back plus invalidate [RM src/kernel/gpu/mem_sys/arch/maxwell/kern_mem_sys_gm200.c:33-37, 83-112; Turing uses it, generated/g_kern_mem_sys_nvoc.c:402-420]. That is no proof of a write-back cache: on TU102 to TU117 the driver runs the L2 write-through (addendum, "The L2 is write-through on this card").
 - What a client owes for cacheable system memory:
   - an invalidate after a CPU write, before the GPU reads;
   - a write-back after a GPU write, before the CPU reads;
@@ -165,13 +165,23 @@ Binary l2cache-340bbb9b, the ZCULL lane's scored settings, `CARAXES_SYSMEM_GPU_C
 - v1 passes the guest driver's request on (`crates/vhost-user-nvrm/src/session.rs` `nvos02_flags_for_osdesc`); this device drops it with the switch off.
 - What it is worth in a game is not measured. The same preload on a native game answers it without a VM.
 
+### The L2 is write-through on this card (review)
+
+- `l2WriteMode` is `FB_CACHE_WRITE_MODE_WRITETHROUGH` for TU102 to TU117 and every other discrete chip in the table; write-back is only for integrated chips [RM6 src/nvidia/generated/g_kern_mem_sys_nvoc.c:214-218]. UVM says the same: "integrated GPUs have a write-back L2 cache (cf. discrete GPUs write-through cache.)" [RM6 kernel-open/nvidia-uvm/uvm_gpu.h:1137-1139].
+- The running driver answers `FB_GET_GPU_CACHE_INFO` (0x20801315, unprivileged) with write mode 0, write-through. That is the driver's constant for the chip, not a measurement.
+- Measured, native: the GPU filled 64 KiB and 256 bytes of GPU cached host memory and then waited on an event, without a barrier. The CPU saw every word 13 to 270 us later, while the submission was still pending, in 16 of 16 rounds. (A hidden flush by the Vulkan driver is not excluded.)
+- Writes that are still on their way are drained by the unmap: its TLB invalidate is a PTE downgrade [RM6 virt_mem_allocator_gm107.c:2113], which on TU102 carries a system-memory barrier with a global acknowledge [kern_gmmu_tu102.c].
+- So on this card the L2 holds no dirty guest line that could be written after the mapping is gone. The write-back before a descriptor free, and the guest's forwarded write-backs, are cheap insurance, not a need. An integrated chip would need them.
+
 ### The host RM evicts the L2 at every cacheable map
 
 - On TU102 to TU117 `kmemsysNeedInvalidateGpuCacheOnMap` is true for a non-volatile mapping of system memory [RM6 src/kernel/gpu/mem_sys/arch/volta/kern_mem_sys_gv100.c:88-104], and the map then does `FB_CACHE_EVICT` for the whole cache [virt_mem_allocator_gm107.c, before "Build PTE template"]. The unmap has it only from GA100 on.
 - For safety: a clean stale line cannot serve a later cacheable mapping of a reused IOVA.
-- For speed: every map call of cacheable guest RAM costs one evict, and cacheable leaves are not gathered. Fire Strike's test 1 has 17135 of them. The time per evict is not measured: the shadow's map times in the device log show it.
+- For speed: every map call of cacheable guest RAM costs one evict, and cacheable leaves are not gathered. Fire Strike's test 1 has 17135 of them. Measured native, median time of one `NV_ESC_RM_MAP_MEMORY_DMA` call, cacheable against volatile: 120 against 33 us for 16 KiB, 198 against 60 us for 1 MiB, 266 against 110 us for 4 MiB. So a cacheable map costs about 90 to 160 us more, under the device's GPU lock. Calculated from that: up to about 2 s for test 1 if every leaf is its own call. Not measured in a guest.
 
 ### Where a stale dirty line can go
+
+The table asks what a write-back L2 would do. This card's L2 is write-through (above), so the two open rows need a dirty line that does not exist here: they are no reason against a run on this card, and the proposal below is not needed for it.
 
 | Case | State after this branch |
 |---|---|
