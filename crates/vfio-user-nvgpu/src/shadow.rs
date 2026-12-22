@@ -69,6 +69,35 @@
 //!   calls fewer per churned region.
 //! - *Counted.* Every RM call of the shadow is counted by kind with its time ([`RmCalls`]),
 //!   per sync line and in the summary.
+//!
+//! **Sparse ranges (2026-10-13).** A guest entry that is invalid and volatile is sparse: the
+//! card reads zero through it and drops a write, without a fault (ptcache.rs
+//! `sparse_ranges`; Windows D3D12 reserves VA that way). The shadow mirrors every such
+//! range with sparse host objects (hostmem.rs `alloc_sparse_fixed`,
+//! `NVOS32_ALLOC_FLAGS_SPARSE`), so the host card does the same, and nothing else is ever
+//! sparse on the host:
+//! - *Exact ranges.* A range is cut into pieces one object each can hold without the RM
+//!   rounding it ([`sparse_pieces`]): whole 2 MiB units, 64 KiB aligned pieces inside a
+//!   unit, 4 KiB pieces. The host's answer is checked against the request.
+//! - *Mapped over.* A leaf the guest maps over sparse VA is mapped into the sparse object
+//!   that holds it; the RM keeps the rest sparse and returns the leaf's VA to sparse at the
+//!   unmap (`gvaspaceUnmap_IMPL`). No other VA changes on the way there or back.
+//! - *No longer sparse.* An object goes when a VA in it is neither sparse in the guest nor
+//!   under a leaf mapped into it ([`ShadowVas::sparse_holds`]): freed whole, what is still
+//!   sparse made again, the leaves it held mapped again. A leaf that cannot be mapped into
+//!   its object (the host, the budget) ends the object the same way, so a VA never reads
+//!   zero where the guest has a page or nothing.
+//! - *Beside leaves.* A sparse object and a 2 MiB region object cannot share a region. A
+//!   region that holds sparse VA, or held some since the VAS was made, has no region
+//!   object: each coalesced run of its other leaves gets a virtual object of exactly its
+//!   size ([`RunObj`]; a single leaf a per-leaf object), so a run is still one map call. A
+//!   region object that is there when the first sparse range arrives is freed and its
+//!   leaves mapped again that way; they are unmapped meanwhile (counted, with the time).
+//!   A run object over VA that turns sparse later is replaced the same way.
+//! - *Refused.* A piece the host refuses (a VA its own buffers hold) is halved down to
+//!   64 KiB and tried again, at most [`SPARSE_REFUSALS_PER_SYNC`] times per sync; what
+//!   stays refused is not mirrored and faults, as every sparse range did before. Set-B
+//!   ranges and VA the layout cannot mirror are left out the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -121,6 +150,20 @@ pub const AUDIT_PER_APPLY: usize = 4;
 /// when it has at least this many leaves and coalescing would still need this many runs.
 pub const GATHER_MIN_LEAVES: usize = 16;
 pub const GATHER_MIN_RUNS: usize = 8;
+
+/// Sparse objects a shadow VAS holds at most (a guest cannot make the device hold unbounded
+/// host state). Sparse ranges past it are not mirrored and fault.
+pub const SPARSE_OBJECTS_MAX: usize = 4096;
+/// Sparse objects the host may refuse in one sync and have halved for another try; after
+/// that a refused piece is given up as it is.
+pub const SPARSE_REFUSALS_PER_SYNC: usize = 16;
+/// The end of the VA a shadow VAS holds (`vaSize` in [`ShadowVas::new`]): sparse ranges
+/// above it are left out.
+pub const SHADOW_VA_END: u64 = 1 << 47;
+/// A big page: the alignment of the sparse objects that take 64 KiB leaves.
+const BIG_PAGE: u64 = 0x1_0000;
+/// Regions remembered as having held sparse VA at most ([`ShadowVas::sparse_units`]).
+pub const SPARSE_UNITS_MAX: usize = 4096;
 
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START`/`_SIZE` (g_gpu_vaspace_nvoc.h:90-91): the range a
 /// GSP-client RM reserves in every VA space for GSP-RM. The guest's own [4 GiB, 4.5 GiB) is
@@ -262,6 +305,20 @@ impl Layout {
     pub fn in_host_area(&self, va: u64) -> bool {
         va >= self.host_area.0 && va < self.host_area.1
     }
+
+    /// The VA no sparse object may cover, merged and ascending: the set-B ranges `exclude`
+    /// (the host maps its own buffers there), what [`Self::unmirrorable`] names, and
+    /// everything from [`SHADOW_VA_END`] up.
+    pub fn sparse_blocked(&self, exclude: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut v: Vec<(u64, u64)> = exclude.to_vec();
+        v.push((SHADOW_VA_END, u64::MAX));
+        v.extend(self.slot_window);
+        if self.va_base != 0 {
+            v.extend([(0, self.va_base), self.host_area, self.host_server]);
+        }
+        v.retain(|(lo, hi)| lo < hi);
+        crate::ptcache::merge_ranges(v)
+    }
 }
 
 /// The host RM calls the shadow makes, behind a trait so the plan logic runs against a fake
@@ -276,6 +333,9 @@ pub trait ShadowHost {
         page_bytes: Option<u64>,
         force_align: bool,
     ) -> Result<u32, u32>;
+    /// A sparse `NV50_MEMORY_VIRTUAL` at exactly `[va, va + size)` (hostmem.rs
+    /// `alloc_sparse_fixed`): its unmapped VA reads zero without a fault.
+    fn alloc_sparse_fixed(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32>;
     /// `RM_MAP_MEMORY_DMA` (NVOS46) at a fixed VA; `defer` skips the RM's TLB invalidate.
     #[allow(clippy::too_many_arguments)]
     fn map_dma_fixed(
@@ -316,6 +376,9 @@ impl ShadowHost for HostMemory {
         force_align: bool,
     ) -> Result<u32, u32> {
         HostMemory::alloc_virtual_fixed(self, vas, va, size, page_bytes, force_align)
+    }
+    fn alloc_sparse_fixed(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32> {
+        HostMemory::alloc_sparse_fixed(self, vas, va, size)
     }
     fn map_dma_fixed(
         &self,
@@ -585,6 +648,75 @@ struct Run {
     h_mem: u32,
     /// A per-leaf virtual object, freed with the mapping.
     own_object: bool,
+    /// The offset in `h_mem` its first byte maps, and the snoop setting: with them a leaf
+    /// the host unmapped behind a freed object is mapped again as it was
+    /// ([`ShadowVas::stored`]).
+    off: u64,
+    snoop: bool,
+}
+
+/// A sparse host object `[start, end)`, keyed by its start ([`ShadowVas::sparse`]).
+#[derive(Clone, Copy, Debug)]
+struct SparseObj {
+    end: u64,
+    handle: u32,
+}
+
+/// A plain virtual object over exactly one coalesced run of leaves `[start, end)`, keyed by
+/// its start ([`ShadowVas::run_objs`]): what a region that holds sparse VA has instead of a
+/// region object. `runs` counts the RM mappings in it (a partial unmap splits the run; the
+/// object goes with its last piece).
+#[derive(Clone, Copy, Debug)]
+struct RunObj {
+    end: u64,
+    handle: u32,
+    runs: usize,
+}
+
+/// One unit for [`ShadowVas::apply`] to work on: a plan's unit with everything it should
+/// hold (`full`), or leaves to map again after the object they were in went (the rest of
+/// the unit stays as it is).
+struct Work<'a> {
+    unit: u64,
+    want: std::borrow::Cow<'a, [ToMap]>,
+    full: bool,
+}
+
+/// What one sync did about sparse ranges, for its note.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct SparseSync {
+    made: u64,
+    freed: u64,
+    refused: u64,
+    /// Region objects replaced by per-leaf objects, the leaves mapped again and the time
+    /// they were unmapped for at most.
+    converted: u64,
+    converted_leaves: u64,
+    converted_us: u64,
+    /// Objects freed although part of them is still sparse or mapped, and the leaves mapped
+    /// again after them.
+    cut: u64,
+    cut_leaves: u64,
+    /// Leaves mapped into sparse objects.
+    inside: u64,
+    /// Pieces left for the next sync: something of the shadow's own still holds VA there.
+    blocked: u64,
+}
+
+/// Sparse work since the VAS was created, for the summary.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SparseStats {
+    pub made: u64,
+    pub freed: u64,
+    pub refused: u64,
+    pub converted: u64,
+    pub converted_leaves: u64,
+    pub converted_max_us: u64,
+    pub cut: u64,
+    pub cut_leaves: u64,
+    pub inside: u64,
+    /// Run objects made ([`RunObj`]).
+    pub run_objects: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -636,6 +768,88 @@ fn coalesce(items: &[ToMap]) -> Vec<std::ops::Range<usize>> {
         i = j;
     }
     out
+}
+
+/// `ranges` less `cut`: both ascending and merged, and so is the answer.
+fn subtract(ranges: &[(u64, u64)], cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    for &(lo, hi) in ranges {
+        let mut at = lo;
+        while i < cut.len() && cut[i].1 <= at {
+            i += 1;
+        }
+        let mut j = i;
+        while j < cut.len() && cut[j].0 < hi {
+            if cut[j].0 > at {
+                out.push((at, cut[j].0));
+            }
+            at = at.max(cut[j].1);
+            j += 1;
+        }
+        if at < hi {
+            out.push((at, hi));
+        }
+    }
+    out
+}
+
+/// Whether `[lo, hi)` overlaps one of `ranges` (ascending and merged).
+fn overlaps(ranges: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+    let i = ranges.partition_point(|(_, e)| *e <= lo);
+    ranges.get(i).is_some_and(|(s, _)| *s < hi)
+}
+
+/// The bytes `ranges` cover.
+fn bytes_of(ranges: &[(u64, u64)]) -> u64 {
+    ranges.iter().map(|(lo, hi)| hi - lo).sum()
+}
+
+/// The pieces of the sparse range `[lo, hi)` (4 KiB aligned) that one sparse host object
+/// each holds exactly (hostmem.rs `alloc_sparse_fixed`): the whole 2 MiB units in one
+/// piece, and what is left in the unit before and after them as a 64 KiB aligned middle
+/// between 4 KiB ends. A piece under 2 MiB never crosses a unit, so it shares its region
+/// only with that region's leaves.
+fn sparse_pieces(lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    fn part(a: u64, b: u64, out: &mut Vec<(u64, u64)>) {
+        let (m0, m1) = ((a + BIG_PAGE - 1) & !(BIG_PAGE - 1), b & !(BIG_PAGE - 1));
+        if m0 >= m1 {
+            return out.push((a, b));
+        }
+        if a < m0 {
+            out.push((a, m0));
+        }
+        out.push((m0, m1));
+        if m1 < b {
+            out.push((m1, b));
+        }
+    }
+    let mut out = Vec::new();
+    let (u0, u1) = ((lo + REGION - 1) & !(REGION - 1), hi & !(REGION - 1));
+    if u0 > u1 || (u0 == u1 && (lo == u0 || hi == u1)) {
+        // Inside one unit.
+        part(lo, hi, &mut out);
+        return out;
+    }
+    if lo < u0 {
+        part(lo, u0, &mut out);
+    }
+    if u0 < u1 {
+        out.push((u0, u1));
+    }
+    if u1 < hi {
+        part(u1, hi, &mut out);
+    }
+    out
+}
+
+/// Where a sparse piece the host refused is halved for another try: between whole 2 MiB
+/// units, then between 64 KiB pages; `None` for one 64 KiB page and for a 4 KiB piece.
+fn split_sparse(a: u64, b: u64) -> Option<u64> {
+    [REGION, BIG_PAGE]
+        .into_iter()
+        .filter(|g| a % g == 0 && b % g == 0)
+        .find_map(|g| ((b - a) / g >= 2).then(|| a + (b - a) / g / 2 * g))
 }
 
 /// Counters for the sync lines and the exit summary.
@@ -772,8 +986,12 @@ impl MapBudget {
 #[derive(Debug, Default, Clone)]
 pub struct Plan {
     pub root: u64,
-    /// Per unit: every leaf that passed the filter, with its backing.
+    /// Per unit: every leaf that passed the filter, with its backing, ascending by VA.
     units: Vec<(u64, Vec<ToMap>)>,
+    /// The guest's sparse ranges for the shadow to mirror (merged, ascending; less set B
+    /// and what the layout cannot hold), when they changed since the last plan of this
+    /// root; `None`: as they were.
+    pub sparse: Option<Vec<(u64, u64)>>,
     pub exclude: Vec<(u64, u64)>,
     /// Refusal lines of this walk (each leaf once).
     pub notes: Vec<String>,
@@ -800,7 +1018,7 @@ pub struct Plan {
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.units.is_empty() && self.notes.is_empty()
+        self.units.is_empty() && self.notes.is_empty() && self.sparse.is_none()
     }
 }
 
@@ -818,6 +1036,16 @@ pub struct ShadowFront {
     pub skipped: u64,
     /// Malformed entries of the root's tree at the last plan.
     malformed: usize,
+    /// The census of the tree's sparse entries when last noted, and (diagnostic, the D3D12
+    /// fault at VA 0) the raw entries along VA 0 at the last plan (ptcache.rs `Sparse`,
+    /// `describe_va`).
+    sparse_noted: crate::ptcache::Sparse,
+    va0: String,
+    /// The walk's sparse stamp at the last plan, the ranges the last plan that named them
+    /// gave the shadow, and the bytes of the guest's ranges left out of them.
+    sparse_gen: u64,
+    sparse_sent: Vec<(u64, u64)>,
+    sparse_left_out: u64,
     /// The compression policy (D16b, compslice.rs); `None` keeps D16.
     pub comp: Option<Arc<Policy>>,
     /// The policy generation the last plan used: a change re-plans every unit.
@@ -838,6 +1066,11 @@ impl ShadowFront {
             layout: Layout::default(),
             skipped: 0,
             malformed: 0,
+            sparse_noted: crate::ptcache::Sparse::default(),
+            va0: String::new(),
+            sparse_gen: 0,
+            sparse_sent: Vec::new(),
+            sparse_left_out: 0,
             comp: None,
             comp_gen: 0,
             downgraded: BTreeMap::new(),
@@ -906,6 +1139,58 @@ impl ShadowFront {
             ),
         });
         self.malformed = malformed;
+        // Sparse entries read as zero on the card: their ranges go to the shadow when the
+        // walk's stamp, set B or the verdict on the root changed (a wrong root mirrors none).
+        let (sparse, lowest, va0, sparse_gen) = fb
+            .with_walk(root, |c| (c.sparse(), c.sparse_lowest(), c.describe_va(0), c.sparse_generation()))
+            .unwrap_or_default();
+        let mut sparse_plan = None;
+        if sparse_gen != self.sparse_gen || exclude_changed || verdict_changed {
+            self.sparse_gen = sparse_gen;
+            let all = match wrong_root {
+                true => Vec::new(),
+                false => fb.with_walk(root, |c| c.sparse_ranges()).unwrap_or_default(),
+            };
+            let want = subtract(&all, &self.layout.sparse_blocked(exclude));
+            self.sparse_left_out = bytes_of(&all) - bytes_of(&want);
+            if want != self.sparse_sent {
+                self.sparse_sent = want.clone();
+                sparse_plan = Some(want);
+            }
+        }
+        // The census, noted when sparse entries first appear, when their number doubles or
+        // halves, and (diagnostic) whenever the raw entries along VA 0 change.
+        let (now, before) = (sparse.total(), self.sparse_noted.total());
+        let sparse_note = ((now == 0) != (before == 0) || (now != 0 && (now >= 2 * before || 2 * now <= before)))
+            .then(|| {
+                self.sparse_noted = sparse;
+                format!(
+                    "shadow: root {:#x}: {} sparse table entries ({} directory, {} of 64 KiB, {} of 4 KiB), lowest VA {}; {} [diagnostic]",
+                    self.root,
+                    now,
+                    sparse.dirs,
+                    sparse.ptes[1],
+                    sparse.ptes[2],
+                    lowest.map_or("none".into(), |va| format!("{va:#x}")),
+                    match (wrong_root, self.sparse_left_out) {
+                        (true, _) => "none of them is mirrored: the root looks wrong".to_string(),
+                        (false, 0) => format!(
+                            "the shadow mirrors them as {} sparse range(s) of {:#x} bytes (read zero, writes dropped, no fault)",
+                            self.sparse_sent.len(),
+                            bytes_of(&self.sparse_sent)
+                        ),
+                        (false, out) => format!(
+                            "the shadow mirrors them as {} sparse range(s) of {:#x} bytes (read zero, writes dropped, no fault); {out:#x} bytes of them lie in set B or outside the layout and are not mirrored (they fault)",
+                            self.sparse_sent.len(),
+                            bytes_of(&self.sparse_sent)
+                        ),
+                    },
+                )
+            });
+        let va0_note = (va0 != self.va0).then(|| {
+            self.va0 = va0.clone();
+            format!("shadow: root {:#x}: VA 0 is now {va0} [diagnostic]", self.root)
+        });
         if exclude_changed || upd.full || pool_moved || verdict_changed || comp_changed {
             if let Some(all) = fb.with_walk(root, |c| c.units_with_leaves()) {
                 units.extend(all);
@@ -921,9 +1206,12 @@ impl ShadowFront {
             sys_nodes: upd.sys_nodes,
             truncated: fb.with_walk(root, |c| c.truncated) == Some(true),
             ghosts: upd.removed.clone(),
+            sparse: sparse_plan,
             ..Default::default()
         };
         plan.notes.extend(malformed_note);
+        plan.notes.extend(sparse_note);
+        plan.notes.extend(va0_note);
         let mut logged = 0usize;
         for &u in &units {
             // P21 design H: leaves on pool pages point there (fb.rs `remap`).
@@ -1104,6 +1392,27 @@ pub struct ShadowVas {
     /// The compression policy (D16b, compslice.rs) whose PTE audit this VAS runs; `None`:
     /// no audit (D16).
     pub comp: Option<Arc<Policy>>,
+    /// Live sparse objects by start VA (the module docs, "Sparse ranges"). None of them
+    /// overlaps a region object, a pooled one, a per-leaf object or a fence piece.
+    sparse: BTreeMap<u64, SparseObj>,
+    /// The guest's sparse ranges as of the last plan that named them (merged, ascending).
+    sparse_want: Vec<(u64, u64)>,
+    /// Pieces of them the host refused (start -> end), not tried again until the guest's
+    /// ranges change.
+    sparse_refused: BTreeMap<u64, u64>,
+    /// Wanted pieces may be missing: the next sync looks ([`Self::alloc_sparse`]).
+    sparse_todo: bool,
+    pub sparse_stats: SparseStats,
+    /// Gather descriptors held alive for leaves that are mapped again later in the same
+    /// sync ([`Self::hold_gathers`]).
+    gather_holds: Vec<u32>,
+    /// Live run objects by start VA ([`RunObj`]).
+    run_objs: BTreeMap<u64, RunObj>,
+    /// The 2 MiB regions that have held sparse VA since the VAS was made, at most
+    /// [`SPARSE_UNITS_MAX`]: they never get a region object again, so a sparse entry that
+    /// comes and goes (a Windows process writes one 64 KiB PTE three times in half a
+    /// second) replaces a region object once, not every time.
+    sparse_units: BTreeSet<u64>,
 }
 
 impl ShadowVas {
@@ -1216,8 +1525,8 @@ impl ShadowVas {
     }
 
     /// Put `[lo, hi)` back into the fence when nothing of the shadow uses it any more: no run,
-    /// no region or pooled object, no carved set-B range, no fence piece (not during the
-    /// teardown).
+    /// no region or pooled object, no sparse object, no carved set-B range, no fence piece
+    /// (not during the teardown).
     fn fence_back_range<H: ShadowHost>(&mut self, h: &mut H, lo: u64, hi: u64) {
         let inside = self.fence_span.is_some_and(|(a, b)| lo >= a && hi <= b);
         let overlaps = |a: u64, b: u64| a < hi && b > lo;
@@ -1234,6 +1543,8 @@ impl ShadowVas {
                 .next_back()
                 .is_some_and(|(v, r)| overlaps(*v, v + r.size))
             || self.runs.range(lo..hi).next().is_some()
+            || self.sparse_overlaps(lo, hi)
+            || self.run_objs.range(..hi).next_back().is_some_and(|(_, o)| o.end > lo)
             || self.fence_b.iter().any(|(a, b)| overlaps(*a, *b))
             || self.fence.range(..hi).any(|(a, (b, _))| overlaps(*a, *b))
         {
@@ -1352,6 +1663,14 @@ impl ShadowVas {
             gathers: BTreeMap::new(),
             gathers_idle: Vec::new(),
             comp: None,
+            sparse: BTreeMap::new(),
+            sparse_want: Vec::new(),
+            sparse_refused: BTreeMap::new(),
+            sparse_todo: false,
+            sparse_stats: SparseStats::default(),
+            gather_holds: Vec::new(),
+            run_objs: BTreeMap::new(),
+            sparse_units: BTreeSet::new(),
         }
     }
 
@@ -1440,6 +1759,341 @@ impl ShadowVas {
                 self.fence_back(h, rv);
             }
         }
+    }
+
+    /// Whether a sparse object overlaps `[lo, hi)`.
+    fn sparse_overlaps(&self, lo: u64, hi: u64) -> bool {
+        self.sparse.range(..hi).next_back().is_some_and(|(_, o)| o.end > lo)
+    }
+
+    /// Whether the 2 MiB region at `u` holds sparse VA, is about to or did before: a sparse
+    /// object overlaps it, one of the guest's sparse ranges does, or it is remembered
+    /// ([`Self::sparse_units`]). Its leaves outside the sparse objects then live in run
+    /// objects and per-leaf objects, never in a region object.
+    fn touches_sparse(&self, u: u64) -> bool {
+        self.sparse_units.contains(&u)
+            || overlaps(&self.sparse_want, u, u + REGION)
+            || self.sparse_overlaps(u, u + REGION)
+    }
+
+    /// The sparse object or run object that holds all of `[lo, hi)`: `(start, handle,
+    /// whether it is a sparse object)`.
+    fn sparse_container(&self, lo: u64, hi: u64) -> Option<(u64, u32, bool)> {
+        let sparse = self.sparse.range(..=lo).next_back().filter(|(_, o)| hi <= o.end);
+        let run = self.run_objs.range(..=lo).next_back().filter(|(_, o)| hi <= o.end);
+        sparse
+            .map(|(a, o)| (*a, o.handle, true))
+            .or(run.map(|(a, o)| (*a, o.handle, false)))
+    }
+
+    /// The run objects of region `u` that hold VA the guest made sparse (part of their run
+    /// was unmapped and turned sparse): each must go before the sparse object is made.
+    fn run_objs_over_sparse(&self, u: u64) -> Vec<u64> {
+        let first = self.run_objs.range(..u).next_back().filter(|(_, o)| o.end > u);
+        first
+            .into_iter()
+            .chain(self.run_objs.range(u..u + REGION))
+            .filter(|(lo, o)| overlaps(&self.sparse_want, **lo, o.end))
+            .map(|(lo, _)| *lo)
+            .collect()
+    }
+
+    /// The runs `runs` of `todo` ([`coalesce`]) cut where the sparse object or run object
+    /// that holds the leaves changes, each with that object: a run is mapped into one
+    /// virtual object.
+    fn by_container(
+        &self,
+        todo: &[ToMap],
+        runs: Vec<std::ops::Range<usize>>,
+    ) -> Vec<(std::ops::Range<usize>, Option<(u64, u32, bool)>)> {
+        if self.sparse.is_empty() && self.run_objs.is_empty() {
+            return runs.into_iter().map(|r| (r, None)).collect();
+        }
+        let of = |m: &ToMap| self.sparse_container(m.va, m.va + m.leaf.size);
+        let mut out = Vec::new();
+        for r in runs {
+            let mut i = r.start;
+            while i < r.end {
+                let c = of(&todo[i]);
+                let mut j = i + 1;
+                while j < r.end && of(&todo[j]) == c {
+                    j += 1;
+                }
+                out.push((i..j, c));
+                i = j;
+            }
+        }
+        out
+    }
+
+    /// The mirrored leaf at `va` as it was mapped: its backing from its run.
+    fn stored(&self, va: u64, m: &MappedLeaf) -> Option<ToMap> {
+        let run = self.runs.get(&m.run)?;
+        Some(ToMap {
+            va,
+            leaf: m.leaf,
+            h_mem: run.h_mem,
+            off: run.off + (va - m.run),
+            snoop: run.snoop,
+            map_kind: m.map_kind,
+        })
+    }
+
+    /// Keep the gather descriptors `leaves` map from alive until [`Self::release_holds`]:
+    /// the leaves are about to lose their mappings with a freed object and are mapped again
+    /// later in the sync.
+    fn hold_gathers(&mut self, leaves: &[ToMap]) {
+        let held: BTreeSet<u32> = leaves.iter().map(|m| m.h_mem).collect();
+        for g in held {
+            if let Some(c) = self.gathers.get_mut(&g) {
+                *c += 1;
+                self.gather_holds.push(g);
+            }
+        }
+    }
+
+    /// Let go of the gathers [`Self::hold_gathers`] kept; one no run uses any more is freed.
+    fn release_holds<H: ShadowHost>(&mut self, h: &mut H) {
+        for g in std::mem::take(&mut self.gather_holds) {
+            self.run_gone(g);
+        }
+        self.free_idle_gathers(h);
+    }
+
+    /// Whether sparse object `[lo, o.end)` still holds only what it may: every VA in it is
+    /// sparse in the guest, or under a leaf that lies wholly in the object and that the
+    /// guest wants (`planned`: the units this sync changes, each with all its leaves by VA)
+    /// or, in a unit the sync leaves alone, that is mapped into the object. A VA that is
+    /// neither would read zero on the host where the guest has nothing or a page the
+    /// shadow could not map.
+    fn sparse_holds(&self, lo: u64, o: &SparseObj, planned: &BTreeMap<u64, &[ToMap]>) -> bool {
+        for (a, b) in subtract(&[(lo, o.end)], &self.sparse_want) {
+            let mut at = a;
+            while at < b {
+                let leaf = match planned.get(&(at & !(REGION - 1))) {
+                    Some(want) => want
+                        .partition_point(|m| m.va <= at)
+                        .checked_sub(1)
+                        .map(|i| (want[i].va, want[i].leaf.size)),
+                    None => self
+                        .mapped
+                        .range(..=at)
+                        .next_back()
+                        .filter(|(_, m)| self.runs.get(&m.run).is_some_and(|r| r.h_dma == o.handle))
+                        .map(|(va, m)| (*va, m.leaf.size)),
+                };
+                match leaf {
+                    Some((va, size)) if va >= lo && at < va + size && va + size <= o.end => at = va + size,
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// Free sparse object `lo` together with the mappings made into it (one `RM_FREE`: the
+    /// RM unmaps them and clears the sparse state, gpu_vaspace.c:1565-1612). Returns the
+    /// leaves that were mapped into it, as they were mapped; with `hold` their gathers stay
+    /// alive for mapping them again ([`Self::hold_gathers`]).
+    fn free_sparse_whole<H: ShadowHost>(&mut self, h: &mut H, lo: u64, hold: bool) -> Vec<ToMap> {
+        let Some(o) = self.sparse.remove(&lo) else {
+            return Vec::new();
+        };
+        self.sparse_stats.freed += 1;
+        self.free_with_mappings(h, lo, o.end, o.handle, hold)
+    }
+
+    /// Free run object `lo` with the mappings left in it, as [`Self::free_sparse_whole`].
+    fn free_run_obj_whole<H: ShadowHost>(&mut self, h: &mut H, lo: u64, hold: bool) -> Vec<ToMap> {
+        let Some(o) = self.run_objs.remove(&lo) else {
+            return Vec::new();
+        };
+        self.free_with_mappings(h, lo, o.end, o.handle, hold)
+    }
+
+    /// `RM_FREE` of virtual object `handle` over `[lo, end)` with the mappings made into it:
+    /// the shadow forgets its runs and leaves and returns the leaves as they were mapped.
+    fn free_with_mappings<H: ShadowHost>(&mut self, h: &mut H, lo: u64, end: u64, handle: u32, hold: bool) -> Vec<ToMap> {
+        let o = SparseObj { end, handle };
+        let runs: Vec<(u64, Run)> = self
+            .runs
+            .range(lo..o.end)
+            .filter(|(_, r)| r.h_dma == o.handle)
+            .map(|(v, r)| (*v, *r))
+            .collect();
+        let mut leaves = Vec::new();
+        for (rv, r) in &runs {
+            let inside: Vec<(u64, MappedLeaf)> =
+                self.mapped.range(*rv..rv + r.size).map(|(va, m)| (*va, *m)).collect();
+            leaves.extend(inside.iter().filter_map(|(va, m)| self.stored(*va, m)));
+            for (va, _) in inside {
+                self.mapped.remove(&va);
+            }
+        }
+        if hold {
+            self.hold_gathers(&leaves);
+        }
+        for (rv, r) in &runs {
+            self.runs.remove(rv);
+            self.run_gone(r.h_mem);
+        }
+        self.budget.add(-(runs.len() as isize));
+        self.free_virtual(h, o.handle);
+        self.fence_back_range(h, lo, o.end);
+        if !hold {
+            self.free_idle_gathers(h);
+        }
+        leaves
+    }
+
+    /// Queue `leaves` (lost with a freed object) for mapping again, per unit, unless the
+    /// sync still has the unit before it (`pending`: its plan maps what it wants).
+    fn map_again<'a>(
+        leaves: Vec<ToMap>,
+        pending: &BTreeSet<u64>,
+        work: &mut std::collections::VecDeque<Work<'a>>,
+    ) {
+        let mut by: BTreeMap<u64, Vec<ToMap>> = BTreeMap::new();
+        for m in leaves {
+            by.entry(m.va & !(REGION - 1)).or_default().push(m);
+        }
+        for (unit, want) in by.into_iter().filter(|(u, _)| !pending.contains(u)) {
+            work.push_back(Work {
+                unit,
+                want: std::borrow::Cow::Owned(want),
+                full: false,
+            });
+        }
+    }
+
+    /// Before a sparse object at `[a, b)`: free what of the shadow's own holds VA there
+    /// without a leaf (pooled region objects, emptied region objects). `false` when a leaf
+    /// is still mapped there: the piece waits for the next sync.
+    fn clear_for_sparse<H: ShadowHost>(&mut self, h: &mut H, a: u64, b: u64) -> bool {
+        let first = a & !(REGION - 1);
+        let pooled: Vec<u64> = self.pool.range(first..b).map(|(u, _)| *u).collect();
+        for u in pooled {
+            if let Some(hd) = self.pool.remove(&u).and_then(|r| r.handle) {
+                self.free_virtual(h, hd);
+                self.stats.regions_freed += 1;
+            }
+        }
+        let held: Vec<(u64, u32)> = self
+            .regions
+            .range(first..b)
+            .filter_map(|(u, r)| r.handle.map(|hd| (*u, hd)))
+            .collect();
+        for (u, hd) in held {
+            if self.runs.range(u..u + REGION).next().is_some() {
+                return false;
+            }
+            self.regions.remove(&u);
+            self.free_virtual(h, hd);
+            self.stats.regions_freed += 1;
+        }
+        !self.runs.range(..b).next_back().is_some_and(|(v, r)| v + r.size > a)
+            && !self.run_objs.range(..b).next_back().is_some_and(|(_, o)| o.end > a)
+    }
+
+    /// Make the sparse objects the guest's ranges still lack: every piece
+    /// ([`sparse_pieces`]) of `sparse_want` that no object covers. A piece the host refuses
+    /// is halved ([`split_sparse`]) and tried again, [`SPARSE_REFUSALS_PER_SYNC`] times per
+    /// sync; what stays refused is remembered and left unmapped, so it faults as before.
+    /// Returns the status when the host is out of memory (nothing more is tried then).
+    fn alloc_sparse<H: ShadowHost>(&mut self, h: &mut H, sp: &mut SparseSync, notes: &mut Vec<String>) -> Option<u32> {
+        self.sparse_todo = false;
+        let held: Vec<(u64, u64)> = self.sparse.iter().map(|(lo, o)| (*lo, o.end)).collect();
+        let mut stack: Vec<(u64, u64)> = subtract(&self.sparse_want, &held)
+            .into_iter()
+            .flat_map(|(a, b)| sparse_pieces(a, b))
+            .collect();
+        stack.reverse();
+        let mut halvings = SPARSE_REFUSALS_PER_SYNC;
+        while let Some((a, b)) = stack.pop() {
+            if self.sparse_refused.get(&a) == Some(&b) {
+                continue;
+            }
+            if self.sparse.len() >= SPARSE_OBJECTS_MAX {
+                if self.sparse_refused.is_empty() {
+                    notes.push(format!(
+                        "shadow: sparse: {SPARSE_OBJECTS_MAX} sparse objects in shadow VAS {:#x}; ranges from va {a:#x} on are not mirrored and fault [host protection]",
+                        self.vas
+                    ));
+                }
+                self.sparse_refused.insert(a, b);
+                continue;
+            }
+            if !self.clear_for_sparse(h, a, b) {
+                self.sparse_todo = true;
+                sp.blocked += 1;
+                continue;
+            }
+            self.fence_carve(h, a, b);
+            let t0 = Instant::now();
+            let r = h.alloc_sparse_fixed(self.vas, a, b - a);
+            self.calls.add(Call::ObjectAlloc, t0);
+            let st = match r {
+                Ok(handle) => {
+                    self.sparse.insert(a, SparseObj { end: b, handle });
+                    self.sparse_stats.made += 1;
+                    sp.made += 1;
+                    continue;
+                }
+                Err(st) => st,
+            };
+            self.fence_back_range(h, a, b);
+            self.sparse_stats.refused += 1;
+            sp.refused += 1;
+            if crate::hostfloor::is_exhaustion(st) {
+                self.sparse_todo = true;
+                notes.push(format!(
+                    "shadow: sparse: object [{a:#x}, {b:#x}) refused {st:#x}: the host is out of memory; the sparse ranges still missing are tried again at the next sync [host protection]"
+                ));
+                return Some(st);
+            }
+            match split_sparse(a, b).filter(|_| halvings > 0) {
+                Some(mid) => {
+                    halvings -= 1;
+                    stack.push((mid, b));
+                    stack.push((a, mid));
+                }
+                None => {
+                    self.sparse_refused.insert(a, b);
+                    if self.sparse_refused.len() <= LOG_PER_SYNC {
+                        notes.push(format!(
+                            "shadow: sparse: object [{a:#x}, {b:#x}) refused {st:#x} (VA the host holds itself?); not mirrored, a read there faults; not tried again until the guest's sparse ranges change [host]"
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// `sparse: ...` for the summary: the objects live now and the work since the VAS was made.
+    fn sparse_line(&self) -> String {
+        let t = &self.sparse_stats;
+        let held: Vec<(u64, u64)> = self.sparse.iter().map(|(lo, o)| (*lo, o.end)).collect();
+        format!(
+            "; sparse: {} guest range(s) of {:#x} bytes, {} sparse object(s) over {:#x} bytes live ({:#x} bytes not mirrored); {} made, {} freed, {} refused, {} leaf/leaves mapped into them, {} region or run object(s) replaced ({} leaves mapped again, at most {} us unmapped), {} object(s) cut ({} leaves mapped again), {} run object(s) made ({} live) in {} region(s) kept without a region object",
+            self.sparse_want.len(),
+            bytes_of(&self.sparse_want),
+            self.sparse.len(),
+            bytes_of(&held),
+            bytes_of(&subtract(&self.sparse_want, &held)),
+            t.made,
+            t.freed,
+            t.refused,
+            t.inside,
+            t.converted,
+            t.converted_leaves,
+            t.converted_max_us,
+            t.cut,
+            t.cut_leaves,
+            t.run_objects,
+            self.run_objs.len(),
+            self.sparse_units.len(),
+        )
     }
 
     /// Leaves mirrored now.
@@ -1554,6 +2208,7 @@ impl ShadowVas {
                     e,
                     Run {
                         size: run_end - e,
+                        off: run.off + (e - run_va),
                         ..run
                     },
                 );
@@ -1565,6 +2220,9 @@ impl ShadowVas {
             self.budget.add(n);
             if let Some(c) = self.gathers.get_mut(&run.h_mem) {
                 *c = c.saturating_add_signed(n);
+            }
+            if let Some(o) = self.run_obj_mut(run_va, run.h_dma) {
+                o.runs = o.runs.saturating_add_signed(n);
             }
             let gone: Vec<u64> = self.mapped.range(s..e).map(|(va, _)| *va).collect();
             for va in gone {
@@ -1599,9 +2257,28 @@ impl ShadowVas {
         if run.own_object {
             self.free_virtual(hm, run.h_dma);
             self.fence_back_range(hm, run_va, run_va + run.size);
+        } else if let Some((lo, o)) = self.run_obj_mut(run_va, run.h_dma).map(|o| {
+            o.runs = o.runs.saturating_sub(1);
+            *o
+        }).and_then(|o| self.run_objs.range(..=run_va).next_back().map(|(lo, _)| (*lo, o))) {
+            // The last mapping in a run object: the object goes with it.
+            if o.runs == 0 {
+                self.run_objs.remove(&lo);
+                self.free_virtual(hm, o.handle);
+                self.fence_back_range(hm, lo, o.end);
+            }
         }
         self.run_gone(run.h_mem);
         self.free_idle_gathers(hm);
+    }
+
+    /// The run object `handle` that holds `va`, if `handle` is one.
+    fn run_obj_mut(&mut self, va: u64, handle: u32) -> Option<&mut RunObj> {
+        self.run_objs
+            .range_mut(..=va)
+            .next_back()
+            .map(|(_, o)| o)
+            .filter(|o| o.handle == handle && va < o.end)
     }
 
     /// A run of `h_mem` is gone: a gather descriptor no run uses any more becomes idle.
@@ -1690,6 +2367,9 @@ impl ShadowVas {
     /// Apply a [`Plan`]: per unit, unmap what the guest removed or changed, drop a region
     /// object of the wrong class, and map what is new, coalesced into runs. The host RM lock
     /// is taken per unit, so a long plan never holds it for more than one unit's RM calls.
+    /// Sparse ranges (the module docs): the sparse objects that hold more than they may go
+    /// before the units, the ones still missing are made after them, when the leaves the
+    /// guest turned sparse are unmapped.
     /// Returns `(changed, notes)`, the first note the one-line summary of the sync.
     pub fn apply<H: ShadowHost>(
         &mut self,
@@ -1719,11 +2399,94 @@ impl ShadowVas {
             let mut h = hm.lock().unwrap();
             self.fence_sync_b(&mut *h, exclude);
         }
-        for (u, want_v) in &plan.units {
-            let u = *u;
-            let want: BTreeMap<u64, ToMap> = want_v.iter().map(|m| (m.va, *m)).collect();
+        let mut sp = SparseSync::default();
+        if let Some(w) = &plan.sparse {
+            self.sparse_want = w.clone();
+            self.sparse_refused.clear();
+            self.sparse_todo = true;
+        }
+        // The plan's units, and behind them the units whose leaves are mapped again after
+        // an object they were in went.
+        let mut work: std::collections::VecDeque<Work> = plan
+            .units
+            .iter()
+            .map(|(u, w)| Work {
+                unit: *u,
+                want: std::borrow::Cow::Borrowed(w.as_slice()),
+                full: true,
+            })
+            .collect();
+        let mut pending: BTreeSet<u64> = plan.units.iter().map(|(u, _)| *u).collect();
+        if !self.sparse.is_empty() || self.sparse_todo {
+            let planned: BTreeMap<u64, &[ToMap]> = plan.units.iter().map(|(u, w)| (*u, w.as_slice())).collect();
+            // The objects this sync can change: all of them when the guest's sparse ranges
+            // changed, else the ones in the plan's units.
+            let check: BTreeSet<u64> = match plan.sparse {
+                Some(_) => self.sparse.keys().copied().collect(),
+                None => pending
+                    .iter()
+                    .flat_map(|u| {
+                        let before = self.sparse.range(..*u).next_back().filter(|(_, o)| o.end > *u);
+                        before.into_iter().chain(self.sparse.range(*u..*u + REGION)).map(|(lo, _)| *lo)
+                    })
+                    .collect(),
+            };
+            let gone: Vec<u64> = check
+                .into_iter()
+                .filter(|lo| self.sparse.get(lo).is_some_and(|o| !self.sparse_holds(*lo, o, &planned)))
+                .collect();
+            if !gone.is_empty() || self.sparse_todo {
+                let mut h = hm.lock().unwrap();
+                for lo in gone {
+                    // An object with a VA that is neither sparse nor under a leaf in it: freed
+                    // whole before a unit is touched, so no unmap returns such a VA to sparse.
+                    // What is still sparse of it is made again below; its leaves in units
+                    // this sync leaves alone are mapped again.
+                    let end = self.sparse.get(&lo).map_or(lo, |o| o.end);
+                    let lost = self.free_sparse_whole(&mut *h, lo, true);
+                    n_unmap += lost.len();
+                    sp.freed += 1;
+                    let again: Vec<ToMap> =
+                        lost.into_iter().filter(|m| !pending.contains(&(m.va & !(REGION - 1)))).collect();
+                    if !again.is_empty() || overlaps(&self.sparse_want, lo, end) {
+                        sp.cut += 1;
+                        sp.cut_leaves += again.len() as u64;
+                        self.sparse_stats.cut += 1;
+                        self.sparse_stats.cut_leaves += again.len() as u64;
+                    }
+                    Self::map_again(again, &pending, &mut work);
+                    self.sparse_todo = true;
+                }
+                // A region object in the way of a missing piece, in a unit the plan leaves
+                // alone: the unit is taken up so its leaves move to per-leaf objects.
+                let held: Vec<(u64, u64)> = self.sparse.iter().map(|(lo, o)| (*lo, o.end)).collect();
+                for (a, b) in subtract(&self.sparse_want, &held) {
+                    let regions = self.regions.range(a & !(REGION - 1)..b);
+                    let regions = regions.filter(|(_, r)| r.handle.is_some()).map(|(u, _)| *u);
+                    // A run object the same way (part of its run turned sparse).
+                    let before = self.run_objs.range(..a).next_back().filter(|(_, o)| o.end > a);
+                    let objs = before.into_iter().chain(self.run_objs.range(a..b));
+                    let units: BTreeSet<u64> = regions.chain(objs.map(|(lo, _)| *lo & !(REGION - 1))).collect();
+                    for unit in units.into_iter().filter(|u| !pending.contains(u)) {
+                        work.push_back(Work {
+                            unit,
+                            want: std::borrow::Cow::Owned(Vec::new()),
+                            full: false,
+                        });
+                    }
+                }
+            }
+        }
+        while let Some(Work { unit: u, want: want_v, full }) = work.pop_front() {
+            if full {
+                pending.remove(&u);
+            }
+            let mut want: BTreeMap<u64, ToMap> = want_v.iter().map(|m| (m.va, *m)).collect();
             // A failed leaf is retried once the guest changes it.
-            let failed_u: Vec<u64> = self.failed.range(u..u + REGION).map(|(v, _)| *v).collect();
+            let failed_u: Vec<u64> = match full {
+                true => self.failed.range(u..u + REGION).map(|(v, _)| *v).collect(),
+                false => Vec::new(),
+            };
             for v in failed_u {
                 if want.get(&v).map(|m| m.leaf) != self.failed.get(&v).copied() {
                     self.failed.remove(&v);
@@ -1734,22 +2497,34 @@ impl ShadowVas {
                 .mapped
                 .range(u..u + REGION)
                 .filter(|(va, m)| {
-                    want.get(va).map(|w| (w.leaf, w.map_kind)) != Some((m.leaf, m.map_kind))
+                    full && want.get(va).map(|w| (w.leaf, w.map_kind)) != Some((m.leaf, m.map_kind))
                 })
                 .map(|(va, _)| *va)
                 .collect();
             let need = want.values().next().map(|m| class_of(m.leaf.size));
-            let stale = self.regions.get(&u).is_some_and(|reg| Some(reg.class) != need);
+            let stale = full && self.regions.get(&u).is_some_and(|reg| Some(reg.class) != need);
+            // The region holds sparse VA, is about to or did: no region object in it.
+            let sparse_here = (!self.sparse.is_empty() || !self.sparse_want.is_empty() || !self.sparse_units.is_empty())
+                && self.touches_sparse(u);
+            if sparse_here && self.sparse_units.len() < SPARSE_UNITS_MAX {
+                self.sparse_units.insert(u);
+            }
+            let convert = sparse_here && !stale && self.regions.get(&u).is_some_and(|r| r.handle.is_some());
+            // Run objects of the region over VA that is sparse now: replaced below.
+            let over_sparse = match sparse_here && !self.run_objs.is_empty() {
+                true => self.run_objs_over_sparse(u),
+                false => Vec::new(),
+            };
             let todo_any = want
                 .values()
                 .any(|m| !self.mapped.contains_key(&m.va) || unmap.contains(&m.va));
-            if unmap.is_empty() && !stale && !todo_any {
+            if unmap.is_empty() && !stale && !convert && over_sparse.is_empty() && !todo_any {
                 continue;
             }
             let mut h = hm.lock().unwrap();
             // The guest emptied a region with many runs: one RM_FREE of its object instead
             // of one unmap per run (nothing is left to map in it).
-            if need.is_none() && self.bulk_on {
+            if full && need.is_none() && self.bulk_on {
                 let hd = self.regions.get(&u).and_then(|r| r.handle);
                 if let Some(hd) = hd.filter(|_| self.runs.range(u..u + REGION).count() >= BULK_MIN_RUNS) {
                     n_unmap += unmap.len();
@@ -1760,6 +2535,36 @@ impl ShadowVas {
             let unmap_failed0 = self.stats.unmap_failed;
             n_unmap += unmap.len();
             self.unmap_leaves(&mut *h, &unmap);
+            // A sparse range arrived in a region that has a region object: the object is
+            // freed with the leaves still mapped in it, and they are mapped again below in
+            // per-leaf objects. They are unmapped from here until then; the time is counted.
+            let mut converting = None;
+            if let Some(hd) = self.regions.get(&u).and_then(|r| r.handle).filter(|_| convert) {
+                let kept: Vec<ToMap> = self
+                    .mapped
+                    .range(u..u + REGION)
+                    .filter_map(|(va, m)| self.stored(*va, m))
+                    .collect();
+                converting = Some((Instant::now(), kept.len() as u64));
+                if !full {
+                    // Mapped again as they were (a plan's own leaves name their backing).
+                    self.hold_gathers(&kept);
+                }
+                self.free_region_whole(&mut *h, u, hd);
+                for m in kept {
+                    want.entry(m.va).or_insert(m);
+                }
+            }
+            // A run object over VA the guest turned sparse: the object goes with what is
+            // still mapped in it, and those leaves are mapped again below, around the VA.
+            for lo in over_sparse {
+                let t = converting.map_or_else(Instant::now, |(t, _)| t);
+                let kept = self.free_run_obj_whole(&mut *h, lo, !full);
+                converting = Some((t, converting.map_or(0, |(_, n)| n) + kept.len() as u64));
+                for m in kept {
+                    want.entry(m.va).or_insert(m);
+                }
+            }
             if stale {
                 let inside: Vec<u64> = self.mapped.range(u..u + REGION).map(|(v, _)| *v).collect();
                 self.unmap_leaves(&mut *h, &inside);
@@ -1768,6 +2573,7 @@ impl ShadowVas {
                         // The free list takes a region only when the guest emptied it and
                         // the RM unmapped every run in it: a pooled object holds no leaf.
                         let clean = need.is_none()
+                            && !sparse_here
                             && self.stats.unmap_failed == unmap_failed0
                             && self.runs.range(u..u + REGION).next().is_none()
                             && self.mapped.range(u..u + REGION).next().is_none()
@@ -1791,7 +2597,7 @@ impl ShadowVas {
                 .filter(|m| !self.mapped.contains_key(&m.va) && self.failed.get(&m.va) != Some(&m.leaf))
                 .copied()
                 .collect();
-            let made = if self.gather_on && exhausted.is_none() {
+            let made = if self.gather_on && exhausted.is_none() && full {
                 self.gather_stretches(&mut *h, &mut todo, &mut notes)
             } else {
                 Vec::new()
@@ -1800,11 +2606,94 @@ impl ShadowVas {
             // Regions whose per-leaf objects had the fence carved for all of them at once.
             let mut carved: BTreeSet<u64> = BTreeSet::new();
             let mut batch_spans: Vec<(u64, u64)> = Vec::new();
-            for r in coalesce(&todo) {
+            // The unit's leaves lost with a sparse object freed in this pass: the unit is
+            // taken up again for them and for what the pass left unmapped.
+            let mut again: Option<Vec<ToMap>> = None;
+            'runs: for (r, inside) in self.by_container(&todo, coalesce(&todo)) {
                 let items = &todo[r];
                 let first = items[0];
                 let rv = first.va & !(REGION - 1);
                 let class = class_of(first.leaf.size);
+                if let Some((olo, ohd, in_sparse)) = inside {
+                    // Leaves over VA a sparse object holds: mapped into it. The RM keeps the
+                    // rest of the object sparse and returns their VA to sparse at the unmap.
+                    // Leaves over VA a run object still holds go into it the same way.
+                    let pieces: Vec<&[ToMap]> = match self.coalesce {
+                        true => vec![items],
+                        false => items.chunks(1).collect(),
+                    };
+                    for piece in pieces {
+                        let p0 = piece[0];
+                        let len: u64 = piece.iter().map(|m| m.leaf.size).sum();
+                        let refused = if exhausted.is_some() {
+                            Some("the host is out of memory".to_string())
+                        } else if self.budget.live() >= self.budget.limit {
+                            Some(format!("the mapping budget of {} is reached", self.budget.limit))
+                        } else {
+                            let st = self.rm_map(&*h, ohd, &p0, len);
+                            if crate::hostfloor::is_exhaustion(st) {
+                                exhausted = Some(st);
+                            }
+                            (st != sys::NV_OK).then(|| format!("the host refused the map {st:#x}"))
+                        };
+                        let Some(why) = refused else {
+                            self.record_run(p0.va, len, ohd, p0.h_mem, false, piece, descs);
+                            self.audit(&*h, &p0, &mut audit_left, &mut notes);
+                            n_map += 1;
+                            n_leaves += piece.len();
+                            match self.run_obj_mut(p0.va, ohd) {
+                                Some(o) => o.runs += 1,
+                                None => {
+                                    sp.inside += piece.len() as u64;
+                                    self.sparse_stats.inside += piece.len() as u64;
+                                }
+                            }
+                            continue;
+                        };
+                        if !in_sparse {
+                            // A plain object: the leaves fail as anywhere else.
+                            self.stats.map_failed += piece.len() as u64;
+                            n_fail += piece.len();
+                            for m in piece {
+                                self.failed.insert(m.va, m.leaf);
+                            }
+                            if logged < LOG_PER_SYNC {
+                                logged += 1;
+                                notes.push(format!(
+                                    "shadow: map va {:#x} size {len:#x} ({} leaves) into its run object refused: {why} [host]",
+                                    p0.va,
+                                    piece.len()
+                                ));
+                            }
+                            continue;
+                        }
+                        // Unmapped, the leaf's VA would read zero in its object: the object
+                        // goes (its sparse VA is made again after the units), and its leaves
+                        // and this one are mapped outside it.
+                        let lost = self.free_sparse_whole(&mut *h, olo, true);
+                        n_unmap += lost.len();
+                        sp.freed += 1;
+                        sp.cut += 1;
+                        sp.cut_leaves += lost.len() as u64;
+                        self.sparse_stats.cut += 1;
+                        self.sparse_stats.cut_leaves += lost.len() as u64;
+                        self.sparse_todo = true;
+                        if logged < LOG_PER_SYNC {
+                            logged += 1;
+                            notes.push(format!(
+                                "shadow: sparse: leaf va {:#x} size {len:#x} not mapped into the sparse object at {olo:#x}: {why}; the object is freed and made again around it, {} leaf/leaves of it mapped again [host]",
+                                p0.va,
+                                lost.len()
+                            ));
+                        }
+                        let (mine, others): (Vec<ToMap>, Vec<ToMap>) =
+                            lost.into_iter().partition(|m| m.va & !(REGION - 1) == u);
+                        Self::map_again(others, &pending, &mut work);
+                        again = Some(mine);
+                        break 'runs;
+                    }
+                    continue;
+                }
                 if exhausted.is_some() || leaf_object_failures >= LEAF_OBJECT_FAILURES_PER_REGION {
                     for m in items {
                         self.failed.insert(m.va, m.leaf);
@@ -1813,7 +2702,9 @@ impl ShadowVas {
                     continue;
                 }
                 if !self.regions.contains_key(&rv) {
-                    let touches_b = exclude.iter().any(|(lo, hi)| rv < *hi && rv + REGION > *lo);
+                    // Set B and sparse VA both keep a region object out of the region.
+                    let touches_b =
+                        sparse_here || exclude.iter().any(|(lo, hi)| rv < *hi && rv + REGION > *lo);
                     // A pooled object of this region: taken back when its class fits,
                     // freed otherwise.
                     let mut reuse = None;
@@ -1879,6 +2770,51 @@ impl ShadowVas {
                     self.regions.insert(rv, Region { handle, class });
                 }
                 let region = self.regions[&rv].handle;
+                // A region that holds sparse VA: the run gets one object of exactly its size
+                // and one map. A single leaf, a region under set B and a refused object take
+                // the per-leaf path below.
+                if region.is_none()
+                    && sparse_here
+                    && self.coalesce
+                    && items.len() > 1
+                    && self.budget.live() < self.budget.limit
+                    && !exclude.iter().any(|(lo, hi)| rv < *hi && rv + REGION > *lo)
+                {
+                    let len: u64 = items.iter().map(|m| m.leaf.size).sum();
+                    self.fence_carve(&mut *h, first.va, first.va + len);
+                    let ta = Instant::now();
+                    let r = h.alloc_virtual_fixed(self.vas, first.va, len, Some(first.leaf.size), true);
+                    self.calls.add(Call::ObjectAlloc, ta);
+                    let st = match r {
+                        Ok(hd) => match self.rm_map(&*h, hd, &first, len) {
+                            sys::NV_OK => {
+                                self.record_run(first.va, len, hd, first.h_mem, false, items, descs);
+                                self.run_objs.insert(first.va, RunObj { end: first.va + len, handle: hd, runs: 1 });
+                                self.sparse_stats.run_objects += 1;
+                                self.audit(&*h, &first, &mut audit_left, &mut notes);
+                                n_map += 1;
+                                n_leaves += items.len();
+                                continue;
+                            }
+                            st => {
+                                self.free_virtual(&mut *h, hd);
+                                st
+                            }
+                        },
+                        Err(st) => st,
+                    };
+                    self.fence_back_range(&mut *h, first.va, first.va + len);
+                    if crate::hostfloor::is_exhaustion(st) {
+                        exhausted = Some(st);
+                    }
+                }
+                if exhausted.is_some() {
+                    for m in items {
+                        self.failed.insert(m.va, m.leaf);
+                    }
+                    n_exhausted += items.len();
+                    continue;
+                }
                 // Without a region object every leaf gets its own object and mapping.
                 let pieces: Vec<&[ToMap]> = match region {
                     Some(_) if self.coalesce => vec![items],
@@ -2043,7 +2979,58 @@ impl ShadowVas {
                 }
             }
             self.free_idle_gathers(&mut *h);
+            if let Some((t, leaves)) = converting {
+                let us = t.elapsed().as_micros() as u64;
+                sp.converted += 1;
+                sp.converted_leaves += leaves;
+                sp.converted_us = sp.converted_us.max(us);
+                self.sparse_stats.converted += 1;
+                self.sparse_stats.converted_leaves += leaves;
+                self.sparse_stats.converted_max_us = self.sparse_stats.converted_max_us.max(us);
+            }
+            if let Some(mine) = again {
+                for m in mine {
+                    want.entry(m.va).or_insert(m);
+                }
+                work.push_back(Work {
+                    unit: u,
+                    want: std::borrow::Cow::Owned(want.into_values().collect()),
+                    full: false,
+                });
+            }
         }
+        // The sparse objects the guest's ranges still lack, now that the leaves the guest
+        // turned sparse are unmapped and their objects gone.
+        if self.sparse_todo && exhausted.is_none() {
+            let mut h = hm.lock().unwrap();
+            self.alloc_sparse(&mut *h, &mut sp, &mut notes);
+        }
+        if !self.gather_holds.is_empty() {
+            let mut h = hm.lock().unwrap();
+            self.release_holds(&mut *h);
+        }
+        let sparse_note = (sp.made + sp.freed + sp.refused + sp.converted + sp.cut + sp.blocked > 0).then(|| {
+            let held: Vec<(u64, u64)> = self.sparse.iter().map(|(lo, o)| (*lo, o.end)).collect();
+            format!(
+                "shadow: sparse: shadow VAS {:#x}: {} guest range(s) of {:#x} bytes; mirrored by {} sparse object(s) over {:#x} bytes (read zero, writes dropped), {:#x} bytes not mirrored (they fault); this sync: {} made, {} freed, {} refused, {} leaf/leaves mapped into them, {} region or run object(s) replaced ({} leaves unmapped for at most {} us), {} object(s) cut ({} leaves mapped again), {} piece(s) left for the next sync [diagnostic]",
+                self.vas,
+                self.sparse_want.len(),
+                bytes_of(&self.sparse_want),
+                self.sparse.len(),
+                bytes_of(&held),
+                bytes_of(&subtract(&self.sparse_want, &held)),
+                sp.made,
+                sp.freed,
+                sp.refused,
+                sp.inside,
+                sp.converted,
+                sp.converted_leaves,
+                sp.converted_us,
+                sp.cut,
+                sp.cut_leaves,
+                sp.blocked,
+            )
+        });
         // The invalidate the deferred calls owe, before the worker reports the plan done.
         if self.tlb_owed {
             let h = hm.lock().unwrap();
@@ -2086,6 +3073,7 @@ impl ShadowVas {
             || n_fail > 0
             || n_budget > 0
             || logged > 0
+            || sparse_note.is_some()
             || !plan.notes.is_empty()
             || !settle_notes.is_empty();
         let mut out = vec![format!(
@@ -2124,6 +3112,7 @@ impl ShadowVas {
         out.extend(plan.notes.iter().cloned());
         out.extend(settle_notes);
         out.extend(notes);
+        out.extend(sparse_note);
         (changed, out)
     }
 
@@ -2217,6 +3206,8 @@ impl ShadowVas {
                 h_dma,
                 h_mem,
                 own_object: own,
+                off: piece[0].off,
+                snoop: piece[0].snoop,
             },
         );
         self.budget.add(1);
@@ -2285,6 +3276,9 @@ impl ShadowVas {
             s.extents()
         ) + &self.comp.as_ref().map(|p| format!("; {}", p.summary())).unwrap_or_default()
             + &self.fence_span.map(|_| self.fence_line()).unwrap_or_default()
+            + &(self.sparse_stats != SparseStats::default())
+                .then(|| self.sparse_line())
+                .unwrap_or_default()
     }
 
     /// The fence's work for the summary: pieces freed for regions (of them in batched carves),
@@ -2324,6 +3318,24 @@ impl ShadowVas {
         self.tearing_down = true;
         if self.teardown_calls0.is_none() {
             self.teardown_calls0 = Some(self.calls);
+        }
+        if !self.sparse.is_empty() {
+            // Sparse objects whole, with the mappings made into them: about TEARDOWN_BATCH
+            // mappings or objects per step.
+            let objs: Vec<(u64, SparseObj)> = self.sparse.iter().map(|(lo, o)| (*lo, *o)).collect();
+            let mut taken = 0usize;
+            for (lo, o) in objs {
+                let n = self.runs.range(lo..o.end).filter(|(_, r)| r.h_dma == o.handle).count();
+                if taken > 0 && taken + n + 1 > TEARDOWN_BATCH {
+                    break;
+                }
+                self.free_sparse_whole(&mut *h, lo, false);
+                self.teardown_unmapped += n;
+                self.teardown_bulk += n;
+                self.teardown_freed += 1;
+                taken += n + 1;
+            }
+            return false;
         }
         if !self.runs.is_empty() && self.bulk_on {
             // Region objects whole, with their mappings: about TEARDOWN_BATCH mappings per
@@ -2388,6 +3400,9 @@ impl ShadowVas {
             .map(|(_, hd)| hd)
             .collect();
         self.teardown_objects.extend(fenced);
+        // The run objects: their mappings are unmapped by now.
+        let run_objs = std::mem::take(&mut self.run_objs);
+        self.teardown_objects.extend(run_objs.into_values().map(|o| o.handle));
         if !self.teardown_objects.is_empty() {
             let n = self.teardown_objects.len().min(TEARDOWN_BATCH);
             for o in self.teardown_objects.drain(..n).collect::<Vec<_>>() {
@@ -2709,9 +3724,24 @@ mod tests {
         pte: Option<fn(u64, Option<u8>) -> PteBlock>,
         /// The VAs `pte_info` was asked for.
         audited: RefCell<Vec<u64>>,
+        /// Live sparse objects: handle -> `[lo, hi)`; every sparse allocation asked for; the
+        /// VA ranges in which a sparse allocation answers the status; map VAs refused.
+        sparse_live: BTreeMap<u32, (u64, u64)>,
+        /// The VA of every live virtual object, sparse or not: handle -> `[lo, hi)`.
+        objects: BTreeMap<u32, (u64, u64)>,
+        sparse_asked: Vec<(u64, u64)>,
+        sparse_refuse: Vec<((u64, u64), u32)>,
+        map_refuse: Vec<u64>,
     }
 
     impl FakeHost {
+        /// The host's VA allocator: no two virtual objects of a VA space share VA.
+        fn hold_va(&mut self, handle: u32, va: u64, size: u64) {
+            for (h, (lo, hi)) in &self.objects {
+                assert!(va + size <= *lo || va >= *hi, "object [{va:#x}, {:#x}) over live object {h:#x} [{lo:#x}, {hi:#x})", va + size);
+            }
+            self.objects.insert(handle, (va, va + size));
+        }
         fn calls(&self, c: Call) -> Vec<Seen> {
             self.seen.borrow().iter().filter(|s| s.call == c).cloned().collect()
         }
@@ -2727,12 +3757,32 @@ mod tests {
             if let Some(st) = self.alloc_status {
                 return Err(st);
             }
+            self.hold_va(0x100 + self.next, va, size);
             Ok(0x100 + self.next)
+        }
+        fn alloc_sparse_fixed(&mut self, _vas: u32, va: u64, size: u64) -> Result<u32, u32> {
+            self.next += 1;
+            self.seen.borrow_mut().push(Seen { call: Call::ObjectAlloc, va, len: size, defer: false });
+            self.sparse_asked.push((va, va + size));
+            if let Some((_, st)) = self.sparse_refuse.iter().find(|((lo, hi), _)| va < *hi && va + size > *lo) {
+                return Err(*st);
+            }
+            let h = 0x500 + self.next;
+            self.hold_va(h, va, size);
+            self.sparse_live.insert(h, (va, va + size));
+            Ok(h)
         }
         fn map_dma_fixed(&self, h_dma: u32, h_mem: u32, o: u64, len: u64, va: u64, _ps: u32, _s: bool, k: Option<u8>, defer: bool) -> u32 {
             self.seen.borrow_mut().push(Seen { call: Call::Map, va, len, defer });
             if let Some(st) = self.map_status {
                 return st;
+            }
+            if self.map_refuse.contains(&va) {
+                return 0x1f;
+            }
+            // A map lands inside the virtual object it names.
+            if let Some((lo, hi)) = self.sparse_live.get(&h_dma) {
+                assert!(va >= *lo && va + len <= *hi, "map [{va:#x}, {:#x}) outside sparse object {h_dma:#x}", va + len);
             }
             self.maps.borrow_mut().insert(va, (o, len, k));
             self.live.borrow_mut().insert((h_dma, va), (len, h_mem));
@@ -2748,6 +3798,8 @@ mod tests {
         }
         fn free_object(&mut self, handle: u32) -> Result<(), u32> {
             self.seen.borrow_mut().push(Seen { call: Call::ObjectFree, va: handle as u64, len: 0, defer: false });
+            self.sparse_live.remove(&handle);
+            self.objects.remove(&handle);
             self.live.borrow_mut().retain(|(h, _), _| *h != handle);
             self.freed.push(handle);
             Ok(())
@@ -2832,6 +3884,7 @@ mod tests {
         for &(va, pa, size, kind) in leaves {
             by.entry(va & !(REGION - 1)).or_default().push(tm(va, pa, size, kind, 1));
         }
+        by.values_mut().for_each(|w| w.sort_by_key(|m| m.va));
         Plan {
             root: BASE,
             units: by.into_iter().collect(),
@@ -3939,5 +4992,535 @@ mod tests {
         assert!(!lines.iter().any(|l| l.contains("WARN compression")));
         assert_eq!(host.lock().unwrap().audited.borrow().len(), 1);
         assert!(!p.disabled());
+    }
+
+    // ---- Sparse ranges (the module docs), against the fake host. ----
+
+    /// [`plan_of`] with the guest's sparse ranges named.
+    fn sparse_plan(leaves: &[(u64, u64, u64, u8)], units: &[u64], sparse: &[(u64, u64)]) -> Plan {
+        Plan {
+            sparse: Some(sparse.to_vec()),
+            ..plan_of(leaves, units)
+        }
+    }
+
+    /// The VA the fake host's live sparse objects cover, merged.
+    fn sparse_cover(h: &FakeHost) -> Vec<(u64, u64)> {
+        crate::ptcache::merge_ranges(h.sparse_live.values().copied().collect())
+    }
+
+    /// The live map at `va`: the virtual object it was made into.
+    fn dma_of(h: &FakeHost, va: u64) -> Option<u32> {
+        h.live.borrow().keys().find(|(_, v)| *v == va).map(|(d, _)| *d)
+    }
+
+    #[test]
+    fn sparse_pieces_cover_the_range_exactly_and_stay_inside_their_region() {
+        // The D3D12 range of 2026-10-13: 15 PTEs of 64 KiB, then 15 directory entries.
+        assert_eq!(
+            sparse_pieces(0x4b1_0000, 0x6a0_0000),
+            vec![(0x4b1_0000, 0x4c0_0000), (0x4c0_0000, 0x6a0_0000)]
+        );
+        // 4 KiB ends around a 64 KiB aligned middle.
+        assert_eq!(
+            sparse_pieces(0x5000, 0x2_3000),
+            vec![(0x5000, 0x1_0000), (0x1_0000, 0x2_0000), (0x2_0000, 0x2_3000)]
+        );
+        // Across a 64 KiB boundary without a whole big page: one 4 KiB piece.
+        assert_eq!(sparse_pieces(0xF000, 0x1_1000), vec![(0xF000, 0x1_1000)]);
+        // Across a 2 MiB boundary without a whole unit: one piece on each side.
+        assert_eq!(
+            sparse_pieces(REGION - 0x1_0000, REGION + 0x3000),
+            vec![(REGION - 0x1_0000, REGION), (REGION, REGION + 0x3000)]
+        );
+        assert_eq!(sparse_pieces(REGION, 3 * REGION), vec![(REGION, 3 * REGION)]);
+        assert_eq!(sparse_pieces(REGION, REGION + 0x1000), vec![(REGION, REGION + 0x1000)]);
+        for (lo, hi) in [(0x3000u64, 5 * REGION + 0x7000), (REGION - 0x1000, 2 * REGION), (0, 0x1000)] {
+            let p = sparse_pieces(lo, hi);
+            assert_eq!((p[0].0, p[p.len() - 1].1), (lo, hi));
+            assert!(p.windows(2).all(|w| w[0].1 == w[1].0), "{p:x?}");
+            for (a, b) in p {
+                let units = a % REGION == 0 && b % REGION == 0;
+                assert!(units || a & !(REGION - 1) == (b - 1) & !(REGION - 1), "[{a:#x}, {b:#x}) crosses a region");
+            }
+        }
+        assert_eq!(subtract(&[(0, 10), (20, 30)], &[(5, 22), (25, 26)]), vec![(0, 5), (22, 25), (26, 30)]);
+        assert_eq!(subtract(&[(0, 10)], &[]), vec![(0, 10)]);
+        assert!(overlaps(&[(0, 10), (20, 30)], 9, 20) && !overlaps(&[(0, 10), (20, 30)], 10, 20));
+        // A refused piece is halved between units, then between big pages.
+        assert_eq!(split_sparse(0, 8 * REGION), Some(4 * REGION));
+        assert_eq!(split_sparse(REGION, 2 * REGION), Some(REGION + REGION / 2));
+        assert_eq!(split_sparse(0x1_0000, 0x2_0000), None);
+        assert_eq!(split_sparse(0x1000, 0x9000), None);
+    }
+
+    /// A sparse PTE and a sparse directory entry of the guest reach the host as sparse
+    /// objects over exactly their VA; the leaf beside the sparse PTE gets a per-leaf object
+    /// (no region object shares the region); set B is cut out of a sparse range.
+    #[test]
+    fn a_sparse_pte_and_a_sparse_directory_entry_are_mirrored_exactly() {
+        let mut fb = FakeFb::new(END + (64 << 20));
+        let vid = |a: u64| ((a >> 12) << 8) | 0b010;
+        let pte = |a: u64| ((a >> 12) << 8) | 1 | (6u64 << 56);
+        let (root, pd2, pd1, pd0, pt, bt) =
+            (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000, BASE + 0x4000, BASE + 0x5000);
+        fb.write_u64(root, vid(pd2));
+        fb.write_u64(pd2, vid(pd1));
+        fb.write_u64(pd1, vid(pd0));
+        fb.write_u64(pd0, ((bt >> 8) << 4) | 0b010);
+        fb.write_u64(pd0 + 8, vid(pt));
+        fb.write_u64(pt + 8, pte(BASE + 0x10_0000)); // VA 0x1000: a 4 KiB page
+        fb.write_u64(bt + 8, 0x8); // VA 0x10000: a sparse 64 KiB PTE
+        fb.write_u64(pd1 + 8, 0x8); // PD1[1]: 512 MiB sparse from 0x2000_0000
+        let mem = GuestMemory::new();
+        let mut front = ShadowFront::new(root);
+        let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        assert_eq!(plan.sparse, Some(vec![(0x1_0000, 0x2_0000), (0x2000_0000, 0x4000_0000)]));
+        let census = plan.notes.iter().find(|l| l.contains("sparse table entries")).expect("the census");
+        assert!(census.contains("2 sparse table entries (1 directory, 1 of 64 KiB, 0 of 4 KiB), lowest VA 0x10000"), "{census}");
+        assert!(census.contains("mirrors them as 2 sparse range(s) of 0x20010000 bytes") && census.ends_with("[diagnostic]"), "{census}");
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        let (changed, lines) = s.apply(&host, &plan, &[]);
+        assert!(changed);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(h.sparse_asked, vec![(0x1_0000, 0x2_0000), (0x2000_0000, 0x4000_0000)]);
+            assert_eq!(sparse_cover(&h), vec![(0x1_0000, 0x2_0000), (0x2000_0000, 0x4000_0000)]);
+            // The leaf: its own 4 KiB object, no 2 MiB region object beside the sparse PTE.
+            let objs: Vec<(u64, u64)> = h.calls(Call::ObjectAlloc).iter().map(|c| (c.va, c.len)).collect();
+            assert_eq!(objs, vec![(0x1000, 0x1000), (0x1_0000, 0x1_0000), (0x2000_0000, 0x2000_0000)]);
+            assert_eq!(h.calls(Call::Map).len(), 1);
+        }
+        let note = lines.iter().find(|l| l.starts_with("shadow: sparse:")).expect("the sparse note");
+        assert!(note.contains("2 guest range(s) of 0x20010000 bytes; mirrored by 2 sparse object(s) over 0x20010000 bytes"), "{note}");
+        assert!(note.contains(", 0x0 bytes not mirrored") && note.contains("this sync: 2 made, 0 freed, 0 refused"), "{note}");
+        // Nothing written: no plan, and a plan of leaves alone names no sparse ranges.
+        assert!(front.plan(&fb, &mem, BASE, END, 1, &[], &[]).is_none());
+        fb.write_u64(pt + 16, pte(BASE + 0x10_1000));
+        let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        assert!(plan.sparse.is_none());
+        s.apply(&host, &plan, &[]);
+        // Set B takes 2 MiB out of the directory entry's range: the host builds its own
+        // buffers there. The object over it goes, and the range is made again around it.
+        let b = [(0x2040_0000, 0x2060_0000)];
+        let plan = front.plan(&fb, &mem, BASE, END, 1, &b, &[]).unwrap();
+        assert_eq!(
+            plan.sparse,
+            Some(vec![(0x1_0000, 0x2_0000), (0x2000_0000, 0x2040_0000), (0x2060_0000, 0x4000_0000)])
+        );
+        s.apply(&host, &plan, &[]);
+        let h = host.lock().unwrap();
+        assert_eq!(
+            sparse_cover(&h),
+            vec![(0x1_0000, 0x2_0000), (0x2000_0000, 0x2040_0000), (0x2060_0000, 0x4000_0000)]
+        );
+        assert_eq!(s.live_maps(), 2);
+        assert!(s.summary().contains("; sparse: 3 guest range(s)"), "{}", s.summary());
+    }
+
+    /// A page the guest maps over sparse VA is mapped into the sparse object, and the way
+    /// back is one unmap: the object stays, so no other VA of it changes. When part of the
+    /// range stops being sparse the object goes and the rest is made again.
+    #[test]
+    fn a_page_over_sparse_va_is_mapped_into_the_sparse_object_and_back() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        s.apply(&host, &sparse_plan(&[], &[], &[(0x1_0000, 0x4_0000)]), &[]);
+        let obj = *host.lock().unwrap().sparse_live.keys().next().expect("one sparse object");
+        host.lock().unwrap().seen.borrow_mut().clear();
+        // Sparse to mapped: 64 KiB at 0x20000.
+        let leaf = (0x2_0000, BASE + 0x40_0000, 0x1_0000, 6);
+        let there = [(0x1_0000, 0x2_0000), (0x3_0000, 0x4_0000)];
+        let (_, lines) = s.apply(&host, &sparse_plan(&[leaf], &[], &there), &[]);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(h.kinds(), vec![Call::Map], "no object made or freed");
+            assert_eq!(dma_of(&h, 0x2_0000), Some(obj), "mapped into the sparse object");
+            assert_eq!(sparse_cover(&h), vec![(0x1_0000, 0x4_0000)]);
+            h.seen.borrow_mut().clear();
+        }
+        assert!(!lines.iter().any(|l| l.starts_with("shadow: sparse:")), "nothing to say: {lines:?}");
+        assert_eq!((s.mapped_leaves(), s.sparse_stats.inside), (1, 1));
+        // And back: the RM returns the VA to sparse at the unmap.
+        s.apply(&host, &sparse_plan(&[], &[0], &[(0x1_0000, 0x4_0000)]), &[]);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(h.kinds(), vec![Call::Unmap]);
+            assert_eq!((h.live.borrow().len(), sparse_cover(&h)), (0, vec![(0x1_0000, 0x4_0000)]));
+            h.seen.borrow_mut().clear();
+        }
+        // Mapped again, then the last 64 KiB of the range turns invalid in the guest: the
+        // object would keep it reading zero, so it goes; what is still sparse is made
+        // again and the leaf, in a unit the plan leaves alone, is mapped again.
+        s.apply(&host, &sparse_plan(&[leaf], &[], &there), &[]);
+        host.lock().unwrap().seen.borrow_mut().clear();
+        let (_, lines) = s.apply(&host, &sparse_plan(&[], &[], &[(0x1_0000, 0x2_0000)]), &[]);
+        let h = host.lock().unwrap();
+        assert_eq!(
+            h.kinds(),
+            vec![Call::ObjectFree, Call::ObjectAlloc, Call::Map, Call::ObjectAlloc],
+            "the object, the leaf's own object and map, the sparse piece"
+        );
+        assert_eq!(sparse_cover(&h), vec![(0x1_0000, 0x2_0000)]);
+        assert_ne!(dma_of(&h, 0x2_0000), Some(obj));
+        assert_eq!(s.lookup(0x2_0000).map(|(_, l)| l.target), Some(Target::Fb(BASE + 0x40_0000)));
+        let note = lines.iter().find(|l| l.starts_with("shadow: sparse:")).expect("the sparse note");
+        assert!(note.contains("1 made, 1 freed") && note.contains("1 object(s) cut (1 leaves mapped again)"), "{note}");
+        assert_eq!(s.budget.live(), 1);
+    }
+
+    /// A sparse range that arrives in a region with a region object: the object is freed
+    /// and its leaves are mapped again, the run of two in one object of its own size,
+    /// counted with the time. A region that has the sparse range from the start never gets
+    /// a region object.
+    #[test]
+    fn a_sparse_range_beside_leaves_moves_them_out_of_the_region_object() {
+        let leaves = [(0x1000, BASE + 0x1000, 0x1000, 6), (0x2000, BASE + 0x2000, 0x1000, 6)];
+        let sparse = [(0x10_0000, 0x11_0000)];
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        s.apply(&host, &plan_of(&leaves, &[]), &[]);
+        assert_eq!(host.lock().unwrap().kinds(), vec![Call::ObjectAlloc, Call::Map]);
+        host.lock().unwrap().seen.borrow_mut().clear();
+        // The plan names the sparse range only: the unit's leaves did not change.
+        let (_, lines) = s.apply(&host, &sparse_plan(&[], &[], &sparse), &[]);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(h.kinds(), vec![Call::ObjectFree, Call::ObjectAlloc, Call::Map, Call::ObjectAlloc]);
+            let objs: Vec<(u64, u64)> = h.calls(Call::ObjectAlloc).iter().map(|c| (c.va, c.len)).collect();
+            assert_eq!(objs, vec![(0x1000, 0x2000), (0x10_0000, 0x1_0000)]);
+            assert_eq!((h.live.borrow().len(), sparse_cover(&h)), (1, sparse.to_vec()));
+        }
+        assert_eq!((s.mapped_leaves(), s.live_maps(), s.budget.live()), (2, 1, 1));
+        assert_eq!((s.sparse_stats.converted, s.sparse_stats.converted_leaves, s.sparse_stats.run_objects), (1, 2, 1));
+        let note = lines.iter().find(|l| l.starts_with("shadow: sparse:")).expect("the sparse note");
+        assert!(note.contains("1 region or run object(s) replaced (2 leaves unmapped for at most"), "{note}");
+        // A new leaf in the region: its own object, no region object.
+        host.lock().unwrap().seen.borrow_mut().clear();
+        let more = [leaves[0], leaves[1], (0x8000, BASE + 0x8000, 0x1000, 6)];
+        s.apply(&host, &plan_of(&more, &[]), &[]);
+        assert_eq!(host.lock().unwrap().calls(Call::ObjectAlloc)[0].len, 0x1000);
+        // The same end state in one plan: nothing is converted.
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        s.apply(&host, &sparse_plan(&leaves, &[], &sparse), &[]);
+        let h = host.lock().unwrap();
+        assert_eq!(h.calls(Call::ObjectAlloc).iter().filter(|c| c.len == REGION).count(), 0);
+        assert_eq!((h.calls(Call::ObjectFree).len(), s.sparse_stats.converted), (0, 0));
+        assert_eq!(sparse_cover(&h), sparse.to_vec());
+    }
+
+    /// A sparse object the host refuses (VA it holds itself) is halved until the refused
+    /// part is one big page; that page stays unmapped, the rest is mirrored, and the piece
+    /// is not asked for again until the guest's sparse ranges change.
+    #[test]
+    fn a_refused_sparse_object_is_halved_and_the_refused_piece_left_unmapped() {
+        let bad = (4 * REGION, 4 * REGION + 0x1000);
+        let host = Mutex::new(FakeHost {
+            sparse_refuse: vec![(bad, crate::hostfloor::INSUFFICIENT_RESOURCES)],
+            ..Default::default()
+        });
+        let mut s = sv(false, true);
+        let (_, lines) = s.apply(&host, &sparse_plan(&[], &[], &[(0, 8 * REGION)]), &[]);
+        let hole = (4 * REGION, 4 * REGION + 0x1_0000);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(sparse_cover(&h), vec![(0, hole.0), (hole.1, 8 * REGION)]);
+            assert_eq!(h.sparse_asked.len(), 17, "9 refused, 8 made");
+        }
+        assert_eq!((s.sparse_stats.made, s.sparse_stats.refused), (8, 9));
+        assert!(lines.iter().any(|l| l.contains("refused 0x1a") && l.contains("a read there faults")), "{lines:?}");
+        let note = lines.iter().find(|l| l.starts_with("shadow: sparse: shadow VAS")).expect("the sparse note");
+        assert!(note.contains("0x10000 bytes not mirrored (they fault); this sync: 8 made, 0 freed, 9 refused"), "{note}");
+        // A later sync without a sparse change does not ask again.
+        s.apply(&host, &plan_of(&[(9 * REGION, BASE, 0x1000, 6)], &[]), &[]);
+        assert_eq!(host.lock().unwrap().sparse_asked.len(), 17);
+        // The guest's ranges change: the piece is tried again.
+        s.apply(&host, &sparse_plan(&[], &[], &[(0, 8 * REGION + 0x1000)]), &[]);
+        let h = host.lock().unwrap();
+        assert_eq!(h.sparse_asked[17..], [hole, (8 * REGION, 8 * REGION + 0x1000)]);
+        assert_eq!(sparse_cover(&h), vec![(0, hole.0), (hole.1, 8 * REGION + 0x1000)]);
+    }
+
+    /// The halving is bounded per sync, and an exhausted host is not asked for more: what
+    /// is missing is tried at the next sync.
+    #[test]
+    fn sparse_refusals_are_bounded_and_an_exhausted_host_is_asked_again_later() {
+        // Every piece refused: 1 + 16 halvings' worth of calls, then the pieces are given up.
+        let all = ((0, u64::MAX), crate::hostfloor::INSUFFICIENT_RESOURCES);
+        let host = Mutex::new(FakeHost { sparse_refuse: vec![all], ..Default::default() });
+        let mut s = sv(false, true);
+        s.apply(&host, &sparse_plan(&[], &[], &[(0, 1024 * REGION)]), &[]);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(h.sparse_asked.len(), 2 * SPARSE_REFUSALS_PER_SYNC + 1);
+            assert!(h.sparse_live.is_empty());
+        }
+        assert!(s.summary().contains("0 sparse object(s) over 0x0 bytes live (0x80000000 bytes not mirrored)"), "{}", s.summary());
+        // Out of memory: one call, no halving, and the next sync tries again.
+        let oom = ((0, u64::MAX), crate::hostfloor::NO_MEMORY);
+        let host = Mutex::new(FakeHost { sparse_refuse: vec![oom], ..Default::default() });
+        let mut s = sv(false, true);
+        let (_, lines) = s.apply(&host, &sparse_plan(&[], &[], &[(0, 8 * REGION)]), &[]);
+        assert_eq!(host.lock().unwrap().sparse_asked.len(), 1);
+        assert!(lines.iter().any(|l| l.contains("the host is out of memory")), "{lines:?}");
+        host.lock().unwrap().sparse_refuse.clear();
+        s.apply(&host, &plan_of(&[], &[]), &[]);
+        assert_eq!(sparse_cover(&host.lock().unwrap()), vec![(0, 8 * REGION)]);
+    }
+
+    /// A leaf the host does not map into its sparse object must not read zero there: the
+    /// object goes, the leaf is tried in an object of its own, and the VA around it is made
+    /// sparse again without it.
+    #[test]
+    fn a_leaf_refused_in_a_sparse_object_ends_the_object() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        s.apply(&host, &sparse_plan(&[], &[], &[(0x1_0000, 0x4_0000)]), &[]);
+        host.lock().unwrap().map_refuse = vec![0x2_0000];
+        let leaf = (0x2_0000, BASE + 0x40_0000, 0x1_0000, 6);
+        let there = [(0x1_0000, 0x2_0000), (0x3_0000, 0x4_0000)];
+        let (_, lines) = s.apply(&host, &sparse_plan(&[leaf], &[], &there), &[]);
+        let h = host.lock().unwrap();
+        assert_eq!(sparse_cover(&h), there.to_vec(), "no sparse object over the leaf's VA");
+        assert!(h.live.borrow().is_empty() && s.lookup(0x2_0000).is_none());
+        assert!(lines.iter().any(|l| l.contains("not mapped into the sparse object at 0x10000")), "{lines:?}");
+        assert!(lines[0].contains("1 failed"), "{}", lines[0]);
+        assert_eq!(s.sparse_stats.cut, 1);
+        // The budget refuses the same way.
+        drop(h);
+        let host = Mutex::new(FakeHost::default());
+        let mut s = ShadowVas::with_vas(0x77, MapBudget::new(0));
+        s.apply(&host, &sparse_plan(&[], &[], &[(0x1_0000, 0x4_0000)]), &[]);
+        let (_, lines) = s.apply(&host, &sparse_plan(&[leaf], &[], &there), &[]);
+        assert_eq!(sparse_cover(&host.lock().unwrap()), there.to_vec());
+        assert!(lines.iter().any(|l| l.contains("the mapping budget of 0 is reached")), "{lines:?}");
+    }
+
+    /// The guest drops its sparse range with the pages mapped over it (a D3D12 process
+    /// detaches its low subtree): each object goes with its mappings in one free. The
+    /// teardown does the same and leaves nothing on the host.
+    #[test]
+    fn sparse_objects_go_whole_with_their_leaves_and_with_the_teardown() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        let range = [(0x1_0000, 4 * REGION)];
+        s.apply(&host, &sparse_plan(&[], &[], &range), &[]);
+        let leaves = [(0x2_0000, BASE + 0x40_0000, 0x1_0000, 6), (2 * REGION, BASE + 0x80_0000, 0x1_0000, 6)];
+        let there = [(0x1_0000, 0x2_0000), (0x3_0000, 2 * REGION), (2 * REGION + 0x1_0000, 4 * REGION)];
+        s.apply(&host, &sparse_plan(&leaves, &[], &there), &[]);
+        assert_eq!((host.lock().unwrap().sparse_live.len(), s.mapped_leaves()), (2, 2));
+        host.lock().unwrap().seen.borrow_mut().clear();
+        // Everything gone from the guest's tree.
+        let (_, lines) = s.apply(&host, &sparse_plan(&[], &[0, 2 * REGION], &[]), &[]);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(h.kinds(), vec![Call::ObjectFree, Call::ObjectFree], "no unmap call");
+            assert!(h.sparse_live.is_empty() && h.live.borrow().is_empty());
+        }
+        assert!(lines[0].contains("-> 2 unmapped"), "{}", lines[0]);
+        assert_eq!((s.mapped_leaves(), s.live_maps(), s.budget.live()), (0, 0, 0));
+        // And back, then the teardown.
+        s.apply(&host, &sparse_plan(&leaves, &[], &there), &[]);
+        assert_eq!(sparse_cover(&host.lock().unwrap()), there.to_vec());
+        let budget = s.budget.clone();
+        let line = s.free(&host);
+        let h = host.lock().unwrap();
+        assert!(h.sparse_live.is_empty() && h.live.borrow().is_empty(), "{line}");
+        assert_eq!(budget.live(), 0);
+        assert_eq!(*h.kinds().last().unwrap(), Call::ObjectFree);
+    }
+
+    /// Leaves mapped into a sparse object from a gather, in a unit the plan leaves alone,
+    /// are mapped again from the same gather when the object goes: the gather outlives the
+    /// object and is never freed under a mapping (the fake host checks).
+    #[test]
+    fn a_gather_outlives_the_sparse_object_its_leaves_were_mapped_into() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = gsv();
+        let (u2, u4) = (2 * REGION, 4 * REGION);
+        s.apply(&host, &Plan { sparse: Some(vec![(u2, u4)]), ..Default::default() }, &[]);
+        let obj = *host.lock().unwrap().sparse_live.keys().next().unwrap();
+        // 32 scattered pages over the start of the range: one gather, one map into the object.
+        let rest = (u2 + 0x2_0000, u4);
+        let p = Plan { sparse: Some(vec![rest]), ..splan_of(&scattered(u2, 32), &[]) };
+        s.apply(&host, &p, &[]);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!((h.gathered.len(), h.live.borrow().len()), (1, 1));
+            assert_eq!(dma_of(&h, u2), Some(obj));
+        }
+        // The last page of the range turns invalid: the object goes, its 32 leaves are
+        // mapped again from the gather (one run object: the unit holds sparse VA).
+        let p = Plan { sparse: Some(vec![(rest.0, u4 - 0x1000)]), ..Default::default() };
+        s.apply(&host, &p, &[]);
+        let h = host.lock().unwrap();
+        assert_eq!((h.gathered.len(), h.calls(Call::GatherFree).len()), (1, 0));
+        assert_eq!((h.live.borrow().len(), s.mapped_leaves()), (1, 32));
+        let g = *h.gathered.keys().next().unwrap();
+        assert!(h.live.borrow().values().all(|(_, m)| *m == g));
+        assert_eq!(sparse_cover(&h), vec![(rest.0, u4 - 0x1000)]);
+        assert_eq!(s.sparse_stats.cut_leaves, 32);
+        drop(h);
+        // The guest unmaps them: the gather is freed with its last mapping.
+        s.apply(&host, &Plan { sparse: Some(vec![(u2, u4 - 0x1000)]), ..splan_of(&[], &[u2]) }, &[]);
+        let h = host.lock().unwrap();
+        assert!(h.gathered.is_empty() && h.live.borrow().is_empty());
+        assert_eq!(sparse_cover(&h), vec![(u2, u4 - 0x1000)]);
+    }
+
+    /// A root that looks wrong mirrors no sparse range, as it maps no leaf; and a layout
+    /// that cannot mirror a VA leaves it out of the sparse ranges too.
+    #[test]
+    fn sparse_ranges_follow_the_root_verdict_and_the_layout() {
+        let mut fb = FakeFb::new(END + (64 << 20));
+        let vid = |a: u64| ((a >> 12) << 8) | 0b010;
+        let (root, pd2) = (BASE, BASE + 0x1000);
+        fb.write_u64(root, vid(pd2));
+        fb.write_u64(pd2, 0x8); // 256 GiB sparse from VA 0
+        let mem = GuestMemory::new();
+        let mut front = ShadowFront::new(root);
+        front.layout = Layout::video();
+        let l = front.layout;
+        let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        assert_eq!(
+            plan.sparse,
+            Some(vec![(l.host_area.1, l.host_server.0), (l.host_server.1, 1 << 38)]),
+            "not below the base, in the host area or in the host's server-RM range"
+        );
+        assert!(plan.notes.iter().any(|n| n.contains("lie in set B or outside the layout and are not mirrored")), "{:?}", plan.notes);
+        // Malformed entries past the limit: the root is taken for a wrong one.
+        for i in 1..=WRONG_ROOT_MALFORMED as u64 {
+            fb.write_u64(pd2 + 8 * i, vid(BASE + 0x9000) | 1);
+        }
+        let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        assert_eq!(plan.sparse, Some(Vec::new()));
+        let mut plain = ShadowFront::new(root);
+        let plan = plain.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        assert!(plan.sparse.is_none(), "nothing to tell a fresh shadow");
+    }
+
+    /// A region object the shadow keeps without a leaf (the free list) does not stay in the
+    /// way of a sparse range, and a region the guest empties while a sparse range arrives
+    /// in it is not kept: the fake host refuses two objects over the same VA.
+    #[test]
+    fn a_pooled_or_emptied_region_object_gives_way_to_a_sparse_object() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        let leaf = [(0x1000, BASE + 0x1000, 0x1000, 6)];
+        s.apply(&host, &plan_of(&leaf, &[]), &[]);
+        s.apply(&host, &plan_of(&[], &[0]), &[]);
+        assert_eq!(s.pool.len(), 1, "the emptied region object is pooled");
+        // A sparse directory entry's worth over regions 0 and 1.
+        s.apply(&host, &sparse_plan(&[], &[], &[(0, 2 * REGION)]), &[]);
+        assert!(s.pool.is_empty());
+        assert_eq!(sparse_cover(&host.lock().unwrap()), vec![(0, 2 * REGION)]);
+        // Region 2: a leaf, then in one plan the leaf gone and the region sparse.
+        let leaf = [(2 * REGION + 0x1000, BASE + 0x1000, 0x1000, 6)];
+        s.apply(&host, &plan_of(&leaf, &[]), &[]);
+        s.apply(&host, &sparse_plan(&[], &[2 * REGION], &[(0, 3 * REGION)]), &[]);
+        let h = host.lock().unwrap();
+        assert!(s.pool.is_empty() && h.live.borrow().is_empty());
+        assert_eq!(sparse_cover(&h), vec![(0, 3 * REGION)]);
+        assert_eq!(h.objects.len(), 2);
+    }
+
+    /// A sparse range inside the fence takes its VA from the fence and gives it back: the
+    /// placeholder is carved before the sparse object is made (the fake host refuses two
+    /// objects over the same VA), a leaf beside it gets its own carve, and when the range
+    /// and the leaf are gone the fence covers its whole span again.
+    #[test]
+    fn a_sparse_range_in_the_fence_is_carved_out_and_put_back() {
+        const F0: u64 = 0x1_2000_0000;
+        const F1: u64 = F0 + 4 * REGION;
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        s.fence_up(&mut *host.lock().unwrap(), F0, F1).unwrap();
+        let sparse = [(F0 + REGION + 0x1_0000, F0 + 3 * REGION)];
+        let leaf = [(F0 + REGION + 0x2000, BASE + 0x1000, 0x1000, 6)];
+        s.apply(&host, &sparse_plan(&leaf, &[], &sparse), &[]);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(sparse_cover(&h), sparse.to_vec());
+            assert_eq!(h.live.borrow().len(), 1);
+        }
+        let around = [(F0, F0 + REGION + 0x2000), (F0 + REGION + 0x3000, F0 + REGION + 0x1_0000), (F0 + 3 * REGION, F1)];
+        assert_eq!(fence_cover(&s), around.to_vec());
+        // The page mapped over sparse VA and back does not touch the fence.
+        let over = (F0 + 2 * REGION, BASE + 0x40_0000, 0x1_0000, 6);
+        let less = [(sparse[0].0, F0 + 2 * REGION), (F0 + 2 * REGION + 0x1_0000, sparse[0].1)];
+        s.apply(&host, &sparse_plan(&[leaf[0], over], &[], &less), &[]);
+        s.apply(&host, &sparse_plan(&leaf, &[F0 + 2 * REGION], &sparse), &[]);
+        assert_eq!(fence_cover(&s), around.to_vec());
+        // Everything gone: the fence is whole again.
+        s.apply(&host, &sparse_plan(&[], &[F0 + REGION], &[]), &[]);
+        let h = host.lock().unwrap();
+        assert!(h.sparse_live.is_empty() && h.live.borrow().is_empty());
+        assert_eq!(fence_cover(&s), vec![(F0, F1)]);
+    }
+
+    /// A region that held sparse VA never gets a region object again: a sparse entry that
+    /// comes and goes (a Windows process writes one 64 KiB PTE three times in half a second)
+    /// replaces the region object once. The region's runs live in objects of their own
+    /// size; a run object goes with its last piece, and one whose VA turns sparse is
+    /// replaced around it.
+    #[test]
+    fn a_region_that_held_sparse_va_keeps_its_runs_in_run_objects() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        let run = |n: u64| -> Vec<(u64, u64, u64, u8)> {
+            (0..n).map(|i| (0x1_0000 + i * 0x1000, BASE + 0x1_0000 + i * 0x1000, 0x1000, 6)).collect()
+        };
+        let sparse = [(0x19_0000, 0x1a_0000)];
+        s.apply(&host, &plan_of(&run(4), &[]), &[]);
+        // The sparse PTE arrives, goes and comes back while the region fills.
+        s.apply(&host, &sparse_plan(&[], &[], &sparse), &[]);
+        s.apply(&host, &sparse_plan(&[], &[], &[]), &[]);
+        host.lock().unwrap().seen.borrow_mut().clear();
+        s.apply(&host, &plan_of(&run(64), &[]), &[]);
+        {
+            // The 60 new leaves: one run object beside the first, no region object.
+            let h = host.lock().unwrap();
+            assert_eq!(h.kinds(), vec![Call::ObjectAlloc, Call::Map]);
+            assert_eq!(h.calls(Call::ObjectAlloc)[0].len, 60 * 0x1000);
+        }
+        s.apply(&host, &sparse_plan(&[], &[], &sparse), &[]);
+        assert_eq!((s.sparse_stats.converted, s.sparse_stats.converted_leaves), (1, 4), "replaced once");
+        assert_eq!((s.mapped_leaves(), s.live_maps(), s.run_objs.len()), (64, 2, 2));
+        // The guest unmaps the middle of the second run: a split, the object stays.
+        let mut less = run(64);
+        less.drain(20..30);
+        host.lock().unwrap().seen.borrow_mut().clear();
+        s.apply(&host, &plan_of(&less, &[]), &[]);
+        assert_eq!(host.lock().unwrap().kinds(), vec![Call::Unmap]);
+        assert_eq!((s.live_maps(), s.run_objs.len(), s.run_objs[&0x1_4000].runs), (3, 2, 2));
+        // A page mapped back into the hole goes into the run object that holds the VA.
+        less.push(run(64)[25]);
+        host.lock().unwrap().seen.borrow_mut().clear();
+        s.apply(&host, &plan_of(&less, &[]), &[]);
+        assert_eq!(host.lock().unwrap().kinds(), vec![Call::Map]);
+        assert_eq!(s.run_objs[&0x1_4000].runs, 3);
+        // Five pages of the hole turn sparse, [0x24000, 0x29000). The run object holds that
+        // VA, so it is replaced: its 50 leaves are mapped again as two runs of their own
+        // around the hole, then the sparse object is made.
+        less.retain(|l| l.0 != run(64)[25].0);
+        let hole = [(0x2_4000, 0x2_9000), sparse[0]];
+        host.lock().unwrap().seen.borrow_mut().clear();
+        let (_, lines) = s.apply(&host, &sparse_plan(&less, &[], &hole), &[]);
+        {
+            let h = host.lock().unwrap();
+            assert_eq!(sparse_cover(&h), hole.to_vec());
+            assert_eq!(h.live.borrow().len(), 3, "the first run, and the two pieces around the hole");
+        }
+        assert_eq!((s.mapped_leaves(), s.live_maps()), (54, 3));
+        let note = lines.iter().find(|l| l.starts_with("shadow: sparse:")).expect("the sparse note");
+        assert!(note.contains("1 region or run object(s) replaced (50 leaves unmapped"), "{note}");
+        // Everything unmapped: every run object goes with its last piece.
+        s.apply(&host, &sparse_plan(&[], &[0], &[]), &[]);
+        let h = host.lock().unwrap();
+        assert!(s.run_objs.is_empty() && h.objects.is_empty() && h.live.borrow().is_empty());
+        assert_eq!(s.budget.live(), 0);
+        assert!(s.sparse_units.contains(&0));
     }
 }

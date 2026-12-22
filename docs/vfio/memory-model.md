@@ -631,3 +631,136 @@ first submission.
 cuda-managed at its known 801. There were 0 host Xid in every part (device pids 1821188,
 1841816, 1873527, 1913470, 1932846) and no host watch alert. `nvidia-smi` took at most 1.77 s
 in `before`, 0.81 s in `final` and 0.13 s in the gather runs.
+
+## 8. Sparse ranges (2026-10-13)
+
+A GMMU entry that is invalid and volatile is sparse: the card reads zero through it and drops a
+write, without a fault (`kgmmuFmtFamiliesInit_GM200`, kern_gmmu_gm200.c:42-70). Windows D3D12
+reserves VA that way: 26 to 30 sparse entries per address space in a Steel Nomad run, from VA
+0x4b10000. So does the Linux Vulkan driver: 16 directory entries (32 MiB at 0xdffe000000) in
+every device, more for each sparse buffer. The shadow mapped nothing for them, so a GPU read
+there met unmapped host VA. Measured on Linux B, it did not fault: it stalled GR until the
+host's context-switch timeout (§8.4; [isolation-rules](../wiki/isolation-rules.md), "What the
+rules do not give").
+
+- Code: `ptcache.rs` `sparse_ranges`, `shadow.rs` "Sparse ranges", `hostmem.rs`
+  `alloc_sparse_fixed`. Guest test: `caraxes/tools/vk-sparse`.
+- Records: `/mnt/vmstore/caraxes/runs-2026-10-13/sparse/`.
+
+### 8.1 What counts as sparse in the guest's tree
+
+| Entry | Sparse VA |
+|---|---|
+| PD3, PD2, PD1 entry: no aperture, volatile | the entry's span (128 TiB, 256 GiB, 512 MiB) |
+| dual PDE: no aperture in either half, the big half volatile (the RM's `sparsePdeMulti`) | 2 MiB |
+| 64 KiB PTE: invalid, volatile | 64 KiB, less a valid 4 KiB PTE below it |
+| 4 KiB PTE: invalid, volatile, under an invalid 64 KiB PTE or without a big table | 4 KiB |
+
+Not the RM's states, so not mirrored: a dual PDE with the volatile bit beside a table in the other
+half. A valid 4 KiB PTE under a sparse 64 KiB PTE stays a leaf (`_mmuWalkResolveSubLevelConflicts`,
+mmu_walk.c:979-1101, never leaves both).
+
+### 8.2 The host mechanism
+
+`NV50_MEMORY_VIRTUAL` with `NVOS32_ALLOC_FLAGS_SPARSE` (nvos.h:1414-1418), fixed, lazy, by the
+device's unprivileged client. No privilege is checked on the path.
+
+| RM behaviour | Where |
+|---|---|
+| the range is sparsified at the allocation | `gvaspaceAlloc_IMPL`, gpu_vaspace.c:1394-1425 |
+| a map into the object leaves the rest sparse | `mmuWalkProcessPdes`, mmu_walk.c:434-466 |
+| an unmap returns the VA to sparse | `gvaspaceUnmap_IMPL`, gpu_vaspace.c:2084-2088 |
+| the free unmaps what is mapped in it and clears the sparse state | `_gvaspaceInternalFree`, gpu_vaspace.c:1565-1612, 4863-4868 |
+| the size is rounded up to the largest page the object may hold | `gvaspaceApplyDefaultAlignment_IMPL`, gpu_vaspace.c:1723-1738 |
+
+Granularity: 4 KiB. The shadow cuts each range so that nothing is rounded (`sparse_pieces`):
+
+| Piece | Page-size attribute | Maps it takes |
+|---|---|---|
+| whole 2 MiB units | default | 4 KiB, 64 KiB, 2 MiB |
+| 64 KiB aligned, inside one unit | default, forced 64 KiB alignment | 4 KiB, 64 KiB |
+| anything else | 4 KiB, forced 4 KiB alignment | 4 KiB |
+
+The reply's offset and size are checked; an object that came out larger is freed again.
+
+### 8.3 Exact, and not
+
+Exact:
+- Every sparse VA of the guest lies in a sparse host object, and nothing else does.
+- A leaf mapped over sparse VA goes into the sparse object; the way back is one unmap. No other VA
+  changes on either way.
+- A range the guest drops is freed with one call per object.
+
+Not exact, each counted on the `shadow: sparse:` line and in the VAS summary:
+
+| Case | What happens | Until |
+|---|---|---|
+| a sparse range arrives in a 2 MiB region that has a region object | the object is freed; the region's leaves are mapped again, each coalesced run in a virtual object of exactly its size (a single leaf in a per-leaf object), and are unmapped meanwhile | the leaves are mapped again (the time is on the line); once per region and VA space: the region is remembered (4096 at most) and gets no region object again |
+| part of a run in such a region is unmapped and turns sparse | the run's object still holds the VA: it is freed and the rest of the run mapped again around the sparse VA | the same |
+| a VA in a sparse object turns invalid, or a leaf cannot be mapped into it | the object is freed and made again around it; its other sparse VA faults and its leaves are unmapped meanwhile | the same sync ends |
+| the host refuses a piece (VA its own buffers hold) | halved down to 64 KiB, 16 times per sync; the refused piece is left unmapped and faults | the guest's ranges change |
+| set B, VA the layout cannot mirror, above 2^47, past 4096 objects | left out; faults | - |
+
+No case reads zero where the guest has a page or nothing.
+
+### 8.4 Measured (2026-10-13, records in `/mnt/vmstore/caraxes/runs-2026-10-13/sparse/`)
+
+Devices: e3560c64 (no mirror), 8dbc9777 (the mirror), b4e92960 (the mirror with run objects and
+remembered regions, §8.3).
+
+**Linux B, `vk-sparse`** (a 64 MiB sparse buffer; GPU copies and a compute shader over unbound
+and bound regions, a binding made over sparse VA and removed again):
+
+| | no mirror (e3560c64, run L1) | mirror (8dbc9777, L2; b4e92960, L4) |
+|---|---|---|
+| result | the first case, a copy from an unbound region, timed out in the guest | 14 of 14 pass, both |
+| host | Xid 109 `CTX SWITCH TIMEOUT` on the device's channel after 4.29 s; the host desktop froze | no line of the device's pid |
+| guest Xid | 0 | 0 |
+
+L2's VA space: 206 sparse entries (142 directory, 64 of 64 KiB) mirrored by 12 sparse objects
+over 0x16420000 bytes, 0 refused, 0 bytes left out, 67 leaves mapped into them, no region object
+replaced, no object cut. Never run `vk-sparse` on a device without the mirror (L1's stall).
+
+**Windows, Steel Nomad** (run S6, 8dbc9777; the census as on 2026-10-13 morning):
+- 30 and 26 entries per workload address space, each mirrored as one range ([0x4b10000,
+  0x6a00000) and [0x5310000, 0x6a00000)) by two sparse objects; 17 objects made, 15 freed with
+  the address spaces, 0 refused, 0 bytes left out, no object cut.
+- The run ended as before in the host Xid 31 at VA 0 (`GPC1 GPCCLIENT_GCC`, `FAULT_PTE`), about
+  4 min into the workload; that PTE is plain invalid, not sparse. No other host line.
+- Two address spaces wrote one sparse 64 KiB PTE (at 0x69b0000) three times in half a second,
+  into a region with up to 432 mapped leaves. 8dbc9777 replaced the region object by per-leaf
+  objects each time: 9 leaves unmapped for 0.8 to 0.9 ms, then 432 leaves for 23 and 33 ms. No
+  fault came of it in S6, but work in flight on those leaves would have faulted. b4e92960 keeps
+  such a region's runs in run objects and remembers the region.
+- Run S7 (b4e92960): the same census and mirror (17 objects made, 15 freed, 0 refused, 0 bytes
+  left out, no object cut), the same end in the Xid 31 at VA 0 after about 4 min, no other host
+  line. The 64 KiB PTE that comes and goes lies inside a run of the 432 leaves, so its run object
+  is still replaced when the page turns sparse, but as runs: 432 leaves unmapped for 0.8 and
+  1.2 ms (9 leaves: 1.0 ms). That window remains.
+
+**The cost.** With 8dbc9777 a leaf that shared a 2 MiB region with sparse VA got an object and a
+mapping of its own: 257 per-leaf objects in L2's VA space, 529 in each Vulkan process of the
+kick-smoke suite (about 2400 host RM calls per VA space over its life).
+
+**Linux B regression** (kick-smoke, run L3, 8dbc9777): modules, the desktop, vkcube on Wayland
+and X11, NVENC and NVDEC, vkcube beside the NVENC holder, Sunshine and the Moonlight stream
+pass, 0 guest Xid, 0 host lines. glmark2 `[build]` is not bound by the GPU here (10 % use at
+2900 FPS) but by the round trips, and moves with the host's load:
+
+| run | device | host load (1 min) | glmark2 `[build]`, three runs (FPS) | vkcube 300 frames |
+|---|---|---|---|---|
+| A1 | e3560c64 | 16 to 27 | 3556, 3402, 2176 | 6.3 s |
+| A2 | e3560c64 | 11 to 12 | 1743, 2588, 2935 | 5.9 s |
+| B2 | 8dbc9777 | 7 | 2527, 2930, 2645 | 6.0 s |
+| B3 | 8dbc9777 | 6 | 3666, 3499, 3238 | 5.8 s |
+| B1 | 8dbc9777 | 19 to 15 | 1127, 675, 74 | 16.8 s |
+| L3 | 8dbc9777 | about 15 | 27 | - |
+
+Not run with b4e92960: kick-smoke (queued as L5, cancelled). Not run with either mirror device:
+the Windows D3D11 stages and Heaven, the nova and nouveau guests.
+
+Unexplained: B1 and L3. Both are the mirror's and both ran on a loaded host. The shadow did
+little in them (B1: 105 ms of apply in the 35 s of glmark2; no GL process has a sparse entry;
+per doorbell the device held its lock 49 us in B1 against 29 to 37 us in A2 and B3), and one
+run of the old device under the same load (A1) was not slow. An A/B on a quiet host with a
+fixed load would settle whether the mirror plays a part.

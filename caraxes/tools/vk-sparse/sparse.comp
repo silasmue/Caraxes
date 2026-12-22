@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
+// vk-sparse: read or write `n` words of the sparse buffer from word `base` in a shader.
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Sparse { uint s[]; };
+layout(set = 0, binding = 1) buffer Out { uint o[]; };
+layout(push_constant) uniform Pc { uint base; uint n; uint write; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    if (pc.write != 0u) {
+        s[pc.base + i] = 0xC0DE0000u + i;
+    } else {
+        o[i] = s[pc.base + i];
+    }
+}

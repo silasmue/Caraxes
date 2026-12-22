@@ -652,6 +652,9 @@ impl OsEvent {
 /// The status of an RM call made after the teardown (`NV_ERR_INVALID_STATE`): answered
 /// without an ioctl.
 pub const CLOSED: Status = 0x40;
+/// The status of a sparse object the RM made larger than asked ([`HostMemory::alloc_sparse_fixed`]):
+/// no RM status code, the object is already freed again.
+pub const SPARSE_MISFIT: Status = 0xFFFF_FFFD;
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -1607,6 +1610,75 @@ impl HostMemory {
             )
         };
         self.alloc_object(device, sys::NV50_MEMORY_VIRTUAL, bytes, what)
+    }
+
+    /// Allocate a **sparse** `NV50_MEMORY_VIRTUAL` fixed at `[va, va + size)` inside
+    /// `vaspace` (`NVOS32_ALLOC_FLAGS_SPARSE`, nvos.h:1414-1418): the RM sparsifies the
+    /// range at once (`gvaspaceAlloc_IMPL`, gpu_vaspace.c:1394-1425, `mmuWalkSparsify`), so
+    /// an unmapped VA in it reads zero and drops a write without a fault. A map into the
+    /// object leaves the rest sparse, an unmap returns its VA to sparse (`gvaspaceUnmap_IMPL`,
+    /// gpu_vaspace.c:2084-2088), and the free clears the sparse state (`mmuWalkUnmap` in
+    /// `_gvaspaceReleaseUnreservedPTEs`, gpu_vaspace.c:4863-4868). No privilege is checked on
+    /// the path (`stdmemValidateParams`, `virtmemAllocResources`).
+    ///
+    /// The page-size attribute follows the range, because the RM rounds a size up to the
+    /// largest page it may map there (`gvaspaceApplyDefaultAlignment_IMPL`,
+    /// gpu_vaspace.c:1723-1738) and more than the guest's range must never be sparse:
+    /// - whole 2 MiB units: `PAGE_SIZE_DEFAULT` (the RM takes 2 MiB as the largest page for a
+    ///   size of 2 MiB and more, `memmgrDeterminePageSize_IMPL`): 4 KiB, 64 KiB and 2 MiB maps;
+    /// - 64 KiB aligned, under 2 MiB: `PAGE_SIZE_DEFAULT` at a forced 64 KiB alignment: 4 KiB
+    ///   and 64 KiB maps;
+    /// - anything else: `PAGE_SIZE_4KB` at a forced 4 KiB alignment: 4 KiB maps.
+    ///
+    /// `LAZY` keeps the RM from reserving page-table memory for the whole range at 4 KiB
+    /// pages (`gvaspaceReserveMempool_IMPL`, gpu_vaspace.c:5063-5066; 512 MiB for a 256 GiB
+    /// directory entry): tables are made when a leaf is mapped. The reply's offset and size
+    /// are checked against the request; an object that came out larger is freed again and
+    /// [`SPARSE_MISFIT`] returned.
+    pub fn alloc_sparse_fixed(&mut self, vaspace: u32, va: u64, size: u64) -> Result<u32, Status> {
+        const BIG: u64 = 0x1_0000;
+        const HUGE: u64 = 2 << 20;
+        let aligned = |g: u64| va % g == 0 && size % g == 0;
+        let (page_attr, align) = if size == 0 || !aligned(0x1000) {
+            return Err(0x1f); // NV_ERR_INVALID_ARGUMENT
+        } else if aligned(HUGE) {
+            (sys::NVOS32_ATTR_PAGE_SIZE_DEFAULT, None)
+        } else if aligned(BIG) && size < HUGE {
+            (sys::NVOS32_ATTR_PAGE_SIZE_DEFAULT, Some(BIG))
+        } else {
+            (sys::NVOS32_ATTR_PAGE_SIZE_4KB, Some(0x1000))
+        };
+        let mut p = sys::NV_MEMORY_ALLOCATION_PARAMS::default();
+        p.owner = OWNER_TAG;
+        p.type_ = sys::NVOS32_TYPE_IMAGE as u32;
+        p.flags = sys::NVOS32_ALLOC_FLAGS_VIRTUAL as u32
+            | sys::NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE
+            | sys::NVOS32_ALLOC_FLAGS_SPARSE
+            | sys::NVOS32_ALLOC_FLAGS_LAZY;
+        if let Some(a) = align {
+            p.flags |= sys::NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
+            p.alignment = a;
+        }
+        p.attr = nvos32_attr::LOCATION.set(sys::NVOS32_ATTR_LOCATION_PCI as u32)
+            | nvos32_attr::PAGE_SIZE.set(page_attr);
+        p.size = size;
+        p.offset = va;
+        p.hVASpace = vaspace;
+        let device = self.device();
+        // SAFETY: plain-data alloc params viewed as bytes for the escape ABI; RM writes the
+        // VA and the size it took back (virtual_mem.c:608-609).
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                &mut p as *mut _ as *mut u8,
+                std::mem::size_of::<sys::NV_MEMORY_ALLOCATION_PARAMS>(),
+            )
+        };
+        let h = self.alloc_object(device, sys::NV50_MEMORY_VIRTUAL, bytes, "shadow-virtual-sparse")?;
+        if p.offset != va || p.size != size {
+            let _ = self.free_object(h);
+            return Err(SPARSE_MISFIT);
+        }
+        Ok(h)
     }
 
     /// `NV50_MEMORY_VIRTUAL` of `size` bytes (4 KiB pages, 4 KiB aligned) wherever the VA
