@@ -606,7 +606,9 @@ mod tests {
             let _g = lock_with_stats(&m, "test: tagged", true);
             tag_with_stats(true, || "rpc GSP_RM_CONTROL 0x90f10106".into());
             tag_with_stats(true, || "build chid 4".into());
-            std::thread::sleep(Duration::from_millis(6));
+            // The list is the whole process's: longer than the holds of the tests beside this
+            // one, which a loaded machine stretches to tens of milliseconds.
+            std::thread::sleep(Duration::from_millis(200));
         }
         work_with_stats(true, "test-rpc", "GSP_RM_ALLOC class 0xc46f".into(), Duration::from_millis(3));
         work_with_stats(true, "test-rpc", "GSP_RM_ALLOC class 0xc46f".into(), Duration::from_millis(5));

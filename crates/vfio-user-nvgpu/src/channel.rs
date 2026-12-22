@@ -4584,6 +4584,8 @@ fn reduce(op: u32, unsigned: bool, old: u32, p: u32) -> u32 {
 mod tests {
     use super::*;
 
+    mod hostile;
+
     const TURING_CHANNEL_GPFIFO_A: u32 = 0xC46F;
     const TURING_DMA_COPY_A: u32 = 0xC5B5;
     const GP100_UVM_SW: u32 = 0xC076;

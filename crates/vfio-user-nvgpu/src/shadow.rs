@@ -3441,6 +3441,8 @@ impl ShadowVas {
 mod tests {
     use super::*;
 
+    mod hostile;
+
     const BASE: u64 = 0x1_0000_0000;
     const END: u64 = 0x2_0000_0000;
 

@@ -4262,6 +4262,25 @@ pub(crate) mod tests {
         )
     }
 
+    impl BootModel {
+        /// The bytes held of a request whose continuation records are awaited.
+        pub(crate) fn pending_bytes(&self) -> usize {
+            self.pending.as_ref().map_or(0, |(m, _)| m.payload.len())
+        }
+
+        pub(crate) fn queues_linked(&self) -> bool {
+            self.queues.is_some()
+        }
+
+        /// Whether the linked queues were given up.
+        pub(crate) fn queue_failed(&self) -> bool {
+            self.queues.as_ref().is_some_and(|q| match q.v2() {
+                Some(v2) => v2.failed.is_some(),
+                None => q.failed.is_some(),
+            })
+        }
+    }
+
     pub(crate) fn break_host_reply_page(b: &mut BootModel, index: usize) {
         b.pages[index] = 0xdead_0000_0000;
     }
@@ -4857,7 +4876,7 @@ pub(crate) mod tests {
     /// the WPR meta at 0x769c000, the libos init arguments at 0x769d000, RMARGS
     /// (`GSP_ARGUMENTS_CACHED`) at 0x769e000, and the 129-page shared queue buffer at
     /// 0x88a00000 with the page table and the v2 command-queue header.
-    fn guest_615(tag: &str) -> (GuestMemory, std::path::PathBuf) {
+    pub(crate) fn guest_615(tag: &str) -> (GuestMemory, std::path::PathBuf) {
         use std::io::Write;
         const RUN: &str = "../../caraxes/runs/guest-driver-2026-09-24/615.71.09/unlinked";
         let read = |f: &str| std::fs::read(format!("{RUN}/{f}")).unwrap();
@@ -4884,7 +4903,7 @@ pub(crate) mod tests {
     /// Booter-Load of the Turing boot model with the libos arguments in the GSP mailboxes
     /// and the WPR meta in SEC2's, as `kgspBootstrap_TU102` of 615 drives it
     /// (kernel_gsp_tu102.c:429-437).
-    fn booter_load(b: &mut BootModel, mem: &GuestMemory) -> Vec<String> {
+    pub(crate) fn booter_load(b: &mut BootModel, mem: &GuestMemory) -> Vec<String> {
         let (gsp, sec2) = (0x0011_0000u64, 0x0084_0000u64);
         b.write32(gsp + falcon::MAILBOX0, 0x0769_d000, mem);
         b.write32(gsp + falcon::MAILBOX1, 0, mem);
@@ -5066,9 +5085,9 @@ pub(crate) mod tests {
         pub(crate) sequence: u32,
     }
 
-    const CMD_HEAD: u64 = 0x0011_0C00;
+    pub(crate) const CMD_HEAD: u64 = 0x0011_0C00;
     const MSGQ_HEAD: u64 = 0x0011_0C80;
-    const MSGQ_TAIL: u64 = 0x0011_0C84;
+    pub(crate) const MSGQ_TAIL: u64 = 0x0011_0C84;
 
     impl Guest615 {
         /// The captured 615 guest booted against a device that lets the guest choose: the
@@ -5301,7 +5320,7 @@ pub(crate) mod tests {
     /// The operational-event import as the first 615 boot sent it, through the queue
     /// (header 32 bytes at [`GOE_HEADER`], 256 records of 64 bytes, vardata 0x1000); returns
     /// the client.
-    fn goe_import(g: &mut Guest615) -> u32 {
+    pub(crate) fn goe_import(g: &mut Guest615) -> u32 {
         let (c, d, s) = (0xc1e0_0007u32, 0xcaf0_0000u32, 0xcaf0_0001u32);
         let am = |h: u32, len: u64, pfn: u64| {
             let mut p = vec![0u8; crate::gspmem::AM_LAYOUT_610.ptes + 8];
@@ -5765,7 +5784,7 @@ pub(crate) mod tests {
         assert_eq!(b.fb.private_refused(), 2);
     }
 
-    fn memfd_model(defer: bool) -> (BootModel, u64, crate::bar2area::SharedView) {
+    pub(crate) fn memfd_model(defer: bool) -> (BootModel, u64, crate::bar2area::SharedView) {
         memfd_model_with_store(defer, None)
     }
 
