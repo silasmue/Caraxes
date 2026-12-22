@@ -206,6 +206,13 @@ impl FbLayout {
         out
     }
 
+    /// The device's carve-out `[start, end)` at the top of the reservation. The guest's kernel
+    /// writes parts of it through BAR2 and PRAMIN (the BAR1 root, its tables), so it is not
+    /// private to those; no engine has business there (`FakeFb::set_carve_out`).
+    pub fn carve_out(&self) -> Option<(u64, u64)> {
+        self.reservation.map(|(_, end)| (end - CARVE_OUT, end))
+    }
+
     /// The same layout with its usable FB given to the guest as compressible (`on`) or not.
     /// In 1:1 comptag mode a page's comptag line follows from its physical address
     /// (compression.rs), so only a reservation can be: its lines are this VM's alone. Set
@@ -1306,6 +1313,9 @@ pub struct FakeFb {
     /// guest BAR access or BAR table there is refused ([`Self::bar_access`], the PRAMIN
     /// window in boot.rs, the BAR2 memfd), and counted.
     private: Vec<(u64, u64)>,
+    /// The carve-out with the BAR roots ([`FbLayout::carve_out`]): refused to the engines as
+    /// the private pages are, open to the guest's BARs and PRAMIN.
+    carve_out: Option<(u64, u64)>,
     private_refused: Cell<u64>,
 }
 
@@ -1341,6 +1351,7 @@ impl FakeFb {
             device_ce: None,
             mmu_v3: false,
             private: Vec::new(),
+            carve_out: None,
             private_refused: Cell::new(0),
         }
     }
@@ -1353,8 +1364,20 @@ impl FakeFb {
         self.private = private;
     }
 
-    /// Whether `[pa, pa + len)` touches the device's private pages.
+    /// See [`FakeFb::carve_out`] (`FbLayout::carve_out`).
+    pub fn set_carve_out(&mut self, range: Option<(u64, u64)>) {
+        self.carve_out = range;
+    }
+
+    /// Whether `[pa, pa + len)` touches pages no engine access of the guest may reach: the
+    /// device's private pages and the carve-out with the BAR roots.
     pub fn private_overlaps(&self, pa: u64, len: u64) -> bool {
+        let end = pa.saturating_add(len.max(1));
+        self.bar_private_overlaps(pa, len) || self.carve_out.is_some_and(|(b, e)| pa < e && b < end)
+    }
+
+    /// The same for a guest BAR or PRAMIN access: the private pages alone.
+    pub fn bar_private_overlaps(&self, pa: u64, len: u64) -> bool {
         let end = pa.saturating_add(len.max(1));
         self.private.iter().any(|&(b, e)| pa < e && b < end)
     }
@@ -2064,7 +2087,7 @@ impl FakeFb {
         owner: &std::sync::Arc<dyn RecordRevoke>,
     ) -> Option<std::sync::Arc<dyn SharedWindow>> {
         let end = pa.checked_add(len as u64)?;
-        if end > self.size || self.private.iter().any(|&(b, e)| pa < e && b < end) {
+        if end > self.size || self.private_overlaps(pa, len as u64) {
             return None;
         }
         let (first, last) = (pa / PAGE, end.div_ceil(PAGE));
@@ -2689,7 +2712,7 @@ impl FakeFb {
         self.bar_tlb_stats.set((h, m + 1, f));
         let (t, pages) = self.walk_pages(root, va & !0xFFF);
         // A guest BAR table in the private pages is no table (their words are host PAs).
-        let t = if pages.iter().any(|p| self.private_overlaps(p << 12, 0x1000)) {
+        let t = if pages.iter().any(|p| self.bar_private_overlaps(p << 12, 0x1000)) {
             Target::Unmapped { level: 0 }
         } else {
             t
@@ -2773,7 +2796,7 @@ impl FakeFb {
     ) -> Target {
         let t = self.bar_translate(root, va);
         match t {
-            Target::Fb(pa) if self.private_overlaps(pa, data.len() as u64) => {
+            Target::Fb(pa) if self.bar_private_overlaps(pa, data.len() as u64) => {
                 self.note_private_refused();
                 if !write {
                     data.fill(0);
@@ -3302,6 +3325,41 @@ mod tests {
             assert_eq!(fb.write_guest(pa, &b), ok, "{pa:#x}");
             assert_eq!(fb.read_guest(pa, &mut b), ok, "{pa:#x}");
         }
+    }
+
+    /// The carve-out with the BAR roots: the guest's BARs reach it, its engines do not.
+    #[test]
+    fn the_carve_out_is_open_to_the_bars_and_closed_to_the_engines() {
+        const MIB: u64 = 1 << 20;
+        let l = FbLayout::reserved(1 << 30, 8 << 30, 0x4000_0000, 0x8000_0000).unwrap();
+        assert_eq!(l.carve_out(), Some((0x8000_0000 - 2 * MIB, 0x8000_0000)));
+        assert_eq!(l.carve_out().unwrap().0, l.bar_roots().unwrap().0);
+        assert_eq!(l.carve_out().unwrap().0, l.usable().unwrap().1);
+
+        let mut fb = FakeFb::new(1 << 20);
+        fb.set_private(vec![(0xF_0000, 0x10_0000)]);
+        fb.set_carve_out(Some((0xE_0000, 0x10_0000)));
+        let vid = |a: u64| ((a >> 12) << 8) | 0b010;
+        let pte = |a: u64| ((a >> 12) << 8) | 1;
+        // The BAR1 root and one more table lie in the carve-out, as the device places them.
+        let (root, pd2, pd1, pd0, pt) = (0xE_1000, 0x11000, 0x12000, 0x13000, 0xE_2000);
+        fb.write_u64(root, vid(pd2));
+        fb.write_u64(pd2, vid(pd1));
+        fb.write_u64(pd1, vid(pd0));
+        fb.write_u64(pd0 + 8, vid(pt));
+        fb.write_u64(pt + 8, pte(0xE_1000));
+        let mem = GuestMemory::new();
+        let mut d = [0u8; 8];
+        assert_eq!(fb.bar_access(&mem, root, 0x1000, &mut d, false), Target::Fb(0xE_1000));
+        assert_eq!(u64::from_le_bytes(d), vid(pd2));
+        fb.bar_access(&mem, root, 0x1008, &mut d, true);
+        assert_eq!(fb.read_u64(0xE_1008), Some(vid(pd2)));
+        assert_eq!(fb.private_refused(), 0);
+        for (pa, ok) in [(0xD_FFF8, true), (0xD_FFFC, false), (0xE_0000, false), (0xE_FFF8, false), (0xF_0000, false)] {
+            assert_eq!(fb.write_guest(pa, &[0; 8]), ok, "{pa:#x}");
+            assert_eq!(fb.read_guest(pa, &mut d), ok, "{pa:#x}");
+        }
+        assert_eq!(fb.read_u64(root), Some(vid(pd2)));
     }
 
     /// The BAR2 memfd's drift check: a GPU engine's write to VRAM behind a mapped page (the

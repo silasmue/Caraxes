@@ -387,6 +387,7 @@ impl BootModel {
         // The device's private pages (the owned-GFXP slots and devce.rs `PRIVATE_AT`) are no
         // guest memory for BAR accesses either, as for the software CE and the shadow.
         self.fb.set_private(self.layout.private_ranges());
+        self.fb.set_carve_out(self.layout.carve_out());
         let r = self.regs;
         self.intr = IntrTree::new(r.intr_tree, r.intr_tree_size).with_shared(shared.clone());
         let clock = hm.lock().unwrap().gpu_clock().map_err(|e| format!("physical GPU clock: {e}"))?;
@@ -2077,7 +2078,7 @@ impl BootModel {
             let mut b = [0u8; 4];
             if (self.bar0_window >> 24) & 3 == 0 {
                 let pa = self.pramin_pa(off);
-                if self.fb.private_overlaps(pa, 4) {
+                if self.fb.bar_private_overlaps(pa, 4) {
                     private_refused_line(self.fb.note_private_refused(), pa);
                 } else {
                     self.fb.read(pa, &mut b);
@@ -2162,7 +2163,7 @@ impl BootModel {
         if self.in_pramin(off) {
             if (self.bar0_window >> 24) & 3 == 0 {
                 let pa = self.pramin_pa(off);
-                if self.fb.private_overlaps(pa, 4) {
+                if self.fb.bar_private_overlaps(pa, 4) {
                     private_refused_line(self.fb.note_private_refused(), pa);
                     notes.push(format!(
                         "pramin write at {pa:#x} REFUSED: the device's private pages"

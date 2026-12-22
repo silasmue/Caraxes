@@ -4777,6 +4777,13 @@ mod tests {
             .notes
             .iter()
             .any(|l| l.contains("the device's private pages")));
+        // So is a leaf into the carve-out with the BAR roots.
+        fb.set_private(Vec::new());
+        fb.set_carve_out(Some((x + 0x1000, x + 0x4000)));
+        let plan = ShadowFront::new(root)
+            .plan(&fb, &mem, BASE, END, 1, &[], &[])
+            .unwrap();
+        assert_eq!((plan.want, plan.refused_now), (1, 3));
     }
 
     /// The slot VA window is never mirrored: a guest leaf there is refused by name.
