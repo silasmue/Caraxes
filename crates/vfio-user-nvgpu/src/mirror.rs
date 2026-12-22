@@ -6832,6 +6832,19 @@ impl Mirror {
             return Some((sys::NV_ERR_INVALID_STATE as u32,
                 "owned GFXP cleanup is quarantined; scheduling enable refused".into()));
         }
+        // Taking the channels off their engines waits as a PREEMPT does: in steps first
+        // (limits.rs).
+        let step = crate::limits::preempt_step();
+        if disable && !only_scheduling && !step.is_zero() {
+            self.schedule_hosts(&hosts, true, true);
+            let tsgs: std::collections::BTreeSet<u32> = hosts
+                .iter()
+                .filter_map(|(chid, _)| self.tsgs.get(&self.channels.get(chid)?.tsg).map(|t| t.handle))
+                .collect();
+            for t in tsgs {
+                self.preempt_host_tsg(t, crate::limits::PREEMPT_LIMIT, step);
+            }
+        }
         Some(self.schedule_hosts(&hosts, disable, only_scheduling))
     }
 

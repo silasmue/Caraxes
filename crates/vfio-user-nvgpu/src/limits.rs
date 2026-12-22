@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! What one VM may take of the host at most (docs/vfio/host-resources.md §"The VM's share").
+//! What one VM may take of the host at most (docs/vfio/host-resources.md §8).
 //! The host driver gives every client the same card: its channel IDs, the GSP heap, the
 //! runlists, its locks. A device that passes on whatever its guest asks for lets one guest use
 //! them up for the desktop and for every other VM.
