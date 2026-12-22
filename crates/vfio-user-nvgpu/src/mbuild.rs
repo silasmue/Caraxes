@@ -104,6 +104,20 @@ pub struct BuildStats {
     /// First doorbell to commit per committed build, in us: GR channels, other engines.
     pub gr_us: Vec<u64>,
     pub other_us: Vec<u64>,
+    /// The parts of a graphics channel's build, in us: the first doorbell to the worker's
+    /// start (the root's plans before it), the host's part.
+    pub gr_queue_us: Vec<u64>,
+    pub gr_host_us: Vec<u64>,
+}
+
+/// The median and the longest of `v` (us), in ms.
+fn p50_max(v: &[u64]) -> (f64, f64) {
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    (s[s.len() / 2] as f64 / 1000.0, s[s.len() - 1] as f64 / 1000.0)
 }
 
 fn ms(ns: u64) -> u64 {
@@ -124,6 +138,15 @@ impl BuildStats {
         self.first_ring_max_ns = self.first_ring_max_ns.max(since_first.as_nanos() as u64);
     }
 
+    /// A finished build's parts, for a graphics channel: until the worker started it, and
+    /// on the host.
+    pub fn steps(&mut self, gr: bool, queue: Duration, host: Duration) {
+        if gr {
+            self.gr_queue_us.push(queue.as_micros() as u64);
+            self.gr_host_us.push(host.as_micros() as u64);
+        }
+    }
+
     /// One committed build's time from its first doorbell to the commit.
     pub fn first_ring(&mut self, gr: bool, since_first: Duration) {
         let us = since_first.as_micros() as u64;
@@ -135,18 +158,12 @@ impl BuildStats {
     /// the channel's first doorbell (no spare channels are kept: the host RM calls of a GR
     /// build take about 10 ms, C82), so N is 0.
     pub fn gr_line(&self) -> String {
-        let pq = |v: &[u64]| -> (f64, f64) {
-            if v.is_empty() {
-                return (0.0, 0.0);
-            }
-            let mut s = v.to_vec();
-            s.sort_unstable();
-            (s[s.len() / 2] as f64 / 1000.0, s[s.len() - 1] as f64 / 1000.0)
-        };
-        let (g50, gmax) = pq(&self.gr_us);
-        let (o50, omax) = pq(&self.other_us);
+        let (g50, gmax) = p50_max(&self.gr_us);
+        let (o50, omax) = p50_max(&self.other_us);
+        let (q50, qmax) = p50_max(&self.gr_queue_us);
+        let (h50, hmax) = p50_max(&self.gr_host_us);
         format!(
-            "GR channel build: 0 from spare, {} built at doorbell, time p50 {g50:.1} ms / max {gmax:.1} ms (first doorbell to commit); other engines {}, p50 {o50:.1} ms / max {omax:.1} ms",
+            "GR channel build: 0 from spare, {} built at doorbell, time p50 {g50:.1} ms / max {gmax:.1} ms (first doorbell to commit); other engines {}, p50 {o50:.1} ms / max {omax:.1} ms; of a GR build: behind the root's plans p50 {q50:.1} ms / max {qmax:.1} ms, host p50 {h50:.1} ms / max {hmax:.1} ms",
             self.gr_us.len(),
             self.other_us.len(),
         )

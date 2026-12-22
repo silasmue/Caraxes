@@ -1769,6 +1769,7 @@ impl HostMemory {
             size,
             page_bytes,
             force_align,
+            false,
             "shadow-virtual-fixed",
         )
     }
@@ -1777,7 +1778,15 @@ impl HostMemory {
     /// as `gfxp-virtual`: the teardown fails closed while one is live (its context may still
     /// reference the slot's pages in the reservation).
     pub fn alloc_gfxp_virtual(&mut self, vaspace: u32, va: u64, size: u64) -> Result<u32, Status> {
-        self.alloc_virtual_fixed_as(vaspace, va, size, Some(0x1000), false, "gfxp-virtual")
+        self.alloc_virtual_fixed_as(vaspace, va, size, Some(0x1000), false, false, "gfxp-virtual")
+    }
+
+    /// A placeholder that only holds `[va, va + size)` and is never mapped: 4 KiB pages, on any
+    /// 4 KiB boundary, and lazy, so the RM makes no page tables for it
+    /// (`gvaspaceAlloc_IMPL`, gpu_vaspace.c:1274 of 620.85.02). Otherwise it reserves the
+    /// tables of the whole range at the allocation and clears every entry at the free.
+    pub fn alloc_placeholder(&mut self, vaspace: u32, va: u64, size: u64) -> Result<u32, Status> {
+        self.alloc_virtual_fixed_as(vaspace, va, size, Some(0x1000), true, true, "shadow-virtual-fixed")
     }
 
     fn alloc_virtual_fixed_as(
@@ -1787,6 +1796,7 @@ impl HostMemory {
         size: u64,
         page_bytes: Option<u64>,
         force_align: bool,
+        lazy: bool,
         what: &'static str,
     ) -> Result<u32, Status> {
         let (page_attr, attr2) = match page_bytes {
@@ -1803,6 +1813,9 @@ impl HostMemory {
         if force_align {
             p.flags |= sys::NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
             p.alignment = page_bytes.unwrap_or(0x1000);
+        }
+        if lazy {
+            p.flags |= sys::NVOS32_ALLOC_FLAGS_LAZY;
         }
         p.attr = nvos32_attr::LOCATION.set(sys::NVOS32_ATTR_LOCATION_PCI as u32)
             | nvos32_attr::PAGE_SIZE.set(page_attr);

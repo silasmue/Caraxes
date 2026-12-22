@@ -354,6 +354,11 @@ pub trait ShadowHost: crate::zcull::Host {
         page_bytes: Option<u64>,
         force_align: bool,
     ) -> Result<u32, u32>;
+    /// A placeholder of the fence at exactly `[va, va + size)` on 4 KiB boundaries, never mapped
+    /// (hostmem.rs `alloc_placeholder`).
+    fn alloc_placeholder(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32> {
+        self.alloc_virtual_fixed(vas, va, size, Some(0x1000), true)
+    }
     /// A sparse `NV50_MEMORY_VIRTUAL` at exactly `[va, va + size)` (hostmem.rs
     /// `alloc_sparse_fixed`): its unmapped VA reads zero without a fault.
     fn alloc_sparse_fixed(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32>;
@@ -399,6 +404,9 @@ impl ShadowHost for HostMemory {
     ) -> Result<u32, u32> {
         HostMemory::alloc_virtual_fixed(self, vas, va, size, page_bytes, force_align)
     }
+    fn alloc_placeholder(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32> {
+        HostMemory::alloc_placeholder(self, vas, va, size)
+    }
     fn alloc_sparse_fixed(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32> {
         HostMemory::alloc_sparse_fixed(self, vas, va, size)
     }
@@ -436,6 +444,9 @@ impl ShadowHost for HostMemory {
         HostMemory::pte_info(self, vas, va)
     }
 }
+
+/// A plan that takes the worker this long gets a line with its host calls.
+pub const SLOW_PLAN: Duration = Duration::from_millis(20);
 
 /// The kinds of host RM call the shadow makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -493,7 +504,7 @@ impl RmCalls {
         self.n.iter().sum()
     }
 
-    fn since(&self, before: &RmCalls) -> RmCalls {
+    pub fn since(&self, before: &RmCalls) -> RmCalls {
         let mut d = RmCalls::default();
         for i in 0..KINDS {
             d.n[i] = self.n[i] - before.n[i];
@@ -1517,8 +1528,6 @@ pub struct ShadowVas {
     /// ([`Self::fence_carve_many`]), and the regions carved that way.
     pub fence_batched: u64,
     pub fence_batch_regions: u64,
-    /// Fence pieces split at 2 MiB boundaries ([`Self::fence_piece`]).
-    pub fence_split: u64,
     /// Fence lines for the next sync's notes.
     fence_notes: Vec<String>,
     /// Set by the teardown: freed regions are not fenced again.
@@ -1665,10 +1674,10 @@ impl ShadowVas {
         Ok(sv)
     }
 
-    /// Hold `[lo, hi)` with one placeholder virtual object (small pages, no mapping).
+    /// Hold `[lo, hi)` with one placeholder virtual object (no mapping, no page tables).
     pub fn fence_up<H: ShadowHost>(&mut self, h: &mut H, lo: u64, hi: u64) -> Result<(), u32> {
         self.fence_span = Some((lo, hi));
-        let hd = h.alloc_virtual_fixed(self.vas, lo, hi - lo, None, false)?;
+        let hd = h.alloc_placeholder(self.vas, lo, hi - lo)?;
         self.fence.insert(lo, (hi, hd));
         Ok(())
     }
@@ -1797,35 +1806,11 @@ impl ShadowVas {
         }
     }
 
+    /// Hold `[lo, hi)` again. A placeholder with page tables cost the host about 5 ms to make and
+    /// 10 ms to free for the fence's 512 MiB, at every carve: 130 ms in the first plan of a
+    /// Windows D3D device's VAS, which its first channel waits for (2026-12-22).
     fn fence_piece<H: ShadowHost>(&mut self, h: &mut H, lo: u64, hi: u64) {
-        // A long piece with an end off a 2 MiB boundary is split there: the unaligned ends
-        // hold 4 KiB pages, the aligned middle default pages. One 4 KiB-page object over
-        // hundreds of MiB (the fence's tail after a carve) cost 0.4-0.7 ms to free and about
-        // 0.16 ms to allocate on the host, at every carve (C82).
-        let (a, b) = ((lo + REGION - 1) & !(REGION - 1), hi & !(REGION - 1));
-        if a < b && (lo != a || hi != b) {
-            if lo < a {
-                self.fence_piece_one(h, lo, a);
-            }
-            self.fence_piece_one(h, a, b);
-            if b < hi {
-                self.fence_piece_one(h, b, hi);
-            }
-            self.fence_split += 1;
-            return;
-        }
-        self.fence_piece_one(h, lo, hi);
-    }
-
-    fn fence_piece_one<H: ShadowHost>(&mut self, h: &mut H, lo: u64, hi: u64) {
-        // A piece not on 2 MiB boundaries holds 4 KiB pages at a forced 4 KiB alignment
-        // (a default-page object there is refused, hostmem.rs `alloc_virtual_fixed`).
-        let (page, force) = if lo % REGION == 0 && hi % REGION == 0 {
-            (None, false)
-        } else {
-            (Some(0x1000), true)
-        };
-        match h.alloc_virtual_fixed(self.vas, lo, hi - lo, page, force) {
+        match h.alloc_placeholder(self.vas, lo, hi - lo) {
             Ok(hd) => {
                 self.fence.insert(lo, (hi, hd));
             }
@@ -1848,7 +1833,6 @@ impl ShadowVas {
             fence_stats: (0, 0, 0),
             fence_batched: 0,
             fence_batch_regions: 0,
-            fence_split: 0,
             fence_notes: Vec::new(),
             tearing_down: false,
             fence_b: Vec::new(),
@@ -3547,16 +3531,15 @@ impl ShadowVas {
     }
 
     /// The fence's work for the summary: pieces freed for regions (of them in batched carves),
-    /// ranges put back, placeholders refused, pieces split at 2 MiB, pieces live.
+    /// ranges put back, placeholders refused, pieces live.
     fn fence_line(&self) -> String {
         format!(
-            "; fence: {} piece(s) freed ({} in batched carves of {} region(s)), {} put back, {} refused, {} split at 2 MiB, {} live",
+            "; fence: {} piece(s) freed ({} in batched carves of {} region(s)), {} put back, {} refused, {} live",
             self.fence_stats.0,
             self.fence_batched,
             self.fence_batch_regions,
             self.fence_stats.1,
             self.fence_stats.2,
-            self.fence_split,
             self.fence.len()
         )
     }
@@ -4671,8 +4654,7 @@ mod tests {
         // The set-B carve and one batched carve: 2 frees; 40 leaf objects, the pieces
         // around set B (2) and 41 gaps.
         assert_eq!(frees, 2, "one free per fence piece, not per leaf");
-        // Splits at 2 MiB boundaries add at most two pieces per long piece.
-        assert!(allocs <= 40 + 2 + 41 + 4, "{allocs} allocations");
+        assert_eq!(allocs, 40 + 2 + 41);
         assert_eq!(s.fence_batch_regions, 1);
         assert_eq!(s.fence_batched, 1);
         let fence = fence_cover(&s);

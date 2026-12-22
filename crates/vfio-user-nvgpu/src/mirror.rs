@@ -1826,6 +1826,8 @@ struct BuildOut {
     gfxp: Option<Result<OwnedGfxp, (Option<OwnedGfxp>, String)>>,
     preempt: Option<crate::preempt::Applied>,
     notes: Vec<String>,
+    /// When the worker started the build and how long the host took.
+    started: Instant,
     host: std::time::Duration,
 }
 
@@ -1891,7 +1893,8 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                 gfxp: None,
                 preempt: None,
                 notes,
-                host: t0.elapsed(),
+                started: t0,
+        host: t0.elapsed(),
             }
         }
     };
@@ -2116,6 +2119,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
         gfxp,
         preempt,
         notes,
+        started: t0,
         host: t0.elapsed(),
     }
 }
@@ -4765,6 +4769,7 @@ impl Mirror {
             return None;
         };
         self.build_stats.host(out.host);
+        self.build_stats.steps(pb.graphics, out.started.saturating_duration_since(pb.since), out.host);
         notes.extend(out.notes);
         if let Some((handle, made)) = out.tsg {
             let t = self.tsgs.entry(key).or_insert(HostTsg {
@@ -8593,7 +8598,17 @@ impl ShadowWorker {
                                 .collect();
                             match spaces.get_mut(&plan.root) {
                                 Some(sv) => {
+                                    let calls = sv.calls;
                                     let (changed, n) = sv.apply(&hm, &plan, &descs);
+                                    if busy0.elapsed() >= crate::shadow::SLOW_PLAN {
+                                        crate::guest_log!(
+                                            "shadow worker: a plan of root {:#x} took {} ms ({} before it): {}",
+                                            plan.root,
+                                            busy0.elapsed().as_millis(),
+                                            if calls.total() == 0 { "nothing" } else { "others" },
+                                            sv.calls.since(&calls).line()
+                                        );
+                                    }
                                     if changed { n } else { Vec::new() }
                                 }
                                 None => vec![format!("shadow: plan for unknown root {:#x} dropped", plan.root)],

@@ -76,6 +76,11 @@ channels stay in the device is on [software-executor](software-executor.md).
   [0x1_2000_0000, 0x1_4000_0000) in every GR and CE shadow VA space, so the host's own
   buffers land above the range where Windows keeps kernel data
   ([research: windows-findings](../research/windows-findings.md), P24 to P29).
+  The placeholder is lazy and of 4 KiB pages, so the host RM makes no page tables for it. With
+  tables, each allocation of the 512 MiB cost the host about 5 ms and each free about 10 ms. The
+  first plan of a D3D device's VA space carves the fence 8 to 12 times, and the device's first
+  channel waits for that plan: 114 to 165 ms before, 20 to 27 ms with the lazy placeholder
+  (2026-12-22, on a busy machine).
 - Deferred contexts and ring migrations run through the 0x5080 object
   ([channel-migration-and-deferred-api](channel-migration-and-deferred-api.md)).
 
