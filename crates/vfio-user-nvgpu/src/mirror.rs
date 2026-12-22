@@ -7681,7 +7681,8 @@ impl Mirror {
         let set_b = hit(&sp.exclude) || sp.held.values().any(|r| hit(r));
         let slot_window = sp.front.layout.slot_window.is_some_and(|w| hit(&[w]));
         Some(format!(
-            "shadow fault diagnostic: chid {chid} fault {va:#x} type {fault_type:#x} ({what}) on shadow root {root:#x}: guest {guest}; shadow {host}; set B {set_b}; GFXP slot window {slot_window}{} [host read]",
+            "shadow fault diagnostic: chid {chid} fault {va:#x} type {fault_type:#x} ({what}) on shadow root {root:#x}: guest {guest}; shadow {host}; {}; set B {set_b}; GFXP slot window {slot_window}{} [host read]",
+            sp.front.unit_history(va),
             sp.front.layout.unmirrorable(page, page + PAGE).map_or(String::new(), |why| format!("; unmirrorable: {why}"))
         ))
     }

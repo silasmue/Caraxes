@@ -993,7 +993,12 @@ impl BootModel {
                 // page unmapped by the guest, refused, or held by the host?).
                 if let (Some(f), Some(m)) = (&fault, self.ctrl.mirror.as_mut()) {
                     if f.status == 0 {
-                        notes.extend(m.fault_diagnostic(&*gm.fb, chid, &f.record));
+                        let line = m.fault_diagnostic(&*gm.fb, chid, &f.record);
+                        // The members of a TSG without a record of their own say nothing.
+                        if let Some(l) = line.as_ref().filter(|_| f.record.iter().any(|b| *b != 0)) {
+                            crate::guest_log!("mirror: {l}");
+                        }
+                        notes.extend(line);
                     }
                 }
                 if let Some(f) = fault.filter(|f| f.status == 0) {

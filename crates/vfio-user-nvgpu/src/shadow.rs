@@ -127,6 +127,8 @@ pub const REGION: u64 = 2 << 20;
 const LOG_PER_SYNC: usize = 24;
 /// Leaves the cached walk holds per root at most (about 40 bytes each).
 const MAX_LEAVES: usize = 4 << 20;
+/// Changed units a front remembers for the report of a fault.
+const RECENT_UNITS: usize = 8192;
 /// Malformed table entries (ptcache.rs) from which a root counts as a wrong one and none of
 /// its leaves is mapped. A driver's tree has none; P17's PD1 installed as the root had hundreds.
 const WRONG_ROOT_MALFORMED: usize = 16;
@@ -1146,9 +1148,25 @@ pub struct ShadowFront {
     comp_gen: u64,
     /// Compressible leaves mapped downgraded, each noted once.
     downgraded: BTreeMap<u64, Leaf>,
+    /// The last [`RECENT_UNITS`] units the plans changed: when, and how many leaves each was
+    /// planned with ([`Self::unit_history`]).
+    recent: std::collections::VecDeque<(u64, Instant, usize)>,
 }
 
 impl ShadowFront {
+    /// The last changes of `va`'s 2 MiB unit, newest first, for the report of a fault: how
+    /// long ago each was planned and with how many leaves.
+    pub fn unit_history(&self, va: u64) -> String {
+        let unit = va & !(REGION - 1);
+        let mut hits = self.recent.iter().rev().filter(|(u, _, _)| *u == unit).peekable();
+        if hits.peek().is_none() {
+            return format!("unit not among the last {} changed", self.recent.len());
+        }
+        let hits: Vec<String> =
+            hits.take(6).map(|(_, t, n)| format!("{n} leaves {} us ago", t.elapsed().as_micros())).collect();
+        format!("unit planned with {}", hits.join(", before that "))
+    }
+
     pub fn new(root: u64) -> Self {
         ShadowFront {
             root,
@@ -1173,6 +1191,7 @@ impl ShadowFront {
             comp: None,
             comp_gen: 0,
             downgraded: BTreeMap::new(),
+            recent: Default::default(),
         }
     }
 
@@ -1467,6 +1486,10 @@ impl ShadowFront {
                 self.live_units.insert(u);
             }
             want_u.sort_by_key(|m| m.va);
+            if self.recent.len() == RECENT_UNITS {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((u, t0, want_u.len()));
             plan.want += want_u.len();
             plan.units.push((u, want_u));
         }
@@ -4324,6 +4347,23 @@ mod tests {
             vec![(0x1000, 0x3000), (0x4000, 0x1000), (0x5000, 0x2000)]
         );
         assert!(lines.iter().any(|l| l.contains("DOWNGRADED leaf va 0x4000") && l.contains("D16")));
+    }
+
+    /// The report of a fault names the last changes of the faulting page's unit.
+    #[test]
+    fn a_front_remembers_what_its_units_were_planned_with() {
+        let mut fb = FakeFb::new(END + (64 << 20));
+        let (root, pt, _) = dual_tree(&mut fb);
+        let mem = GuestMemory::new();
+        let mut front = ShadowFront::new(root);
+        fb.write_u64(pt + 8, gpte(BASE + 0x10_0000, 0x06, false, 0));
+        front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        assert!(front.unit_history(0x1234).starts_with("unit planned with 1 leaves "));
+        assert!(front.unit_history(REGION * 5).starts_with("unit not among the last "));
+        fb.write_u64(pt + 8, 0);
+        front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        let h = front.unit_history(0x1000);
+        assert!(h.starts_with("unit planned with 0 leaves ") && h.contains("before that 1 leaves "), "{h}");
     }
 
     /// Diagnostic: the plan notes the leaf census when a class of bytes appears or doubles,
