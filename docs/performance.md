@@ -35,6 +35,11 @@ Sources:
 - Older v1: [e] SotTR result files of the v1 desktop guests, driver 610.57.04, copied from
   their disks to `R/v1-sottr-records/`; [f] the v1 display gate of 2026-09-19, 610.57.04
   (`/mnt/vmstore/leandro/vm/out-gates/display.log`).
+- 3DMark: [g] the native value is the median Notebookcheck publishes for the desktop RTX 2070
+  under Windows
+  ([comparison](https://www.notebookcheck.net/GeForce-RTX-2070-Desktop-vs-GeForce-RTX-2080-Desktop_9281_9286.247598.0.html)),
+  on other hosts; this card has no native Windows run. One run each in the guest, 8 vCPUs,
+  4 GiB (Fire Strike) or 5 GiB of video memory.
 
 ## Compute and latency
 
@@ -87,7 +92,10 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
 | D3D11 stages (triangle to tessellation) | - | - | - | 12 of 12 | |
 | Unigine Heaven 4.0, 1080p High, tessellation normal, windowed, fps | - | - | - | 163.1, 160.3 (2026-12-22) | |
 | Unigine Superposition, 1080p Medium, points | - | - | - | 12103, 11958 (90.5, 89.4 fps; min 40.8, 31.6; 2026-12-22) | |
-| 3DMark Steel Nomad (DX12) | - | - | - | fails ([known issue 1](vfio/known-issues.md)), not run | |
+| 3DMark Fire Strike (DX11), graphics score | 23186 (published median) | - | - | 17859 (2026-12-22) | [g] |
+| 3DMark Time Spy (DX12), graphics score | 9300 (published median) | - | - | 5260 (2026-12-22) | [g] |
+| 3DMark Steel Nomad (DX12), score | 2094 (published median) | - | - | 2092 (2026-12-22, other work on the host) | [g] |
+| 3DMark Time Spy Extreme (DX12) | - | - | - | fails ([known issue 11](vfio/known-issues.md)) | |
 
 - glmark2 `build` on the same binary this morning: 4501 to 4756, and 432 once
   (`caraxes/runs/gate-2026-09-30/stack/RESULT.md`).
