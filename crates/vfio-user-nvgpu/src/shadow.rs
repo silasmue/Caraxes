@@ -6050,6 +6050,218 @@ mod tests {
         assert_eq!(s.zcull.get(Z_TSG).unwrap().state, ZState::TakenBack);
     }
 
+    /// A host that keeps page tables: every 4 KiB page mapped, by VA, and the bound ZCULL
+    /// buffer. It refuses what the RM must never see: a map outside its object or over a
+    /// live one, a cacheable page behind a gather, and any unmap under a bound buffer.
+    #[derive(Default)]
+    struct PageHost {
+        next: std::cell::Cell<u32>,
+        /// Handle -> `[lo, hi)`, sparse.
+        objects: BTreeMap<u32, (u64, u64, bool)>,
+        gathers: BTreeMap<u32, Vec<u64>>,
+        /// VA -> object, memory handle, offset in descriptor 7, cacheable, the map's number.
+        pages: RefCell<BTreeMap<u64, (u32, u32, u64, bool, u32)>>,
+        bound: std::cell::Cell<Option<(u64, u64)>>,
+        refuse_splits: bool,
+    }
+
+    impl PageHost {
+        fn handle(&self) -> u32 {
+            self.next.set(self.next.get() + 1);
+            0x100 + self.next.get()
+        }
+        fn object(&mut self, lo: u64, hi: u64, sparse: bool) -> Result<u32, u32> {
+            assert!(self.objects.values().all(|(a, b, _)| hi <= *a || lo >= *b), "[{lo:#x}, {hi:#x}) over a live object");
+            let h = self.handle();
+            self.objects.insert(h, (lo, hi, sparse));
+            Ok(h)
+        }
+        fn unbound(&self, lo: u64, hi: u64) {
+            assert!(self.bound.get().is_none_or(|(a, b)| hi <= a || lo >= b), "[{lo:#x}, {hi:#x}) goes under a bound ZCULL buffer");
+        }
+    }
+
+    impl crate::zcull::Host for PageHost {
+        fn zcull_bind(&self, _channel: u32, va: u64, mode: u32) -> u32 {
+            let buffer = (mode == MODE_SEPARATE_BUFFER).then_some((va, va + Z_SIZE));
+            if let Some((lo, hi)) = buffer {
+                assert!((lo..hi).step_by(0x1000).all(|p| self.pages.borrow().contains_key(&p)), "bound over a gap");
+            }
+            self.bound.set(buffer);
+            sys::NV_OK
+        }
+        fn zcull_mode(&self, _channel: u32) -> (u32, u32) {
+            (sys::NV_OK, if self.bound.get().is_some() { MODE_SEPARATE_BUFFER } else { MODE_NO_CTXSW })
+        }
+    }
+
+    impl ShadowHost for PageHost {
+        fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, _p: Option<u64>, _f: bool) -> Result<u32, u32> {
+            self.object(va, va + size, false)
+        }
+        fn alloc_sparse_fixed(&mut self, _vas: u32, va: u64, size: u64) -> Result<u32, u32> {
+            self.object(va, va + size, true)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn map_dma_fixed(&self, h_dma: u32, h_mem: u32, off: u64, len: u64, va: u64, _ps: u32, _s: bool, _k: Option<u8>, _d: bool, cache: bool) -> u32 {
+            let (lo, hi, _) = self.objects[&h_dma];
+            assert!(va >= lo && va + len <= hi, "map [{va:#x}, {:#x}) outside its object", va + len);
+            let map = self.handle();
+            for at in (0..len).step_by(0x1000) {
+                let phys = match self.gathers.get(&h_mem) {
+                    Some(g) => g[((off + at) >> 12) as usize],
+                    None => off + at,
+                };
+                assert!(h_mem == 7 || !cache, "cacheable page {:#x} behind a gather", va + at);
+                assert!(self.pages.borrow_mut().insert(va + at, (h_dma, h_mem, phys, cache, map)).is_none(), "mapped twice");
+            }
+            sys::NV_OK
+        }
+        fn unmap_dma(&self, h_dma: u32, _m: u32, va: u64, len: u64, _d: bool) -> u32 {
+            self.unbound(va, va + len);
+            let mut pages = self.pages.borrow_mut();
+            let map = pages[&va].4;
+            let more = |p: u64| pages.get(&p).is_some_and(|m| m.4 == map);
+            if self.refuse_splits && (more(va.wrapping_sub(0x1000)) || more(va + len)) {
+                return 0x1f;
+            }
+            for p in (va..va + len).step_by(0x1000) {
+                assert_eq!(pages.remove(&p).map(|m| m.0), Some(h_dma), "unmap of {p:#x}");
+            }
+            sys::NV_OK
+        }
+        fn free_object(&mut self, handle: u32) -> Result<(), u32> {
+            let Some((lo, hi, _)) = self.objects.remove(&handle) else {
+                assert!(self.objects.is_empty(), "{handle:#x} is no live object, nor the VA space at the end");
+                return Ok(());
+            };
+            let mut pages = self.pages.borrow_mut();
+            if pages.range(lo..hi).next().is_some() {
+                self.unbound(lo, hi);
+            }
+            pages.retain(|_, m| m.0 != handle);
+            Ok(())
+        }
+        fn invalidate_vas(&self, _vas: u32) -> u32 {
+            sys::NV_OK
+        }
+        fn gather(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
+            let g = self.handle();
+            self.gathers.insert(g, pages.iter().map(|(_, off)| *off).collect());
+            Ok(g)
+        }
+        fn pte_info(&self, _vas: u32, _va: u64) -> Result<[PteBlock; 5], u32> {
+            Err(compslice::NV_ERR_TEST_ONLY_CODE_NOT_ENABLED)
+        }
+        fn free_gather(&mut self, handle: u32) -> u32 {
+            assert!(self.pages.borrow().values().all(|m| m.1 != handle), "gather freed while mapped");
+            assert!(self.gathers.remove(&handle).is_some());
+            sys::NV_OK
+        }
+    }
+
+    /// Sparse VA, cacheable leaves, gathers and a ZCULL lease under random guest changes:
+    /// after every sync the host maps each page as the guest has it (page and cache
+    /// attribute), holds no sparse VA under a page the guest left invalid, and never lost a
+    /// mapping under a bound buffer ([`PageHost`]); also when the RM refuses to split a map.
+    #[test]
+    fn random_changes_keep_sparse_cacheable_and_zcull_consistent() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum G {
+            Sparse,
+            Leaf(u64, bool),
+        }
+        let (mut binds, mut taken) = (0, 0);
+        for seed in 1..=6u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            let host = Mutex::new(PageHost { refuse_splits: seed % 3 == 0, ..Default::default() });
+            let mut s = gsv();
+            (s.bulk_on, s.defer_tlb) = (seed % 2 == 0, seed % 5 == 0);
+            let mut guest: BTreeMap<u64, G> = BTreeMap::new();
+            let mut sent: Vec<(u64, u64)> = Vec::new();
+            for step in 0..60 {
+                let before = guest.clone();
+                for _ in 0..=rnd(3) {
+                    // Half of the changes near the ZCULL buffer in the first of 3 regions.
+                    let page = if rnd(2) == 0 { rnd(0x150) } else { rnd(3 * 512) };
+                    let n = [1, 16, 64, 0x200][rnd(4) as usize].min(3 * 512 - page);
+                    let (what, base, hot) = (rnd(6), rnd(1 << 16) << 12, rnd(2) == 0);
+                    for i in 0..n {
+                        let va = (page + i) * 0x1000;
+                        match what {
+                            0 => drop(guest.remove(&va)),
+                            1 => drop(guest.insert(va, G::Sparse)),
+                            // Only the volatile bit of what is mapped.
+                            2 => if let Some(G::Leaf(_, c)) = guest.get_mut(&va) { *c = hot },
+                            3 => drop(guest.insert(va, G::Leaf(base + (n - i) * 0x1000, hot && i % 7 != 0))),
+                            _ => drop(guest.insert(va, G::Leaf(base + i * 0x1000, hot))),
+                        }
+                    }
+                }
+                let leaf = |g: Option<&G>| g.filter(|g| **g != G::Sparse).copied();
+                let units: BTreeSet<u64> = (0..3 * 512u64)
+                    .map(|p| p << 12)
+                    .filter(|va| leaf(before.get(va)) != leaf(guest.get(va)))
+                    .map(|va| va & !(REGION - 1))
+                    .collect();
+                let sparse = crate::ptcache::merge_ranges(
+                    guest.iter().filter(|(_, g)| **g == G::Sparse).map(|(va, _)| (*va, va + 0x1000)).collect(),
+                );
+                let leaves: Vec<(u64, u64)> = guest
+                    .iter()
+                    .filter(|(va, _)| units.contains(&(**va & !(REGION - 1))))
+                    .filter_map(|(va, g)| if let G::Leaf(off, _) = g { Some((*va, SYS + off)) } else { None })
+                    .collect();
+                let mut plan = splan_of(&leaves, &units.into_iter().collect::<Vec<_>>());
+                for m in plan.units.iter_mut().flat_map(|(_, w)| w.iter_mut()) {
+                    m.leaf.cached = matches!(guest[&m.va], G::Leaf(_, true));
+                }
+                plan.sparse = (sparse != sent).then(|| sparse.clone());
+                sent = sparse;
+                s.apply(&host, &plan, &[]);
+                if rnd(4) == 0 {
+                    s.zcull_request(&host, ZOp::Drop { tsg: Z_TSG, why: "at the guest's unbind" });
+                    s.zcull_request(&host, ZOp::Want(zreq(Z_VA)));
+                }
+                if s.sparse_todo {
+                    s.apply(&host, &Plan::default(), &[]);
+                }
+                let h = host.lock().unwrap();
+                let pages = h.pages.borrow();
+                let held = |va: u64| h.objects.values().any(|(lo, hi, sparse)| *sparse && va >= *lo && va < *hi);
+                for va in (0..3 * 512u64).map(|p| p << 12) {
+                    let at = format!("seed {seed} step {step} va {va:#x}");
+                    let maps = pages.get(&va).map(|m| G::Leaf(m.2, m.3));
+                    match guest.get(&va) {
+                        Some(G::Sparse) => assert!(maps.is_none() && held(va), "{at}: sparse, {maps:?}"),
+                        Some(g) => assert_eq!(maps, Some(*g), "{at}"),
+                        None => assert!(maps.is_none() && !held(va), "{at}: invalid, {maps:?}"),
+                    }
+                }
+                let covered = s.covered(Z_VA, Z_VA + Z_SIZE).is_ok();
+                match s.zcull.get(Z_TSG).map(|l| l.state) {
+                    Some(ZState::Bound) => assert!(covered && h.bound.get().is_some()),
+                    state => {
+                        assert!(h.bound.get().is_none(), "seed {seed} step {step}: {state:?}");
+                        assert!(state != Some(ZState::Waiting) || !covered, "seed {seed} step {step}: waits for nothing");
+                    }
+                }
+            }
+            binds += s.zcull.stats.bound.load(Ordering::Relaxed);
+            taken += s.zcull.stats.taken_back_unmap.load(Ordering::Relaxed);
+            while !s.teardown_step(&host) {}
+            let h = host.lock().unwrap();
+            assert!(h.objects.is_empty() && h.gathers.is_empty() && h.pages.borrow().is_empty() && h.bound.get().is_none());
+        }
+        assert!(binds > 0 && taken > 0, "{binds} binds, {taken} taken back before an unmap");
+    }
+
     /// A root that looks wrong mirrors no sparse range, as it maps no leaf; and a layout
     /// that cannot mirror a VA leaves it out of the sparse ranges too.
     #[test]
