@@ -111,7 +111,7 @@ because Cloud Hypervisor has no MMIO tracing for passthrough devices.
 | 3 (BAR3, RAMIN/BAR2) | 32 MiB, 64-bit, prefetch | trapped, log, read 0 |
 | 5 (I/O) | 128 B | trapped, log |
 | 6 (ROM) | 512 KiB | `rom.bin` (PCI chain) |
-| 7 (config) | 4 KiB | copy of `config-space.txt` with the BARs/ROM/MSI made writable per PCI rules; PCIe and PM caps as on the card; the extended space (0x100-0xFFF) reads 0 here unless `CARAXES_EXT_CONFIG=1`, and the BAR0 mirror `NV_PCFG` serves it (next section) |
+| 7 (config) | 4 KiB | copy of `config-space.txt` with the BARs/ROM/MSI made writable per PCI rules; PCIe and PM caps as on the card; the extended space (0x100-0xFFF) reads as in the BAR0 mirror `NV_PCFG`, except that the chain head at 0x100 reads 0 unless `CARAXES_EXT_CONFIG=1` (next section) |
 
 IRQs: INTX count 1 (`Interrupts: pin B`, but present as pin A for simplicity), MSI
 count 1 (64-bit, no masking), MSI-X count 0.
@@ -134,9 +134,11 @@ count 1 (64-bit, no masking), MSI-X count 0.
     the card reports; nothing enables VFs), Resizable BAR (no resizing), capability
     headers, AER header and prefix logs, `NV_XVE_CYA_2` 0x704 (MSI re-arm, unchanged).
   - RW1C: AER uncorrectable and correctable status. Everything else latches.
-- Config region: already 4 KiB; it keeps reading zeros above 0xFF by default, so the
-  Linux guest and Cloud Hypervisor see what they saw before. `CARAXES_EXT_CONFIG=1` shows
-  the same bytes to the guest OS (Cloud Hypervisor nulls ARI/Rebar/SR-IOV ids itself,
+- Config region: 4 KiB with the same bytes as the mirror, since Cloud Hypervisor v55.0
+  answers the mirror from it ([patches/README.md](../../patches/README.md#the-configuration-space-mirror-in-bar0-needs-no-patch)).
+  Only 0x100, the head of the capability chain, reads 0 by default, so the guest OS and
+  Cloud Hypervisor find no extended capabilities. `CARAXES_EXT_CONFIG=1` shows the head
+  too (Cloud Hypervisor nulls ARI/Rebar/SR-IOV ids itself,
   `pci/src/vfio.rs` `parse_extended_capabilities`; QEMU hides SR-IOV and ARI). Opt-in
   because the guest kernel then drives AER, LTR and L1SS on a model that only latches.
 - Open, Windows run only: whether Code 43 goes away with the mirror alone or needs

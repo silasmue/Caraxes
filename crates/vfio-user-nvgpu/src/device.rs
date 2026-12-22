@@ -386,6 +386,17 @@ pub struct Routes {
 }
 
 impl Routes {
+    /// Whether a write is the MSI re-arm: at its BAR0 offset, or at [`NV_XVE_CYA_2`] of the
+    /// config region, where it arrives when the VMM answers the `NV_PCFG` mirror from
+    /// configuration space (Cloud Hypervisor since v55.0).
+    fn is_rearm(&self, region: u32, offset: u64) -> bool {
+        match region {
+            VFIO_PCI_BAR0_REGION_INDEX => self.rearm == Some(offset),
+            VFIO_PCI_CONFIG_REGION_INDEX => self.rearm.is_some() && offset == NV_XVE_CYA_2,
+            _ => false,
+        }
+    }
+
     /// The display page, when the whole access lies in it.
     fn fe_page_for(&self, region: u32, offset: u64, len: usize) -> Option<&Arc<crate::display::fe_page::FePage>> {
         self.fe_page.as_ref().filter(|p| {
@@ -410,17 +421,17 @@ impl Routes {
                 }
             }
         }
-        let Some(p) = self.intr_page.as_ref().filter(|_| region == VFIO_PCI_BAR0_REGION_INDEX) else {
+        let Some(p) = self.intr_page.as_ref() else {
             return false;
         };
         // The re-arm only in exact mode: with the tagged page the trapped re-arm is also
         // where the boot model's own pending MSI goes out (`after_write`), as before.
-        if self.rearm == Some(offset) && p.exact() {
+        if self.is_rearm(region, offset) && p.exact() {
             p.note_routed();
             p.rearm();
             return true;
         }
-        if p.covers(offset) {
+        if region == VFIO_PCI_BAR0_REGION_INDEX && p.covers(offset) {
             p.note_routed();
             p.write(offset, data);
             return true;
@@ -578,14 +589,14 @@ impl SharedDevice {
 }
 
 impl SharedDevice {
-    /// The profile's route of a trapped BAR0 access the routes served (profile.rs `ROUTES`),
+    /// The profile's route of a trapped access the routes served (profile.rs `ROUTES`),
     /// by the order `Routes::read` and `Routes::write` try them.
-    fn route_class(&self, offset: u64) -> usize {
+    fn route_class(&self, region: u32, offset: u64) -> usize {
+        if self.routes.is_rearm(region, offset) {
+            return 2;
+        }
         if self.routes.fe_page.as_ref().is_some_and(|p| p.covers(offset)) {
             return 3;
-        }
-        if self.routes.rearm == Some(offset) {
-            return 2;
         }
         match self.routes.intr_page.as_ref() {
             Some(p) if p.covers(offset) => usize::from(offset >= crate::intr_page::PAGE),
@@ -599,7 +610,7 @@ impl ServerBackend for SharedDevice {
         let t0 = crate::profile::on().then(std::time::Instant::now);
         if self.routes.read(region, offset, data) {
             if let Some(t0) = t0 {
-                crate::profile::routed(self.route_class(offset), false, t0.elapsed());
+                crate::profile::routed(self.route_class(region, offset), false, t0.elapsed());
             }
             return Ok(());
         }
@@ -647,7 +658,7 @@ impl ServerBackend for SharedDevice {
         let t0 = crate::profile::on().then(std::time::Instant::now);
         if self.routes.write(region, offset, data) {
             if let Some(t0) = t0 {
-                crate::profile::routed(self.route_class(offset), true, t0.elapsed());
+                crate::profile::routed(self.route_class(region, offset), true, t0.elapsed());
             }
             return Ok(());
         }
@@ -2151,7 +2162,7 @@ impl ServerBackend for Device {
         let mut sync_point = true;
         let note = match region {
             VFIO_PCI_CONFIG_REGION_INDEX => {
-                self.cfg.region_write(offset as usize, data);
+                self.cfg.write(offset as usize, data);
                 // NV208F BIF_INFO answers from the guest's Link Control (public.rs).
                 let lnk = self.cfg.link_control();
                 if let Some(b) = self.bar0.boot_mut() {
@@ -2841,6 +2852,7 @@ mod tests {
         let held = lock(&device);
         // Tagged page: the re-arm is not routed.
         assert!(!routes.write(0, rearm, &0u32.to_le_bytes()));
+        assert!(!routes.write(VFIO_PCI_CONFIG_REGION_INDEX, NV_XVE_CYA_2, &0u32.to_le_bytes()));
         // A tree store: exact mode, applied.
         assert!(routes.write(0, tree + 0x200, &0x10u32.to_le_bytes()));
         assert!(routes.write(0, tree + 0x608, &1u32.to_le_bytes()));
@@ -2855,6 +2867,11 @@ mod tests {
         // The re-arm while vector 4 is pending: routed, the MSI again.
         assert!(routes.write(0, rearm, &0u32.to_le_bytes()));
         msi_r.read_exact(&mut c).unwrap();
+        // The same re-arm from a VMM that serves the BAR0 mirror from configuration space.
+        assert!(routes.write(VFIO_PCI_CONFIG_REGION_INDEX, NV_XVE_CYA_2, &0u32.to_le_bytes()));
+        msi_r.read_exact(&mut c).unwrap();
+        assert!(!routes.write(VFIO_PCI_CONFIG_REGION_INDEX, 4, &0u32.to_le_bytes()));
+        assert!(!routes.write(VFIO_PCI_CONFIG_REGION_INDEX, tree, &0u32.to_le_bytes()));
         // Not the page's: the device.
         assert!(!routes.write(0, 0x10_0000, &0u32.to_le_bytes()));
         assert!(!routes.read(0, 0x10_0000, &mut b));

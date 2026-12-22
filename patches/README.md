@@ -2,7 +2,7 @@
 # Cloud Hypervisor patches
 
 Apply the patches in numeric order to the tag in [CH_VERSION](../CH_VERSION),
-currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005, 0007 and 0009 for the
+currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005 and 0007 for the
 Leandro VFIO device (v2); each group also applies without the other. 0007 needs 0005.
 `tools/build.sh ch` fetches, patches and builds it. The
 [manual setup](../docs/virtio/vm-preparation.md#build-and-patch-cloud-hypervisor)
@@ -11,9 +11,8 @@ shows the equivalent commands. The patches are `git format-patch` output, so
 
 The patches extend Cloud Hypervisor's generic vhost-user device
 (`--generic-vhost-user`) and the vhost-user backend channel; 0005 extends the
-vfio-user client (`--user-device`), 0007 adds read-only mmap areas to it, and 0009 leaves
-BAR0 of an NVIDIA vfio-user device to its server. 0001 to 0007 do not refer to NVIDIA or
-to Leandro; virtio-nvrm is one user, the Leandro VFIO device another.
+vfio-user client (`--user-device`), and 0007 adds read-only mmap areas to it. None of
+them refers to NVIDIA or to Leandro; virtio-nvrm is one user, the Leandro VFIO device another.
 
 | Patch | Change | Files |
 |---|---|---|
@@ -21,7 +20,6 @@ to Leandro; virtio-nvrm is one user, the Leandro VFIO device another.
 | [0003](0003-generic-vhost-user-refused-request.patch) | Keep serving the backend channel after a refused request. Upstream commit `4ba01039fd8d`, newer than v55.0; drop it once CH_VERSION contains it | `virtio-devices/src/vhost_user/mod.rs` |
 | [0005](0005-vfio-user-region-io-fds.patch) | vfio-user region I/O fds: request `VFIO_USER_DEVICE_GET_REGION_IO_FDS` for each BAR and register the server's ioeventfd sub-regions with KVM (exact length and datamatch), moved with the BAR, removed with the device; a region the server refuses stays trapped. One INFO line per region (registered of offered, descriptors received, datamatch range). Builds against [../vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md) beside the tree ([Patch 0005](#patch-0005-vfio-user-region-io-fds), [Datamatch sub-regions at one offset](#datamatch-sub-regions-at-one-offset)) | `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `hypervisor/src/vm.rs`, `hypervisor/src/kvm/mod.rs`, `pci/src/vfio.rs`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/ioevents.rs` and its tests, `vmm/src/device_manager.rs` |
 | [0007](0007-vfio-user-readonly-mmap-areas.patch) | Read-only vfio-user mmap areas: `--user-device ...,x_readonly_mmap_areas=[<region>:<offset>:<size>,...]` maps those parts of a region's sparse areas as read-only KVM slots, so reads stay direct and writes trap to the region protocol. An area outside one readable mmap area of its region, unaligned or overlapping another fails device creation. The areas stay read-only when firmware moves the BAR | `docs/vfio-user.md`, `pci/src/lib.rs`, `pci/src/vfio_user.rs`, `vm-allocator/src/guest_memory.rs`, `vmm/src/api/openapi/cloud-hypervisor.yaml`, `vmm/src/config.rs`, `vmm/src/device_manager.rs`, `vmm/src/vm_config.rs` |
-| [0009](0009-vfio-user-nvidia-config-mirror.patch) | Leave the configuration space mirror in BAR0 of an NVIDIA vfio-user device to the server ([Patch 0009](#patch-0009-nvidia-configuration-space-mirror)) | `pci/src/vfio.rs` |
 
 Dropped with the move from v53.0 to v55.0 (2026-12-22); the last commit that has them is
 `c1065733`:
@@ -579,20 +577,19 @@ Functional check in vm1, pure emulation: see
 [../caraxes/runs/doorbell-tokens-2026-09-24](../caraxes/runs/doorbell-tokens-2026-09-24)
 (`commands.txt`) and [../docs/vfio/doorbell-token-pool.md](../docs/vfio/doorbell-token-pool.md), "Verification".
 
-## Patch 0009: NVIDIA configuration space mirror
+## The configuration space mirror in BAR0 needs no patch
 
 BAR0 offsets 0x88000 to 0x88fff of an NVIDIA GPU mirror its configuration space. Since
-v55.0 `VfioCommon` answers accesses there from the virtual configuration space, for every
-device with NVIDIA's vendor id. `VfioCommon` also serves vfio-user devices, whose server
-emulates BAR0 and the mirror in it.
+v55.0 Cloud Hypervisor answers accesses there from the virtual configuration space, for
+every device with NVIDIA's vendor id, so also for the Leandro VFIO device. The device
+serves both views from one model instead of asking for a patch:
 
-| Access by the guest | v55.0 | with 0009 |
+| Access by the guest | What reaches the device on v55.0 | Effect |
 |---|---|---|
-| read in the mirror | virtual configuration space; zeros at 0x88100 to 0x88fff if the server hides the extended configuration space from the guest | `VFIO_USER_REGION_READ` of BAR0 |
-| write in the mirror, for example the driver's write to 0x88704 after an interrupt | `VFIO_USER_REGION_WRITE` of the configuration space | `VFIO_USER_REGION_WRITE` of BAR0 |
-
-0009 makes this an option of `VfioCommon` that only physical VFIO devices set. Unit test:
-`vfio::tests::emulated_nvidia_device_answers_its_config_mirror`.
+| read in the mirror | `VFIO_USER_REGION_READ` of the configuration space | the same bytes; only 0x100, the head of the extended capability chain, reads 0 (`config.rs` `region_read`) |
+| write in the mirror | `VFIO_USER_REGION_WRITE` of the configuration space | the same steps as after a BAR0 write (`device.rs` `after_write`) |
+| write to 0x88704, the MSI re-arm, with the interrupt tree page mapped read-only | `VFIO_USER_REGION_WRITE` of the configuration space at 0x704 | taken as the re-arm (`device.rs` `Routes::is_rearm`) |
+| write to 0x88704 with `CARAXES_MSI_REARM_IOEVENTFD=1` | its eventfd (patch 0005) | unchanged, KVM matches it before Cloud Hypervisor sees it |
 
 ## How Leandro uses the series
 
@@ -714,7 +711,7 @@ new binaries, then:
 
 ## Verification on v55.0 (2026-12-22)
 
-Tree: v55.0 plus the five patches, `cloud-hypervisor v55.0-5-g9d7051f5d`. Host: RTX 2070,
+Tree: v55.0 plus the four patches, `cloud-hypervisor v55.0-4-g37fb43d91`. Host: RTX 2070,
 driver 620.85.02, Linux 7.3.9, beside the host desktop and under load from other work, so
 no timings are given.
 
@@ -722,7 +719,7 @@ no timings are given.
 |---|---|
 | `git apply` and `git am` of the series on v55.0 | apply; the tree equals the tested one |
 | `tools/build.sh ch` with a stub `cargo`: clean tree, second run, trees with 1 to 4 patches, a staged and an unstaged edit | applies, recognises, completes the series, keeps the edits |
-| `cargo test --features kvm` for `pci`, `vm-allocator`, `virtio-devices`, `vmm`, `hypervisor` | 75, 27, 194, 173 and 4 passed, 0 failed |
+| `cargo test --features kvm` for `pci`, `vm-allocator`, `virtio-devices`, `vmm`, `hypervisor` | 74, 27, 194, 173 and 4 passed, 0 failed |
 | `cargo clippy --all-targets --features kvm -- -D warnings` for the same crates, nightly rustfmt | clean |
 | `nix build .#cloud-hypervisor` | builds |
 | v1: `test.sh gpu` in the NixOS guest (tables, smi, memory, kernel, torch, robustness, own, encode) | 8 of 8 pass |
@@ -730,13 +727,21 @@ no timings are given.
 | v2 with host execution: Windows 11 with 621.47, `CARAXES_BAR2_MEMFD=1` | `nvidia-smi`, CUDA, D3D11 and D3D12 pass |
 | Host Xid during these runs | 0 |
 
-Not run on this tree: nova, nouveau with NVK, hypervisors other than KVM, aarch64.
+The v1 row ran with a fifth patch, 0009, which was dropped later the same day. It changed only
+`pci/src/vfio.rs`, for NVIDIA vfio-user devices, so v1 does not use the code. The two v2 rows ran
+without it and with the device binary from before the change to the configuration region. The
+changed device passes its unit tests, and `nvidia-smi` in pure emulation with the 620.85.02 open
+modules and with nvdriver.
+
+Not run on this tree: the changed device with host execution, nova, nouveau with NVK,
+hypervisors other than KVM, aarch64.
 
 New unit tests in 0001 since the v53.0 series:
 `shmem_config_with_more_regions_than_capabilities_is_refused`,
 `shmem_layout_places_the_regions_back_to_back`,
 `shmem_layout_refuses_sizes_whose_window_overflows` and
 `map_refuses_a_range_outside_the_window`.
+
 ## Verification (2026-09-23)
 
 The [manual VM check](#manual-vm-check) on a v1 VM, plus the negative pairing

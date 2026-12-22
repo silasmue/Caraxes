@@ -464,7 +464,7 @@ fn config_space(a: &Args) -> Result<ConfigSpace> {
     if pci_config::ext_config_requested() {
         cfg.set_ext_visible(true);
         eprintln!(
-            "vfio-user-nvgpu: {}=1: the config region shows the extended configuration space",
+            "vfio-user-nvgpu: {}=1: the config region shows the extended capabilities",
             pci_config::EXT_CONFIG_ENV
         );
     }

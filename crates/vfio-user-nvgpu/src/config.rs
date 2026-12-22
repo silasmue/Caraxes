@@ -18,9 +18,12 @@
 //! Serial Number are unlinked from the chain and zeroed ([`strip_ext`]); a hidden SR-IOV
 //! block (TU106: 0xBCC, not reachable from 0x100) stays, read-only. Writes latch except
 //! capability headers, the SR-IOV and Resizable BAR blocks and the AER logs (read-only)
-//! and the AER status words (RW1C). The vfio-user config region shows the extended space
-//! only with [`EXT_CONFIG_ENV`]`=1`; by default the guest OS reads zeros there, as before,
-//! and only the BAR0 mirror serves it.
+//! and the AER status words (RW1C).
+//!
+//! The vfio-user config region serves the same bytes, because Cloud Hypervisor since v55.0
+//! answers the BAR0 mirror from it. Only the first dword reads 0 there unless
+//! [`EXT_CONFIG_ENV`]`=1`: the chain starts at 0x100, so the guest OS finds no extended
+//! capability and does not drive AER, LTR or L1SS on a model that only latches.
 
 use anyhow::{bail, Result};
 
@@ -54,7 +57,7 @@ pub const EXT_ID_ARI: u16 = 0x000E;
 pub const EXT_ID_SRIOV: u16 = 0x0010;
 pub const EXT_ID_REBAR: u16 = 0x0015;
 /// `CARAXES_EXT_CONFIG=1`: the vfio-user config region (the guest OS's view) shows the
-/// extended space too, not only the BAR0 mirror.
+/// extended capability chain too, not only the bytes behind its first dword.
 pub const EXT_CONFIG_ENV: &str = "CARAXES_EXT_CONFIG";
 
 /// Whether `CARAXES_EXT_CONFIG=1` is set.
@@ -545,33 +548,22 @@ impl ConfigSpace {
         }
     }
 
-    /// Show the extended space in the config region ([`EXT_CONFIG_ENV`]).
+    /// Show the extended capability chain in the config region ([`EXT_CONFIG_ENV`]).
     pub fn set_ext_visible(&mut self, on: bool) {
         self.ext_visible = on;
     }
 
-    /// A read of the vfio-user config region: [`Self::read`], with the extended space
-    /// reading 0 unless it is visible (the BAR0 mirror always reads it).
+    /// A read of the vfio-user config region: [`Self::read`], with the head of the extended
+    /// capability chain reading 0 unless it is visible. A client may answer the BAR0 mirror
+    /// from this region, so everything else must read as it does there.
     pub fn region_read(&self, offset: usize, buf: &mut [u8]) {
         self.read(offset, buf);
         if !self.ext_visible {
             for (i, b) in buf.iter_mut().enumerate() {
-                if (EXT_START..SIZE).contains(&(offset + i)) {
+                if (EXT_START..EXT_START + 4).contains(&(offset + i)) {
                     *b = 0;
                 }
             }
-        }
-    }
-
-    /// A write through the vfio-user config region: [`Self::write`], with writes to the
-    /// extended space dropped unless it is visible.
-    pub fn region_write(&mut self, offset: usize, data: &[u8]) {
-        if self.ext_visible {
-            return self.write(offset, data);
-        }
-        let n = EXT_START.saturating_sub(offset).min(data.len());
-        if n > 0 {
-            self.write(offset, &data[..n]);
         }
     }
 
@@ -666,11 +658,30 @@ mod tests {
         assert_eq!(c.ids().device_id(), 0x1F02_10DE);
         assert_eq!(c.ids().sub_device_id(), 0x4011_1458);
         assert!(!c.msi_enabled());
-        // The extended space holds the capture (VC at 0x100); the config region hides it.
+        // The extended space holds the capture (VC at 0x100); the config region hides its head.
         assert_eq!(c.dword(0x100), 0x2501_0002);
         let mut b = [0u8; 4];
         c.region_read(0x100, &mut b);
         assert_eq!(b, [0; 4]);
+    }
+
+    /// Cloud Hypervisor since v55.0 answers the BAR0 mirror from the config region: the
+    /// two agree on every dword but the head of the extended capability chain.
+    #[test]
+    fn config_region_reads_as_the_mirror_does() {
+        let mut c = space();
+        c.write(0x700, &0x0002_0000u32.to_le_bytes());
+        for off in (0..SIZE).step_by(4) {
+            let mut b = [0u8; 4];
+            c.region_read(off, &mut b);
+            let want = if off == EXT_START { 0 } else { c.dword(off) };
+            assert_eq!(u32::from_le_bytes(b), want, "{off:#x}");
+        }
+        // A read across 0x100 hides only the head.
+        let mut b = [0u8; 12];
+        c.region_read(0xFC, &mut b);
+        assert_eq!(b[4..8], [0; 4]);
+        assert_eq!(b[8..], c.dword(0x104).to_le_bytes());
     }
 
     /// The capture's extended chain: VC, LTR, L1SS, Power Budgeting, AER, VSEC, Secondary
@@ -750,19 +761,13 @@ mod tests {
         c.bytes[0x430] = 0x41;
         c.write(0x430, &0x0000_0001u32.to_le_bytes());
         assert_eq!(c.dword(0x430), 0x40);
-        // The config region drops extended writes until the space is visible.
-        c.region_write(0x708, &0x1234_5678u32.to_le_bytes());
-        assert_eq!(c.dword(0x708), 0x0987_E1ED);
-        c.set_ext_visible(true);
-        c.region_write(0x708, &0x1234_5678u32.to_le_bytes());
-        assert_eq!(c.dword(0x708), 0x1234_5678);
+        // The head of the chain appears in the config region once it is visible.
         let mut b = [0u8; 4];
         c.region_read(0x100, &mut b);
+        assert_eq!(b, [0; 4]);
+        c.set_ext_visible(true);
+        c.region_read(0x100, &mut b);
         assert_eq!(u32::from_le_bytes(b), 0x2501_0002);
-        // A write across 0x100 keeps its standard-space part when hidden.
-        let mut h = space();
-        h.region_write(0xFC, &[0; 8]);
-        assert_eq!(h.dword(0x100), 0x2501_0002);
     }
 
     /// Cleared: the hidden ARI (0xC14) behind the hidden SR-IOV on TU106; on GB206 the
@@ -799,7 +804,7 @@ mod tests {
     /// vendor-specific capability 0x9C and MSI-X 0xB0 on the card; the vendor-specific
     /// capability (UUID bytes in its PBI data dwords) is always removed, MSI-X by the
     /// board's `msix = false`, and SR-IOV, ARI and the serial number at 0x2F4 are stripped
-    /// from the extended space; the config region shows none of it.
+    /// from the extended space; the config region does not show the chain.
     #[test]
     fn gb206_capture_without_msix() {
         let dump =
@@ -828,9 +833,9 @@ mod tests {
         // of MSI-X (0xB0) stays readable.
         assert!((0x9C..0x100).all(|o| c.byte(o) == 0));
         assert_eq!(raw[0xA8..0xAC], [0u8; 4], "redacted in the capture");
-        let mut ext = vec![0u8; SIZE - 0x100];
-        c.region_read(0x100, &mut ext);
-        assert!(ext.iter().all(|&b| b == 0));
+        let mut head = [0xFFu8; 4];
+        c.region_read(0x100, &mut head);
+        assert_eq!(head, [0; 4]);
         assert_eq!((c.cap_msi, c.cap_pcie), (0x48, 0x60));
         // The TU106 dump has no MSI-X: the filter changes nothing there.
         let mut t = parse_dump(DUMP).unwrap();

@@ -53,9 +53,11 @@ offsets at fixed positions that a costume must not move.
   rules; the rest of the header is read-only.
 - The extended space (0x100 to 0xFFF) holds the capture's bytes. SR-IOV, ARI and the Device
   Serial Number are unlinked and zeroed; the hidden SR-IOV block stays, read-only; the AER
-  status words are write-1-to-clear. The mirror always serves the extended space; the
-  vfio-user config region shows it only with `CARAXES_EXT_CONFIG=1` (opt-in, no A/B yet) and
-  reads zeros there otherwise.
+  status words are write-1-to-clear. The mirror and the vfio-user config region serve
+  the same bytes, because Cloud Hypervisor since v55.0 answers the mirror from the config
+  region. Only the head of the extended capability chain (0x100) reads 0 in the config region,
+  so the guest OS finds no extended capability; `CARAXES_EXT_CONFIG=1` shows it (opt-in, no
+  A/B yet).
 - No synthetic board offers MSI-X; the device offers MSI and INTx
   ([research: trap-census-2026-09-30](../research/trap-census-2026-09-30.md)).
 - The mirror answers the BARs with their sizing masks, not the programmed addresses. After an
