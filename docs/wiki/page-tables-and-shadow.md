@@ -71,8 +71,10 @@ route (decision D17) and the isolation boundary (decisions D16 and D18).
 ## Kinds, compression, managed memory
 
 - `CARAXES_COMPRESSION=off` (the default, D16): the guest is told there is no compression and
-  compressible leaves are refused. The Windows KMD still maps kind-0x09 surfaces; they stay
-  refused and are never touched (windows-findings, Cloud Hypervisor step 23).
+  compressible leaves are mapped with their uncompressed twin. The Windows KMD still maps such
+  surfaces: kind 0x09 for the desktop, 0x08 and 0x0B for DirectX 12 render targets. They were
+  refused until 2026-12-22. The desktop never touched its own, but the first draw of 3DMark Time
+  Spy into one ended in a host Xid 31.
 - `CARAXES_COMPRESSION=slice` (Linux B and nouveau): the reservation is compressible, kinds
   0x08 to 0x0E pass on slice pages, and the host RM writes each comptag line as
   `1 + SPA[35:16]` of the page, so a VM's lines are its own pages'

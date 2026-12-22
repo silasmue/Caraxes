@@ -498,7 +498,7 @@ splits it per census operation.
 **What the physical GPU can reach is unchanged.** Every mapped leaf passed `resolve_leaf`
 (shadow.rs:292) in the same plan:
 - the whole leaf lies in this VM's reservation or in one registered guest-RAM descriptor;
-- its kind is not compressible (D16);
+- a compressible kind is mapped as its uncompressed twin (D16);
 - it is not in a set-B range.
 
 A gather is built only from the (descriptor, offset) pairs of such leaves, and `gather` checks
@@ -507,7 +507,7 @@ exactly the guest pages it would reach through the registered descriptor, throug
 their own. The gather adds a second IOMMU mapping and a second pin of pages that are already
 pinned for the VM's life. It adds no page, and no host memory is pinned beyond what D13 already
 pins. Kind and snoop are those of the leaves (one per stretch). The compression rule is untouched
-because no compressible leaf reaches a plan.
+because a plan maps a compressible leaf with its uncompressed twin.
 
 **Coalescing proves contiguity; it does not assume it.** A run is only leaves that are
 contiguous in VA and in one backing's offsets, with the same page size, kind, backing handle
@@ -517,9 +517,9 @@ gather is made. Anything that does not qualify maps the old way, down to one lea
 unit tests (shadow.rs, against a fake host that records every call):
 - `coalescing_keeps_holes_permissions_and_order_apart`: holes, reversed pages and snoop changes
   each split a run;
-- `a_compressible_leaf_splits_the_run_and_is_never_mapped`: a compressible leaf in the middle of
-  a contiguous stretch is refused by the filter (D16), never reaches a map call, and the run
-  splits around it;
+- `a_compressible_leaf_splits_the_run_and_is_mapped_uncompressed`: a compressible leaf in the
+  middle of a contiguous stretch is mapped as its uncompressed twin (D16), in a map call of its
+  own, and the run splits around it;
 - `a_scattered_sysmem_stretch_is_mapped_through_one_gather`: 32 reversed pages give one gather
   with the pages in VA order and one map;
 - `contiguous_short_or_mixed_stretches_are_not_gathered`: a contiguous stretch, a short one and

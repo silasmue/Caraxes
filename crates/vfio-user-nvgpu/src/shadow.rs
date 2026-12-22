@@ -537,9 +537,9 @@ enum Resolved {
 
 /// The D16/D17 filter: the **whole** leaf `[pa, pa + size)` must lie in the reservation
 /// `[base, end)` (vidmem) or in one registered descriptor `(handle, iova, size)`
-/// (sysmem), and its kind must not be compressible. With a compression policy (`comp`,
-/// D16b) the kind must be on the Turing allowlist instead (0x00-0x06, 0x08-0x0E); which
-/// kind the leaf is then mapped with is [`map_kind`]'s answer.
+/// (sysmem). With a compression policy (`comp`, D16b) the kind must also be on the Turing
+/// allowlist (0x00-0x06, 0x08-0x0E). Which kind the leaf is then mapped with is
+/// [`map_kind`]'s answer: never a compressible one without a policy (D16).
 fn resolve_leaf(
     t: &Target,
     size: u64,
@@ -550,9 +550,6 @@ fn resolve_leaf(
     comp: Option<&Policy>,
 ) -> Resolved {
     match comp {
-        None if compslice::compressible(kind) => {
-            return Resolved::Refused("compressible kind (D16)");
-        }
         Some(_) if !compslice::allowlisted(kind) => {
             return Resolved::Refused("kind outside the Turing allowlist 0x00-0x06, 0x08-0x0E (D16b)");
         }
@@ -615,15 +612,18 @@ pub struct Leaf {
 /// backing object's kind: a pitch surface in the reservation became block-linear generic
 /// and the 2D engine faulted (Xid 13 "2D KIND Violation" on FERMI_TWOD_A, SotTR's first
 /// frames, 2026-09-28). The host RM accepts any kind the chip supports as an override,
-/// vidmem or sysmem (virtual_mem.c:1319-1328). Compressible kinds never get here (D16);
-/// with compression per slice (D16b) [`map_kind`] decides instead.
+/// vidmem or sysmem (virtual_mem.c:1319-1328). Compressible kinds never get here:
+/// [`map_kind`] decides for them, and for every kind with compression per slice (D16b).
 pub fn kind_override(kind: u8) -> Option<u8> {
     (0x00..=0x06).contains(&kind).then_some(kind)
 }
 
 /// The kind override a leaf that passed [`resolve_leaf`] is mapped with, and why a
 /// compressible kind was downgraded. Without a compression policy it is
-/// [`kind_override`], as before D16b. With one it is [`Policy::kind_use`]: every mapping
+/// [`kind_override`], and for a compressible kind its uncompressed twin (D16): the guest is
+/// told that there is no compression, but the Windows driver still picks such kinds for
+/// render targets. They were refused until 2026-12-22, so the first draw of 3DMark Time
+/// Spy into one ended in a host Xid 31. With a policy it is [`Policy::kind_use`]: every mapping
 /// then carries an explicit kind, so none takes the compressed reservation's own kind
 /// 0x09. `vid_off` is the leaf's reservation offset when it resolved to vidmem.
 fn map_kind(
@@ -633,6 +633,9 @@ fn map_kind(
     comp: Option<&Policy>,
 ) -> Result<(Option<u8>, Option<&'static str>), &'static str> {
     match comp.map(|p| p.kind_use(kind, size, vid_off)) {
+        None if compslice::compressible(kind) => {
+            Ok((compslice::uncompressed(kind), Some("no compression for this VM (D16)")))
+        }
         None => Ok((kind_override(kind), None)),
         Some(KindUse::Map(k)) => Ok((Some(k), None)),
         Some(KindUse::Downgrade(k, why)) => Ok((Some(k), Some(why))),
@@ -1420,7 +1423,7 @@ impl ShadowFront {
                             if self.downgraded.get(va) != Some(&leaf) && logged < LOG_PER_SYNC {
                                 logged += 1;
                                 plan.notes.push(format!(
-                                    "shadow: DOWNGRADED leaf va {va:#x} -> {t:x?} size {size:#x} kind {kind:#x} mapped as {:#x}: {why} [D16b]",
+                                    "shadow: DOWNGRADED leaf va {va:#x} -> {t:x?} size {size:#x} kind {kind:#x} mapped as {:#x}: {why} [D16/D16b]",
                                     map_kind.unwrap_or(*kind)
                                 ));
                             }
@@ -3715,11 +3718,29 @@ mod tests {
             resolve_leaf(&Target::Sys(0x7fff_3fff_f000), 0x1_0000, 0, BASE, END, &descs, None),
             Resolved::Refused(_)
         ));
-        // D16: a compressible kind never passes, whatever the address.
+        // The address rule is the same for a compressible kind.
         assert!(matches!(
-            resolve_leaf(&Target::Fb(BASE), 0x1000, 0x0A, BASE, END, &descs, None),
+            resolve_leaf(&Target::Fb(END), 0x1_0000, 0x08, BASE, END, &descs, None),
             Resolved::Refused(_)
         ));
+    }
+
+    /// D16: without compression no compressible kind reaches the host, whatever the size and
+    /// the backing; the leaf is mapped with the uncompressed twin.
+    #[test]
+    fn without_compression_a_compressible_kind_is_mapped_as_its_twin() {
+        for (kind, twin) in
+            [(0x08, 0x06), (0x09, 0x06), (0x0A, 0x02), (0x0B, 0x01), (0x0C, 0x03), (0x0D, 0x04), (0x0E, 0x05)]
+        {
+            for (size, vid) in [(0x1000, None), (0x1_0000, Some(0)), (REGION, Some(REGION))] {
+                let (k, why) = map_kind(kind, size, vid, None).unwrap();
+                assert_eq!(k, Some(twin), "kind {kind:#x}");
+                assert!(why.is_some());
+            }
+        }
+        for kind in 0x00..=0x06 {
+            assert_eq!(map_kind(kind, 0x1000, Some(0), None), Ok((Some(kind), None)));
+        }
     }
 
     fn tm(va: u64, pa: u64, size: u64, kind: u8, h: u32) -> ToMap {
@@ -4272,7 +4293,7 @@ mod tests {
     }
 
     #[test]
-    fn a_compressible_leaf_splits_the_run_and_is_never_mapped() {
+    fn a_compressible_leaf_splits_the_run_and_is_mapped_uncompressed() {
         let mut fb = FakeFb::new(END + (64 << 20));
         let vid = |a: u64| ((a >> 12) << 8) | 0b010;
         let pte = |a: u64, kind: u64| ((a >> 12) << 8) | 1 | (kind << 56);
@@ -4288,8 +4309,10 @@ mod tests {
         }
         let mem = GuestMemory::new();
         let plan = ShadowFront::new(root).plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
-        assert_eq!(plan.want, 5);
-        assert_eq!(plan.refused_now, 1);
+        assert_eq!((plan.want, plan.refused_now, plan.downgraded), (6, 0, 1));
+        let kinds: Vec<_> = plan.units[0].1.iter().map(|m| m.map_kind).collect();
+        assert_eq!(kinds[3], Some(0x02), "the twin of kind 0x0A");
+        assert!(kinds.iter().all(|k| !compslice::compressible(k.unwrap())));
         let host = Mutex::new(FakeHost::default());
         let mut s = sv(true, true);
         let (changed, lines) = s.apply(&host, &plan, &[]);
@@ -4298,10 +4321,9 @@ mod tests {
         let maps = h.calls(Call::Map);
         assert_eq!(
             maps.iter().map(|m| (m.va, m.len)).collect::<Vec<_>>(),
-            vec![(0x1000, 0x3000), (0x5000, 0x2000)]
+            vec![(0x1000, 0x3000), (0x4000, 0x1000), (0x5000, 0x2000)]
         );
-        assert!(maps.iter().all(|m| !(m.va..m.va + m.len).contains(&0x4000)));
-        assert!(lines.iter().any(|l| l.contains("REFUSED leaf va 0x4000") && l.contains("D16")));
+        assert!(lines.iter().any(|l| l.contains("DOWNGRADED leaf va 0x4000") && l.contains("D16")));
     }
 
     /// Diagnostic: the plan notes the leaf census when a class of bytes appears or doubles,
@@ -5472,7 +5494,8 @@ mod tests {
     /// Invariant (a), the filter: with the policy, compressible kinds map as they are on
     /// slice pages of 64 KiB, are downgraded at 4 KiB and in sysmem, and kinds off the
     /// allowlist are refused; every leaf carries an explicit kind. Without it (the switch
-    /// off) the plan is D16's: compressible kinds refused, 0x0F mapped without an override.
+    /// off) the plan is D16's: every compressible kind mapped as its uncompressed twin, 0x0F
+    /// mapped without an override.
     #[test]
     fn with_compression_the_allowlist_decides_each_leafs_kind() {
         let mut fb = FakeFb::new(END + (64 << 20));
@@ -5514,12 +5537,20 @@ mod tests {
         assert_eq!(kinds[&0x10000], Some(0x0C));
         assert_eq!(kinds[&0x20000], Some(0x08));
         assert_eq!(kinds[&0x1000], Some(0x03));
-        // Switch off: D16 as before.
+        // Switch off: D16.
         let plan = ShadowFront::new(root).plan(&fb, &mem, BASE, END, 1, &[], &DESCS).unwrap();
-        let off: BTreeMap<u64, (Option<u8>, u32, u64)> =
-            [(0x2000, (None, 1, 0x10_1000)), (0x4000, (Some(0x03), 1, 0x10_3000))].into_iter().collect();
+        let off: BTreeMap<u64, (Option<u8>, u32, u64)> = [
+            (0x1000, (Some(0x03), 1, 0x10_0000)),
+            (0x2000, (None, 1, 0x10_1000)),
+            (0x3000, (Some(0x06), 7, 0x1000)),
+            (0x4000, (Some(0x03), 1, 0x10_3000)),
+            (0x10000, (Some(0x03), 1, 0x20_0000)),
+            (0x20000, (Some(0x06), 1, 0x21_0000)),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(by_va(&plan), off);
-        assert_eq!((plan.refused_now, plan.downgraded), (4, 0));
+        assert_eq!((plan.refused_now, plan.downgraded), (0, 4));
     }
 
     /// Invariant (c): the guest's COMPTAGLINE never reaches the host. Two trees that differ
