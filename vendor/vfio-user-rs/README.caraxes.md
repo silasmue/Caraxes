@@ -11,12 +11,13 @@ The licence files `LICENSE-APACHE` and `LICENSE-BSD-3-Clause`, `README.md`, `Car
 `Cargo.toml.orig` and `examples/` are the package's, unchanged. The crate's own licence is
 Apache-2.0 (`Cargo.toml`), with the BSD-3-Clause file shipped by upstream.
 
-Two changes, each available as a patch:
+Three changes, each available as a patch:
 
 | Change | Files | Patch | Upstream |
 |---|---|---|---|
 | `VFIO_USER_DEVICE_GET_REGION_IO_FDS`: `Client::get_region_io_fds()`, `parse_region_io_fds_reply()`, `Server::add_ioeventfd()` and the server's reply; tests | `src/lib.rs`, `CHANGELOG.md` | [../../patches/vfio-user-rs/0001-vfio-user-support-VFIO_USER_DEVICE_GET_REGION_IO_FDS.patch](../../patches/vfio-user-rs/0001-vfio-user-support-VFIO_USER_DEVICE_GET_REGION_IO_FDS.patch), `git format-patch` against the published 0.1.7 (paths `vfio-user/...`) | candidate for rust-vmm/vfio |
 | One eventfd per ioeventfd sub-region: the client announces `max_msg_fds` 253 (`SCM_MAX_FD`) and receives that many; the server sends at most 253; `add_ioeventfd()` accepts datamatch sub-regions at one offset and refuses what KVM would refuse as a duplicate; tests | `src/lib.rs`, `CHANGELOG.md` | [../../patches/vfio-user-rs/0002-vfio-user-one-eventfd-per-ioeventfd-sub-region.patch](../../patches/vfio-user-rs/0002-vfio-user-one-eventfd-per-ioeventfd-sub-region.patch), on top of 0001 | with 0001, as one change |
+| One file descriptor per sparse mmap area: the `sparse_mmap_fds` capability and `VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS` (QEMU `docs/interop/vfio-user.rst` of October 2026, commit `3c423051`); `SparseArea::fd` on the server, `Region::sparse_area_file()` on the client. The device uses it for the pages the guest may only read, whose file cannot be mapped writable; tests | `src/lib.rs`, `CHANGELOG.md` | [../../patches/vfio-user-rs/0003-vfio-user-one-file-descriptor-per-sparse-mmap-area.patch](../../patches/vfio-user-rs/0003-vfio-user-one-file-descriptor-per-sparse-mmap-area.patch), on top of 0002 | candidate for rust-vmm/vfio, on its own |
 
 Until 2026-12-22 this was 0.1.6 with its `vfio-bindings` requirement widened for Cloud
 Hypervisor v53.0. v55.0 and 0.1.7 both use `vfio-bindings` 0.7.0, so that change is gone.
@@ -68,11 +69,10 @@ are in [../../patches/README.md](../../patches/README.md), "Patch 0005". In shor
 
 ## Tests
 
-`cargo test -p vfio_user` on the published 0.1.7 with both patches: 20 passed (11 new).
+`cargo test` on the published 0.1.7 with the three patches: 27 passed (18 new).
 This directory is not a workspace member, so the tests are not run from the Leandro
-workspace; `src/lib.rs` here is byte-identical to the tested file.
-The tests of the local changes
-below need an isolated manifest and are not part of that count.
+workspace. The tests of the local changes below need an isolated manifest (47 passed on
+2026-12-22) and are not part of that count.
 
 ## Private local IRQ transport (experimental, opt-in)
 

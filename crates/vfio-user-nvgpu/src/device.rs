@@ -935,6 +935,7 @@ pub fn regions_with_pages(
                         offset,
                         size,
                     },
+                    fd: None,
                 })
                 .collect();
             b0.mmap_fd = Some(a.fd);
@@ -994,6 +995,7 @@ pub fn regions_with_bar2(
                                     offset,
                                     size,
                                 },
+                                fd: None,
                             })
                             .collect(),
                         mmap_fd: Some(b.fd),
@@ -1016,6 +1018,7 @@ pub fn regions_with_bar2(
                                 offset: 0,
                                 size: a.len,
                             },
+                            fd: None,
                         }],
                         mmap_fd: Some(a.fd),
                     };
