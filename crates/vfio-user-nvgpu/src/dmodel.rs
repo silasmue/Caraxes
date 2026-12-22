@@ -692,9 +692,13 @@ mod tests {
         let by_name = |n: &str| ABIS.iter().find(|a| a.name == n).unwrap();
         assert_eq!(counts(by_name("615")), [199, 37, 20, 5, 34, 1]);
         assert_eq!(counts(by_name("610")), [197, 37, 19, 5, 34, 1]);
+        // 620 dropped four DENY rows and the MODEL row VALIDATE_MEM_MAP_REQUEST (reclass C)
+        // and added four REFUSE rows and one ACK row.
+        assert_eq!(counts(by_name("620")), [203, 33, 21, 5, 33, 1]);
         for abi in ABIS {
             let re = |c: char| abi.d_rules.iter().filter(|r| r.reclass == c).count();
-            assert_eq!((re('A'), re('C'), re('E')), (7, 5, 102), "{}", abi.name);
+            let c = if abi.name == "620" { 4 } else { 5 };
+            assert_eq!((re('A'), re('C'), re('E')), (7, c, 102), "{}", abi.name);
         }
     }
 

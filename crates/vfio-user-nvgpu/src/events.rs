@@ -42,7 +42,8 @@ pub const GMCAPI_MMU_FAULT_QUEUED: u32 = 0x0004_0001;
 
 // rpc_rc_triggered_v17_02: 64 bytes in 615 (g_rpc-structures.h:1510-1528), 48 in 610
 // (610: g_rpc-structures.h:1481-1496). The version name did not change; four fields
-// were inserted before rcJournalBufferSize (events.md, "ABI finding").
+// were inserted before rcJournalBufferSize (events.md, "ABI finding"). 620 inserted
+// `bHangDebugDumpStaged` in the same place (68 bytes).
 pub const RC_ENGINE_TYPE: usize = 0;
 pub const RC_CHID: usize = 4;
 pub const RC_GFID: usize = 8;
@@ -59,17 +60,20 @@ pub const RC_CALLBACK_NEEDED: usize = 40;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RcLayout {
     pub size: usize,
-    /// `rcChannelInfoType`, `instblkAddrLo/Hi`, `instblkAperture` (615 only).
+    /// `rcChannelInfoType`, `instblkAddrLo/Hi`, `instblkAperture` (from 615).
     pub channel_info_type: Option<usize>,
     pub journal_size: usize,
 }
 
 pub const RC_LAYOUT_610: RcLayout = RcLayout { size: 48, channel_info_type: None, journal_size: 44 };
 pub const RC_LAYOUT_615: RcLayout = RcLayout { size: 64, channel_info_type: Some(44), journal_size: 60 };
+pub const RC_LAYOUT_620: RcLayout = RcLayout { size: 68, channel_info_type: Some(44), journal_size: 64 };
 
-/// The layout of a guest ABI (`GspTransport::guest_abi`).
+/// The layout of a guest ABI (`GuestAbi::number`).
 pub fn rc_layout(guest_abi: u32) -> RcLayout {
-    if guest_abi >= 615 {
+    if guest_abi >= 620 {
+        RC_LAYOUT_620
+    } else if guest_abi >= 615 {
         RC_LAYOUT_615
     } else {
         RC_LAYOUT_610
@@ -224,8 +228,10 @@ mod tests {
     fn rc_triggered_per_layout() {
         let a = rc_triggered(rc_layout(610), 0x1, 7, 31);
         let b = rc_triggered(rc_layout(615), 0x1, 7, 31);
-        assert_eq!((a.len(), b.len()), (48, 64));
+        let c = rc_triggered(rc_layout(620), 0x1, 7, 31);
+        assert_eq!((a.len(), b.len(), c.len()), (48, 64, 68));
         assert_eq!(&a[..44], &b[..44], "the shared prefix");
+        assert_eq!(&b[..60], &c[..60], "the shared prefix");
         assert_eq!(u32::from_le_bytes(b[RC_CHID..RC_CHID + 4].try_into().unwrap()), 7);
         assert_eq!(u32::from_le_bytes(b[RC_EXCEPT_TYPE..RC_EXCEPT_TYPE + 4].try_into().unwrap()), 31);
         let e = os_error_log_for(crate::ver::GuestAbi::V615, 31, 0, 7, "MMU fault");

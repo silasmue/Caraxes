@@ -53,7 +53,8 @@ pub const NV_ERR_OBJECT_NOT_FOUND: u32 = 0x57;
 pub const FN_ALLOC_MEMORY: u32 = 4;
 
 // rpc_alloc_memory_v13_01 (g_rpc-structures.h:71-83; 56 bytes, the same in 610 and 615,
-// docs/caraxes/gsp-plan/rpc-functions.md §3 row 4).
+// docs/caraxes/gsp-plan/rpc-functions.md §3 row 4). 620 sends rpc_alloc_memory_v30_0A:
+// `pageArrayGranularity` and `numaNode` before `pteDesc` ([`AmLayout`]).
 pub const AM_H_CLIENT: usize = 0;
 pub const AM_H_DEVICE: usize = 4;
 pub const AM_H_MEMORY: usize = 8;
@@ -63,10 +64,28 @@ pub const AM_PTE_ADJUST: usize = 20;
 pub const AM_FORMAT: usize = 24;
 pub const AM_LENGTH: usize = 32;
 pub const AM_PAGE_COUNT: usize = 40;
-/// `pteDesc`: idr 1:0, reserved 15:2, length 31:16, then the 8-byte-aligned PFN array.
-pub const AM_PTE_DESC: usize = 48;
-pub const AM_PTES: usize = 56;
-pub const AM_SIZE: usize = 56;
+
+/// Where a guest ABI puts the page list of `ALLOC_MEMORY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmLayout {
+    /// `pteDesc`: idr 1:0, reserved 15:2, length 31:16.
+    pub pte_desc: usize,
+    /// Its 8-byte-aligned PFN array, which is also the size of the fixed part.
+    pub ptes: usize,
+}
+
+pub const AM_LAYOUT_610: AmLayout = AmLayout { pte_desc: 48, ptes: 56 };
+/// `rpc_alloc_memory_v30_0A` (620 g_rpc-structures.h, 64 bytes).
+pub const AM_LAYOUT_620: AmLayout = AmLayout { pte_desc: 56, ptes: 64 };
+
+/// The layout the guest in force sends.
+pub fn am_layout() -> AmLayout {
+    if crate::ver::guest().number() >= 620 {
+        AM_LAYOUT_620
+    } else {
+        AM_LAYOUT_610
+    }
+}
 /// `NV_VGPU_PTEDESC_IDR_NONE`: the array holds PTEs, not PDEs (rpc.c:2355).
 pub const PTEDESC_IDR_NONE: u32 = 0;
 /// `RM_PAGE_SHIFT`: the PFNs are 4 KiB frame numbers (rpc.c:2360).
@@ -76,8 +95,9 @@ pub const RM_PAGE_SHIFT: u32 = 12;
 /// `pteDesc.length` PFNs (the continuation rule of `_issuePteDescRpc`, rpc.c:2334-2347).
 /// `None` while the fixed part is incomplete.
 pub fn alloc_memory_size(payload: &[u8]) -> Option<usize> {
-    let d = u32::from_le_bytes(payload.get(AM_PTE_DESC..AM_PTE_DESC + 4)?.try_into().ok()?);
-    Some(AM_PTES + 8 * (d >> 16) as usize)
+    let l = am_layout();
+    let d = u32::from_le_bytes(payload.get(l.pte_desc..l.pte_desc + 4)?.try_into().ok()?);
+    Some(l.ptes + 8 * (d >> 16) as usize)
 }
 
 // Classes (src/common/sdk/nvidia/inc/class/cl0071.h ... g_allclasses.h).
@@ -499,10 +519,11 @@ impl GspMemory {
     /// and what the device must (every page in the guest's RAM for system memory, in the
     /// FB of `fb_bytes` for FB memory; never a host page). Returns the status and a note.
     pub fn alloc_memory(&mut self, payload: &[u8], mem: &GuestMemory, fb_bytes: u64) -> (u32, String) {
-        if payload.len() < AM_PTES {
+        let l = am_layout();
+        if payload.len() < l.ptes {
             return (
                 NV_ERR_INVALID_ARGUMENT,
-                format!("alloc memory: {} bytes, short of the fixed {AM_PTES}", payload.len()),
+                format!("alloc memory: {} bytes, short of the fixed {}", payload.len(), l.ptes),
             );
         }
         let (h_client, h_device, h_memory, class) = (
@@ -511,7 +532,7 @@ impl GspMemory {
             u32_at(payload, AM_H_MEMORY),
             u32_at(payload, AM_H_CLASS),
         );
-        let desc = u32_at(payload, AM_PTE_DESC);
+        let desc = u32_at(payload, l.pte_desc);
         let (idr, count) = (desc & 3, (desc >> 16) as usize);
         let r = Registered {
             h_device,
@@ -521,7 +542,7 @@ impl GspMemory {
             format: u32_at(payload, AM_FORMAT),
             length: u64_at(payload, AM_LENGTH),
             pages: (0..count)
-                .map(|i| u64_at(payload, AM_PTES + 8 * i) << RM_PAGE_SHIFT)
+                .map(|i| u64_at(payload, l.ptes + 8 * i) << RM_PAGE_SHIFT)
                 .collect(),
         };
         let what = format!(
@@ -537,7 +558,7 @@ impl GspMemory {
             // memRegisterWithGsp sends only these two (mem.c:545-551).
             return refuse(NV_ERR_INVALID_CLASS, "not a memory-list class".into());
         }
-        if idr != PTEDESC_IDR_NONE || count == 0 || payload.len() < AM_PTES + 8 * count {
+        if idr != PTEDESC_IDR_NONE || count == 0 || payload.len() < l.ptes + 8 * count {
             return refuse(
                 NV_ERR_INVALID_ARGUMENT,
                 format!("pte_desc idr {idr} length {count}, {} bytes", payload.len()),
@@ -924,7 +945,7 @@ mod tests {
     /// (caraxes/runs/transport-615-2026-09-24/boot/device-events.txt:517: client
     /// 0xc1e00007, device 0xcaf00000, memory 0xcaf00002, class 0x81), with one PTE.
     fn request(h_memory: u32, class: u32, length: u64, pfns: &[u64]) -> Vec<u8> {
-        let mut p = vec![0u8; AM_PTES + 8 * pfns.len()];
+        let mut p = vec![0u8; AM_LAYOUT_610.ptes + 8 * pfns.len()];
         p[AM_H_CLIENT..][..4].copy_from_slice(&0xc1e0_0007u32.to_le_bytes());
         p[AM_H_DEVICE..][..4].copy_from_slice(&0xcaf0_0000u32.to_le_bytes());
         p[AM_H_MEMORY..][..4].copy_from_slice(&h_memory.to_le_bytes());
@@ -933,9 +954,9 @@ mod tests {
         p[AM_FORMAT..][..4].copy_from_slice(&6u32.to_le_bytes());
         p[AM_LENGTH..][..8].copy_from_slice(&length.to_le_bytes());
         p[AM_PAGE_COUNT..][..4].copy_from_slice(&(pfns.len() as u32).to_le_bytes());
-        p[AM_PTE_DESC..][..4].copy_from_slice(&((pfns.len() as u32) << 16).to_le_bytes());
+        p[AM_LAYOUT_610.pte_desc..][..4].copy_from_slice(&((pfns.len() as u32) << 16).to_le_bytes());
         for (i, f) in pfns.iter().enumerate() {
-            p[AM_PTES + 8 * i..][..8].copy_from_slice(&f.to_le_bytes());
+            p[AM_LAYOUT_610.ptes + 8 * i..][..8].copy_from_slice(&f.to_le_bytes());
         }
         p
     }
@@ -945,7 +966,7 @@ mod tests {
         let (mem, path) = guest("reg");
         let mut g = GspMemory::new();
         let r = request(0xcaf0_0002, NV01_MEMORY_LIST_SYSTEM, 32, &[0x10_0000]);
-        assert_eq!(alloc_memory_size(&r), Some(AM_PTES + 8));
+        assert_eq!(alloc_memory_size(&r), Some(AM_LAYOUT_610.ptes + 8));
         let (st, note) = g.alloc_memory(&r, &mem, 1 << 30);
         assert_eq!(st, NV_OK, "{note}");
         assert_eq!(g.memories[&(0xc1e0_0007, 0xcaf0_0002)].pages, vec![0x1_0000_0000]);

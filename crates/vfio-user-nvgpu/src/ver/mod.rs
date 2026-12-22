@@ -32,6 +32,9 @@ pub mod v610;
 /// (docs/caraxes/gsp-transport-615.md). It also serves the 617.14 Windows guest, whose
 /// model is 615's.
 pub mod v615;
+/// Driver 620.85.02 as the guest's driver: the 615 module with the layouts that moved. It
+/// also serves the R620 Windows guests (621.x).
+pub mod v620;
 
 /// Driver 570.144's GSP boot vocabulary, the firmware nova-core speaks (Linux 7.2.7,
 /// docs/caraxes/nova-guest.md): data only, over the 610 control vocabulary
@@ -54,10 +57,16 @@ pub mod layouts610;
 pub mod surface615;
 #[path = "v615/ctrl_layouts.rs"]
 pub mod layouts615;
+#[path = "v620/surface.rs"]
+pub mod surface620;
+#[path = "v620/ctrl_layouts.rs"]
+pub mod layouts620;
 #[path = "v610/dmodel.rs"]
 pub mod dmodel610;
 #[path = "v615/dmodel.rs"]
 pub mod dmodel615;
+#[path = "v620/dmodel.rs"]
+pub mod dmodel620;
 
 /// One feature family of category E controls ("never expected from a stock client on
 /// this chip", docs/caraxes/gsp-surface.md §3.E) of one driver version.
@@ -192,7 +201,7 @@ impl CtrlLayout {
 /// A guest ABI's generated tables.
 #[derive(Debug)]
 pub struct Abi {
-    /// "610" or "615", as `--guest-abi` names it.
+    /// "610", "615" or "620", as `--guest-abi` names it.
     pub name: &'static str,
     pub driver: &'static str,
     pub routed: &'static [Routed],
@@ -247,6 +256,21 @@ pub const ABIS: &[Abi] = &[
         profiler_classes: dmodel615::PROFILER_CLASSES,
         d_enums: dmodel615::D_ENUMS,
     },
+    Abi {
+        name: "620",
+        driver: surface620::SURFACE_DRIVER,
+        routed: surface620::ROUTED,
+        families: surface620::E_FAMILIES,
+        e_inventory: surface620::E_INVENTORY,
+        a_inventory: surface620::A_INVENTORY,
+        layouts: layouts620::CTRL_LAYOUTS,
+        d_rules: dmodel620::D_RULES,
+        d_families: dmodel620::D_FAMILIES,
+        d_e_ack: dmodel620::D_E_ACK,
+        d_inventory: dmodel620::D_INVENTORY,
+        profiler_classes: dmodel620::PROFILER_CLASSES,
+        d_enums: dmodel620::D_ENUMS,
+    },
 ];
 
 impl Abi {
@@ -283,7 +307,7 @@ impl Abi {
     }
 }
 
-/// A value resolved once for every guest ABI's generated tables ([`ABIS`]: 610, 615) when
+/// A value resolved once for every guest ABI's generated tables ([`ABIS`]: 610, 615, 620) when
 /// the data is loaded, and read for the guest ABI in force ([`Abi::active`]): the chip data
 /// resolved against control ids and layouts (chipctl.rs), which a chip loads before any
 /// guest shows its ABI.
@@ -369,10 +393,14 @@ pub enum GuestAbi {
     /// 615.71.09: message queue v2, the GMCAPI init and the 615 control layouts. The
     /// 617.14 Windows guest runs on this model.
     V615,
+    /// 620.85.02: the 615 transport with the layouts of [`v620`]. The 621 Windows guests run
+    /// on this model.
+    V620,
 }
 
 impl GuestAbi {
-    pub const ALL: [GuestAbi; 4] = [GuestAbi::V570, GuestAbi::V595, GuestAbi::V610, GuestAbi::V615];
+    pub const ALL: [GuestAbi; 5] =
+        [GuestAbi::V570, GuestAbi::V595, GuestAbi::V610, GuestAbi::V615, GuestAbi::V620];
 
     /// As `--guest-abi` and `CARAXES_GUEST_ABI` name it.
     pub fn number(self) -> u32 {
@@ -381,6 +409,7 @@ impl GuestAbi {
             GuestAbi::V595 => 595,
             GuestAbi::V610 => 610,
             GuestAbi::V615 => 615,
+            GuestAbi::V620 => 620,
         }
     }
 
@@ -388,10 +417,21 @@ impl GuestAbi {
         GuestAbi::ALL.into_iter().find(|g| g.number() == n)
     }
 
+    /// The ABI of the driver branch a guest names in `GMCAPI_CMD_GSP_INIT`: 617 is the
+    /// Windows release of R615, 621 the one of R620. A newer driver gets the newest ABI.
+    /// `None` for a version string without a number or a driver without the GMCAPI init.
+    pub fn of_driver(version: &str) -> Option<GuestAbi> {
+        match version.split('.').next()?.parse::<u32>().ok()? {
+            615..=619 => Some(GuestAbi::V615),
+            620.. => Some(GuestAbi::V620),
+            _ => None,
+        }
+    }
+
     /// The CPU-GSP transport the guest speaks.
     pub fn transport(self) -> GspTransport {
         match self {
-            GuestAbi::V615 => GspTransport::MsgqV2,
+            GuestAbi::V615 | GuestAbi::V620 => GspTransport::MsgqV2,
             _ => GspTransport::MsgqV1,
         }
     }
@@ -401,6 +441,7 @@ impl GuestAbi {
     pub fn layouts(self) -> &'static GuestLayouts {
         match self {
             GuestAbi::V615 => &L615,
+            GuestAbi::V620 => &L620,
             _ => &L610,
         }
     }
@@ -419,6 +460,7 @@ impl GuestAbi {
             GuestAbi::V595 => 2,
             GuestAbi::V610 => 3,
             GuestAbi::V615 => 4,
+            GuestAbi::V620 => 5,
         }
     }
 
@@ -434,6 +476,7 @@ impl std::fmt::Display for GuestAbi {
             GuestAbi::V595 => "595 (595.91.07, experiment)",
             GuestAbi::V610 => "610 (610.57.04)",
             GuestAbi::V615 => "615 (615.71.09; 617 Windows on its model)",
+            GuestAbi::V620 => "620 (620.85.02; 621 Windows on its model)",
         })
     }
 }
@@ -485,7 +528,7 @@ pub struct DisplayLayouts {
 
 /// What differs between the guest ABIs for the code that answers the guest: the items
 /// `v615.rs` overrides, one table per version module, built from its constants at compile
-/// time ([`L610`], [`L615`]) and chosen at run time ([`layouts`]). The shared rest is
+/// time ([`L610`], [`L615`], [`L620`]) and chosen at run time ([`layouts`]). The shared rest is
 /// [`common`], where these names are private.
 #[derive(Debug)]
 pub struct GuestLayouts {
@@ -563,6 +606,8 @@ macro_rules! guest_layouts {
 pub static L610: GuestLayouts = guest_layouts!(v610);
 /// The 615.71.09 layouts (also the 617.14 Windows guest's).
 pub static L615: GuestLayouts = guest_layouts!(v615);
+/// The 620.85.02 layouts (also the 621 Windows guests').
+pub static L620: GuestLayouts = guest_layouts!(v620);
 
 /// The guest ABI `--guest-abi` pinned for this process ([`pin_guest`], main.rs at
 /// start-up). Unset: none, the guest chooses.
@@ -665,7 +710,7 @@ pub fn layouts() -> &'static GuestLayouts {
     guest().layouts()
 }
 
-/// `--guest-abi` (fail closed): it may pin one of 570, 595, 610 and 615. Unset: `None`, the
+/// `--guest-abi` (fail closed): it may pin one of 570, 595, 610, 615 and 620. Unset: `None`, the
 /// guest chooses (every build serves every guest ABI; the variable `CARAXES_GUEST_ABI` went
 /// on 2026-09-30, the launcher passes the flag).
 pub fn check_guest_abi(flag: Option<u32>) -> Result<Option<GuestAbi>, String> {
@@ -673,7 +718,7 @@ pub fn check_guest_abi(flag: Option<u32>) -> Result<Option<GuestAbi>, String> {
         None => Ok(None),
         Some(n) => GuestAbi::from_number(n)
             .map(Some)
-            .ok_or_else(|| format!("guest ABI {n} is none of 570, 595, 610, 615 (617 runs on 615)")),
+            .ok_or_else(|| format!("guest ABI {n} is none of 570, 595, 610, 615, 620 (617 runs on 615, 621 on 620)")),
     }
 }
 
@@ -715,6 +760,16 @@ mod abi_tests {
             assert_eq!(check_guest_abi(Some(g.number())), Ok(Some(g)));
         }
         assert!(check_guest_abi(Some(617)).is_err());
+        for (v, g) in [
+            ("615.71.09", Some(GuestAbi::V615)),
+            ("617.14", Some(GuestAbi::V615)),
+            ("620.85.02", Some(GuestAbi::V620)),
+            ("621.47", Some(GuestAbi::V620)),
+            ("610.57.04", None),
+            ("", None),
+        ] {
+            assert_eq!(GuestAbi::of_driver(v), g, "{v:?}");
+        }
         assert!(check_guest_abi(Some(580)).is_err());
     }
 
@@ -737,7 +792,13 @@ mod abi_tests {
     #[test]
     fn every_guest_abi_has_its_transport_and_tables() {
         use GspTransport::{MsgqV1, MsgqV2};
-        let want = [(570, MsgqV1, "610"), (595, MsgqV1, "610"), (610, MsgqV1, "610"), (615, MsgqV2, "615")];
+        let want = [
+            (570, MsgqV1, "610"),
+            (595, MsgqV1, "610"),
+            (610, MsgqV1, "610"),
+            (615, MsgqV2, "615"),
+            (620, MsgqV2, "620"),
+        ];
         for (g, (n, t, tables)) in GuestAbi::ALL.into_iter().zip(want) {
             assert_eq!((g.number(), g.transport(), Abi::of(g).name), (n, t, tables), "{g:?}");
             assert_eq!(g.layouts().transport, t);
@@ -746,6 +807,7 @@ mod abi_tests {
         }
         assert_eq!(L610.driver, v610::DRIVER_VERSION);
         assert_eq!(L615.driver, v615::DRIVER_VERSION);
+        assert_eq!(L620.driver, v620::DRIVER_VERSION);
     }
 
     /// The per-guest table carries each version module's own numbers, and every number
@@ -764,6 +826,25 @@ mod abi_tests {
         assert_eq!((L610.display.cmd_dp_set_war_flags, L615.display.cmd_dp_set_war_flags), (None, Some(0x73_1391)));
         assert_eq!(L610.sm_order, crate::hostabi::guest_layouts::GUEST_SM_ORDER_610);
         assert_eq!(L615.sm_order, crate::hostabi::guest_layouts::GUEST_SM_ORDER_615);
+        assert_eq!((L620.fs.params, L620.fs.tpc_to_pes_map_len), (11392, 32));
+        assert_eq!((L620.devinfo.params_size, L620.devinfo.entry_size), (3468, 108));
+        assert_eq!((L620.tsg_size, L620.tsg_internal_flags), (32, Some(28)));
+        assert_eq!((&L620.sm_order, L620.ctrl_0a36), (&L615.sm_order, L615.ctrl_0a36));
+    }
+
+    /// `v620.rs` overrides nothing `v615.rs` does not, so what `common` hides for 615 covers
+    /// 620 too.
+    #[test]
+    fn the_620_overrides_are_among_the_615_ones() {
+        let names = |src: &'static str| -> std::collections::BTreeSet<&'static str> {
+            src.lines()
+                .filter_map(|l| l.strip_prefix("pub const ").or_else(|| l.strip_prefix("pub type ")))
+                .filter_map(|l| l.split([':', ' ']).next())
+                .collect()
+        };
+        let (a, b) = (names(include_str!("v615.rs")), names(include_str!("v620.rs")));
+        assert!(b.contains("DEVINFO_ENTRY_SIZE") && b.contains("RmAbi"), "{b:?}");
+        assert_eq!(b.difference(&a).collect::<Vec<_>>(), Vec::<&&str>::new());
     }
 
     /// `common` hides exactly what `v615.rs` and `v615/display.rs` override (common.rs):
@@ -938,7 +1019,7 @@ impl ElementLayout {
 /// The guest older than 610 in force ([`guest`]): 570 (570.144, the firmware Linux
 /// 7.2.7's nova-core loads, docs/caraxes/nova-guest.md; detected from its pre-610 queue
 /// elements) or 595 (the Ubuntu driver experiment of docs/caraxes/guest-driver-versions.md;
-/// by pin only). `None`: 610 or 615.
+/// by pin only). `None`: 610 or later.
 pub fn older_guest() -> Option<u32> {
     guest().older()
 }
@@ -951,7 +1032,7 @@ pub fn element_layout() -> ElementLayout {
     match guest() {
         GuestAbi::V570 | GuestAbi::V595 => ElementLayout::PRE_610,
         GuestAbi::V610 => ElementLayout::V610,
-        GuestAbi::V615 => ElementLayout::V2,
+        GuestAbi::V615 | GuestAbi::V620 => ElementLayout::V2,
     }
 }
 
@@ -991,7 +1072,9 @@ impl GuestAbi {
     pub fn rm_control(self) -> RmControlFrame {
         match self {
             GuestAbi::V570 => RmControlFrame::V570,
-            GuestAbi::V595 | GuestAbi::V610 | GuestAbi::V615 => RmControlFrame::V610,
+            GuestAbi::V595 | GuestAbi::V610 | GuestAbi::V615 | GuestAbi::V620 => {
+                RmControlFrame::V610
+            }
         }
     }
 }

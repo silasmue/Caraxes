@@ -19,7 +19,7 @@
 #            `entries[2].nv2080EngineType`); a value is a number or "ENUM:NAME" for a
 #            driver enum the version module knows (NV2080_ENGINE_TYPE, RM_ENGINE_TYPE,
 #            MC_ENGINE_IDX, NV2080_INTR_CATEGORY)
-#   abi      the guest ABIs the entry applies to (default both, "610" and "615")
+#   abi      the guest ABIs the entry applies to (default all: "610", "615" and "620")
 #
 # The trace paths are the native control traces of the RTX 2070 on driver 610.57.04
 # (matrix/traces/610.57.04/control/<probe>.jsonl:<line of the `out` record>); the control
@@ -315,6 +315,7 @@ label = "refused (vGPU-guest control, NOT_SUPPORTED on bare metal: p2p_caps.c:97
 # Compbit-copy constants (ctrl2080fb.h:1712-1772): no compression (D16).
 [[control]]
 name = "NV2080_CTRL_CMD_FB_GET_COMPBITCOPY_CONSTRUCT_INFO"
+abi = ["610", "615"] # removed in 620
 params = "NV2080_CTRL_CMD_FB_GET_COMPBITCOPY_CONSTRUCT_INFO_PARAMS"
 status = "NOT_SUPPORTED"
 label = "refused (no compression, D16: no compbit copy)"
@@ -374,3 +375,13 @@ name = "NV402C_CTRL_CMD_I2C_TABLE_GET_DEV_INFO"
 params = "NV402C_CTRL_I2C_TABLE_GET_DEV_INFO_PARAMS"
 label = "synthesized (no I2C devices: the device presents no I2C port, as I2C_GET_PORT_INFO)"
 fields = { i2cDevCount = 0 }
+
+# 620 asks whether it may set up the access counter buffer before it registers one
+# (src/nvidia/src/kernel/gpu/uvm/uvm.c:46-64 and :162); 610 and 615 register it unasked, and
+# uvm.rs answers the registration.
+[[control]]
+name = "NV2080_CTRL_CMD_INTERNAL_UVM_GET_ACCESS_CNTR_BUFFER_ENABLED"
+abi = ["620"]
+params = "NV2080_CTRL_INTERNAL_UVM_GET_ACCESS_CNTR_BUFFER_ENABLED_PARAMS"
+label = "synthesized (allowed, as 610 and 615 assume)"
+fields = { bFbhubAccessCntrRegisterAccessEnabled = 1 }

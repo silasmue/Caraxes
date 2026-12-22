@@ -646,7 +646,7 @@ impl BootModel {
         }
         let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
         let rcs = crate::rc::take(&mut self.ctrl, &gm);
-        let layout = crate::events::rc_layout(self.transport.guest_abi());
+        let layout = crate::events::rc_layout(self.guest_abi());
         let mut items = Vec::new();
         let mut notes = Vec::new();
         for r in rcs {
@@ -729,7 +729,7 @@ impl BootModel {
             return Vec::new();
         }
         self.rc_scan = (rc, Some(std::time::Instant::now()));
-        let layout = crate::events::rc_layout(self.transport.guest_abi());
+        let layout = crate::events::rc_layout(self.guest_abi());
         let mut items = Vec::new();
         let mut notes = Vec::new();
         let mut live = std::collections::BTreeSet::new();
@@ -2764,7 +2764,7 @@ impl BootModel {
                         notes.push(note);
                         // One record back, whatever the request's length: the send is
                         // not bidirectional (rpc.c:2362), a continuation would be unread.
-                        let n = msg.payload.len().min(crate::gspmem::AM_SIZE);
+                        let n = msg.payload.len().min(crate::gspmem::am_layout().ptes);
                         Some((st, msg.payload[..n].to_vec()))
                     }
                     crate::gsprpc::FN_IDLE_CHANNELS => {
@@ -3082,6 +3082,11 @@ impl BootModel {
         self
     }
 
+    /// The number of the guest ABI in force, at least the one the transport stands for.
+    fn guest_abi(&self) -> u32 {
+        crate::ver::guest().number().max(self.transport.guest_abi())
+    }
+
     /// Whether the guest chooses its ABI (no pin, no [`BootModel::with_transport`]).
     pub fn guest_chooses(&self) -> bool {
         self.auto_guest
@@ -3089,8 +3094,9 @@ impl BootModel {
 
     /// Read the guest's ABI from what it prepared for its GSP boot (decision D14: the guest
     /// chooses; docs/research/one-abi-binary-2026-09-28.md), before the queues link: RMARGS
-    /// (`GSP_ARGUMENTS_CACHED`) opening with the magic "GSP " is a 615 guest (message queue
-    /// v2 and the GMCAPI init: 615 Linux, the 617 Windows guest); without it the queues are
+    /// (`GSP_ARGUMENTS_CACHED`) opening with the magic "GSP " is a 615 or later guest (message
+    /// queue v2 and the GMCAPI init), provisionally 615 until it names its driver in
+    /// `GMCAPI_CMD_GSP_INIT` ([`BootModel::guest_from_driver`]); without it the queues are
     /// message queue v0, provisionally 610 until the link reads the first element's frame
     /// ([`BootModel::guest_from_frame`]: 570 for nova-core). Only when the guest chooses; a
     /// pin keeps its transport. Returns whether the transport is known (always with a pin).
@@ -3126,8 +3132,12 @@ impl BootModel {
             }
         };
         // A 570 guest found at an earlier link of this boot keeps its ABI until the next
-        // link reads the frame again.
-        let keep = transport == GspTransport::MsgqV1 && crate::ver::guest().older().is_some();
+        // link reads the frame again, and a 620 guest until the next GSP_INIT.
+        let known = crate::ver::guest();
+        let keep = match transport {
+            GspTransport::MsgqV1 => known.older().is_some(),
+            GspTransport::MsgqV2 => known.transport() == transport,
+        };
         if !keep {
             let before = crate::ver::set_guest(abi);
             if before != abi || self.transport != transport {
@@ -3168,6 +3178,19 @@ impl BootModel {
         crate::ver::set_guest(abi);
         eprintln!("vfio-user-nvgpu: guest ABI {abi}: the first queue element is framed {frame:?}");
         notes.push(format!("guest ABI {abi}: the first command element is framed {frame:?}"));
+    }
+
+    /// The guest behind message queue v2, from the driver version it announces in
+    /// `GMCAPI_CMD_GSP_INIT`, the first message it sends: every layout that differs between
+    /// 615 and 620 is used only after it. With a pin nothing changes.
+    fn guest_from_driver(&mut self, driver: Option<&str>, notes: &mut Vec<String>) {
+        let Some(abi) = driver.and_then(crate::ver::GuestAbi::of_driver) else {
+            return;
+        };
+        if self.auto_guest && abi.transport() == self.transport && crate::ver::set_guest(abi) != abi {
+            eprintln!("vfio-user-nvgpu: guest ABI {abi}: the guest announces driver {}", driver.unwrap_or("-"));
+            notes.push(format!("guest ABI {abi}: the guest announces driver {driver:?}"));
+        }
     }
 
     pub fn transport(&self) -> GspTransport {
@@ -3529,10 +3552,11 @@ impl BootModel {
             self.ctrl.bar_offsets = bars;
         }
         self.ctrl.guest_os_type = si.host_os_type;
+        self.guest_from_driver(si.driver_version.as_deref(), notes);
         let served = crate::ver::layouts().driver;
         if si.driver_version.as_deref() != Some(served) {
             notes.push(format!(
-                "guest driver {:?} is not the served {served} (guest ABI {}; 617 runs on the 615 model)",
+                "guest driver {:?} is not the served {served} (guest ABI {}; Windows runs on the model of its branch)",
                 si.driver_version,
                 crate::ver::guest()
             ));
@@ -4589,7 +4613,7 @@ mod tests {
     fn goe_import(g: &mut Guest615) -> u32 {
         let (c, d, s) = (0xc1e0_0007u32, 0xcaf0_0000u32, 0xcaf0_0001u32);
         let am = |h: u32, len: u64, pfn: u64| {
-            let mut p = vec![0u8; crate::gspmem::AM_PTES + 8];
+            let mut p = vec![0u8; crate::gspmem::AM_LAYOUT_610.ptes + 8];
             for (o, v) in [(0, c), (4, d), (8, h), (12, 0x81), (16, 0x4c00_0000), (24, 6)] {
                 p[o..o + 4].copy_from_slice(&v.to_le_bytes());
             }
@@ -4604,7 +4628,7 @@ mod tests {
             let (notes, el) = g.rpc(crate::gspmem::FN_ALLOC_MEMORY, &am(h, len, pfn));
             let (st, reply) = Guest615::reply(&el, crate::gspmem::FN_ALLOC_MEMORY).unwrap();
             assert_eq!(st, 0, "{notes:?}");
-            assert_eq!(reply.len(), crate::gspmem::AM_SIZE);
+            assert_eq!(reply.len(), crate::gspmem::am_layout().ptes);
             assert!(notes.iter().any(|n| n.contains("ALLOC_MEMORY (4)")), "{notes:?}");
         }
         // A page the guest does not have: refused, nothing mapped.
