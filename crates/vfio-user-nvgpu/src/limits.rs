@@ -396,6 +396,14 @@ pub struct Waited {
     pub busy: bool,
 }
 
+impl Waited {
+    /// The time in steps of `step` that ended without the work leaving. Unlike `took` it leaves
+    /// out what a call waited for other clients of the driver.
+    pub fn held(&self, step: Duration) -> Duration {
+        step * (self.calls - u32::from(!self.busy))
+    }
+}
+
 /// Call the host with waits of at most `step` until it answers before the step is over or
 /// `limit` has passed (at least one call), with a pause between two calls. `call` gets the
 /// wait and returns the status and the time it took.
@@ -543,6 +551,8 @@ pub const STRIKES_ENV: &str = "CARAXES_GR_STRIKES";
 /// One hang happens to a faulty application (seen in 107 real runs: none).
 pub const STRIKES: u64 = 2;
 pub const STRIKE_WINDOW: Duration = Duration::from_secs(60);
+/// As many within [`STRIKE_FORGOTTEN`] pause it too, however far apart.
+pub const STRIKES_LONG: usize = 5;
 /// The first pause; each further one is twice as long, up to [`STRIKE_PAUSE_MAX`].
 pub const STRIKE_PAUSE: Duration = Duration::from_secs(60);
 pub const STRIKE_PAUSE_MAX: Duration = Duration::from_secs(15 * 60);
@@ -598,9 +608,10 @@ impl Strikes {
             self.next_pause = STRIKE_PAUSE;
         }
         self.last = Some(now);
-        self.recent.retain(|t| now.saturating_duration_since(*t) < STRIKE_WINDOW);
+        self.recent.retain(|t| now.saturating_duration_since(*t) < STRIKE_FORGOTTEN);
         self.recent.push_back(now);
-        if self.recent.len() < self.allowed {
+        let close = self.recent.iter().filter(|t| now.saturating_duration_since(**t) < STRIKE_WINDOW).count();
+        if close < self.allowed && self.recent.len() < STRIKES_LONG.max(self.allowed) {
             return None;
         }
         self.recent.clear();
@@ -823,10 +834,15 @@ mod tests {
         let (mut n, mut pauses) = (0, 0);
         let w = in_steps(PREEMPT_LIMIT, step, |t| { n += 1; if n < 3 { (TIMEOUT, t) } else { (0, ms(1)) } }, |_| pauses += 1);
         assert_eq!((w, pauses), (Waited { status: 0, calls: 3, took: ms(121), busy: false }, 2));
+        assert_eq!(w.held(step), ms(100), "the two steps it stayed");
+        // One call that waited for the driver itself: the work did not hold anything.
+        let w = in_steps(PREEMPT_LIMIT, step, |_| (0, ms(3000)), |_| panic!("no pause"));
+        assert_eq!((w.calls, w.held(step)), (1, Duration::ZERO));
         // Work that never leaves: no call above the step, all of them end at the limit.
         let w = in_steps(PREEMPT_LIMIT, step, |t| { assert!(t <= step); (TIMEOUT, t) }, |_| ());
         assert!(w.busy && w.status == TIMEOUT);
         assert!(w.took >= PREEMPT_LIMIT && w.took <= PREEMPT_LIMIT + step, "{w:?}");
+        assert!(w.held(step) >= LEAVE_MAX, "{w:?}");
         // The guest's own shorter time, and none: one call each.
         let w = in_steps(ms(20), step, |t| { assert_eq!(t, ms(20)); (TIMEOUT, t) }, |_| ());
         assert_eq!((w.calls, w.busy), (1, true));
@@ -898,6 +914,16 @@ mod tests {
         assert_eq!(k.strike(now), None);
         assert_eq!(k.strike(now), Some(STRIKE_PAUSE), "forgotten");
         assert_eq!((k.count, k.pauses), (15, 7));
+        // Far apart: the fifth within an hour pauses, and one that is an hour old does not count.
+        let mut k = Strikes::new(2);
+        for i in 0..4 {
+            assert_eq!(k.strike(t + (STRIKE_WINDOW + s(1)) * i), None, "{i}");
+        }
+        assert_eq!(k.strike(t + STRIKE_FORGOTTEN), None, "the first one is an hour old");
+        assert_eq!(k.strike(t + STRIKE_FORGOTTEN + s(60)), Some(STRIKE_PAUSE));
+        assert_eq!(k.strike(t + STRIKE_FORGOTTEN + s(200)), None, "the count starts again");
+        let mut k = Strikes::new(8);
+        assert!((0..7).all(|_| k.strike(t).is_none()) && k.strike(t).is_some(), "a larger number of its own");
         let mut k = Strikes::new(0);
         assert!(!k.on() && (0..100).all(|_| k.strike(t).is_none()) && !k.paused(t));
     }

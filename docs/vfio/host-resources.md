@@ -257,7 +257,7 @@ values come from 24 Windows runs with 3D load and 83 Linux runs with CUDA and Vu
 | raises of one interrupt vector | 10000 per second after 1000 at once | 280 per second in the mean | the raise comes later, merged |
 | time slice on the graphics engine | 400 to 4000 us | 400 to 16000 us (host default 1024) | the nearest value; the guest reads its own |
 | time slice on other engines | 400 to 16000 us | 400 to 16000 us | the same |
-| one host wait for a group to leave its engine | 50 ms | | repeated with the driver's lock free in between, 5 s in all |
+| one host wait for a group the guest preempts, stops or frees to leave its engine | 50 ms | | repeated with the driver's lock free in between, 5 s in all |
 | host driver time | 50 % after 10 s at once | 17 % over a run (12.5 s of 72 s) | the guest's next request waits |
 
 - **VRAM.** The floor of §1 now debits an estimate for what is not in the reservation: 16 MiB
@@ -271,10 +271,10 @@ values come from 24 Windows runs with 3D load and 83 Linux runs with CUDA and Vu
   refused, as by the driver itself.
 - **Hung graphics work.** The host takes a group off that has not left the engine after
   4.29 s (Xid 109), and everybody's graphics work waits until then. The device counts such a
-  group once, from an error notifier page of its own; a group that needs more than 500 ms to
-  leave at its free counts too. After two in a minute the VM's graphics channels end with an RC
-  and new ones are refused for 60 s, then 120 s, up to 15 min; an hour without a hang resets
-  it. A guest reboot does not.
+  group once, from an error notifier page of its own; a group that stays for more than 500 ms
+  at its free counts too. After two in a minute, or five in an hour, the VM's graphics channels
+  end with an RC and new ones are refused for 60 s, then 120 s, up to 15 min; an hour without a
+  hang resets it. A guest reboot does not.
 - **Switches** (settings.rs): `CARAXES_TSG_SLICE_MAX_US`, `CARAXES_PREEMPT_STEP_MS`,
   `CARAXES_HOST_TIME_SHARE` and `CARAXES_GR_STRIKES`; 0 turns each off.
 - **Off by default, not yet run on a card:** `CARAXES_GR_CILP=1` (compute preemption at

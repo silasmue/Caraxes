@@ -7261,13 +7261,13 @@ impl Mirror {
     /// Before the free of a channel that ran on the graphics engine: its group off the engine
     /// first, in steps. `RM_FREE` takes it off too, but in one wait under the driver's lock.
     fn leave_graphics(&mut self, chid: u32, notes: &mut Vec<String>) {
-        let Some((key, tsg)) = self
+        let Some((key, tsg, host)) = self
             .channels
             .get(&chid)
             .filter(|hc| hc.doorbells > 0)
-            .and_then(|hc| self.tsgs.get(&hc.tsg).map(|t| (hc.tsg, t)))
-            .filter(|(_, t)| t.graphics)
-            .map(|(key, t)| (key, t.handle))
+            .and_then(|hc| self.tsgs.get(&hc.tsg).map(|t| (hc.tsg, t, hc.handle)))
+            .filter(|(_, t, _)| t.graphics)
+            .map(|(key, t, host)| (key, t.handle, host))
         else {
             return;
         };
@@ -7279,8 +7279,10 @@ impl Mirror {
         if step.is_zero() {
             return;
         }
+        // Its next work does not start in between.
+        self.schedule_hosts(&[(chid, host)], true, true);
         let w = self.preempt_host_tsg(tsg, crate::limits::PREEMPT_LIMIT, step);
-        if w.calls > 1 && w.took >= crate::limits::LEAVE_MAX {
+        if w.held(step) >= crate::limits::LEAVE_MAX {
             self.strike(key, "it was freed and did not leave", notes);
         }
         if w.calls > 1 || w.busy {
