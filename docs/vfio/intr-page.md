@@ -774,11 +774,17 @@ values, no tag, no marker) and the USERD pages of all 32 window channels, 0x6900
   read, while the status waits for the display clock's thread, which can be late; so a read of
   the scan line lets the engine catch up first (`Display::scan_line_ahead_of_page`), and no line
   past a tick is seen before that tick's notifiers, timestamps and status.
+- A new client (a VMM reboot) gets a new file with the pages of the reset device
+  (`IntrPage::renew_ro`); the old client's mapping keeps the old one, erased where the
+  windows were.
 - Start-up refusals: without `--host-exec`, `--boot-model` or `--display`; with
   `CARAXES_DISPLAY_WINDOW_RO`; and if the seal fails. `1` with its writable kick page is
   another value of the same variable.
 
-Not measured yet: the gain on a GPU guest.
+Checked without a GPU (a small vfio-user server with one sealed area, a Linux guest): reads of
+the area do not reach the server; a guest store reaches it as a write and leaves the page
+unchanged; with the same file unsealed the store changes it; a Cloud Hypervisor without
+`sparse_mmap_fds` traps both. Not measured yet: the gain on a GPU guest.
 
 ## 11. The desktop with the recommended configuration, and the next windows (2026-09-25)
 

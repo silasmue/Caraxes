@@ -2075,17 +2075,22 @@ impl Device {
                 .map_err(|e| format!("IRQ index {index}: {e}"))?;
             }
         }
-        if self.bar0.has_ro_chan_page() || self.bar0.chan_page().is_some() {
-            // The departing VMM may retain its display mmap after closing
-            // the socket. Reusing this memfd for another client would let it
-            // observe or modify that client's display state. Drain readers, erase
-            // the image and stop the old host producers before ending the backend.
-            let error = if self.bar0.chan_page().is_some() {
-                "writable display kick page requires a new backend/memfd for a new VFIO client"
-            } else {
-                "read-only window page requires a new backend/memfd for a new VFIO client"
-            }
-            .to_string();
+        // The departing VMM may retain its display mmap after closing the socket. Reusing
+        // the memfd for another client would let it observe that client's display state,
+        // and modify it through the writable kick page. The read-only pages move to a new
+        // file, while nobody writes them; the kick page ends the backend: drain readers,
+        // erase the image and stop the old host producers.
+        let renewed = {
+            let mut slot = self.display_slot.write().unwrap_or_else(PoisonError::into_inner);
+            *slot = None;
+            self.bar0.renew_read_only_pages()
+        };
+        let refused = if self.bar0.chan_page().is_some() {
+            Err("writable display kick page requires a new backend/memfd for a new VFIO client".to_string())
+        } else {
+            renewed
+        };
+        if let Err(error) = refused {
             self.terminal_fault.store(true, Ordering::Release);
             self.reset_error = Some(error.clone());
             self.stop_terminal_irqs();
@@ -3449,9 +3454,15 @@ mod tests {
         assert!(device.lock().unwrap().bar0.boot().is_none());
     }
 
-    #[test]
-    fn ro_window_mapping_refuses_memfd_reuse_for_a_later_client() {
-        use crate::display::ro_chan_page::RoChanPage;
+    /// A device with the read-only display pages of every window, a word the old guest left
+    /// in one of them, and that page as the old client maps it.
+    fn device_with_read_only_windows() -> (
+        Device,
+        Arc<crate::intr_page::IntrPage>,
+        Arc<crate::display::ro_chan_page::RoChanPage>,
+        std::os::fd::RawFd,
+        &'static std::sync::atomic::AtomicU32,
+    ) {
         let f = crate::fixture::rtx2070();
         let intr = crate::intr_page::IntrPage::create(
             16 << 20,
@@ -3461,8 +3472,8 @@ mod tests {
             crate::intr_page::Config::default(),
         )
         .unwrap();
-        let base = crate::display::WIN_USERD + 4 * crate::intr_page::PAGE;
-        let ro = Arc::new(RoChanPage::create(&intr, base).unwrap());
+        let ro = Arc::new(crate::display::ro_chan_page::RoChanPage::create_all(&intr).unwrap());
+        let fd = intr.seal_ro().unwrap();
         let board = crate::board::Board::load("rtx2070").unwrap();
         let mut boot = crate::boot::BootModel::new(
             f.chip,
@@ -3481,20 +3492,43 @@ mod tests {
             .with_intr_page(intr.clone())
             .with_ro_chan_page(ro.clone())
             .unwrap();
-        let off = base + 0x100;
         assert_eq!(
-            device.bar0.write(&mut device.cfg, &device.mem, off, &0x1234_5678u32.to_le_bytes()),
+            device.bar0.write(&mut device.cfg, &device.mem, RO_WORD, &0x1234_5678u32.to_le_bytes()),
             WriteEffect::Model
         );
-        let mut image = [0; 4];
-        assert!(ro.read(off, &mut image));
-        assert_eq!(u32::from_le_bytes(image), 0x1234_5678);
+        (device, intr, ro, fd, map_ro_word(fd))
+    }
+
+    const RO_WORD: u64 = crate::display::WIN_USERD + 4 * crate::intr_page::PAGE + 0x100;
+
+    /// [`RO_WORD`] in a client's mapping of `fd`, which stays until the process ends.
+    fn map_ro_word(fd: std::os::fd::RawFd) -> &'static std::sync::atomic::AtomicU32 {
+        let page = RO_WORD & !(crate::intr_page::PAGE - 1);
+        // SAFETY: a new shared mapping of one page, checked, never unmapped; the word lies
+        // in it and the device writes it atomically.
+        unsafe {
+            let m = libc::mmap(
+                std::ptr::null_mut(), crate::intr_page::PAGE as usize, libc::PROT_READ,
+                libc::MAP_SHARED, fd, page as libc::off_t,
+            );
+            assert_ne!(m, libc::MAP_FAILED);
+            &*m.cast::<u8>().add((RO_WORD - page) as usize).cast()
+        }
+    }
+
+    /// The display setup is off in the tests, so the reset for the next client fails: the
+    /// session ends with the images erased and nothing left that writes them.
+    #[test]
+    fn a_failed_reset_for_a_later_client_ends_the_session_with_erased_pages() {
+        let (mut device, intr, ro, _, old) = device_with_read_only_windows();
+        assert_eq!(old.load(Ordering::Acquire), 0x1234_5678);
         let slot = device.display_slot();
         assert!(slot.read().unwrap().is_some());
         let error = device.client_gone().unwrap_err();
-        assert!(error.contains("new backend/memfd"), "{error}");
-        assert!(device.bar0.has_ro_chan_page());
-        assert!(ro.read(off, &mut image));
+        assert!(error.contains("enabled display"), "{error}");
+        assert_eq!(old.load(Ordering::Acquire), 0);
+        let mut image = [0xff; 4];
+        assert!(ro.read(RO_WORD, &mut image));
         assert_eq!(image, [0; 4]);
         assert!(slot.read().unwrap().is_none(), "exact display producers must be detached");
         assert!(device.terminal_fault.load(Ordering::Acquire));
@@ -3504,7 +3538,34 @@ mod tests {
             Routes { intr_page: Some(intr), ..Routes::default() },
         );
         assert!(ServerBackend::region_read(&mut shared, VFIO_PCI_BAR0_REGION_INDEX, 0, &mut image).is_err());
-        assert!(ServerBackend::region_write(&mut shared, VFIO_PCI_BAR0_REGION_INDEX, off, &image).is_err());
+        assert!(ServerBackend::region_write(&mut shared, VFIO_PCI_BAR0_REGION_INDEX, RO_WORD, &image).is_err());
+    }
+
+    /// This changes the process-global display Setup, so run it alone:
+    /// `cargo test -p vfio-user-nvgpu a_later_client_gets_its_own --lib -- --ignored`.
+    #[test]
+    #[ignore = "mutates process-global display setup; run alone"]
+    fn a_later_client_gets_its_own_read_only_pages() {
+        crate::display::configure(crate::display::Setup {
+            enabled: true,
+            chip: "tu106".into(),
+            board: crate::board::Board::load("rtx2070").unwrap().display,
+        });
+        let (mut device, _intr, ro, fd, old) = device_with_read_only_windows();
+        device.client_gone().unwrap();
+        assert!(!device.terminal_fault.load(Ordering::Acquire));
+        let new = map_ro_word(fd);
+        assert_eq!((old.load(Ordering::Acquire), new.load(Ordering::Acquire)), (0, 0));
+        assert_eq!(
+            device.bar0.write(&mut device.cfg, &device.mem, RO_WORD, &0x8765_4321u32.to_le_bytes()),
+            WriteEffect::Model
+        );
+        assert_eq!(new.load(Ordering::Acquire), 0x8765_4321);
+        assert_eq!(old.load(Ordering::Acquire), 0, "the old client sees nothing of the new one");
+        let mut image = [0; 4];
+        assert!(ro.read(RO_WORD, &mut image));
+        assert_eq!(u32::from_le_bytes(image), 0x8765_4321);
+        crate::display::configure(crate::display::Setup::default());
     }
 
     fn guest_ram_file() -> File {

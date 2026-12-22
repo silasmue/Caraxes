@@ -260,7 +260,7 @@ type Raise = Box<dyn Fn() + Send + Sync>;
 /// The page, the display's interrupt status and the counters.
 pub struct FePage {
     mode: Mode,
-    map: Mapping,
+    map: Arc<Mapping>,
     state: Mutex<State>,
     expected: [AtomicU32; WATCHED],
     retrigger: Option<Duration>,
@@ -293,7 +293,7 @@ impl FePage {
         let map = if mode.exact() {
             intr.map_ro_page(FE_PAGE)?
         } else {
-            intr.map_page(FE_PAGE)?
+            Arc::new(intr.map_page(FE_PAGE)?)
         };
         let page = FePage {
             mode,

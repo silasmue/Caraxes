@@ -1699,7 +1699,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         let page = Arc::new(page.map_err(anyhow::Error::msg)?);
         bar0 = bar0.with_ro_chan_page(page.clone()).map_err(anyhow::Error::msg)?;
         let (base, len) = page.area();
-        eprintln!("vfio-user-nvgpu: read-only window page: BAR0 [{base:#x}, {:#x}) exact emulated values; incremental publication, every store remains trapped; its file cannot be mapped writable; reconnect requires backend restart", base + len);
+        eprintln!("vfio-user-nvgpu: read-only window page: BAR0 [{base:#x}, {:#x}) exact emulated values; incremental publication, every store remains trapped; its file cannot be mapped writable, and every client gets a new one", base + len);
         Some(page)
     } else {
         None

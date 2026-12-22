@@ -29,7 +29,7 @@ const WINDOW_PAGES: u64 = 32;
 /// One window's page or the consecutive pages of all windows.
 pub struct RoChanPage {
     base: u64,
-    maps: Vec<Mapping>,
+    maps: Vec<Arc<Mapping>>,
     owner: Weak<IntrPage>,
 }
 
@@ -179,7 +179,7 @@ mod tests {
         let f = memfd(base + PAGE);
         RoChanPage {
             base,
-            maps: vec![Mapping::new(f.as_raw_fd(), base).unwrap()],
+            maps: vec![Arc::new(Mapping::new(f.as_raw_fd(), base).unwrap())],
             owner: Weak::new(),
         }
     }

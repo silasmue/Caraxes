@@ -161,6 +161,33 @@ fn memory_file(name: &std::ffi::CStr, size: u64, flags: libc::c_uint) -> Result<
 const RO_SEALS: libc::c_int =
     libc::F_SEAL_FUTURE_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
 
+/// The pages the guest may only read: their file and the device's mappings of them.
+struct ReadOnlyPages {
+    fd: OwnedFd,
+    maps: Vec<(u64, Arc<Mapping>)>,
+}
+
+impl ReadOnlyPages {
+    fn new_file(size: u64) -> Result<OwnedFd, String> {
+        memory_file(c"caraxes-bar0-ro", size, libc::MFD_ALLOW_SEALING)
+    }
+
+    fn seal(fd: &OwnedFd) -> Result<(), String> {
+        // SAFETY: plain syscall on our fd.
+        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+        // SAFETY: as above.
+        if seals != RO_SEALS
+            && unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, RO_SEALS) } < 0
+        {
+            return Err(format!(
+                "seal the read-only BAR0 pages: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// One mapped page of the memfd, as 1024 words the guest also writes (also the display
 /// front-end page, display/fe_page.rs).
 pub(crate) struct Mapping {
@@ -192,6 +219,26 @@ impl Mapping {
         Ok(Mapping {
             ptr: NonNull::new(p.cast()).expect("mmap returned a non-null address"),
         })
+    }
+
+    /// Show the page at `offset` of `fd` instead, at the same address.
+    fn replace(&self, fd: RawFd, offset: u64) -> std::io::Result<()> {
+        // SAFETY: exactly the page of this mapping is replaced, by one with the same
+        // access; an atomic access of `word` finds the old page or the new one.
+        let p = unsafe {
+            libc::mmap(
+                self.ptr.as_ptr().cast(),
+                PAGE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                offset as libc::off_t,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// The word at byte offset `off` (dword-aligned, below `PAGE`).
@@ -383,7 +430,7 @@ struct RemoteExport {
 pub struct IntrPage {
     fd: OwnedFd,
     /// The pages the guest may only read ([`IntrPage::map_ro_page`]).
-    ro: Mutex<Option<OwnedFd>>,
+    ro: Mutex<Option<ReadOnlyPages>>,
     size: u64,
     tree_base: u64,
     pmc: Mapping,
@@ -503,32 +550,51 @@ impl IntrPage {
     /// its own, where the page also lies at its BAR0 offset. That file leaves the device
     /// sealed ([`Self::seal_ro`]): a VMM that asks for a writable mapping gets an error,
     /// never a page its guest could change.
-    pub(crate) fn map_ro_page(&self, off: u64) -> Result<Mapping, String> {
+    pub(crate) fn map_ro_page(&self, off: u64) -> Result<Arc<Mapping>, String> {
         self.check_free(off)?;
         let mut ro = self.ro.lock().unwrap_or_else(PoisonError::into_inner);
-        let fd = match ro.take() {
-            Some(fd) => fd,
-            None => memory_file(c"caraxes-bar0-ro", self.size, libc::MFD_ALLOW_SEALING)?,
+        let pages = match ro.take() {
+            Some(pages) => pages,
+            None => ReadOnlyPages { fd: ReadOnlyPages::new_file(self.size)?, maps: Vec::new() },
         };
-        let fd = ro.insert(fd).as_raw_fd();
-        Mapping::new(fd, off).map_err(|e| format!("mmap read-only page {off:#x}: {e}"))
+        let pages = ro.insert(pages);
+        let map = Mapping::new(pages.fd.as_raw_fd(), off)
+            .map_err(|e| format!("mmap read-only page {off:#x}: {e}"))?;
+        let map = Arc::new(map);
+        pages.maps.push((off, map.clone()));
+        Ok(map)
     }
 
     /// The descriptor of the read-only pages for the VMM, sealed: no page can be added
     /// after this.
     pub fn seal_ro(&self) -> Result<RawFd, String> {
         let ro = self.ro.lock().unwrap_or_else(PoisonError::into_inner);
-        let fd = ro.as_ref().ok_or("no read-only BAR0 page")?.as_raw_fd();
-        // SAFETY: plain syscall on our fd.
-        let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
-        // SAFETY: as above.
-        if seals != RO_SEALS && unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, RO_SEALS) } < 0 {
-            return Err(format!(
-                "seal the read-only BAR0 pages: {}",
-                std::io::Error::last_os_error()
-            ));
+        let fd = &ro.as_ref().ok_or("no read-only BAR0 page")?.fd;
+        ReadOnlyPages::seal(fd)?;
+        Ok(fd.as_raw_fd())
+    }
+
+    /// A new file for the read-only pages, all zero, before the next client connects: the
+    /// last one may keep its mapping, and must not see another guest's display in it. The
+    /// device's mappings move to the new file, and the descriptor keeps the number the
+    /// region table names. An error leaves some pages in the old file; the caller ends the
+    /// session.
+    pub(crate) fn renew_ro(&self) -> Result<(), String> {
+        let ro = self.ro.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(pages) = ro.as_ref() else {
+            return Ok(());
+        };
+        let new = ReadOnlyPages::new_file(self.size)?;
+        for (off, map) in &pages.maps {
+            map.replace(new.as_raw_fd(), *off)
+                .map_err(|e| format!("remap read-only page {off:#x}: {e}"))?;
         }
-        Ok(fd)
+        ReadOnlyPages::seal(&new)?;
+        // SAFETY: plain syscall on two of our fds; `new` is closed after it.
+        if unsafe { libc::dup3(new.as_raw_fd(), pages.fd.as_raw_fd(), libc::O_CLOEXEC) } < 0 {
+            return Err(format!("dup3: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     /// The RM's MSI re-arm (`kbifRearmMSI_GM107`, kernel_bif_gm107.c:129-150: a write of
@@ -2029,10 +2095,32 @@ mod tests {
 
         let tree = map(p.raw_fd(), RW, BASE);
         assert_ne!(tree, libc::MAP_FAILED, "the guest writes the interrupt tree");
-        for m in [guest, tree] {
-            // SAFETY: the two mappings made above, not used any more.
+
+        // The next client: the same descriptor and device mapping, another file, sealed
+        // like the first. The old client's mapping keeps what it showed last.
+        p.renew_ro().unwrap();
+        assert_eq!(device.word(0xec0).load(Ordering::Acquire), 0);
+        device.word(0xec0).store(0x5555_aaaa, Ordering::Release);
+        let next = map(fd, libc::PROT_READ, OFF);
+        assert_ne!(next, libc::MAP_FAILED);
+        assert_eq!(map(fd, RW, OFF), libc::MAP_FAILED);
+        assert_eq!(p.seal_ro().unwrap(), fd);
+        for (m, value) in [(guest, 0x1234_5678), (next, 0x5555_aaaa)] {
+            // SAFETY: as above.
+            let seen = unsafe { &*m.cast::<u8>().add(0xec0).cast::<AtomicU32>() }.load(Ordering::Acquire);
+            assert_eq!(seen, value);
+        }
+        for m in [guest, tree, next] {
+            // SAFETY: the mappings made above, not used any more.
             unsafe { libc::munmap(m, PAGE as usize) };
         }
+    }
+
+    #[test]
+    fn renewing_without_read_only_pages_does_nothing() {
+        let (p, _shared, _msi, _wake) = page(Config::default());
+        p.renew_ro().unwrap();
+        assert!(p.seal_ro().is_err());
     }
 
     /// The MSI re-arm (`kbifRearmMSI_GM107`): exact mode sends the MSI again while an
