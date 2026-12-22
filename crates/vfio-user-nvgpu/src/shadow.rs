@@ -40,8 +40,8 @@
 //!   RM splits the mapping, `virtmemUnmapFrom_IMPL`), so the rest of the run, which a
 //!   running kernel may use, never goes away.
 //! - *Budget.* The device counts its live RM mappings over all its shadow VA spaces; a
-//!   run past the budget (`--map-budget`, `CARAXES_MAP_BUDGET`) is refused with an error
-//!   line and never mapped (the guest's access then faults on its own channel).
+//!   run past the budget ([`DEFAULT_MAP_BUDGET`], [`CACHED_MAP_BUDGET`]) is refused with an
+//!   error line and never mapped (the guest's access then faults on its own channel).
 //! - *Incremental teardown.* A shadow VA space is freed by unmapping its runs in bounded
 //!   batches with a pause between them, then freeing its objects the same way, so the
 //!   host RM never holds its GPU lock over a teardown of thousands of mappings (parallel.md
@@ -138,6 +138,13 @@ pub const TEARDOWN_PAUSE: Duration = Duration::from_millis(2);
 /// teardown at the budget, in batches, stays in the seconds and never holds the host GPU
 /// lock for more than one batch (docs/caraxes/mapping.md §2).
 pub const DEFAULT_MAP_BUDGET: usize = 32768;
+
+/// The budget with `CARAXES_SYSMEM_GPU_CACHE=1`. A GPU cacheable leaf is never gathered
+/// ([`ShadowVas::gather_stretches`]), so scattered guest RAM costs one RM mapping per page:
+/// 3DMark Time Spy ran past [`DEFAULT_MAP_BUDGET`] while it loaded, and its first draw
+/// faulted on a page that was refused. A teardown at this budget takes about 7 s, in the
+/// same batches (measured: 26421 mappings in 1.3 s).
+pub const CACHED_MAP_BUDGET: usize = 4 * DEFAULT_MAP_BUDGET;
 
 /// Empty region objects a shadow VAS keeps for reuse at most (each is a 2 MiB VA reservation
 /// with no mapping and no backing, freed with the VAS).
@@ -979,6 +986,8 @@ impl ShadowStats {
 #[derive(Clone, Debug)]
 pub struct MapBudget {
     pub live: Arc<AtomicUsize>,
+    /// The most live mappings the device had at once.
+    pub peak: Arc<AtomicUsize>,
     pub limit: usize,
 }
 
@@ -986,13 +995,25 @@ impl MapBudget {
     pub fn new(limit: usize) -> Self {
         MapBudget {
             live: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
             limit,
         }
     }
 
-    /// The device's budget: [`DEFAULT_MAP_BUDGET`] live mappings.
-    pub fn device() -> Self {
-        MapBudget::new(DEFAULT_MAP_BUDGET)
+    /// The device's budget: [`DEFAULT_MAP_BUDGET`] live mappings, [`CACHED_MAP_BUDGET`]
+    /// where guest RAM is mapped GPU cacheable.
+    pub fn device(sys_cache: bool) -> Self {
+        MapBudget::new(if sys_cache { CACHED_MAP_BUDGET } else { DEFAULT_MAP_BUDGET })
+    }
+
+    /// For the exit log.
+    pub fn line(&self) -> String {
+        format!(
+            "RM mappings: {} live now, at most {} at once, budget {}",
+            self.live(),
+            self.peak.load(Ordering::Relaxed),
+            self.limit
+        )
     }
 
     pub fn live(&self) -> usize {
@@ -1001,7 +1022,8 @@ impl MapBudget {
 
     fn add(&self, n: isize) {
         if n >= 0 {
-            self.live.fetch_add(n as usize, Ordering::Relaxed);
+            let live = self.live.fetch_add(n as usize, Ordering::Relaxed) + n as usize;
+            self.peak.fetch_max(live, Ordering::Relaxed);
         } else {
             self.live.fetch_sub((-n) as usize, Ordering::Relaxed);
         }
@@ -3059,7 +3081,7 @@ impl ShadowVas {
                         if !self.budget_logged {
                             self.budget_logged = true;
                             let line = format!(
-                                "ERROR shadow: the device's mapping budget of {} live RM mappings is reached; set-A leaves from va {:#x} on are refused and never mapped (the guest's access faults on its own channel) [host protection, CARAXES_MAP_BUDGET]",
+                                "ERROR shadow: the device's mapping budget of {} live RM mappings is reached; set-A leaves from va {:#x} on are refused and never mapped (the guest's access faults on its own channel) [host protection]",
                                 self.budget.limit, piece[0].va
                             );
                             crate::guest_log!("{line}");
@@ -3960,6 +3982,14 @@ mod tests {
         assert_eq!(b.live(), 3);
         b.add(-2);
         assert_eq!(b.live(), 1);
+        assert_eq!(b.line(), "RM mappings: 1 live now, at most 3 at once, budget 3");
+    }
+
+    /// Cacheable guest RAM is never gathered, so its device has the larger budget.
+    #[test]
+    fn cacheable_guest_ram_has_its_own_budget() {
+        assert_eq!(MapBudget::device(false).limit, DEFAULT_MAP_BUDGET);
+        assert_eq!(MapBudget::device(true).limit, CACHED_MAP_BUDGET);
     }
 
     // ---- The host RM call batching (memory-model.md §7), against a fake host. ----

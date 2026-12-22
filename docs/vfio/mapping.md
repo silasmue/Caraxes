@@ -122,11 +122,17 @@ maps the scattered guest pages back to back, so that one call maps a whole unit.
 of 13000.
 
 **Budget.** `MapBudget` counts the device's live RM mappings over all its shadow VA spaces. A
-run past the budget (`CARAXES_MAP_BUDGET`, default 32768) is refused and never mapped. The
-guest's access then faults on its own channel. It is logged once as `ERROR shadow: the device's
-mapping budget ... is reached`, and again after the budget has had room. The default fits the
-worst workload measured, 18.9k live maps for async_streams, and bounds a teardown at the budget
-to a few seconds of batched calls.
+run past the budget (32768) is refused and never mapped. The guest's access then faults on its
+own channel. It is logged once as `ERROR shadow: the device's mapping budget ... is reached`,
+and again after the budget has had room. 32768 fits the worst workload measured with gathers,
+18.9k live maps for async_streams, and bounds a teardown at the budget to a few seconds of
+batched calls.
+
+With `CARAXES_SYSMEM_GPU_CACHE=1` the budget is 131072. A GPU cacheable page is never gathered,
+because a gather gives it a second IOVA and the card's L2 would hold one page under two
+addresses, so scattered guest RAM costs one RM mapping per page. 3DMark Time Spy (2026-12-22,
+Windows, 6 GB RAM) passed 32768 while it loaded: 8309 leaves were refused and the first draw
+ended in a host Xid 31. The exit log names the most mappings the device had at once.
 
 **Incremental teardown.** A shadow VA space is freed in steps:
 

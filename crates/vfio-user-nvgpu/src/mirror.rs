@@ -2546,7 +2546,7 @@ pub struct Mirror {
     l2_forwarded: (u64, u64),
     l2_stats: L2Forward,
     /// The device's budget of live RM mappings over all shadow VA spaces
-    /// (`CARAXES_MAP_BUDGET`, docs/caraxes/mapping.md §2).
+    /// (docs/caraxes/mapping.md §2).
     map_budget: crate::shadow::MapBudget,
     /// The shadow worker (docs/caraxes/mapping.md §4): applies the plans (the RM map and
     /// unmap calls) and the teardowns off the server thread, in order.
@@ -2736,7 +2736,7 @@ impl Mirror {
             sys_cache: crate::shadow::sys_cache_enabled(),
             l2_forwarded: (0, 0),
             l2_stats: L2Forward::default(),
-            map_budget: crate::shadow::MapBudget::device(),
+            map_budget: crate::shadow::MapBudget::device(crate::shadow::sys_cache_enabled()),
             worker,
             ring_gate,
             held_rings: BTreeMap::new(),
@@ -7100,12 +7100,18 @@ impl Mirror {
             "{leaves} guest-RAM leaves ({bytes:#x} bytes) mapped GPU cacheable in {calls} RM call(s) since the start"
         );
         if !self.sys_cache {
-            return format!("CARAXES_SYSMEM_GPU_CACHE off, guest RAM mapped volatile: {mapped}");
+            return format!("CARAXES_SYSMEM_GPU_CACHE off, guest RAM mapped volatile: {mapped}; {}", self.map_budget.line());
         }
         let s = &self.l2_stats;
         format!(
-            "CARAXES_SYSMEM_GPU_CACHE on: {mapped}; {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map",
-            s.guest_ops, s.host_flushes, s.us, s.max_us, s.failed, s.skipped
+            "CARAXES_SYSMEM_GPU_CACHE on: {mapped}; {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map; {}",
+            s.guest_ops,
+            s.host_flushes,
+            s.us,
+            s.max_us,
+            s.failed,
+            s.skipped,
+            self.map_budget.line()
         )
     }
 
