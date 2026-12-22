@@ -803,6 +803,22 @@ fn retire_ram_descriptors<E>(
     Ok(log)
 }
 
+/// Evict the card's L2 (`evict`) before a descriptor is freed, tried twice; `evicts` counts the
+/// calls and the failed ones. An error means the lines may still be there: the descriptor
+/// must then stay, and with it the IOVAs and the pins those lines would be written to.
+fn evict_before_free(evicts: &mut (u64, u64), mut evict: impl FnMut() -> Status) -> Result<()> {
+    let mut last = sys::NV_OK;
+    for _ in 0..2 {
+        last = evict();
+        evicts.0 += 1;
+        if last == sys::NV_OK {
+            return Ok(());
+        }
+        evicts.1 += 1;
+    }
+    bail!("L2 evict before the free: status {last:#x}, twice; the descriptor stays")
+}
+
 #[cfg(test)]
 mod gather_cache_tests {
     use super::*;
@@ -849,6 +865,37 @@ mod ram_retirement_tests {
         assert_eq!(r, Err((2, 0x51)));
         assert_eq!(calls, vec![1, 2]);
         assert_eq!(ds.iter().map(|d| d.handle).collect::<Vec<_>>(), vec![2, 3]);
+    }
+
+    /// CARAXES_SYSMEM_GPU_CACHE: a refused evict is tried once more, and a second refusal
+    /// keeps the descriptor, so a dirty line still has its guest page behind it.
+    #[test]
+    fn a_failed_l2_evict_keeps_the_descriptor() {
+        let run = |answers: &[u32]| {
+            let (mut evicts, mut n) = ((0, 0), 0);
+            let r = evict_before_free(&mut evicts, || {
+                n += 1;
+                answers[n - 1]
+            });
+            (r.is_ok(), n, evicts)
+        };
+        assert_eq!(run(&[sys::NV_OK]), (true, 1, (1, 0)));
+        assert_eq!(run(&[0x65, sys::NV_OK]), (true, 2, (2, 1)));
+        assert_eq!(run(&[0x65, 0x65]), (false, 2, (2, 2)));
+
+        let mut ds: Vec<_> = (1..=2).map(|h| Descriptor {
+            handle: h, range: DmaRange { gpa: h as u64 * 4096, iova: h as u64 * 4096, size: 4096 },
+            host_va: 0,
+        }).collect();
+        let mut freed = Vec::new();
+        let r = retire_ram_descriptors(&mut ds, 0, 3 * 4096, |h| {
+            evict_before_free(&mut (0, 0), || 0x65)?;
+            freed.push(h);
+            anyhow::Ok(())
+        });
+        assert_eq!(r.unwrap_err().0, 1);
+        assert!(freed.is_empty());
+        assert_eq!(ds.len(), 2);
     }
 }
 
@@ -2771,7 +2818,7 @@ impl HostMemory {
         if !self.gathers.contains(&h) {
             return 0xFFFF_FFFE;
         }
-        let result = self.free_descriptor(h);
+        let result = self.rm_free_descriptor(h);
         match apply_leaf_free(&mut self.gathers, &h, result) {
             Ok(()) => sys::NV_OK,
             Err(e) => {
@@ -2786,14 +2833,23 @@ impl HostMemory {
         // L2 may hold dirty lines of them, which RM does not write back at the free
         // (mem_desc.c:1466, osmemdesc.c:1185-1232): write back and invalidate first.
         if self.l2_may_hold_guest_ram() {
-            let st = self.flush_gpu_cache(crate::hostabi::L2Flush::Invalidate);
-            self.l2_evicts.0 += 1;
-            self.l2_evicts.1 += u64::from(st != sys::NV_OK);
+            let mut evicts = self.l2_evicts;
+            let r = evict_before_free(&mut evicts, || {
+                self.flush_gpu_cache(crate::hostabi::L2Flush::Invalidate)
+            });
+            self.l2_evicts = evicts;
+            r?;
             // Without a host mirror object no engine can fill the cache from guest RAM again.
-            if st == sys::NV_OK && self.live.is_empty() {
+            if self.live.is_empty() {
                 self.cacheable_maps.store(0, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        self.rm_free_descriptor(h)
+    }
+
+    /// The free itself. Alone only for a gather descriptor: a cacheable leaf is never
+    /// gathered (shadow.rs), so no L2 line carries a gather's IOVA.
+    fn rm_free_descriptor(&mut self, h: u32) -> Result<()> {
         let mut p = sys::NVOS00_PARAMETERS::default();
         p.hRoot = self.rm.root();
         p.hObjectParent = self.device;
