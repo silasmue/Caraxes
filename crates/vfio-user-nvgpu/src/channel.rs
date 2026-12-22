@@ -236,6 +236,90 @@ pub fn ce_slices_pending() -> bool {
     CE_SLICES_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// Diagnostic (the L2 cache lead): the guest's cache maintenance since the start. The
+/// MEM_OP_D methods of software channels by OPERATION 31:27 (clc46f.h:178-189), the guest's
+/// controls that flush or invalidate ([`L2_CONTROLS`]) and its `NV_UFLUSH_*` register
+/// operations (boot.rs `l2_op`).
+static MEM_OP_D_OPS: [std::sync::atomic::AtomicU64; 32] = [const { std::sync::atomic::AtomicU64::new(0) }; 32];
+static L2_CONTROL_HITS: [std::sync::atomic::AtomicU64; L2_CONTROLS.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; L2_CONTROLS.len()];
+static L2_REGISTER_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The guest controls counted as L2 cache maintenance: the kernel driver's internal ones
+/// (ctrl2080internal.h) and the public flushes (ctrl2080fb.h, ctrl0041.h, ctrl0080dma.h).
+pub const L2_CONTROLS: [(u32, &str); 6] = [
+    (0x2080_0A70, "INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR"),
+    (0x2080_0A6C, "INTERNAL_MEMSYS_L2_INVALIDATE_EVICT"),
+    (0x2080_0A6D, "INTERNAL_MEMSYS_FLUSH_L2_ALL_RAMS_AND_CACHES"),
+    (0x2080_130E, "FB_FLUSH_GPU_CACHE"),
+    (0x0041_0116, "SURFACE_FLUSH_GPU_CACHE"),
+    (0x0080_1805, "DMA_FLUSH"),
+];
+
+/// The name of MEM_OP_D OPERATION `op` (clc46f.h:178-189).
+fn mem_op_d_name(op: usize) -> Option<&'static str> {
+    Some(match op {
+        0x05 => "MEMBAR",
+        0x09 => "MMU_TLB_INVALIDATE",
+        0x0A => "MMU_TLB_INVALIDATE_TARGETED",
+        0x0D => "L2_PEERMEM_INVALIDATE",
+        0x0E => "L2_SYSMEM_INVALIDATE",
+        0x0F => "L2_CLEAN_COMPTAGS",
+        0x10 => "L2_FLUSH_DIRTY",
+        0x15 => "L2_WAIT_FOR_SYS_PENDING_READS",
+        0x16 => "ACCESS_COUNTER_CLR",
+        _ => return None,
+    })
+}
+
+/// MEM_OP_D methods of OPERATION `op` the software channels ran so far.
+pub fn mem_op_d_count(op: usize) -> u64 {
+    MEM_OP_D_OPS[op].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count guest control `cmd` when it is one of [`L2_CONTROLS`].
+pub fn note_l2_control(cmd: u32) {
+    if let Some(i) = L2_CONTROLS.iter().position(|(id, _)| *id == cmd) {
+        L2_CONTROL_HITS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Count one `NV_UFLUSH_*` cache operation the guest started.
+pub fn note_l2_register_op() {
+    L2_REGISTER_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The guest's cache maintenance so far, by kind (zero counts left out).
+pub fn l2_maintenance_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ops: Vec<String> = MEM_OP_D_OPS
+        .iter()
+        .enumerate()
+        .filter_map(|(op, n)| match n.load(Relaxed) {
+            0 => None,
+            n => Some(match mem_op_d_name(op) {
+                Some(name) => format!("{name} {n}"),
+                None => format!("op {op:#x} {n}"),
+            }),
+        })
+        .collect();
+    let controls: Vec<String> = L2_CONTROLS
+        .iter()
+        .zip(&L2_CONTROL_HITS)
+        .filter_map(|((_, name), n)| match n.load(Relaxed) {
+            0 => None,
+            n => Some(format!("{name} {n}")),
+        })
+        .collect();
+    let none = |v: Vec<String>| if v.is_empty() { "none".into() } else { v.join(", ") };
+    format!(
+        "guest cache maintenance: MEM_OP_D on software channels [{}], controls [{}], UFLUSH register operations {}",
+        none(ops),
+        none(controls),
+        L2_REGISTER_OPS.load(Relaxed)
+    )
+}
+
 /// A software channel waits on a semaphore acquire ([`AcquireWait`]): the `ce-slices` clock
 /// re-reads the semaphore ([`Registry::ready_acquires`]).
 static ACQUIRE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -677,6 +761,9 @@ pub struct Registry {
     /// The guest's `GR_SET_CTXSW_PREEMPTION_MODE` requests by guest TSG (or bare channel),
     /// for the host TSG's build (preempt.rs, [`Self::record_preemption`]).
     preempt: crate::preempt::Ledger,
+    /// The guest's `GR_CTXSW_ZCULL_BIND` by guest TSG (or bare channel), for its host GR
+    /// context (zcull.rs, [`Self::record_zcull`]).
+    zcull: crate::zcull::Ledger,
 }
 
 fn rd32(b: &[u8], off: usize) -> u32 {
@@ -741,6 +828,7 @@ impl Registry {
                 .ok()
                 .and_then(|s| s.parse().ok()),
             preempt: crate::preempt::Ledger::default(),
+            zcull: crate::zcull::Ledger::default(),
         }
     }
 
@@ -1387,6 +1475,12 @@ impl Registry {
             self.preempt.retain(|k| tsgs.contains_key(k)
                 || channels.values().any(|c| (c.h_client, c.h_object) == *k));
         }
+        // A ZCULL binding lives as long as its guest TSG or bare channel too (zcull.rs).
+        if !self.zcull.is_empty() {
+            let (tsgs, channels) = (&self.tsgs, &self.channels);
+            self.zcull.retain(|k| tsgs.contains_key(k)
+                || channels.values().any(|c| (c.h_client, c.h_object) == *k));
+        }
     }
 
     /// Identity of the current owned TSG, or a bare channel's internal TSG.
@@ -1964,6 +2058,29 @@ impl Registry {
     /// The exit summary's line of the guest's SETs; `None` when there was none.
     pub fn preemption_summary(&self) -> Option<String> {
         self.preempt.summary()
+    }
+
+    /// Record the guest's `GR_CTXSW_ZCULL_BIND` (zcull.rs) under the guest object whose GR
+    /// context its embedded hClient/hChannel name: the channel's TSG, or a bare channel.
+    /// Returns that object with the record and whether it is a new request; `None`: the
+    /// handles name no channel or TSG of this device.
+    pub fn record_zcull(
+        &mut self,
+        b: &crate::zcull::Bind,
+    ) -> Option<((u32, u32), crate::zcull::Recorded, bool)> {
+        let guest = self.tsg_guest_of(b.h_client, b.h_channel);
+        let (rec, new) = self.zcull.record(guest, b)?;
+        Some((guest?, rec, new))
+    }
+
+    /// The guest's ZCULL binding of guest TSG (or bare channel) `guest`.
+    pub fn zcull(&self, guest: (u32, u32)) -> Option<crate::zcull::Recorded> {
+        self.zcull.get(guest)
+    }
+
+    /// The exit summary's line of the guest's ZCULL BINDs; `None` when there was none.
+    pub fn zcull_summary(&self) -> Option<String> {
+        self.zcull.summary()
     }
 
     /// Forget the last engine object of `class` recorded under channel `(h_client,
@@ -3049,6 +3166,7 @@ impl Registry {
             // directory it names (pdbwatch.rs `memop_pdb`: MEM_OP_C PDB 0:0 is ONE when 0).
             0x34 => {
                 let op = data >> 27;
+                MEM_OP_D_OPS[op as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if strict && op != 5 {
                     return Err(MethodError::Failed(format!(
                         "strict management chid {} rejects MEM_OP operation {op:#x}",

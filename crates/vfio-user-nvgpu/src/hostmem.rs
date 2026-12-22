@@ -803,6 +803,33 @@ fn retire_ram_descriptors<E>(
     Ok(log)
 }
 
+/// Write the card's L2 back, then invalidate it, each with its own status. One invalidate would
+/// do both, but the host RM then returns the invalidate's status alone and hides a write-back
+/// that timed out (kern_mem_sys_gm200.c:92-112).
+fn write_back_and_invalidate(flush: impl Fn(crate::hostabi::L2Flush) -> Status) -> Status {
+    use crate::hostabi::L2Flush;
+    match flush(L2Flush::WriteBack) {
+        sys::NV_OK => flush(L2Flush::Invalidate),
+        st => st,
+    }
+}
+
+/// Evict the card's L2 (`evict`) before a descriptor is freed, tried twice; `evicts` counts the
+/// calls and the failed ones. An error means the lines may still be there: the descriptor
+/// must then stay, and with it the IOVAs and the pins those lines would be written to.
+fn evict_before_free(evicts: &mut (u64, u64), mut evict: impl FnMut() -> Status) -> Result<()> {
+    let mut last = sys::NV_OK;
+    for _ in 0..2 {
+        last = evict();
+        evicts.0 += 1;
+        if last == sys::NV_OK {
+            return Ok(());
+        }
+        evicts.1 += 1;
+    }
+    bail!("L2 evict before the free: status {last:#x}, twice; the descriptor stays")
+}
+
 #[cfg(test)]
 mod gather_cache_tests {
     use super::*;
@@ -849,6 +876,51 @@ mod ram_retirement_tests {
         assert_eq!(r, Err((2, 0x51)));
         assert_eq!(calls, vec![1, 2]);
         assert_eq!(ds.iter().map(|d| d.handle).collect::<Vec<_>>(), vec![2, 3]);
+    }
+
+    /// CARAXES_SYSMEM_GPU_CACHE: a refused evict is tried once more, and a second refusal
+    /// keeps the descriptor, so a dirty line still has its guest page behind it.
+    #[test]
+    fn a_failed_l2_evict_keeps_the_descriptor() {
+        let run = |answers: &[u32]| {
+            let (mut evicts, mut n) = ((0, 0), 0);
+            let r = evict_before_free(&mut evicts, || {
+                n += 1;
+                answers[n - 1]
+            });
+            (r.is_ok(), n, evicts)
+        };
+        assert_eq!(run(&[sys::NV_OK]), (true, 1, (1, 0)));
+        assert_eq!(run(&[0x65, sys::NV_OK]), (true, 2, (2, 1)));
+        assert_eq!(run(&[0x65, 0x65]), (false, 2, (2, 2)));
+
+        // A write-back that failed is the evict's status, and no invalidate follows it.
+        use crate::hostabi::L2Flush;
+        let ops = std::cell::RefCell::new(Vec::new());
+        let evict = |fail: Option<L2Flush>| {
+            ops.borrow_mut().clear();
+            write_back_and_invalidate(|op| {
+                ops.borrow_mut().push(op);
+                if Some(op) == fail { 0x65 } else { sys::NV_OK }
+            })
+        };
+        assert_eq!((evict(None), ops.borrow().as_slice()), (sys::NV_OK, &[L2Flush::WriteBack, L2Flush::Invalidate][..]));
+        assert_eq!((evict(Some(L2Flush::WriteBack)), ops.borrow().as_slice()), (0x65, &[L2Flush::WriteBack][..]));
+        assert_eq!(evict(Some(L2Flush::Invalidate)), 0x65);
+
+        let mut ds: Vec<_> = (1..=2).map(|h| Descriptor {
+            handle: h, range: DmaRange { gpa: h as u64 * 4096, iova: h as u64 * 4096, size: 4096 },
+            host_va: 0,
+        }).collect();
+        let mut freed = Vec::new();
+        let r = retire_ram_descriptors(&mut ds, 0, 3 * 4096, |h| {
+            evict_before_free(&mut (0, 0), || 0x65)?;
+            freed.push(h);
+            anyhow::Ok(())
+        });
+        assert_eq!(r.unwrap_err().0, 1);
+        assert!(freed.is_empty());
+        assert_eq!(ds.len(), 2);
     }
 }
 
@@ -946,6 +1018,11 @@ pub struct HostMemory {
     gather_cache: GatherCache,
     /// Gathers taken from the cache, made anew, and evicted from it.
     pub gather_cache_stats: [u64; 3],
+    /// GPU cacheable maps of guest RAM made since the card's L2 was last known to hold
+    /// none of it ([`Self::l2_may_hold_guest_ram`]).
+    cacheable_maps: std::sync::atomic::AtomicU64,
+    /// L2 evicts before a descriptor free ([`Self::free_descriptor`]), and the failed ones.
+    pub l2_evicts: (u64, u64),
     /// Guest RAM zones mapped by the client but not registered yet (the linear
     /// registration waits for all of them, `CARAXES_GUEST_RAM_BYTES`).
     pending: Vec<(u64, u64, usize)>,
@@ -1309,6 +1386,8 @@ impl HostMemory {
             gather_keys: std::collections::HashMap::new(),
             gather_cache: GatherCache::new(GATHER_CACHE_MAX),
             gather_cache_stats: [0; 3],
+            cacheable_maps: std::sync::atomic::AtomicU64::new(0),
+            l2_evicts: (0, 0),
             pending: Vec::new(),
             live: Vec::new(),
             gpa_mappings_frozen: false,
@@ -1740,7 +1819,11 @@ impl HostMemory {
     /// `RM_MAP_MEMORY_DMA` (NVOS46) of `h_mem` at `[offset, offset+length)` into `h_dma`
     /// (a virtual reservation, or a VA space) at the **fixed** VA `va`, with the given
     /// `page_size` flag (`nvos46_flags::PAGE_SIZE_*`). Snoop for sysmem, off for vidmem.
-    /// Read/write; GPU caching inherits the allocation. `defer` sets
+    /// Read/write; GPU caching inherits the allocation (volatile for guest RAM) unless
+    /// `cache` asks for `NVOS46_FLAGS_GPU_CACHEABLE_YES` (nvos.h:2104-2113; the map's own
+    /// volatile bit, virt_mem_allocator_gm107.c:1394-1408). The card's L2 then holds lines of
+    /// that memory, and RM neither writes them back nor invalidates them at an unmap or a
+    /// free on this chip: the device owes that ([`Self::flush_gpu_cache`]). `defer` sets
     /// `NVOS46_FLAGS_DEFER_TLB_INVALIDATION` (nvos.h:2151,
     /// bit 31): RM then skips its flush and VAS TLB invalidate after the PTE writes
     /// (`dmaUpdateVASpace_GF100`, virt_mem_allocator_gm107.c:2567-2577), and the caller owes
@@ -1757,6 +1840,7 @@ impl HostMemory {
         snoop: bool,
         kind: Option<u8>,
         defer: bool,
+        cache: bool,
     ) -> Status {
         use nvrm_abi::nvgpu::nvos46_flags as f;
         let mut p = sys::NVOS46_PARAMETERS::default();
@@ -1775,6 +1859,10 @@ impl HostMemory {
             })
             | f::DMA_OFFSET_FIXED.set(f::DMA_OFFSET_FIXED_TRUE)
             | f::DEFER_TLB_INVALIDATION.set(u32::from(defer));
+        if cache {
+            p.flags |= f::GPU_CACHEABLE.set(f::GPU_CACHEABLE_YES);
+            self.cacheable_maps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // A guest kind (shadow.rs `kind_override`): NVOS46_FLAGS_PAGE_KIND_OVERRIDE
         // (nvos.h:2114) with `kindOverride` (nvos.h:2178).
         if let Some(k) = kind {
@@ -1801,6 +1889,21 @@ impl HostMemory {
         };
         self.guard.note_status("shadow map", st, Instant::now());
         st
+    }
+
+    /// Whether a GPU cacheable map of guest RAM was ever made: the card's L2 may hold lines
+    /// of it.
+    pub fn l2_may_hold_guest_ram(&self) -> bool {
+        self.cacheable_maps.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    /// `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` on the device's own subdevice: the whole cache,
+    /// system-memory aperture, write-back or invalidate (which the host RM promotes to
+    /// write-back plus invalidate, kern_mem_sys_gm200.c:83-112). NON_PRIVILEGED (hostabi.rs
+    /// `CMD_FB_FLUSH_GPU_CACHE`). Returns the status.
+    pub fn flush_gpu_cache(&self, op: crate::hostabi::L2Flush) -> Status {
+        let mut p = crate::hostabi::current().flush_gpu_cache(op);
+        self.control(self.subdevice, crate::hostabi::CMD_FB_FLUSH_GPU_CACHE, &mut p)
     }
 
     /// `NV0080_CTRL_CMD_DMA_INVALIDATE_TLB` (ctrl0080dma.h:467-495) on the device for the VA
@@ -2740,7 +2843,7 @@ impl HostMemory {
         if !self.gathers.contains(&h) {
             return 0xFFFF_FFFE;
         }
-        let result = self.free_descriptor(h);
+        let result = self.rm_free_descriptor(h);
         match apply_leaf_free(&mut self.gathers, &h, result) {
             Ok(()) => sys::NV_OK,
             Err(e) => {
@@ -2751,6 +2854,29 @@ impl HostMemory {
     }
 
     fn free_descriptor(&mut self, h: u32) -> Result<()> {
+        // A descriptor's pages lose their IOVAs with it. After a GPU cacheable map the card's
+        // L2 may hold lines of them, which RM neither writes back nor drops at the free
+        // (mem_desc.c:1466, osmemdesc.c:1185-1232): write back and invalidate first. The L2 of
+        // the discrete chips is write-through (g_kern_mem_sys_nvoc.c `l2WriteMode`), so there
+        // the lines are clean; a write-back L2 needs this.
+        if self.l2_may_hold_guest_ram() {
+            let mut evicts = self.l2_evicts;
+            let r = evict_before_free(&mut evicts, || {
+                write_back_and_invalidate(|op| self.flush_gpu_cache(op))
+            });
+            self.l2_evicts = evicts;
+            r?;
+            // Without a host mirror object no engine can fill the cache from guest RAM again.
+            if self.live.is_empty() {
+                self.cacheable_maps.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.rm_free_descriptor(h)
+    }
+
+    /// The free itself. Alone only for a gather descriptor: a cacheable leaf is never
+    /// gathered (shadow.rs), so no L2 line carries a gather's IOVA.
+    fn rm_free_descriptor(&mut self, h: u32) -> Result<()> {
         let mut p = sys::NVOS00_PARAMETERS::default();
         p.hRoot = self.rm.root();
         p.hObjectParent = self.device;
@@ -3248,17 +3374,16 @@ impl HostMemory {
                 self.free_failures.len()
             )];
         }
-        let (gone, keep): (Vec<Descriptor>, Vec<Descriptor>) = self
-            .descriptors
-            .iter()
-            .partition(|d| d.range.gpa >= gpa && d.range.gpa + d.range.size <= gpa + size);
-        self.descriptors = keep;
-        gone.into_iter()
-            .map(|d| match self.free_descriptor(d.handle) {
-                Ok(()) => format!("freed guest RAM descriptor {:#x} ({})", d.handle, d.range),
-                Err(e) => format!("ERROR freeing descriptor {:#x}: {e}", d.handle),
-            })
-            .collect()
+        let mut descriptors = std::mem::take(&mut self.descriptors);
+        let result = retire_ram_descriptors(&mut descriptors, gpa, gpa + size, |h| self.free_descriptor(h));
+        self.descriptors = descriptors;
+        result.unwrap_or_else(|(h, e)| {
+            // Still registered and counted: the teardown fails closed on it.
+            self.free_failures.push(format!("guest RAM descriptor {h:#x}: {e:#}"));
+            vec![format!(
+                "ERROR freeing descriptor {h:#x}: {e:#}; it and what is left of guest RAM {gpa:#x}+{size:#x} stay registered until the teardown (fail closed)"
+            )]
+        })
     }
 
     /// Free everything by [`run_teardown`]: the mirror objects, then the descriptors
@@ -3289,6 +3414,12 @@ impl HostMemory {
         self.closed = true;
         let p1 = foll_pins();
         let freed = n - self.descriptors.len();
+        if self.l2_evicts.0 > 0 {
+            log.push(format!(
+                "L2 written back and invalidated before {} descriptor free(s), {} failed (GPU cacheable guest RAM maps)",
+                self.l2_evicts.0, self.l2_evicts.1
+            ));
+        }
         if freed > 0 {
             log.push(format!(
                 "freed {freed} guest RAM descriptor(s), {} MiB unpinned; host foll_pin released +{} during the free (since open: acquired +{}, released +{})",

@@ -236,6 +236,9 @@ pub struct Dispatcher {
     fb_layout: Option<crate::fb::FbLayout>,
     /// What the guest set on its channels and TSGs (public.rs, gsp-plan/c-guest-state.md).
     pub guest_attrs: crate::public::GuestAttrs,
+    /// The guest GR context owner whose ZCULL BIND was just recorded and is not applied to
+    /// its host context yet ([`Self::zcull_apply`]).
+    zcull_pending: Option<(u32, u32)>,
     /// The category D models of this VM (dmodel.rs, rc.rs, zbc.rs; gsp-plan/d-device-model.md).
     pub dstate: crate::dmodel::DState,
     /// The feature-family models of this VM: ECC, MIG (families/, gsp-plan/e-families.md §4).
@@ -381,6 +384,7 @@ impl Dispatcher {
             reservation: None,
             fb_layout: None,
             guest_attrs: Default::default(),
+            zcull_pending: None,
             dstate: crate::dmodel::DState::new(chip),
             families: crate::families::Families::new(chip, id.fb_bytes),
             link_control: 0,
@@ -968,6 +972,8 @@ impl Dispatcher {
         let tlb0 = gm.fb.exec_tlb_stats();
         let maps0 = gm.fb.vram_stats().map_or(0, |v| v.maps);
         let mut notes = self.doorbell_chid_inner(gm, token, chid, via_host_token);
+        // L2 maintenance of a software run that no TLB invalidate followed.
+        notes.extend(self.mirror.as_mut().and_then(|m| m.forward_guest_l2()));
         notes.extend(self.apply_migrations());
         let spent = t0.elapsed();
         let [translate, copy, fetch, inv_wait, gp_get] = crate::dlock::take_spent();
@@ -1144,6 +1150,9 @@ impl Dispatcher {
                     // invalidate plans the shadow, as at the register invalidate
                     // (docs/caraxes/bar1-pool.md §13).
                     crate::bar1pool::sync_untracked_tables(gm.fb);
+                    // The guest's L2 write-backs before its invalidates reach the shadow: the
+                    // unmaps they bring follow the write-back, as on the card.
+                    let l2 = m.forward_guest_l2();
                     // The table pages the guest wrote through the BAR2 memfd are synced by the
                     // shadow's re-plan below (mirror.rs `shadow_resync`), as at the register
                     // invalidate (bar2-memfd.md §3 rule 2).
@@ -1152,6 +1161,7 @@ impl Dispatcher {
                         "mirror: {} software TLB invalidate(s) -> invalidated on {n} mirror VA space(s) [host]",
                         inv.len()
                     )];
+                    notes.extend(l2);
                     notes.extend(m.software_invalidated(reg, gm, inv));
                     notes
                 },
@@ -2442,6 +2452,7 @@ impl Dispatcher {
         params: &[u8],
         service: Option<&crate::host_control::Service>,
     ) -> Result<Answer, ControlFlow> {
+        crate::channel::note_l2_control(cmd);
         let answer = self.control_inner(h_client, h_object, cmd, params, service)?;
         Ok(self.finish_control(h_client, h_object, cmd, params, answer))
     }
@@ -2553,6 +2564,16 @@ impl Dispatcher {
             }
         }
         answer
+    }
+
+    /// Apply the ZCULL BIND the last control recorded to its host GR context, before the
+    /// control's reply (zcull.rs): the card has applied a BIND when the control returns, and
+    /// the guest frees an unbound buffer at once. Needs the guest's memory (its page tables
+    /// are planned first), so the boot model calls it after the control. `None`: nothing was
+    /// recorded, or no host context stands for it yet (its build applies the record).
+    pub fn zcull_apply(&mut self, gm: &mut crate::channel::GpuMem) -> Option<String> {
+        let guest = self.zcull_pending.take()?;
+        self.mirror.as_mut()?.guest_zcull_bind(&self.channels, gm, guest)
     }
 
     /// `GR_CTXSW_PREEMPTION_BIND` (0x20801211, the Windows KMD's: it sends BINDs, no SET;
@@ -3323,42 +3344,50 @@ impl Dispatcher {
                 label: "synthesized fallback (no host: sizes unknown)",
                 note: "engine context properties: not supported".into(),
             }),
-            // Guest ZCULL bindings are recorded without host translation. Measured mirrored
-            // contexts use NO_CTXSW (1): tables reset on context switches, without separate
-            // buffer save/restore (ctrl2080gr.h). ZCULL can still operate within a context.
+            // The guest's ZCULL binding (zcull.rs): NV_OK as before, recorded for the GR
+            // context its embedded handles name (the channel's TSG), and applied to the
+            // mirrored host context: SEPARATE_BUFFER on the guest's own buffer while the
+            // shadow maps it whole, NO_CTXSW (the host default) otherwise.
             CMD_GR_CTXSW_ZCULL_BIND => {
                 // The fixed SDK ABI includes four trailing alignment bytes. A short
                 // payload must not become a successful all-zero binding in the log.
-                if params.len() != std::mem::size_of::<nvrm_sys::NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS>() {
+                let Some(bind) = crate::zcull::Bind::decode(params) else {
                     return Ok(Answer {
                         status: v::NV_ERR_INVALID_ARGUMENT,
                         params: params.to_vec(),
                         label: "guest (invalid ZCULL binding)",
                         note: format!("gr ctxsw zcull bind: expected 24 bytes, received {}", params.len()),
                     });
-                }
-                let g32 = |o: usize| u32::from_le_bytes(params[o..o + 4].try_into().unwrap());
-                let g64 = |o: usize| u64::from_le_bytes(params[o..o + 8].try_into().unwrap());
-                let mode = g32(16);
-                if mode > 2 {
+                };
+                if bind.mode > crate::zcull::MODE_SEPARATE_BUFFER {
                     return Ok(Answer {
                         status: v::NV_ERR_INVALID_ARGUMENT,
                         params: params.to_vec(),
                         label: "guest (invalid ZCULL binding)",
-                        note: format!("gr ctxsw zcull bind: invalid mode {mode:#x}"),
+                        note: format!("gr ctxsw zcull bind: invalid mode {:#x}", bind.mode),
                     });
                 }
-                Answer::ok(
-                    params.to_vec(),
-                    "guest (recorded; not applied to the host context)",
-                    format!(
-                        "gr ctxsw zcull bind: client {:#x} channel {:#x} va {:#x} mode {}",
-                        g32(0),
-                        g32(4),
-                        g64(8),
-                        mode
-                    ),
-                )
+                let mut note = format!("gr ctxsw zcull bind: {}", bind.describe());
+                let mut label = "guest (recorded; not applied to the host context)";
+                match self.channels.record_zcull(&bind) {
+                    None => note.push_str("; the handles name no channel or TSG of this device"),
+                    Some((guest, rec, new)) => {
+                        note.push_str(&format!(
+                            "; recorded for guest TSG {:#x}/{:#x} as request {}{}",
+                            guest.0,
+                            guest.1,
+                            rec.seq,
+                            if new { "" } else { " (repeated)" }
+                        ));
+                        if self.mirror.as_ref().is_some_and(|m| m.zcull_enabled()) {
+                            // Applied before the reply, with the guest's page tables at hand
+                            // ([`Self::zcull_apply`], called by the boot model).
+                            label = "guest (NV_OK echo; recorded per guest TSG, applied to its host GR context while the shadow maps the buffer: zcull.rs)";
+                            self.zcull_pending = Some(guest);
+                        }
+                    }
+                }
+                Answer::ok(params.to_vec(), label, note)
             }
             _ => Answer {
                 status: NV_ERR_NOT_SUPPORTED,
@@ -3605,7 +3634,7 @@ mod tests {
     #[test]
     fn zcull_binding_validates_fixed_abi_and_modes_before_acknowledging() {
         // Embedded handles can belong to a different client than the kernel caller.
-        // Keep the existing valid-request echo; this test does not qualify translation.
+        // The valid-request echo; the translation is zcull.rs's.
         struct NoForward;
         impl HostRm for NoForward {
             fn control(&mut self, _: u32, _: u32, _: &mut [u8]) -> u32 {
@@ -3638,7 +3667,9 @@ mod tests {
             assert!(a
                 .note
                 .contains("client 0xc1d000c4 channel 0xff040029 va 0x1234000bf000"));
-            assert!(a.note.ends_with(&format!("mode {mode}")));
+            assert!(a.note.contains(&format!("mode {mode} (")), "{}", a.note);
+            // No channel of this device is named and no mirror exists: recorded only.
+            assert!(a.note.ends_with("the handles name no channel or TSG of this device"));
             assert!(a.label.contains("not applied to the host context"));
         }
         for n in 0..24 {
