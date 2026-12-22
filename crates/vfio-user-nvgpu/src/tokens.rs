@@ -284,10 +284,12 @@ pub const TOKEN_VECTOR_BITS: u32 = 12;
 pub const TOKEN_RUNLIST_SHIFT: u32 = 16;
 pub const TOKEN_RUNLIST_MAX: u32 = 0x7F;
 
-/// ChIDs per runlist in the automatic set: the Windows KMD and its applications used ChIDs up
-/// to 37 (the ring census of doorbell-token-pool.md (g)); ChIDs are one space for all
-/// runlists on Turing, so a guest with more live channels than this has its higher ones trap.
+/// Base ChIDs per runlist in the automatic set, limited by the reported channel count: the
+/// Windows KMD and its applications used ChIDs up to 37 (doorbell-token-pool.md (g)). Select
+/// runlists at this width so spare eventfds never displace an engine.
 pub const AUTO_CHIDS: u32 = 48;
+/// Small margin covering measured ChID 48 when the selected runlists and FD budget allow it.
+const AUTO_CHIDS_MAX: u32 = 50;
 
 /// The guest token of `chid` on `runlist` (kfifoGenerateWorkSubmitTokenHal_TU102,
 /// kernel_fifo_tu102.c:75-130).
@@ -311,11 +313,12 @@ impl GuestTokens {
     /// The automatic set from the device-info table the device presents: the graphics
     /// engine's runlist and the lowest async copy runlist interleaved first, then the
     /// video encoders', the other copy runlists and the video decoders', as many as
-    /// `budget` eventfds allow at `chids` ChIDs each (at most `AUTO_CHIDS`). Engines that
-    /// are not host-driven, SEC2, NVJPG and OFA get none. `engines`: (name, runlist,
-    /// host_driven) of each entry.
+    /// `budget` eventfds allow at `AUTO_CHIDS` ChIDs each, then extend those same runlists
+    /// toward `AUTO_CHIDS_MAX` if spare eventfds and the reported channel count allow it.
+    /// Engines that are not host-driven, SEC2, NVJPG and OFA get none. `engines`:
+    /// (name, runlist, host_driven) of each entry.
     pub fn auto(engines: &[(&str, u32, bool)], chids: u32, budget: usize) -> Option<Self> {
-        let chids = chids.min(AUTO_CHIDS);
+        let base_chids = chids.min(AUTO_CHIDS);
         let rls = |prefix: &str| {
             let mut v: Vec<u32> = engines
                 .iter()
@@ -336,14 +339,18 @@ impl GuestTokens {
                 rest.push(r);
             }
         }
-        if chids == 0 {
+        if base_chids == 0 {
             return None;
         }
-        let fit = budget / chids as usize;
+        let fit = budget / base_chids as usize;
         if fit < hot.len() {
             return None;
         }
         rest.truncate(fit - hot.len());
+        // The base-width selection is final. Spend only its spare budget on higher ChIDs;
+        // do not recompute the runlist set at the wider width.
+        let chids = (budget / (hot.len() + rest.len()))
+            .min(chids.min(AUTO_CHIDS_MAX) as usize) as u32;
         let t = GuestTokens { hot, rest, chids };
         t.check().ok()?;
         Some(t)
@@ -389,6 +396,90 @@ impl GuestTokens {
         let hot = (0..self.chids).flat_map(|c| self.hot.iter().map(move |&r| guest_token(r, c)));
         let rest = self.rest.iter().flat_map(|&r| (0..self.chids).map(move |c| guest_token(r, c)));
         hot.chain(rest).collect()
+    }
+}
+
+/// An unchanged automatic runlist selection plus optional exact guest-token values.
+/// The base is always registered first; extras use only its remaining FD budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestTokenPlan {
+    base: GuestTokens,
+    extra_values: Vec<u32>,
+}
+
+impl GuestTokenPlan {
+    /// Keep the automatic set unchanged when no sparse values were requested.
+    pub fn base_only(base: GuestTokens) -> Self {
+        Self { base, extra_values: Vec::new() }
+    }
+
+    /// Add valid exact `(runlist, chid)` values in priority order until `budget` is full.
+    /// `budget` is the guest-token share of one vfio-user reply, after pool tokens and
+    /// other eventfds (MSI re-arm and RPC head) have been reserved by the caller.
+    /// Existing base values and repeated requests are deduplicated. Invalid requests
+    /// fail even if an earlier request already used the last spare descriptor.
+    pub fn with_extra_values(
+        base: GuestTokens,
+        reported_chids: u32,
+        budget: usize,
+        requested: &[(u32, u32)],
+    ) -> Result<Self, String> {
+        base.check()?;
+        if budget > MAX_TOKENS || base.len() > budget {
+            return Err(format!(
+                "guest tokens: base {} and budget {budget} must fit one reply of {MAX_TOKENS} FDs",
+                base.len()
+            ));
+        }
+        if base.chids > reported_chids {
+            return Err(format!(
+                "guest tokens: base covers {} ChIDs but only {reported_chids} are reported",
+                base.chids
+            ));
+        }
+        let selected = base.runlists();
+        let mut extra_values = Vec::new();
+        for &(runlist, chid) in requested {
+            if runlist > TOKEN_RUNLIST_MAX || !selected.contains(&runlist) {
+                return Err(format!("guest tokens: sparse runlist {runlist} is not selected"));
+            }
+            if chid >= 1 << TOKEN_VECTOR_BITS || chid >= reported_chids {
+                return Err(format!(
+                    "guest tokens: sparse ChID {chid} is outside the 12-bit field or {reported_chids} reported channels"
+                ));
+            }
+            let value = guest_token(runlist, chid);
+            if chid < base.chids || extra_values.contains(&value) {
+                continue;
+            }
+            if base.len() + extra_values.len() < budget {
+                extra_values.push(value);
+            }
+        }
+        Ok(Self { base, extra_values })
+    }
+
+    pub fn base(&self) -> &GuestTokens {
+        &self.base
+    }
+
+    pub fn extra_values(&self) -> &[u32] {
+        &self.extra_values
+    }
+
+    pub fn len(&self) -> usize {
+        self.base.len() + self.extra_values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Registration order: every original base token, then the accepted sparse values.
+    pub fn values(&self) -> Vec<u32> {
+        let mut values = self.base.values();
+        values.extend_from_slice(&self.extra_values);
+        values
     }
 }
 
@@ -494,7 +585,7 @@ mod tests {
 
     /// The automatic set from TU106's device-info table (chips/tu106/device-info.toml):
     /// GR (0) and CE2 (1) interleaved, then NVENC (7), CE3 (2), CE4 (3); the NVDECs do not
-    /// fit 253 eventfds at 48 ChIDs. With the pool's 64 fewer, only NVENC follows.
+    /// fit 253 eventfds at the base 48 ChIDs. With the pool's 64 fewer, only NVENC follows.
     #[test]
     fn automatic_guest_tokens_on_tu106() {
         use super::GuestTokens;
@@ -504,14 +595,133 @@ mod tests {
             ("nvdec2", 6, true), ("nvenc0", 7, true), ("sec2", 8, true), ("sw", 0, false),
         ];
         let t = GuestTokens::auto(&engines, 512, 252).unwrap();
-        assert_eq!((t.hot.clone(), t.rest.clone(), t.chids, t.len()), (vec![0, 1], vec![7, 2, 3], 48, 240));
+        assert_eq!((t.hot.clone(), t.rest.clone(), t.chids, t.len()), (vec![0, 1], vec![7, 2, 3], 50, 250));
         let v = t.values();
         assert_eq!(&v[..4], &[0x0, 0x10000, 0x1, 0x10001]);
         assert_eq!(v.iter().position(|&x| x == 0x1000f), Some(31), "the KMD's paging CE");
         assert_eq!(v.iter().position(|&x| x == 0x1a), Some(52), "a GR channel");
-        assert_eq!(v.iter().position(|&x| x == 0x70024), Some(132), "NVENC");
+        assert_eq!(v.iter().position(|&x| x == 0x70024), Some(136), "NVENC");
+        assert!(v.contains(&0x30), "runlist 0, ChID 48");
+        assert!(!v.contains(&0x32), "ChID 50 stays trapped");
+        let t = GuestTokens::auto(&engines, 512, 251).unwrap();
+        assert_eq!((t.runlists(), t.chids, t.len()), (vec![0, 1, 7, 2, 3], 50, 250));
         let t = GuestTokens::auto(&engines, 512, 253 - 64 - 2).unwrap();
-        assert_eq!(t.runlists(), vec![0, 1, 7]);
+        assert_eq!((t.runlists(), t.chids, t.len()), (vec![0, 1, 7], 50, 150));
+        assert!(t.values().contains(&0x30));
         assert!(GuestTokens::auto(&engines, 512, 50).is_none());
+
+        // Four runlists fit at the base width throughout this boundary. Extend to 49
+        // where possible; never drop the fourth runlist to obtain ChID 48.
+        for budget in 192..=199 {
+            let t = GuestTokens::auto(&engines, 512, budget).unwrap();
+            assert_eq!(t.runlists(), vec![0, 1, 7, 2], "budget {budget}");
+            assert_eq!(t.chids, if budget < 196 { 48 } else { 49 });
+            assert_eq!(t.values().contains(&0x30), budget >= 196);
+            assert!(t.len() <= budget);
+        }
+        let t = GuestTokens::auto(&engines, 512, 200).unwrap();
+        assert_eq!((t.runlists(), t.chids, t.len()), (vec![0, 1, 7, 2], 50, 200));
+        for (reported, runlists) in [(37, vec![0, 1, 7, 2, 3, 4]), (48, vec![0, 1, 7, 2, 3])] {
+            let t = GuestTokens::auto(&engines, reported, 253).unwrap();
+            assert_eq!(t.runlists(), runlists);
+            assert_eq!(t.chids, reported);
+            assert!(!t.values().contains(&0x30));
+        }
+        let t = GuestTokens::auto(&engines, 49, 253).unwrap();
+        assert_eq!((t.runlists(), t.chids), (vec![0, 1, 7, 2, 3], 49));
+        assert!(t.values().contains(&0x30));
+        assert!(!t.values().contains(&0x31));
+        // Every possible one-message budget retains exactly the runlists the 48-wide
+        // selection would have chosen, and never declares more eventfds than allotted.
+        let order = [0, 1, 7, 2, 3, 4, 5, 6];
+        for budget in 0..=super::MAX_TOKENS {
+            let t = GuestTokens::auto(&engines, 512, budget);
+            if budget < 2 * super::AUTO_CHIDS as usize {
+                assert!(t.is_none(), "budget {budget}");
+            } else {
+                let t = t.unwrap();
+                assert_eq!(t.runlists(), order[..budget / super::AUTO_CHIDS as usize], "budget {budget}");
+                assert!(t.len() <= budget, "budget {budget}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_values_spend_only_spare_fds_after_the_unchanged_base() {
+        use super::{GuestTokenPlan, GuestTokens};
+        let engines = [
+            ("gr0", 0, true), ("ce2", 1, true), ("ce3", 2, true),
+            ("ce4", 3, true), ("nvenc0", 7, true),
+        ];
+        let wanted = [(0, 55), (2, 56)];
+
+        // No pool, one MSI-rearm FD: 253 - 1 = 252 guest-token FDs. The
+        // five-runlist base uses 250; both observed values fit behind it.
+        let base = GuestTokens::auto(&engines, 512, 252).unwrap();
+        assert_eq!((base.runlists(), base.chids, base.len()), (vec![0, 1, 7, 2, 3], 50, 250));
+        let old = base.values();
+        let plan = GuestTokenPlan::with_extra_values(base, 512, 252, &wanted).unwrap();
+        assert_eq!(plan.base().values(), old);
+        assert_eq!(plan.extra_values(), &[0x37, 0x20038]);
+        assert_eq!(&plan.values()[..old.len()], old.as_slice());
+        assert_eq!(plan.len() + 1, super::MAX_TOKENS);
+
+        // One fewer descriptor admits only the first requested extra. Neither
+        // case can steal a base token or displace an engine/runlist.
+        let base = GuestTokens::auto(&engines, 512, 251).unwrap();
+        let plan = GuestTokenPlan::with_extra_values(base, 512, 251, &wanted).unwrap();
+        assert_eq!(plan.extra_values(), &[0x37]);
+        assert_eq!(plan.base().runlists(), vec![0, 1, 7, 2, 3]);
+        assert_eq!(plan.len(), 251);
+        let base = GuestTokens::auto(&engines, 512, 240).unwrap();
+        let plan = GuestTokenPlan::with_extra_values(base, 512, 240, &wanted).unwrap();
+        assert_eq!(plan.base().runlists(), vec![0, 1, 7, 2, 3]);
+        assert!(plan.extra_values().is_empty(), "no FD may be taken from the fifth runlist");
+
+        // With a 64-slot pool, MSI and RPC reservations, runlist 2 is absent
+        // from the base; requesting it is refused rather than stealing a slot.
+        let budget = super::MAX_TOKENS - 64 - 1 - 1;
+        let base = GuestTokens::auto(&engines, 512, budget).unwrap();
+        assert_eq!(base.runlists(), vec![0, 1, 7]);
+        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, budget, &wanted).is_err());
+        let plan = GuestTokenPlan::with_extra_values(base, 512, budget, &wanted[..1]).unwrap();
+        assert_eq!(plan.extra_values(), &[0x37]);
+        assert!(64 + 1 + 1 + plan.len() <= super::MAX_TOKENS);
+    }
+
+    #[test]
+    fn sparse_plan_validates_fields_deduplicates_and_matches_base_at_every_budget() {
+        use super::{GuestTokenPlan, GuestTokens};
+        let engines = [
+            ("gr0", 0, true), ("ce2", 1, true), ("ce3", 2, true),
+            ("ce4", 3, true), ("nvenc0", 7, true),
+        ];
+        let base = GuestTokens::auto(&engines, 512, 252).unwrap();
+        let plan = GuestTokenPlan::with_extra_values(
+            base.clone(), 512, 252, &[(0, 5), (0, 55), (0, 55), (2, 56)],
+        ).unwrap();
+        assert_eq!(plan.extra_values(), &[0x37, 0x20038]);
+        assert!(GuestTokenPlan::with_extra_values(base.clone(), 56, 252, &[(2, 56)]).is_err());
+        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, 252, &[(0, 4096)]).is_err());
+        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, 252, &[(128, 55)]).is_err());
+        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, 252, &[(4, 55)]).is_err());
+        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, 254, &[]).is_err());
+        assert!(GuestTokenPlan::with_extra_values(base, 512, 249, &[]).is_err());
+
+        for budget in 0..=super::MAX_TOKENS {
+            let Some(base) = GuestTokens::auto(&engines, 512, budget) else { continue };
+            let old = base.values();
+            let mut wanted = vec![(0, 55)];
+            if base.runlists().contains(&2) {
+                wanted.push((2, 56));
+            }
+            let plan = GuestTokenPlan::with_extra_values(base.clone(), 512, budget, &wanted).unwrap();
+            assert_eq!(plan.base(), &base, "budget {budget}");
+            assert_eq!(&plan.values()[..old.len()], old.as_slice(), "budget {budget}");
+            assert_eq!(plan.base().runlists(), base.runlists(), "budget {budget}");
+            assert_eq!(plan.len(), plan.values().len(), "budget {budget}");
+            assert!(plan.len() <= budget, "budget {budget}");
+            assert!(plan.extra_values().iter().all(|v| !old.contains(v)), "budget {budget}");
+        }
     }
 }

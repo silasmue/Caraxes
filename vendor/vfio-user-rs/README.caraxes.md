@@ -23,6 +23,18 @@ Hypervisor v53.0. v55.0 and 0.1.7 both use `vfio-bindings` 0.7.0, so that change
 0.1.7 differs from 0.1.6 by that requirement and by failing `VFIO_USER_DEVICE_GET_REGION_INFO`
 instead of reporting no sparse mmap areas (rust-vmm/vfio#172).
 
+An additional local diagnostic adds `Server::run_with_idle_poll()` with `IdlePollMode`
+(`Off`, bounded `Hybrid`, or `Spin`). The default `run()` retains its blocking wait;
+the opt-in mode peeks for header readiness before that receive and may consume a CPU
+while idle. The server now completes short headers with `read_exact()` and owns any
+received `SCM_RIGHTS` descriptors before that fallible read. These changes are local
+to this vendored copy and are not represented by the upstream-candidate patches above.
+
+The local client also fixes an inverted `VFIO_DEVICE_FLAGS_RESET` test in
+`get_regions()`. `Client::resettable()` now follows the advertised flag. A socketpair
+regression checks real `DEVICE_GET_INFO` replies with and without RESET support.
+
+
 ## Who uses it
 
 - The Leandro workspace: `[patch.crates-io] vfio_user = { path = "vendor/vfio-user-rs" }`
@@ -59,3 +71,39 @@ are in [../../patches/README.md](../../patches/README.md), "Patch 0005". In shor
 `cargo test -p vfio_user` on the published 0.1.7 with both patches: 20 passed (11 new).
 This directory is not a workspace member, so the tests are not run from the Leandro
 workspace; `src/lib.rs` here is byte-identical to the tested file.
+The tests of the local changes
+below need an isolated manifest and are not part of that count.
+
+## Private local IRQ transport (experimental, opt-in)
+
+`ClientOptions { local_irq_required: true }` and an offering `ServerBackend` can
+negotiate `x_caraxes_local_irq` in VERSION. The private command `0x8000` carries
+fixed 32-byte little-endian PREPARE, COMMIT and ABORT requests. PREPARE returns
+fixed 128-byte metadata and exactly two descriptors: a sealed-size queue memfd
+and a notification eventfd. The first ticket is zero and the queue stays empty
+until COMMIT; initial hints and MSI state come only from metadata. Generic
+`Client::new` does not send the capability or use the private command.
+
+`src/local_irq.rs` defines the versioned `shm-fold-v1` queue: separate 4 KiB
+head/tail header pages and 1024 fixed 128-byte record slots. Fold records carry
+one complete eight-word pending drain; Hints, MsiEnabled and ResetCommit share
+the same per-epoch sequence. The producer reserves space before consuming a
+pending drain. Queue full or corruption latches a terminal flag, wakes the
+consumer and shuts down the active socket; no producer waits for space. The
+backend alone produces records, and the VMM alone advances head. Both are
+trusted host processes: the O_RDWR memfd can be remapped despite each side's
+cooperative read-only mmap protection. This is not an access-control boundary.
+
+## Private synchronous BAR0 transport (experimental, opt-in)
+
+The additional `bar_shmem_required` client option and `bar_shmem_offer` backend
+hook negotiate `x_caraxes_bar_shmem` only with local IRQ support. After local IRQ
+COMMIT, private command `0x8001` PREPARE returns fixed metadata and exactly
+three descriptors: a sealed-size 4 KiB memfd and distinct nonblocking request
+and reply eventfds. The existing server command thread polls the socket and
+request eventfd; there is no backend worker. Only in-bounds BAR0 reads/writes
+of 1, 2, 4 or 8 bytes use the single atomic request/reply slot. Commands on
+the socket cannot overtake one because the Client remains mutably borrowed.
+The local IRQ reply fence runs before each shared reply. Accepted request
+faults and timeouts close the session without socket fallback. This first
+layout is limited to cooperating Linux/x86_64 host peers, never guest mapping.

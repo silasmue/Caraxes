@@ -35,11 +35,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod backend_markers;
+mod host_timeline;
+pub mod submission_timeline;
+
 /// The switch.
 pub const PROFILE_ENV: &str = "CARAXES_PROFILE";
 /// The dump prefix (default: `gpu-profile` beside the trace file, else in the working
 /// directory).
 pub const PROFILE_OUT_ENV: &str = "CARAXES_PROFILE_OUT";
+/// Retain selected host ioctl timestamps and backend observation markers while the
+/// aggregate profile is enabled.
+pub const HOST_TIMELINE_ENV: &str = "CARAXES_PROFILE_HOST_TIMELINE";
+/// Retain bounded backend submission-stage spans on the host timeline clock.
+pub const SUBMISSION_TIMELINE_ENV: &str = "CARAXES_PROFILE_SUBMISSION_TIMELINE";
 /// A gap between two trapped accesses longer than this is idle time, not the cost of the
 /// later access (rpc-cost.py `--idle-ms 2`).
 pub const IDLE_GAP: Duration = Duration::from_millis(2);
@@ -214,6 +223,7 @@ pub struct Profile {
     open: BTreeMap<u32, (u64, HashMap<Key, Cell>)>,
     closed: VecDeque<Lifetime>,
     dropped: u64,
+    host_timeline: Option<host_timeline::Timeline>,
 }
 
 impl Default for Profile {
@@ -232,6 +242,7 @@ impl Profile {
             open: BTreeMap::new(),
             closed: VecDeque::new(),
             dropped: 0,
+            host_timeline: None,
         }
     }
 
@@ -500,15 +511,24 @@ fn global() -> MutexGuard<'static, Option<Profile>> {
     PROFILE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether `CARAXES_PROFILE=1` is set.
+/// Whether profiling or its submission diagnostic is requested. `start` validates dependencies.
 pub fn requested() -> bool {
     std::env::var(PROFILE_ENV).is_ok_and(|v| v.trim() == "1")
+        || std::env::var(SUBMISSION_TIMELINE_ENV).is_ok_and(|v| v.trim() == "1")
 }
 
 /// Turn the profile on with dumps at `prefix`, install the host ioctl observer, and block
 /// SIGUSR2 in the calling thread (call it before any other thread exists, so that every
 /// thread inherits the mask and only [`spawn_dump_thread`]'s `sigwait` takes the signal).
 pub fn start(prefix: PathBuf) -> std::io::Result<()> {
+    let submission = std::env::var(SUBMISSION_TIMELINE_ENV).is_ok_and(|v| v.trim() == "1");
+    let timeline = std::env::var(HOST_TIMELINE_ENV).is_ok_and(|v| v == "1");
+    if submission && (!std::env::var(PROFILE_ENV).is_ok_and(|v| v.trim() == "1") || !timeline) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "CARAXES_PROFILE_SUBMISSION_TIMELINE=1 requires CARAXES_PROFILE=1 and CARAXES_PROFILE_HOST_TIMELINE=1",
+        ));
+    }
     // SAFETY: sigset manipulation on a local set; pthread_sigmask on the calling thread.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -518,9 +538,26 @@ pub fn start(prefix: PathBuf) -> std::io::Result<()> {
             return Err(std::io::Error::other("pthread_sigmask(SIGUSR2)"));
         }
     }
-    *global() = Some(Profile::new());
+    let mut p = Profile::new();
+    if timeline {
+        p.host_timeline = Some(host_timeline::Timeline::new(host_timeline::CAPACITY));
+        if !nvrm_abi::set_ioctl_span_observer(host_ioctl_span) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "host timeline requires the process-wide ioctl observer slot",
+            ));
+        }
+    } else {
+        nvrm_abi::set_ioctl_observer(host_ioctl);
+    }
+    if let Some(t) = &p.host_timeline {
+        backend_markers::start(t.anchor());
+        if submission {
+            submission_timeline::configure(t.anchor());
+        }
+    }
+    *global() = Some(p);
     *OUT.lock().unwrap_or_else(PoisonError::into_inner) = Some(prefix);
-    nvrm_abi::set_ioctl_observer(host_ioctl);
     ON.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -577,14 +614,39 @@ pub fn dump(tag: &str, reason: &str) -> std::io::Result<PathBuf> {
         .clone()
         .ok_or_else(|| std::io::Error::other("profile off"))?;
     refresh_sources();
-    let text = match global().as_ref() {
-        Some(p) => p.tsv(reason, Instant::now()),
+    let (text, timeline) = match global().as_ref() {
+        Some(p) => (
+            p.tsv(reason, Instant::now()),
+            p.host_timeline.as_ref().map(|t| t.tsv(reason)),
+        ),
         None => return Err(std::io::Error::other("profile off")),
     };
+    // Marker writers never acquire PROFILE. Format this independent ring after
+    // dropping the aggregate guard, avoiding a new nested lock order.
+    let markers = backend_markers::snapshot(reason);
+    let submission = submission_timeline::snapshot(reason);
     let path = PathBuf::from(format!("{}.{tag}.tsv", prefix.display()));
     let tmp = PathBuf::from(format!("{}.{tag}.tsv.tmp", prefix.display()));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)?;
+    if let Some(timeline) = timeline {
+        let timeline_path = PathBuf::from(format!("{}.{tag}.host.tsv", prefix.display()));
+        let timeline_tmp = PathBuf::from(format!("{}.{tag}.host.tsv.tmp", prefix.display()));
+        std::fs::write(&timeline_tmp, timeline)?;
+        std::fs::rename(&timeline_tmp, timeline_path)?;
+    }
+    if let Some(markers) = markers {
+        let markers_path = PathBuf::from(format!("{}.{tag}.markers.tsv", prefix.display()));
+        let markers_tmp = PathBuf::from(format!("{}.{tag}.markers.tsv.tmp", prefix.display()));
+        std::fs::write(&markers_tmp, markers)?;
+        std::fs::rename(&markers_tmp, markers_path)?;
+    }
+    if let Some(submission) = submission {
+        let submission_path = PathBuf::from(format!("{}.{tag}.submission.tsv", prefix.display()));
+        let submission_tmp = PathBuf::from(format!("{}.{tag}.submission.tsv.tmp", prefix.display()));
+        std::fs::write(&submission_tmp, submission)?;
+        std::fs::rename(&submission_tmp, submission_path)?;
+    }
     Ok(path)
 }
 
@@ -610,41 +672,150 @@ pub const ROUTES: [&str; 5] = [
     "display FE page",
     "display status",
 ];
-static ROUTE_N: [AtomicU64; 2 * ROUTES.len()] = [DB_ZERO; 2 * ROUTES.len()];
-static ROUTE_NS: [AtomicU64; 2 * ROUTES.len()] = [DB_ZERO; 2 * ROUTES.len()];
+// Engine::handles: three eight-head FE groups, four FE scalars and three
+// eight-head status groups. The private Engine HEAD_STRIDE is 0x800; the coverage
+// regression below checks the complete address set against Engine::handles.
+const DISPLAY_GROUPS: [(u64, u64); 6] = {
+    use crate::display::engine::*;
+    [
+        (FE_EVT_STAT_HEAD_TIMING, 4),
+        (FE_RM_INTR_STAT_HEAD_TIMING, 4),
+        (FE_RM_INTR_EN_HEAD_TIMING, 4),
+        (FE_CORE_HEAD_STATE, 0x800),
+        (RG_DPCA, 0x800),
+        (POSTCOMP_HEAD_LOADV_COUNTER, 0x800),
+    ]
+};
+const DISPLAY_SCALARS: [u64; 4] = {
+    use crate::display::engine::*;
+    [FE_RM_INTR_DISPATCH, FE_RM_INTR_STAT_CTRL_DISP, FE_EVT_STAT_AWAKEN_WIN, FE_EVT_STAT_AWAKEN_OTHER]
+};
+const DISPLAY_HEADS: usize = crate::display::engine::MAX_HEADS;
+const DISPLAY_REGS: usize = 6 * DISPLAY_HEADS + 4;
+const DISPLAY_SLOTS: usize = DISPLAY_REGS + 1; // Last: unsupported address/width.
+const DISPLAY_COUNTERS: usize = 2 * DISPLAY_SLOTS * 2; // FE/status parents, R/W.
 
-/// Count one routed trapped access of route `route` (an index of [`ROUTES`]).
-#[inline]
-pub fn routed(route: usize, write: bool, dur: Duration) {
-    let i = route.min(ROUTES.len() - 1) * 2 + write as usize;
-    ROUTE_N[i].fetch_add(1, Ordering::Relaxed);
-    ROUTE_NS[i].fetch_add(dur.as_nanos() as u64, Ordering::Relaxed);
+fn display_register(slot: usize) -> u64 {
+    if slot < 6 * DISPLAY_HEADS {
+        let (base, stride) = DISPLAY_GROUPS[slot / DISPLAY_HEADS];
+        base + stride * (slot % DISPLAY_HEADS) as u64
+    } else {
+        DISPLAY_SCALARS[slot - 6 * DISPLAY_HEADS]
+    }
 }
 
-/// The window rows of [`routed`] (a [`Source`]): "routed trap: <route> R|W" counts the
-/// accesses, "routed trap ns: <route> R|W" their device time in nanoseconds.
-pub fn routed_rows() -> Vec<(&'static str, u64)> {
-    static NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
-    let names = NAMES.get_or_init(|| {
-        (0..2 * ROUTES.len())
-            .map(|i| {
-                let (r, d) = (ROUTES[i / 2], if i % 2 == 1 { 'W' } else { 'R' });
-                (
-                    &*Box::leak(format!("routed trap: {r} {d}").into_boxed_str()),
-                    &*Box::leak(format!("routed trap ns: {r} {d}").into_boxed_str()),
-                )
-            })
-            .collect()
-    });
-    let mut rows = Vec::new();
-    for (i, (n, ns)) in names.iter().enumerate() {
-        let c = ROUTE_N[i].load(Ordering::Relaxed);
-        if c > 0 {
-            rows.push((*n, c));
-            rows.push((*ns, ROUTE_NS[i].load(Ordering::Relaxed)));
+fn display_slot(offset: u64, width: usize) -> usize {
+    if width == 4 {
+        for (group, &(base, stride)) in DISPLAY_GROUPS.iter().enumerate() {
+            if let Some(delta) = offset.checked_sub(base) {
+                if delta < stride * DISPLAY_HEADS as u64 && delta % stride == 0 {
+                    return group * DISPLAY_HEADS + (delta / stride) as usize;
+                }
+            }
+        }
+        if let Some(slot) = DISPLAY_SCALARS.iter().position(|&reg| reg == offset) {
+            return 6 * DISPLAY_HEADS + slot;
         }
     }
-    rows
+    DISPLAY_REGS
+}
+
+/// Fixed storage only. A successful route's existing duration is shared by its parent
+/// and display subrow; neither is an ordinary Access/gap observation. Relaxed loads at
+/// dump are not a transactional snapshot across concurrent writers.
+struct RoutedCounters {
+    count: [AtomicU64; 2 * ROUTES.len()],
+    ns: [AtomicU64; 2 * ROUTES.len()],
+    display_count: [AtomicU64; DISPLAY_COUNTERS],
+    display_ns: [AtomicU64; DISPLAY_COUNTERS],
+}
+
+impl RoutedCounters {
+    const fn new() -> Self {
+        Self {
+            count: [DB_ZERO; 2 * ROUTES.len()],
+            ns: [DB_ZERO; 2 * ROUTES.len()],
+            display_count: [DB_ZERO; DISPLAY_COUNTERS],
+            display_ns: [DB_ZERO; DISPLAY_COUNTERS],
+        }
+    }
+
+    fn record(&self, enabled: bool, route: usize, write: bool, offset: u64, width: usize, dur: Duration) {
+        if !enabled {
+            return;
+        }
+        let route = route.min(ROUTES.len() - 1);
+        let i = route * 2 + write as usize;
+        let ns = dur.as_nanos() as u64;
+        self.count[i].fetch_add(1, Ordering::Relaxed);
+        self.ns[i].fetch_add(ns, Ordering::Relaxed);
+        if route == 3 || route == 4 {
+            let slot = display_slot(offset, width);
+            let i = ((route - 3) * DISPLAY_SLOTS + slot) * 2 + write as usize;
+            self.display_count[i].fetch_add(1, Ordering::Relaxed);
+            self.display_ns[i].fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    fn rows(&self) -> Vec<(&'static str, u64)> {
+        static NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+        let names = NAMES.get_or_init(|| {
+            let mut names = Vec::new();
+            for i in 0..2 * ROUTES.len() {
+                let (r, d) = (ROUTES[i / 2], if i % 2 == 1 { 'W' } else { 'R' });
+                names.push((
+                    &*Box::leak(format!("routed trap: {r} {d}").into_boxed_str()),
+                    &*Box::leak(format!("routed trap ns: {r} {d}").into_boxed_str()),
+                ));
+            }
+            for i in 0..DISPLAY_COUNTERS {
+                let route = ROUTES[3 + i / (DISPLAY_SLOTS * 2)];
+                let slot = (i / 2) % DISPLAY_SLOTS;
+                let direction = if i % 2 == 1 { 'W' } else { 'R' };
+                let register = if slot == DISPLAY_REGS {
+                    "overflow (unsupported address/width)".to_string()
+                } else {
+                    format!("{:#08x}", display_register(slot))
+                };
+                names.push((
+                    &*Box::leak(format!("routed display register (nonadditive to parent): {route} {direction} {register}").into_boxed_str()),
+                    &*Box::leak(format!("routed display register ns (nonadditive to parent): {route} {direction} {register}").into_boxed_str()),
+                ));
+            }
+            names
+        });
+        let mut rows = Vec::new();
+        for (i, (n, ns)) in names.iter().take(2 * ROUTES.len()).enumerate() {
+            let count = self.count[i].load(Ordering::Relaxed);
+            if count > 0 {
+                rows.push((*n, count));
+                rows.push((*ns, self.ns[i].load(Ordering::Relaxed)));
+            }
+        }
+        for (i, (n, ns)) in names.iter().skip(2 * ROUTES.len()).enumerate() {
+            let count = self.display_count[i].load(Ordering::Relaxed);
+            if count > 0 {
+                rows.push((*n, count));
+                rows.push((*ns, self.display_ns[i].load(Ordering::Relaxed)));
+            }
+        }
+        rows
+    }
+}
+
+static ROUTED: RoutedCounters = RoutedCounters::new();
+
+/// Count one successful route with its existing timer. Width/address classify display
+/// observations only; no payload, lock, allocation or additional timer is involved.
+#[inline]
+pub fn routed(route: usize, write: bool, offset: u64, width: usize, dur: Duration) {
+    ROUTED.record(on(), route, write, offset, width, dur);
+}
+
+/// Original aggregate rows plus bounded display subrows explicitly nonadditive to their
+/// parents. As with aggregate "routed trap ns", subrow ns live in the count column.
+pub fn routed_rows() -> Vec<(&'static str, u64)> {
+    ROUTED.rows()
 }
 
 /// Runlists and ChIDs of the trapped-doorbell rows ([`doorbell_token`]); a ChID at or above
@@ -774,9 +945,177 @@ fn host_ioctl(nr: u32, key: u32, status: u32, dur: Duration) {
     record(Key::Host { nr, key }, dur, 0, Some(status), "");
 }
 
+fn host_ioctl_span(nr: u32, key: u32, status: u32, begin: Instant, end: Instant) {
+    if !on() {
+        return;
+    }
+    if let Some(p) = global().as_mut() {
+        p.record(
+            Key::Host { nr, key },
+            end.duration_since(begin),
+            0,
+            Some(status),
+            "",
+        );
+        if let Some(t) = &mut p.host_timeline {
+            t.record(nr, key, status, begin, end);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submission_timeline_requires_profile_before_observer_setup() {
+        const MODE: &str = "NVRM_PROFILE_TEST_SUBMISSION_DEPENDENCIES";
+        if matches!(std::env::var(MODE).as_deref(), Ok("missing-profile" | "missing-host")) {
+            assert!(requested());
+            assert_eq!(
+                start(PathBuf::from("unused-submission-profile")).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert!(!on());
+            assert!(global().is_none());
+            assert!(backend_markers::snapshot("rejected").is_none());
+            assert!(submission_timeline::snapshot("rejected").is_none());
+            assert!(nvrm_abi::set_ioctl_observer(|_, _, _, _| {}));
+            return;
+        }
+        for (mode, profile, host) in [("missing-profile", false, true), ("missing-host", true, false)] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "profile::tests::submission_timeline_requires_profile_before_observer_setup"])
+                .env(MODE, mode)
+                .env(SUBMISSION_TIMELINE_ENV, "1");
+            if profile { child.env(PROFILE_ENV, "1"); } else { child.env_remove(PROFILE_ENV); }
+            if host { child.env(HOST_TIMELINE_ENV, "1"); } else { child.env_remove(HOST_TIMELINE_ENV); }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "{mode}: stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    #[test]
+    fn host_timeline_opt_in_dump_and_observer_conflict() {
+        const MODE: &str = "NVRM_PROFILE_TEST_HOST_TIMELINE_MODE";
+        let mode = match std::env::var(MODE) {
+            Ok(mode) => mode,
+            Err(_) => {
+                // The observer and profile are process-wide. Each case gets fresh globals.
+                for mode in ["normal", "timeline", "submission", "conflict"] {
+                    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                    child
+                        .args([
+                            "--exact",
+                            "profile::tests::host_timeline_opt_in_dump_and_observer_conflict",
+                        ])
+                        .env(MODE, mode)
+                        .env(PROFILE_ENV, "1")
+                        .env_remove(HOST_TIMELINE_ENV)
+                        .env_remove(SUBMISSION_TIMELINE_ENV);
+                    if mode != "normal" {
+                        child.env(HOST_TIMELINE_ENV, "1");
+                    }
+                    if mode == "submission" {
+                        child.env(SUBMISSION_TIMELINE_ENV, "1");
+                    }
+                    let output = child.output().unwrap();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    assert!(
+                        output.status.success() && stdout.contains("1 passed;"),
+                        "{mode}: stdout: {stdout}\nstderr: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                return;
+            }
+        };
+        let root = std::env::temp_dir().join(format!(
+            "nvgpu-host-timeline-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let prefix = root.join("profile");
+        if mode == "conflict" {
+            assert!(nvrm_abi::set_ioctl_observer(|_, _, _, _| {}));
+            assert_eq!(
+                start(prefix).unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert!(!on());
+            assert!(global().is_none());
+            assert!(backend_markers::snapshot("conflict").is_none());
+        } else {
+            assert!(mode == "normal" || mode == "timeline" || mode == "submission");
+            start(prefix.clone()).unwrap();
+            let device = nvrm_abi::NvDevice::open("/dev/null").unwrap();
+            for cmd in [0x2080_a612, 0x2080_a613, 0x2080_0101] {
+                let mut params = nvrm_abi::sys::NVOS54_PARAMETERS::default();
+                params.cmd = cmd;
+                // SAFETY: initialized control parameters. /dev/null rejects the ioctl;
+                // no NVIDIA device, argument pointers or privileged operation is used.
+                assert!(
+                    unsafe { device.ioctl_raw(nvrm_abi::sys::NV_ESC_RM_CONTROL, &mut params) }.is_err()
+                );
+            }
+            {
+                let guard = global();
+                let profile = guard.as_ref().unwrap();
+                for cmd in [0x2080_a612, 0x2080_a613, 0x2080_0101] {
+                    let cell = &profile.rows[&Key::Host { nr: 0x2a, key: cmd }];
+                    assert_eq!(cell.count, 1);
+                    assert_eq!(cell.status, [(u32::MAX, 1)]);
+                }
+                assert_eq!(profile.host_timeline.is_some(), mode != "normal");
+            }
+            if mode == "submission" {
+                let begin = submission_timeline::start().unwrap();
+                submission_timeline::record(
+                    submission_timeline::Stage::PhysicalDoorbell,
+                    submission_timeline::Source::Mirror,
+                    submission_timeline::Ids { chid: Some(7), generation: Some(3) },
+                    begin,
+                );
+            }
+            backend_markers::record(backend_markers::Kind::PhysicalDoorbellWritten, backend_markers::Ids {
+                chid: Some(7), channel_generation: Some(3), ..backend_markers::Ids::default()
+            });
+            assert!(dump("one", "CPU-only test").unwrap().is_file());
+            assert!(dump("two", "CPU-only test").unwrap().is_file());
+            let markers_path = PathBuf::from(format!("{}.one.markers.tsv", prefix.display()));
+            assert_eq!(markers_path.exists(), mode != "normal");
+            if mode != "normal" {
+                let markers = std::fs::read_to_string(markers_path).unwrap();
+                let second = std::fs::read_to_string(format!("{}.two.markers.tsv", prefix.display())).unwrap();
+                assert!(markers.contains("seen=1 retained=1 overflow=0 contention=0 poisoned=0 invalid=0"));
+                assert_eq!(markers.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), second.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>());
+            } else {
+                assert!(backend_markers::snapshot("disabled").is_none());
+            }
+            let path = PathBuf::from(format!("{}.one.host.tsv", prefix.display()));
+            assert_eq!(path.exists(), mode != "normal");
+            if mode != "normal" {
+                let text = std::fs::read_to_string(path).unwrap();
+                assert!(text.contains("seen=2 retained=2 dropped=0 invalid=0"));
+                assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 3);
+            }
+            let submission_path = PathBuf::from(format!("{}.one.submission.tsv", prefix.display()));
+            assert_eq!(submission_path.exists(), mode == "submission");
+            if mode == "submission" {
+                let text = std::fs::read_to_string(submission_path).unwrap();
+                assert!(text.contains("seen=1 retained=1 overflow=0 contention=0 poisoned=0 invalid=0"));
+                assert!(text.contains("physical_doorbell\tmirror\t"));
+                assert!(text.contains("\t7\t3\n"));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -799,17 +1138,83 @@ mod tests {
     }
 
     #[test]
-    fn routed_traps_by_route_and_direction() {
-        routed(1, true, Duration::from_micros(3));
-        routed(1, true, Duration::from_micros(5));
-        routed(99, false, Duration::from_nanos(10));
-        let rows = routed_rows();
+    fn routed_display_covers_engine_handles_and_rejects_partial_registers() {
+        assert_eq!(DISPLAY_REGS, 52);
+        let registers: std::collections::BTreeSet<_> = (0..DISPLAY_REGS).map(display_register).collect();
+        assert_eq!(registers.len(), 52);
+        // Independently use the engine's predicate for every byte in its register span,
+        // including holes and unaligned neighbors, rather than duplicating the mapper.
+        for offset in 0x610000..0x61a000 {
+            assert_eq!(display_slot(offset, 4) < DISPLAY_REGS, crate::display::engine::Engine::handles(offset), "{offset:#x}");
+        }
+        for offset in registers {
+            for width in [0, 1, 2, 3, 8] {
+                assert_eq!(display_slot(offset, width), DISPLAY_REGS);
+            }
+        }
+        assert_eq!(display_slot(u64::MAX, 4), DISPLAY_REGS);
+        assert_eq!(display_slot(0, 4), DISPLAY_REGS);
+    }
+
+    #[test]
+    fn routed_display_reconciles_parent_counts_and_shared_duration_with_overflow() {
+        let counters = RoutedCounters::new();
+        for slot in 0..DISPLAY_REGS {
+            let offset = display_register(slot);
+            let route = if (0x611000..0x612000).contains(&offset) { 3 } else { 4 };
+            for write in [false, true] {
+                counters.record(true, route, write, offset, 4, Duration::from_nanos((slot + 1) as u64));
+            }
+        }
+        // The FE page can route partial/unknown words; these must not be mislabeled
+        // as one of the modeled dwords, even when the starting address is modeled.
+        counters.record(true, 3, false, display_register(0), 1, Duration::from_nanos(71));
+        counters.record(true, 3, false, display_register(0) + 1, 4, Duration::from_nanos(73));
+        counters.record(true, 4, true, 0xdead, 4, Duration::from_nanos(79));
+        // Preserve the aggregate hook's past-table clamp to the last route.
+        counters.record(true, 99, false, 0, 4, Duration::from_nanos(10));
+        counters.record(true, 1, true, 0xb81200, 4, Duration::from_micros(3));
+        counters.record(true, 1, true, 0xb81200, 4, Duration::from_micros(5));
+        let rows = counters.rows();
         let get = |n: &str| rows.iter().find(|r| r.0 == n).map(|r| r.1);
-        assert!(get("routed trap: intr tree page W").is_some_and(|c| c >= 2), "{rows:?}");
-        assert!(get("routed trap ns: intr tree page W").is_some_and(|ns| ns >= 8000), "{rows:?}");
-        // A route index past the table is the last route.
-        assert!(get("routed trap: display status R").is_some_and(|c| c >= 1), "{rows:?}");
+        assert_eq!(get("routed trap: intr tree page W"), Some(2));
+        assert_eq!(get("routed trap ns: intr tree page W"), Some(8000));
         assert_eq!(get("routed trap: MSI re-arm (NV_PCFG) W"), None);
+        for route in 3..5 {
+            for write in 0..2 {
+                let first = (route - 3) * DISPLAY_SLOTS * 2 + write;
+                let count: u64 = (first..first + DISPLAY_SLOTS * 2).step_by(2)
+                    .map(|i| counters.display_count[i].load(Ordering::Relaxed)).sum();
+                let ns: u64 = (first..first + DISPLAY_SLOTS * 2).step_by(2)
+                    .map(|i| counters.display_ns[i].load(Ordering::Relaxed)).sum();
+                assert_eq!(count, counters.count[route * 2 + write].load(Ordering::Relaxed));
+                assert_eq!(ns, counters.ns[route * 2 + write].load(Ordering::Relaxed));
+            }
+        }
+        assert_eq!(get("routed trap: display FE page R"), Some(30));
+        assert_eq!(get("routed trap: display status W"), Some(25));
+        assert_eq!(get("routed trap: display status R"), Some(25));
+        assert_eq!(get("routed display register (nonadditive to parent): display FE page R overflow (unsupported address/width)"), Some(2));
+        assert_eq!(get("routed display register ns (nonadditive to parent): display FE page R overflow (unsupported address/width)"), Some(144));
+        assert_eq!(get("routed display register (nonadditive to parent): display status W overflow (unsupported address/width)"), Some(1));
+    }
+
+    #[test]
+    fn routed_profile_disabled_changes_neither_parent_nor_display_storage() {
+        let counters = RoutedCounters::new();
+        for route in 0..ROUTES.len() {
+            for write in [false, true] {
+                counters.record(false, route, write, display_register(0), 4, Duration::from_micros(5));
+                counters.record(false, route, write, 0xdead, 1, Duration::from_micros(7));
+            }
+        }
+        assert!(counters.rows().is_empty());
+        // Same local hook becomes observable when enabled; no global env mutation.
+        counters.record(true, 4, false, display_register(0), 4, Duration::from_nanos(11));
+        assert_eq!(counters.count[8].load(Ordering::Relaxed), 1);
+        assert_eq!(counters.ns[8].load(Ordering::Relaxed), 11);
+        assert_eq!(counters.display_count[DISPLAY_SLOTS * 2].load(Ordering::Relaxed), 1);
+        assert_eq!(counters.display_ns[DISPLAY_SLOTS * 2].load(Ordering::Relaxed), 11);
     }
 
     #[test]

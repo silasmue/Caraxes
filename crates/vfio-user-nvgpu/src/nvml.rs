@@ -55,6 +55,65 @@ pub struct Profile {
 
 type Host<'a> = Option<&'a mut (dyn HostRm + 'static)>;
 
+pub struct DeferredLegacy {
+    pub ticket: crate::host_control::Ticket,
+    pub cmd: u32,
+    pub params: Vec<u8>,
+    pub diagnostics: bool,
+}
+
+/// Called only after the dispatcher's earlier routes declined this control.
+pub(crate) fn defer_legacy(
+    service: &crate::host_control::Service,
+    cmd: u32,
+    params: &[u8],
+    diagnostics: bool,
+) -> Result<Option<DeferredLegacy>, String> {
+    if !crate::host_control::eligible(cmd, params.len())
+        || FORWARD.iter().any(|(c, _)| *c == cmd)
+        || HOST_SIZED_LEGACY.contains(&cmd)
+        || !LEGACY.iter().any(|(c, _, _)| *c == cmd)
+    {
+        return Ok(None);
+    }
+    let ticket = service.submit(NV20_SUBDEVICE_0, cmd, params.to_vec())?;
+    Ok(Some(DeferredLegacy {
+        ticket,
+        cmd,
+        params: params.to_vec(),
+        diagnostics,
+    }))
+}
+
+pub(crate) fn finish_legacy(
+    cmd: u32,
+    request: &[u8],
+    params: Vec<u8>,
+    status: u32,
+    diagnostics: bool,
+) -> Answer {
+    let (_, size, name) = LEGACY
+        .iter()
+        .find(|(c, _, _)| *c == cmd)
+        .expect("selected legacy control");
+    let mut a = answer_with(
+        status,
+        params,
+        "host (GSS legacy, forwarded opaquely; command and size from a native host trace)",
+        format!("GSS legacy {name}: host status {status:#x}"),
+    );
+    if request.len() != *size {
+        a.note.push_str(&format!(
+            " (params {} bytes, host trace had {size})",
+            request.len()
+        ));
+    }
+    if diagnostics || status != NV_OK {
+        a.note.push_str(&legacy_hashes(request, &a.params));
+    }
+    a
+}
+
 fn put32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
@@ -133,6 +192,20 @@ pub fn answer(
     host: Option<&mut Box<dyn HostRm>>,
     profile: &Profile,
 ) -> Option<Answer> {
+    answer_with_diagnostics(chip, cmd, class, params, host, profile, true)
+}
+
+/// The dispatcher can omit successful legacy trace fingerprints when there is no sink.
+/// Failure notes, host calls and reply bytes remain unchanged.
+pub(crate) fn answer_with_diagnostics(
+    chip: &'static ChipData,
+    cmd: u32,
+    class: u32,
+    params: &[u8],
+    host: Option<&mut Box<dyn HostRm>>,
+    profile: &Profile,
+    diagnostics: bool,
+) -> Option<Answer> {
     let n = params.len();
     let mut host: Host<'_> = host.map(|b| b.as_mut());
     let host = &mut host;
@@ -159,7 +232,9 @@ pub fn answer(
     }
     if HOST_SIZED_LEGACY.contains(&cmd) {
         let mut a = host_sized_legacy(host, crate::hostabi::current(), cmd, params);
-        a.note.push_str(&legacy_hashes(params, &a.params));
+        if diagnostics || a.status != NV_OK {
+            a.note.push_str(&legacy_hashes(params, &a.params));
+        }
         return Some(a);
     }
     if let Some((_, size, name)) = LEGACY.iter().find(|(c, _, _)| *c == cmd) {
@@ -175,7 +250,9 @@ pub fn answer(
             a.note
                 .push_str(&format!(" (params {n} bytes, host trace had {size})"));
         }
-        a.note.push_str(&legacy_hashes(params, &a.params));
+        if diagnostics || a.status != NV_OK {
+            a.note.push_str(&legacy_hashes(params, &a.params));
+        }
         return Some(a);
     }
     if cmd >> 16 == GF100_SUBDEVICE_INFOROM {
@@ -272,8 +349,8 @@ pub fn answer(
 }
 
 /// FNV-1a over `b`: the request and reply fingerprints of a GSS-legacy forward in the
-/// trace, from which [`LEGACY_CACHEABLE`] was proven (byte-identical requests and answers
-/// across calls, processes and load; docs/caraxes/gsp-transport-classes.md §12 question 1).
+/// trace, used to compare sampled legacy requests and answers across calls, processes
+/// and load (docs/vfio/gsp-transport-classes.md §12 question 1).
 pub fn fnv64(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
         (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -289,20 +366,23 @@ fn legacy_hashes(req: &[u8], reply: &[u8]) -> String {
 pub const RMCTRL_FLAGS_NON_PRIVILEGED: u32 = 0x0000_0008;
 pub const RMCTRL_FLAGS_CACHEABLE: u32 = 0x0000_0400;
 
-/// The GSS-legacy commands whose answer is static for the VM's life and independent of
-/// the request, so the guest kernel may answer repeats itself. Proven from the trace
-/// fingerprints (`fnv64`) of the 610 guest on the 615.71.09 host
+/// Experimental GSS-legacy cache candidates from trace fingerprints (`fnv64`) of the
+/// 610 guest on the 615.71.09 host
 /// (caraxes/runs/rpc-path-2026-09-25/cache-before-610, legacy-forwards.txt): one request
 /// and one answer, NV_OK, over 20 `nvidia-smi -q` before and after a CUDA gate, a
-/// 20-sample dmon and the NVML gate, from nvidia-smi, NVML and libcuda alike. Only
-/// tables: a reply of at least 64 bytes (the cuInit query 0x59 has 332). Excluded,
+/// 20-sample dmon and the NVML gate, from nvidia-smi, NVML and libcuda alike. This
+/// sampling does not establish input independence for future requests or other guest
+/// versions: the guest cache uses GPU and command only, bypassing later RPCs. The
+/// option remains off by default. Only table-sized replies (at least 64 bytes). Excluded,
 /// though identical there: the small replies (perf 0x14, 0x60, 0x6e, 0x80, 0x84, clk
 /// 0x01, 0x09, gpu 0x62; 1 to 52 bytes), which could be a live value that only held
 /// still at the states sampled. Never: the commands whose answer changed (clk 0x04,
 /// 0x64, thermal 0x2f, 0x46, perf 0x26, 0x81, 0x97, 0xa8: telemetry or input-keyed) and
 /// every failing one (the guest caches only NV_OK).
+/// GPU 0x59 (0x20808159) is also excluded: the C144 Windows archive has 14 successful
+/// calls with 14 distinct request and reply fingerprints. Their semantic significance
+/// is unknown, so serving the first answer to every request is not established safe.
 pub const LEGACY_CACHEABLE: &[u32] = &[
-    0x2080_8159, // gpu 0x59, 332 bytes (cuInit)
     0x2080_852A, // thermal 0x2a, 1784
     0x2080_852C, // thermal 0x2c, 1440
     0x2080_852E, // thermal 0x2e, 1432 (output only)
@@ -314,9 +394,10 @@ pub const LEGACY_CACHEABLE: &[u32] = &[
     0x2080_A612, // pmgr 0x12, 54352
 ];
 
-/// The switch that turns the CACHEABLE reply flag on (`CARAXES_LEGACY_CACHEABLE=1`); off by
-/// default, where every GSS-legacy reply carries rmctrlFlags 0 as before (the measurement's
-/// "before", and a way back should a cached answer ever be wrong).
+/// The experimental switch that turns the CACHEABLE reply flag on
+/// (`CARAXES_LEGACY_CACHEABLE=1`); off by default, where every GSS-legacy reply carries
+/// rmctrlFlags 0 as before. Disabling it does not invalidate an existing guest cache;
+/// qualification and rollback require a fresh guest boot.
 pub const LEGACY_CACHEABLE_ENV: &str = "CARAXES_LEGACY_CACHEABLE";
 
 /// Whether the CACHEABLE reply flag is switched on (`CARAXES_LEGACY_CACHEABLE=1`; off by
@@ -338,8 +419,8 @@ pub fn legacy_cacheable_enabled() -> bool {
 /// (rmapi/control.c:678-716) checks the stored flags: without NON_PRIVILEGED a user
 /// process would fail the check and the cache would never serve it. So: CACHEABLE |
 /// NON_PRIVILEGED (the `_LEGACY_NON_PRIVILEGED` categories, ctrl2080base.h) for the
-/// proven commands on NV_OK when the switch is on, 0 otherwise (the value the device sent
-/// before).
+/// measured candidates on NV_OK when the experimental switch is on, 0 otherwise (the
+/// value the device sent before).
 pub fn legacy_reply_flags(cmd: u32, status: u32) -> u32 {
     legacy_reply_flags_with(cmd, status, legacy_cacheable_enabled())
 }
@@ -497,11 +578,11 @@ mod tests {
     use super::*;
 
     /// The reply flags the guest kernel caches by (rpc.c:10899-10905 of 615): CACHEABLE |
-    /// NON_PRIVILEGED only for the proven static GSS-legacy tables and only on NV_OK; every
+    /// NON_PRIVILEGED only for the measured GSS-legacy candidates and only on NV_OK; every
     /// entry is a GSS-legacy command of the forwarded list with a table-sized reply, and
     /// never a command whose answer was seen to change.
     #[test]
-    fn cacheable_reply_flags_only_for_proven_static_tables() {
+    fn cacheable_reply_flags_only_for_measured_candidates() {
         assert_eq!(legacy_reply_flags_with(0x2080_A079, NV_OK, true), 0x408);
         assert_eq!(legacy_reply_flags_with(0x2080_A079, NV_OK, false), 0, "off by default");
         assert_eq!(legacy_reply_flags_with(0x2080_A079, NV_ERR_NOT_SUPPORTED, true), 0);
@@ -520,6 +601,14 @@ mod tests {
         assert_eq!(fnv64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv64(b"a"), 0xaf63_dc4c_8601_ec8c);
     }
+
+    /// C144 Windows observed varying request and reply fingerprints for GPU 0x59.
+    /// Keep normal forwarding, but never promise input-independent guest caching.
+    #[test]
+    fn gpu_8159_is_forwarded_without_guest_cache_flags() {
+        assert!(LEGACY.iter().any(|(cmd, _, _)| *cmd == 0x2080_8159));
+        assert_eq!(legacy_reply_flags_with(0x2080_8159, NV_OK, true), 0);
+    }
     use crate::ver::common::NV01_DEVICE_0;
 
     fn chip() -> &'static ChipData {
@@ -528,6 +617,64 @@ mod tests {
 
     fn size_of<T>() -> usize {
         std::mem::size_of::<T>()
+    }
+
+    /// Fingerprints are trace-only: successful forwarding and cache flags are identical
+    /// without them, while failed forwards retain their complete diagnostic note.
+    #[test]
+    fn legacy_diagnostics_preserve_forwarding_and_failures() {
+        struct LegacyHost {
+            status: u32,
+        }
+        impl HostRm for LegacyHost {
+            fn control(&mut self, class: u32, cmd: u32, p: &mut [u8]) -> u32 {
+                assert_eq!(class, NV20_SUBDEVICE_0);
+                assert!(matches!(cmd, 0x2080_A612 | 0x2080_A613));
+                p[0] = 0x55;
+                self.status
+            }
+        }
+        for cmd in [0x2080_A612, 0x2080_A613] {
+            let size = LEGACY.iter().find(|(c, _, _)| *c == cmd).unwrap().1;
+            for status in [NV_OK, 0x57] {
+                let mut answers = Vec::new();
+                for diagnostics in [true, false] {
+                    let mut host: Box<dyn HostRm> = Box::new(LegacyHost { status });
+                    answers.push(
+                        answer_with_diagnostics(
+                            chip(),
+                            cmd,
+                            NV20_SUBDEVICE_0,
+                            &vec![0x33; size],
+                            Some(&mut host),
+                            &profile(),
+                            diagnostics,
+                        )
+                        .unwrap(),
+                    );
+                }
+                let (on, off) = (&answers[0], &answers[1]);
+                assert_eq!(
+                    (&on.params, on.status, on.label),
+                    (&off.params, off.status, off.label)
+                );
+                assert_eq!(off.params[0], 0x55, "the host still ran");
+                for cache in [true, false] {
+                    assert_eq!(
+                        legacy_reply_flags_with(cmd, on.status, cache),
+                        legacy_reply_flags_with(cmd, off.status, cache)
+                    );
+                }
+                if status == NV_OK {
+                    assert_eq!(
+                        on.note,
+                        format!("{}{}", off.note, legacy_hashes(&vec![0x33; size], &off.params))
+                    );
+                } else {
+                    assert_eq!(on.note, off.note, "failed forward diagnostics retained");
+                }
+            }
+        }
     }
 
     #[test]

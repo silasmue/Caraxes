@@ -52,6 +52,7 @@ use crate::guestmem::GuestMemory;
 use crate::hostmem::{HostMemory, HostUserd, OsEvent};
 use crate::intr::IntrShared;
 use crate::invalidate::Invalidator;
+use crate::profile::submission_timeline::{Ids, Source, Span, Stage};
 use crate::ver::common as v;
 
 /// `NV2080_NOTIFIERS_*` (class/cl2080_notification.h): the engine notifiers the mirrored
@@ -602,6 +603,22 @@ pub const IDLE_PARAMS_SIZE: usize = 16396;
 pub const IDLE_MAX_CHANNELS: usize = 4096;
 pub const IDLE_PARAMS_FLAGS: usize = 4 + 4 * IDLE_MAX_CHANNELS;
 pub const IDLE_PARAMS_TIMEOUT: usize = IDLE_PARAMS_FLAGS + 4;
+
+/// Resolve the entire guest list before idling anything on the host.
+fn idle_targets(
+    list: &[(u32, u32)],
+    mut resolve: impl FnMut(u32, u32) -> Option<(u32, u32)>,
+) -> Result<Vec<(u32, u32)>, (u32, String)> {
+    if list.len() > IDLE_MAX_CHANNELS {
+        return Err((crate::gspmem::NV_ERR_INVALID_ARGUMENT, "idle channel list exceeds the host structure".into()));
+    }
+    list.iter().map(|&(client, channel)| {
+        resolve(client, channel).ok_or_else(|| (
+            crate::gspmem::NV_ERR_NOT_SUPPORTED,
+            format!("idle has no host mirror for guest channel {client:#x}/{channel:#x}"),
+        ))
+    }).collect()
+}
 /// `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS` and its params {bDisable @0, numChannels @4,
 /// bOnlyDisableScheduling @8, bRewindGpPut @9, pRunlistPreemptEvent @16,
 /// hClientList\[64\] @24, hChannelList\[64\] @280}, 536 bytes (ctrl2080fifo.h:235-251).
@@ -642,7 +659,86 @@ struct OwnedGfxp {
     slot: usize,
     bind_attempted: bool,
     bound: bool,
+    /// Cleanup did not finish: keep the owning channels and prevent publication.
+    quarantined: bool,
     buffers: Vec<OwnedGfxpBuffer>,
+}
+
+/// The release decision is shared by real host calls and failure-injection tests.
+trait GfxpCleanupHost {
+    fn idle(&mut self, channel: u32) -> u32;
+    fn bind_wfi(&mut self, tsg: u32) -> u32;
+    fn mode(&mut self, channel: u32) -> (u32, u32);
+    fn release(&mut self, owned: &mut OwnedGfxp) -> Result<(), String>;
+}
+
+/// A failed BIND may still have attached the buffers. No release is permitted until
+/// the exact live channel confirms WFI; a scheduled (or possibly scheduled) channel
+/// must first idle. Keep the partial ledger on every failure, including release errors.
+fn cleanup_gfxp<H: GfxpCleanupHost>(
+    host: &mut H,
+    tsg: u32,
+    channel: Option<u32>,
+    may_be_scheduled: bool,
+    owned: &mut OwnedGfxp,
+) -> Result<(), String> {
+    owned.quarantined = true;
+    if owned.bind_attempted {
+        let channel = channel.ok_or("GFXP detach lacks its live host channel; retained")?;
+        if may_be_scheduled {
+            let idle = host.idle(channel);
+            if idle != sys::NV_OK {
+                return Err(format!("GFXP cleanup idle: {}; retained", status_name(idle)));
+            }
+        }
+        let bind = host.bind_wfi(tsg);
+        if bind != sys::NV_OK {
+            return Err(format!("GFXP BIND WFI: {}; retained", status_name(bind)));
+        }
+        let (get, mode) = host.mode(channel);
+        if get != sys::NV_OK || mode != 0 {
+            return Err(format!(
+                "GFXP GET after BIND WFI: {}, mode {mode:#x}; retained",
+                status_name(get)
+            ));
+        }
+        owned.bind_attempted = false;
+        owned.bound = false;
+    }
+    host.release(owned)
+}
+
+struct GfxpCleanup<'a> {
+    host: &'a mut HostMemory,
+    slots: Option<&'a mut crate::gfxpslot::Slots>,
+    reservation: u32,
+}
+
+impl GfxpCleanupHost for GfxpCleanup<'_> {
+    fn idle(&mut self, channel: u32) -> u32 {
+        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER
+            | sys::NVOS30_FLAGS_IDLE_CACHE1
+            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8)
+            | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let mut p = vec![0u8; IDLE_PARAMS_SIZE];
+        p[..4].copy_from_slice(&1u32.to_le_bytes());
+        p[4..8].copy_from_slice(&channel.to_le_bytes());
+        p[IDLE_PARAMS_FLAGS..IDLE_PARAMS_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+        p[IDLE_PARAMS_TIMEOUT..IDLE_PARAMS_TIMEOUT + 4].copy_from_slice(&100_000u32.to_le_bytes());
+        self.host.control(self.host.device(), CMD_FIFO_IDLE_CHANNELS, &mut p)
+    }
+
+    fn bind_wfi(&mut self, tsg: u32) -> u32 {
+        bind_gfxp(self.host, tsg, 0, &[0; 5])
+    }
+
+    fn mode(&mut self, channel: u32) -> (u32, u32) {
+        get_gfxp_mode(self.host, channel)
+    }
+
+    fn release(&mut self, owned: &mut OwnedGfxp) -> Result<(), String> {
+        release_gfxp(self.host, self.slots.as_deref_mut(), self.reservation, owned)
+    }
 }
 
 /// Unmap and free what `owned` holds, newest first, and give its slot back. A step that
@@ -699,6 +795,7 @@ fn attach_gfxp_slot(
         slot,
         bind_attempted: false,
         bound: false,
+        quarantined: false,
         buffers: Vec::new(),
     };
     let result = (|| -> Result<(), String> {
@@ -753,11 +850,10 @@ fn attach_gfxp_slot(
     match result {
         Ok(()) => Ok(owned),
         Err(why) => {
-            // The context is not scheduled yet: back to WFI, then release.
-            if owned.bind_attempted {
-                let _ = bind_gfxp(h, tsg, 0, &[0; 5]);
-            }
-            match release_gfxp(h, None, reservation, &mut owned) {
+            // The context is not scheduled yet, but even a failed BIND can have
+            // attached it. A failed detach keeps the channel and slot for cleanup.
+            let mut cleanup = GfxpCleanup { host: h, slots: None, reservation };
+            match cleanup_gfxp(&mut cleanup, tsg, Some(channel), false, &mut owned) {
                 Ok(()) => Err((None, why)),
                 Err(e) => Err((Some(owned), format!("{why}; release: {e}"))),
             }
@@ -912,9 +1008,84 @@ struct HostTsg {
     /// The guest object the host TSG stands for: the guest TSG `(hClient, hTsg)`, or the
     /// channel itself for a bare channel's own TSG.
     guest: (u32, u32),
+    /// Exact owned allocation; a recycled guest tuple is a different TSG.
+    generation: u64,
+    /// Only a successful physical SET advances this record.
+    timeslice_applied: Option<crate::channel::TimesliceRequest>,
     gfxp: Option<OwnedGfxp>,
     /// Steps 0 and 1 of the GR preemption fix (preempt.rs) on a GR TSG.
     preempt: TsgPreempt,
+}
+
+/// Apply the latest accepted request and schedule under the caller's HostMemory lock.
+/// A failed SET never marks the request applied and never reaches GPFIFO_SCHEDULE.
+fn first_schedule(
+    tsg: &mut HostTsg,
+    generation: u64,
+    desired: Option<crate::channel::TimesliceRequest>,
+    channel: u32,
+    mut control: impl FnMut(u32, u32, &mut [u8]) -> u32,
+) -> Result<(), String> {
+    if tsg.generation != generation || desired.is_some_and(|r| r.generation != generation) {
+        return Err("TSG allocation changed before first host schedule".into());
+    }
+    if let Some(request) = desired.filter(|r| Some(*r) != tsg.timeslice_applied) {
+        let mut p = request.microseconds.to_le_bytes();
+        let st = control(tsg.handle, v::CMD_TSG_SET_TIMESLICE, &mut p);
+        if st != sys::NV_OK {
+            return Err(format!("host TSG SET_TIMESLICE before first schedule: {}", status_name(st)));
+        }
+        tsg.timeslice_applied = Some(request);
+    }
+    let mut sched = [1u8, 0, 0];
+    let st = control(channel, CMD_GPFIFO_SCHEDULE, &mut sched);
+    if st != sys::NV_OK {
+        return Err(format!("host GPFIFO_SCHEDULE: {}", status_name(st)));
+    }
+    Ok(())
+}
+
+fn control_owned_timeslice(
+    t: &mut HostTsg, reg: &mut Registry, guest: (u32, u32), cmd: u32, params: &[u8],
+    mut control: impl FnMut(u32, u32, &mut [u8]) -> u32,
+) -> (u32, Vec<u8>, String) {
+    if params.len() != 8 || !matches!(cmd, v::CMD_TSG_SET_TIMESLICE | v::CMD_TSG_GET_TIMESLICE) {
+        return (sys::NV_ERR_INVALID_ARGUMENT, params.to_vec(),
+            "invalid TSG timeslice control or payload size".into());
+    }
+    if t.guest != guest || reg.tsg_generation(guest) != Some(t.generation) {
+        return (sys::NV_ERR_INVALID_STATE, params.to_vec(),
+            "host TSG belongs to another allocation; timeslice control refused".into());
+    }
+    let mut p = params.to_vec();
+    let st = control(t.handle, cmd, &mut p);
+    if st == sys::NV_OK && cmd == v::CMD_TSG_SET_TIMESLICE {
+        let value = u64::from_le_bytes(params.try_into().expect("validated timeslice size"));
+        t.timeslice_applied = reg.accept_timeslice(guest, value);
+    }
+    (st, p, format!("timeslice control {cmd:#x} on owned host TSG: {} [host]", status_name(st)))
+}
+
+/// Change only the guest ownership key; the host objects and their handles stay live.
+fn rekey_host_vas(
+    vas: &mut BTreeMap<(u32, u32), HostVas>,
+    tsgs: &mut BTreeMap<TsgKey, HostTsg>,
+    old: (u32, u32),
+    heir: (u32, u32),
+) -> bool {
+    // A live DUP resolves to `old`, so `heir` cannot have its own host mirror.
+    assert!(!vas.contains_key(&heir), "DUP heir already owns a host VAS");
+    let moved = if let Some(host) = vas.remove(&old) {
+        vas.insert(heir, host);
+        true
+    } else {
+        false
+    };
+    // Shadow TSGs record the guest VAS key too, even without a raw HostVas.
+    for tsg in tsgs.values_mut().filter(|t| t.vas == old) {
+        tsg.vas = heir;
+    }
+    moved
 }
 
 /// What the build check of a host GR TSG found and did (preempt.rs).
@@ -1028,7 +1199,10 @@ pub enum TsgReuse {
 
 /// The decision for an existing host TSG that stands for `existing` when guest object
 /// `wanted` maps to the same key.
-pub fn tsg_reuse(reg: &Registry, existing: (u32, u32), wanted: (u32, u32)) -> TsgReuse {
+pub fn tsg_reuse(reg: &Registry, existing: (u32, u32), generation: u64, wanted: (u32, u32)) -> TsgReuse {
+    if reg.tsg_generation(existing) != Some(generation) {
+        return TsgReuse::Stale;
+    }
     if existing == wanted {
         return TsgReuse::Join;
     }
@@ -1071,6 +1245,11 @@ struct NextRing {
     /// differs.
     initial_get: u32,
     api: u32,
+    /// Registration identity: API numbers are scoped to the guest 0x5080 object.
+    owner: u32,
+    object: u32,
+    owner_generation: u64,
+    host_object: u32,
     gpfifo_va: u64,
     since: Instant,
 }
@@ -1147,6 +1326,58 @@ impl UserdSlot {
     }
 }
 
+#[cfg(test)]
+impl UserdSlot {
+    pub(crate) fn for_test(storage: HostUserd, guest: u64, entries: u32) -> Arc<Self> {
+        Self::new(
+            ShadowUserd {
+                storage,
+                guest,
+                entries,
+                published_put: Some(0),
+                harvested: None,
+                next: None,
+            },
+            true,
+        )
+    }
+
+    pub(crate) fn next_for_test(&self, storage: HostUserd, guest: u64, entries: u32) {
+        self.with(|u| {
+            u.next = Some(Box::new(NextRing {
+                storage,
+                guest,
+                entries,
+                published_put: Some(0),
+                harvested: None,
+                initial_get: 0,
+                api: 0,
+                owner: 0, object: 0, owner_generation: 0, host_object: 0,
+                gpfifo_va: 0x20000,
+                since: Instant::now(),
+            }))
+        })
+        .unwrap();
+    }
+
+    pub(crate) fn publish_for_test(&self, gm: &mut GpuMem) -> Result<u32, String> {
+        self.with(|u| u.publish(gm)).unwrap()
+    }
+
+    pub(crate) fn capture_for_test(
+        &self,
+        gm: &mut GpuMem,
+        mut capture: impl FnMut(u64, u32, u32, u32),
+    ) -> Result<(u32, bool), String> {
+        self.with(|u| {
+            u.publish_after_capture(gm, 0x10000, |_, va, entries, start, put| {
+                capture(va, entries, start, put)
+            })
+        })
+        .unwrap()
+    }
+}
+
 /// The private USERDs the poller watches, by mirror (one per device model; a model rebuilt
 /// at a reset publishes under a new id and the old one's entries go when it is dropped).
 type UserdWatch = Vec<(u64, u32, Arc<UserdSlot>)>;
@@ -1193,7 +1424,124 @@ fn publish_ring(storage: &HostUserd, guest: u64, entries: u32, gm: &GpuMem) -> R
     Ok(cpu.gp_put())
 }
 
+/// The data fence after sampling a private submission, before publishing either ring.
+/// This scans only at an actual publication. PTE changes still require the guest's
+/// invalidate/plan barriers; this does not follow new BAR2 mappings or validate them.
+fn sync_private_userd_data(gm: &mut GpuMem) {
+    if gm.fb.bar2_area().is_none() {
+        return;
+    }
+    let owed = gm.fb.bar2_flush_pending().then(Instant::now);
+    {
+        let _sync = Span::new(Stage::Bar2Sync, Source::Mirror, Ids::NONE);
+        gm.fb.bar2_sync(None, Some(gm.sys));
+    }
+    if let (Some(t0), Some(a)) = (owed, gm.fb.bar2_area_mut()) {
+        a.count_point(
+            crate::bar2area::Point::Doorbell,
+            t0.elapsed().as_nanos() as u64,
+        );
+    }
+    {
+        let _sync = Span::new(Stage::Bar1ReplicaSync, Source::Mirror, Ids::NONE);
+        crate::bar1pool::sync_untracked(gm.fb);
+    }
+    gm.fb.bar2_flush_settled(crate::bar2area::Settle::Doorbell);
+    {
+        let _flush = Span::new(Stage::FbFlush, Source::Mirror, Ids::NONE);
+        gm.fb.flush();
+    }
+}
+
+/// Cancel a precise host registration. The slot cell is never held over `remove`;
+/// the caller's closure may take HostMemory's mutex and perform a physical ioctl.
+fn remove_registered_next(
+    slot: &UserdSlot,
+    owner: u32,
+    object: u32,
+    api: u32,
+    live: Option<(u64, u32)>,
+    remove: impl FnOnce(u32) -> u32,
+) -> Result<HostUserd, String> {
+    let snapshot = slot.with(|u| u.next.as_ref().filter(|n| {
+        n.owner == owner && n.object == object && n.api == api
+    }).map(|n| (n.owner_generation, n.host_object, n.storage.handle(), n.guest, n.gpfifo_va))).flatten()
+        .ok_or("no matching pending host ring migration")?;
+    if live != Some((snapshot.0, snapshot.1)) {
+        return Err("the deferred object's host generation or object changed".into());
+    }
+    let status = remove(snapshot.1);
+    if status != sys::NV_OK {
+        return Err(format!("host REMOVE_API {api:#x}: {}", status_name(status)));
+    }
+    // The pending ring may have changed while the host ioctl ran. Never retire a
+    // different registration; preserve it for teardown or a later explicit decision.
+    slot.with(|u| {
+        let same = u.next.as_ref().is_some_and(|n| {
+            (n.owner, n.object, n.api, n.owner_generation, n.host_object,
+                n.storage.handle(), n.guest, n.gpfifo_va)
+                == (owner, object, api, snapshot.0, snapshot.1, snapshot.2, snapshot.3, snapshot.4)
+        });
+        same.then(|| u.next.take().unwrap().storage)
+    }).flatten().ok_or("pending host ring migration changed during REMOVE_API".into())
+}
+
+fn find_registered_next<'a>(
+    slots: impl Iterator<Item = (u32, &'a Arc<UserdSlot>)>,
+    owner: u32,
+    object: u32,
+    api: u32,
+) -> Option<(u32, Arc<UserdSlot>)> {
+    slots.into_iter().find_map(|(chid, slot)| {
+        slot.with(|u| u.next.as_ref().is_some_and(|n| {
+            n.owner == owner && n.object == object && n.api == api
+        })).filter(|found| *found).map(|_| (chid, slot.clone()))
+    })
+}
+
 impl ShadowUserd {
+    /// Sample both rings before either commit word reaches the host. The guest may
+    /// advance again during capture or the data sync; publish only these samples.
+    fn publish_after_capture(
+        &mut self,
+        gm: &mut GpuMem,
+        gpfifo_va: u64,
+        mut capture: impl FnMut(&GpuMem, u64, u32, u32, u32),
+    ) -> Result<(u32, bool), String> {
+        let sample = |guest: u64, entries: u32| {
+            crate::userd::CpuState::read(entries, |off| {
+                gm.read_u32(Target::Sys(guest.checked_add(off)?))
+            })
+        };
+        let old = sample(self.guest, self.entries);
+        let next = match self.next.as_ref() {
+            Some(n) => Some(sample(n.guest, n.entries)
+                .ok_or("unreadable or invalid new guest USERD submission")?),
+            None if old.is_none() => return Err("unreadable or invalid guest USERD submission".into()),
+            None => None,
+        };
+        if let Some(cpu) = old {
+            capture(gm, gpfifo_va, self.entries, self.published_put.unwrap_or(0), cpu.gp_put());
+        }
+        if let (Some(n), Some(cpu)) = (self.next.as_ref(), next) {
+            capture(gm, n.gpfifo_va, n.entries, n.published_put.unwrap_or(n.initial_get), cpu.gp_put());
+        }
+        // A private USERD can start fetching without another guest doorbell. Its
+        // sampled GPPut must precede the memfd data hand-over, not follow it.
+        sync_private_userd_data(gm);
+        if let Some(cpu) = old {
+            cpu.publish(|off, value| self.storage.write_u32(off, value));
+            self.storage.flush();
+            self.published_put = Some(cpu.gp_put());
+        }
+        if let (Some(n), Some(cpu)) = (self.next.as_mut(), next) {
+            cpu.publish(|off, value| n.storage.write_u32(off, value));
+            n.storage.flush();
+            n.published_put = Some(cpu.gp_put());
+        }
+        Ok((self.published_put.unwrap_or_else(|| next.unwrap().gp_put()), old.is_none()))
+    }
+
     /// [`Self::harvest`] with guest RAM only (the words go to the guest's sysmem USERD);
     /// both rings while a migration is in flight.
     fn harvest_sys(&mut self, mem: &GuestMemory) {
@@ -1215,7 +1563,11 @@ impl ShadowUserd {
     /// Publish the guest's submission. While a migration is in flight the new ring is
     /// published too, and the old one only as long as the guest still reads well there
     /// (the guest may free the old ring once it moved on).
-    fn publish(&mut self, gm: &GpuMem) -> Result<u32, String> {
+    fn publish(&mut self, gm: &mut GpuMem) -> Result<u32, String> {
+        if gm.fb.bar2_area().is_some() {
+            return self.publish_after_capture(gm, 0, |_, _, _, _, _| {})
+                .map(|(put, _)| put);
+        }
         let old = publish_ring(&self.storage, self.guest, self.entries, gm);
         let Some(n) = self.next.as_mut() else {
             let put = old?;
@@ -1282,6 +1634,8 @@ struct PendingBuild {
     h_channel: u32,
     tsg_key: TsgKey,
     tsg_guest: (u32, u32),
+    /// Ownership snapshot only; desired timeslice is read fresh at commit.
+    tsg_generation: u64,
     vas_key: (u32, u32),
     /// The host TSG's engine (for a TSG the build makes).
     engine_type: u32,
@@ -1366,6 +1720,7 @@ struct BuildOut {
 /// A host channel the worker made, not scheduled yet.
 struct HostBuilt {
     channel: u32,
+    tsg: u32,
     objects: Vec<(u32, u32)>,
     engine_map: BTreeMap<u32, u32>,
     /// Everything the build made on the host except the TSG, oldest first (the USERD and
@@ -1602,6 +1957,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
     let result = match built {
         Ok((channel, objects, engine_map)) => Ok(HostBuilt {
             channel,
+            tsg,
             objects,
             engine_map,
             owned,
@@ -1663,12 +2019,15 @@ pub struct HostChannel {
     /// the USERD poller ([`UserdSlot`]).
     userd: Option<Arc<UserdSlot>>,
     context_ready: bool,
+    /// A failed build is teardown-only, even after its GFXP backing is detached.
+    cleanup_quarantined: bool,
     /// The host error notifier when the guest's could not be mirrored (a guest notifier in
     /// VRAM): the device's own page, read by the RC scan (`Mirror::rc_notifier`).
     rc_page: Option<crate::hostmem::DevicePage>,
     /// Opt-in exact C597/MME state captured before forwarding each doorbell. Off by
     /// default: parsing the guest's submitted pushbuffers is investigation overhead.
     gr_capture: Option<crate::grcapture::Capture>,
+    gr_capture_incomplete: Option<String>,
 }
 
 impl HostChannel {
@@ -1678,10 +2037,23 @@ impl HostChannel {
     }
 
     fn set_context_ready(&mut self, ready: bool) {
+        let ready = ready && !self.cleanup_quarantined;
         self.context_ready = ready;
         if let Some(s) = &self.userd {
             s.set_ready(ready);
         }
+    }
+
+    fn quarantine_cleanup(&mut self) -> (bool, bool) {
+        let prior = (self.context_ready, self.cleanup_quarantined);
+        self.cleanup_quarantined = true;
+        self.set_context_ready(false);
+        prior
+    }
+
+    fn restore_after_cleanup(&mut self, prior: (bool, bool)) {
+        self.cleanup_quarantined = prior.1;
+        self.set_context_ready(prior.0);
     }
 }
 
@@ -3139,7 +3511,12 @@ impl Mirror {
             // `shadow_resync` recomputes the set-B ranges of the root's live channels once:
             // a context promoted since the build leaves set A, and one whose channel the
             // guest freed comes back to it.
-            notes.extend(self.shadow_resync(reg, gm, root));
+            {
+                let _plan = Span::new_with_ids(Stage::ShadowPlan, Source::Mirror, || Ids {
+                    chid: Some(chid), generation: self.channels.get(&chid).map(|hc| hc.generation),
+                });
+                notes.extend(self.shadow_resync(reg, gm, root));
+            }
             mark(Step::Plan);
             if !submit {
                 match root {
@@ -3185,7 +3562,7 @@ impl Mirror {
             }
             if let Some(h) = self.held_rings.remove(&chid) {
                 // A ring held before is covered by this one (its jobs are older).
-                self.note_ring_completed(&h);
+                self.note_ring_completed(chid, &h);
                 self.update_waiting();
             } else {
                 self.ring_stats.direct += 1;
@@ -3201,7 +3578,9 @@ impl Mirror {
     }
 
     /// A held ring left the gate (`complete_held_rings`, or a later doorbell covered it).
-    fn note_ring_completed(&mut self, h: &crate::ringgate::HeldRing) {
+    fn note_ring_completed(&mut self, chid: u32, h: &crate::ringgate::HeldRing) {
+        crate::profile::submission_timeline::record(Stage::HeldRingWait, Source::Mirror,
+            Ids { chid: Some(chid), generation: None }, h.since);
         let ns = h.since.elapsed().as_nanos() as u64;
         self.ring_stats.completed += 1;
         self.ring_stats.held_ns += ns;
@@ -3225,7 +3604,7 @@ impl Mirror {
                 self.ring_stats.dropped += 1;
                 continue;
             }
-            self.note_ring_completed(&h);
+            self.note_ring_completed(chid, &h);
             notes.push(format!(
                 "shadow: chid {chid} held ring forwarded after {} us ({} doorbell(s)) [host]",
                 h.since.elapsed().as_micros(),
@@ -3270,12 +3649,19 @@ impl Mirror {
                 userd.storage.read_u32(USERD_GP_GET),
                 userd.published_put.unwrap_or_else(|| userd.storage.read_u32(USERD_GP_PUT)),
                 userd.entries,
+                userd.next.is_some(),
             )
         });
         let Some(capture) = channel.gr_capture.as_ref() else { return Vec::new() };
         let mut notes = capture.notes(chid);
         let mut cutoff = u64::MAX;
-        if let Some((get, put, entries)) = ring.filter(|(get, put, entries)| {
+        if let Some(reason) = channel.gr_capture_incomplete.as_ref() {
+            notes.push(format!("gr live capture: chid {chid}: incomplete: {reason}; no exact consumed cutoff"));
+        } else if ring.is_none() {
+            notes.push(format!("gr live capture: chid {chid}: shared guest USERD can publish before capture; no exact consumed cutoff"));
+        } else if ring.is_some_and(|(_, _, _, migrating)| migrating) {
+            notes.push(format!("gr live capture: chid {chid}: ring migration is unsettled; both rings captured before publication, no exact consumed cutoff"));
+        } else if let Some((get, put, entries, _)) = ring.filter(|(get, put, entries, _)| {
             *get < *entries && *put < *entries && *entries != 0
         }) {
             let gp = (get + entries - 1) % entries;
@@ -3295,6 +3681,7 @@ impl Mirror {
             notes.extend(consumed);
         }
         let Some(root) = channel.shadow_root else { return notes };
+        notes.extend(capture.initialization_notes(chid, cutoff));
         for va in capture.recent_page_aligned_params() {
             let mut data = [0u8; 256];
             if let Err(error) = gm.read_va(Target::Fb(root), va, &mut data) {
@@ -3336,61 +3723,90 @@ impl Mirror {
     /// Forward the doorbell of built channel `chid` now: flush the FB store, publish a
     /// shadowed USERD, record the forwarded GPPut, ring the host doorbell, harvest.
     fn ring_now(&mut self, reg: &Registry, gm: &mut GpuMem, chid: u32) -> Vec<String> {
+        let _handler = Span::new_with_ids(Stage::RingHandler, Source::Mirror, || Ids {
+            chid: Some(chid), generation: self.channels.get(&chid).map(|hc| hc.generation),
+        });
+        if self.channels.get(&chid).is_some_and(|hc| hc.cleanup_quarantined || self.gfxp_quarantined(hc.tsg)) {
+            return vec![format!("shadow: chid {chid} held: owned GFXP cleanup is quarantined")];
+        }
         use crate::launch::{mark, Step};
         let mut notes = Vec::new();
-        gm.fb.flush();
+        {
+            let _flush = Span::new(Stage::FbFlush, Source::Mirror, _handler.ids());
+            gm.fb.flush();
+        }
         mark(Step::Flush);
         {
-            let published = self
-                .channels
-                .get(&chid)
-                .and_then(|hc| hc.with_userd(|u| u.publish(gm)));
-            if let Some(Err(e)) = published {
-                notes.push(format!("shadow USERD chid {chid}: {e}; submission refused"));
-                return notes;
-            }
-            let capture = self
-                .channels
-                .get(&chid)
-                .is_some_and(|hc| hc.gr_capture.is_some());
-            let ring = if capture || !crate::launch::fast() {
-                Self::userd_ring(reg, gm, chid)
+            let publish = Span::new(Stage::UserdPublish, Source::Mirror, _handler.ids());
+            let enabled = self.channels.get(&chid).is_some_and(|hc| hc.gr_capture.is_some());
+            let put = if enabled {
+                let ch = reg.channel(chid);
+                let root = ch.and_then(|ch| reg.vas_key_of(ch)).and_then(|key| reg.vas_root(key));
+                let hc = self.channels.get_mut(&chid).unwrap();
+                let slot = hc.userd.clone();
+                let mut incomplete = None;
+                if root.is_none() || ch.is_none() {
+                    incomplete = Some("guest ring or VAS unavailable during capture".to_string());
+                }
+                let sampled = slot.as_ref().and_then(|slot| slot.with(|u| {
+                    u.publish_after_capture(gm, ch.map_or(0, |ch| ch.gpfifo_va), |gm, va, entries, start, put| {
+                        if let Some(root) = root {
+                            if let Some(note) = hc.gr_capture.as_mut().unwrap().ring(gm, root, va, entries, start, put) {
+                                incomplete = Some(note.clone());
+                                notes.push(format!("chid {chid}: {note}"));
+                            }
+                        }
+                    })
+                }));
+                let put = match sampled {
+                    Some(Ok((put, missing_old))) => {
+                        if missing_old {
+                            incomplete = Some("old guest USERD unreadable during ring migration".into());
+                        }
+                        Some(put)
+                    }
+                    Some(Err(e)) => {
+                        notes.push(format!("shadow USERD chid {chid}: {e}; submission refused"));
+                        return notes;
+                    }
+                    None => {
+                        incomplete = Some("shared guest USERD can publish before capture".into());
+                        // Retain useful best-effort evidence, with the missing publication
+                        // fence stated explicitly in both this trace and the fault report.
+                        let ring = Self::userd_ring(reg, gm, chid);
+                        if let (Some((_, put, entries)), Some(ch), Some(root)) = (ring, ch, root) {
+                            if let Some(note) = hc.gr_capture.as_mut().unwrap().ring(
+                                gm, root, ch.gpfifo_va, entries, hc.fwd_put.unwrap_or(0), put,
+                            ) {
+                                notes.push(format!("chid {chid}: {note}"));
+                            }
+                        }
+                        ring.map(|(_, put, _)| put)
+                    }
+                };
+                if let Some(reason) = incomplete {
+                    notes.push(format!("gr live capture: chid {chid}: incomplete: {reason}"));
+                    hc.gr_capture_incomplete.get_or_insert(reason);
+                }
+                put
             } else {
-                None
+                // Preserve the production submission path when capture is disabled.
+                let published = self.channels.get(&chid).and_then(|hc| hc.with_userd(|u| u.publish(gm)));
+                match published {
+                    Some(Err(e)) => {
+                        notes.push(format!("shadow USERD chid {chid}: {e}; submission refused"));
+                        return notes;
+                    }
+                    // The guest may have advanced again during the memfd scan. Keep
+                    // the actual publication cutoff, not a later USERD re-read.
+                    Some(Ok(put)) if gm.fb.bar2_area().is_some() => Some(put),
+                    _ if crate::launch::fast() => Self::userd_put(reg, gm, chid),
+                    _ => Self::userd_ring(reg, gm, chid).map(|(_, put, _)| put),
+                }
             };
-            let put = if crate::launch::fast() && !capture {
-                Self::userd_put(reg, gm, chid)
-            } else {
-                ring.map(|(_, put, _)| put)
-            };
+            drop(publish);
             mark(Step::Userd);
             let unwaited = self.unwaited;
-            if let (Some((_get, put, entries)), Some(ch), Some(root)) = (
-                ring,
-                reg.channel(chid),
-                reg.channel(chid)
-                    .and_then(|ch| reg.vas_key_of(ch))
-                    .and_then(|key| reg.vas_root(key)),
-            ) {
-                if let Some(hc) = self.channels.get_mut(&chid) {
-                    if let Some(capture) = hc.gr_capture.as_mut() {
-                        // On the first captured ring, include the consumed prefix too. It
-                        // contains Windows' C597/MME setup immediately before mirror
-                        // takeover; later post-mortem recovery is unsafe after PB reuse.
-                        let start = hc.fwd_put.unwrap_or(0);
-                        if let Some(note) = capture.ring(
-                            gm,
-                            root,
-                            ch.gpfifo_va,
-                            entries,
-                            start,
-                            put,
-                        ) {
-                            notes.push(format!("chid {chid}: {note}"));
-                        }
-                    }
-                }
-            }
             if let Some(hc) = self.channels.get_mut(&chid) {
                 hc.fwd_put = put;
                 hc.fwd_unwaited = unwaited;
@@ -3402,6 +3818,7 @@ impl Mirror {
             // The GPU-owned words back to the guest's USERD after the ring, off the
             // submission path (uncached reads of the host USERD; P37: 9.6 us before it).
             if let Some(hc) = self.channels.get(&chid) {
+                let _harvest = Span::new(Stage::UserdHarvest, Source::Mirror, _handler.ids());
                 hc.with_userd(|u| u.harvest(gm));
             }
             // A ring migration the host completed in its stream (a channel of it only).
@@ -3723,6 +4140,7 @@ impl Mirror {
                 h_channel: ch.h_object,
                 tsg_key,
                 tsg_guest,
+                tsg_generation: reg.tsg_generation(tsg_guest).expect("owned TSG at build"),
                 vas_key,
                 engine_type,
                 slot: gfxp_slot.and_then(|r| r.ok()).map(|(i, _)| i),
@@ -3968,6 +4386,12 @@ impl Mirror {
             "shadow: chid {chid}: mirror build taken down before its commit (host channel {:#x} never scheduled) [host]",
             built.channel
         ));
+        self.retain_built_channel(&pb, chid, built);
+    }
+
+    /// Preserve every build-owned dependency without publishing work. Used by reset
+    /// and failed GFXP cleanup, so teardown still has the exact channel for idle/GET.
+    fn retain_built_channel(&mut self, pb: &PendingBuild, chid: u32, built: HostBuilt) {
         let pages: Vec<u32> = built.owned.iter().copied().filter(|d| *d != built.channel).collect();
         let gr_capture = (std::env::var(crate::grcapture::ENV).as_deref() == Ok("1")
             && built.objects.iter().any(|(class, _)| *class == 0xC597))
@@ -3989,11 +4413,32 @@ impl Mirror {
                 fwd_unwaited: 0,
                 userd: built.shadow_userd.map(|u| UserdSlot::new(u, false)),
                 context_ready: false,
+                cleanup_quarantined: false,
                 rc_page: built.rc_page,
                 gr_capture,
+                gr_capture_incomplete: None,
             },
         );
         self.publish_userd_watch();
+    }
+
+    fn gfxp_quarantined(&self, key: TsgKey) -> bool {
+        self.tsgs.get(&key).and_then(|t| t.gfxp.as_ref()).is_some_and(|s| s.quarantined)
+    }
+
+    fn quarantine_gfxp_build(&mut self, pb: &PendingBuild, chid: u32, built: HostBuilt) {
+        self.retain_built_channel(pb, chid, built);
+        for hc in self.channels.values_mut().filter(|hc| hc.tsg == pb.tsg_key) {
+            hc.quarantine_cleanup();
+        }
+        let held: Vec<u32> = self.held_rings.keys().copied().filter(|c| {
+            self.channels.get(c).is_some_and(|hc| hc.tsg == pb.tsg_key)
+        }).collect();
+        for c in held {
+            self.held_rings.remove(&c);
+            self.ring_stats.dropped += 1;
+        }
+        self.update_waiting();
     }
 
     /// Take a finished build's output into the maps (the commit and the teardown): the host
@@ -4022,6 +4467,8 @@ impl Mirror {
                 vas: pb.vas_key,
                 engine: pb.engine_type,
                 guest: pb.tsg_guest,
+                generation: pb.tsg_generation,
+                timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
             });
@@ -4055,9 +4502,8 @@ impl Mirror {
                 }
             }
             Some(Err((kept, why))) => {
-                let line = format!(
-                    "WARNING gfxp: tsg {key} (guest chid {chid}) stays in graphics WFI: {why}"
-                );
+                let state = if kept.is_some() { "cleanup quarantined; no scheduling" } else { "stays in graphics WFI" };
+                let line = format!("WARNING gfxp: tsg {key} (guest chid {chid}) {state}: {why}");
                 eprintln!("vfio-user-nvgpu: {line}");
                 notes.push(line);
                 self.gfxp_no_slot += 1;
@@ -4092,10 +4538,22 @@ impl Mirror {
     /// the root's jobs up to its newest doorbell are applied (a held ring otherwise).
     fn commit_build(&mut self, reg: &Registry, gm: &mut GpuMem, chid: u32) -> Vec<String> {
         let t0 = Instant::now();
-        let Some(pb) = self.builds.remove(&chid) else {
-            return Vec::new();
-        };
+        // A later channel's doorbell can commit it before the completer sees the
+        // TSG's first build. Absorb its owned-GFXP outcome before any member schedules.
         let mut notes = Vec::new();
+        if let Some(pb) = self.builds.get(&chid) {
+            let mut first: Vec<(u64, u32)> = self.builds.iter()
+                .filter(|(_, b)| b.tsg_key == pb.tsg_key && b.id < pb.id && b.slot.is_some())
+                .map(|(c, b)| (b.id, *c)).collect();
+            first.sort_unstable();
+            for (_, c) in first {
+                self.wait_build(c);
+                notes.extend(self.commit_build(reg, gm, c));
+            }
+        }
+        let Some(pb) = self.builds.remove(&chid) else {
+            return notes;
+        };
         let built = self.absorb_build(&pb, chid, &mut notes);
         let committed = self.schedule_build(reg, gm, &pb, chid, built, &mut notes);
         crate::dlock::tag(|| format!("commit chid {chid} {} us", t0.elapsed().as_micros()));
@@ -4183,6 +4641,11 @@ impl Mirror {
             return false;
         };
         let key = pb.tsg_key;
+        if self.gfxp_quarantined(key) {
+            notes.push(format!("shadow: chid {chid}: owned GFXP cleanup retained; not scheduling"));
+            self.quarantine_gfxp_build(pb, chid, built);
+            return false;
+        }
         let tsg = self.tsgs.get(&key).map_or(0, |t| t.handle);
         let scheduled = (|| -> Result<u32, String> {
             if let Some(u) = built.shadow_userd.as_mut() {
@@ -4197,12 +4660,17 @@ impl Mirror {
                 u.storage.write_u32(0x8c, get);
                 u.storage.flush();
             }
-            let h = self.hm.lock().unwrap();
-            let mut sched = [1u8, 0, 0];
-            let st = h.control(built.channel, CMD_GPFIFO_SCHEDULE, &mut sched);
-            if st != sys::NV_OK {
-                return Err(format!("shadow: GPFIFO_SCHEDULE: {}", status_name(st)));
+            if reg.channel(chid).is_none_or(|c| c.generation != pb.generation)
+                || reg.tsg_generation(pb.tsg_guest) != Some(pb.tsg_generation) {
+                return Err("guest allocation changed during mirror build; not scheduling".into());
             }
+            let h = self.hm.lock().unwrap();
+            let t = self.tsgs.get_mut(&key).ok_or("missing host TSG at schedule")?;
+            if t.guest != pb.tsg_guest || built.tsg != t.handle {
+                return Err("host TSG ownership changed during mirror build; not scheduling".into());
+            }
+            first_schedule(t, pb.tsg_generation, reg.timeslice_desired(pb.tsg_guest),
+                built.channel, |handle, cmd, p| h.control(handle, cmd, p))?;
             let mut tok = [0u8; 4];
             let st = h.control(built.channel, CMD_GET_WORK_SUBMIT_TOKEN, &mut tok);
             if st != sys::NV_OK {
@@ -4216,16 +4684,25 @@ impl Mirror {
                 notes.push(why);
                 self.build_stats.failed += 1;
                 let mut h = self.hm.lock().unwrap();
-                // An owned GFXP set bound in this build goes back first (WFI, unmap, slot):
-                // a TSG this build made holds no other channel.
+                // SCHEDULE may have succeeded before token acquisition failed. Idle
+                // the exact channel, then verify WFI before releasing its buffers.
+                let mut retained = false;
                 if let Some(t) = self.tsgs.get_mut(&key).filter(|_| pb.slot.is_some()) {
                     if let Some(mut set) = t.gfxp.take() {
-                        let _ = bind_gfxp(&h, tsg, 0, &[0; 5]);
-                        if let Err(e) = release_gfxp(&mut h, self.slots.as_mut(), self.reservation, &mut set) {
+                        let mut cleanup = GfxpCleanup {
+                            host: &mut h, slots: self.slots.as_mut(), reservation: self.reservation,
+                        };
+                        if let Err(e) = cleanup_gfxp(&mut cleanup, tsg, Some(built.channel), true, &mut set) {
                             notes.push(format!("ERROR gfxp: tsg {key}: {e}; set retained"));
                             t.gfxp = Some(set);
+                            retained = true;
                         }
                     }
+                }
+                if retained {
+                    drop(h);
+                    self.quarantine_gfxp_build(pb, chid, built);
+                    return false;
                 }
                 // Newest first: the channel (with its engine objects), then the guest pages.
                 let mut freed = true;
@@ -4267,8 +4744,10 @@ impl Mirror {
                 fwd_unwaited: 0,
                 userd: built.shadow_userd.map(|u| UserdSlot::new(u, pb.submit)),
                 context_ready: pb.submit,
+                cleanup_quarantined: false,
                 rc_page: built.rc_page,
                 gr_capture,
+                gr_capture_incomplete: None,
             },
         );
         self.publish_userd_watch();
@@ -4420,6 +4899,7 @@ impl Mirror {
             harvested: None,
             initial_get: get,
             api,
+            owner, object, owner_generation: owner_host.generation, host_object,
             gpfifo_va: info.gp_fifo_offset,
             since: Instant::now(),
         };
@@ -4432,30 +4912,31 @@ impl Mirror {
         ))
     }
 
-    /// A REMOVE_API of a ring migration registered on the host: the host's registration is
-    /// removed on the owner's host 0x5080 object as GSP-RM removes it, and the new ring's
-    /// private USERD goes (the host never moved). `None` when `api` is no migration here.
+    /// REMOVE_API for this guest 0x5080 registration. Failed or missing host
+    /// removal retains the pending private USERD and its poller-visible slot.
+    /// A successful response retains the prior assumption that the host has not
+    /// switched to this page; the NV_OK already-switched contract needs review.
     pub fn cancel_migration(&mut self, owner: u32, object: u32, api: u32) -> Option<Result<String, String>> {
-        let chid = *self
-            .channels
-            .iter()
-            .find(|(_, hc)| hc.with_userd(|u| u.next.as_ref().is_some_and(|n| n.api == api)) == Some(true))?
-            .0;
-        let host_object = self.channels.get(&owner).and_then(|hc| hc.engine_map.get(&object).copied());
-        let next = self.channels.get(&chid).and_then(|hc| hc.with_userd(|u| u.next.take()).flatten());
-        let mut h = self.hm.lock().unwrap();
-        let st = host_object.map(|o| {
-            let mut p = api.to_le_bytes();
-            h.control(o, crate::deferred::CMD_REMOVE_API, &mut p)
+        let slots = self.channels.iter().filter_map(|(chid, hc)| {
+            hc.userd.as_ref().map(|slot| (*chid, slot))
         });
-        if let Some(n) = next {
-            let _ = h.free_host_userd(n.storage);
-        }
-        Some(match st {
-            Some(st) if st == sys::NV_OK => Ok(format!("deferred API {api:#x} (ring migration of chid {chid}) removed on the host")),
-            Some(st) => Err(format!("host REMOVE_API {api:#x}: {}", status_name(st))),
-            None => Err("the deferred object has no host object".into()),
-        })
+        let (chid, slot) = find_registered_next(slots, owner, object, api)?;
+        let live = self.channels.get(&owner).and_then(|hc| {
+            hc.engine_map.get(&object).map(|host_object| (hc.generation, *host_object))
+        });
+        // The callback takes HostMemory only after the slot's snapshot lock is released.
+        let storage = match remove_registered_next(&slot, owner, object, api, live, |host_object| {
+            let h = self.hm.lock().unwrap();
+            let mut p = api.to_le_bytes();
+            h.control(host_object, crate::deferred::CMD_REMOVE_API, &mut p)
+        }) {
+            Ok(storage) => storage,
+            Err(e) => return Some(Err(e)),
+        };
+        // Keep the existing NV_OK reply and tracked free behavior. A failed RM
+        // free leaves its handle tracked for client teardown.
+        let _ = self.hm.lock().unwrap().free_host_userd(storage);
+        Some(Ok(format!("deferred API {api:#x} (ring migration of chid {chid}) removed on the host")))
     }
 
     /// Migrations the host completed: once the host fetched on a new ring, it becomes the
@@ -4468,6 +4949,11 @@ impl Mirror {
             let Some(hc) = self.channels.get(&chid) else { continue };
             let generation = hc.generation;
             let Some((old, done)) = hc.with_userd(|u| u.settle()).flatten() else { continue };
+            if hc.gr_capture.is_some() && done.old_put != Some(done.old_get) {
+                self.channels.get_mut(&chid).unwrap().gr_capture_incomplete.get_or_insert(
+                    "migration left the old ring before all captured entries were fetched".into(),
+                );
+            }
             let freed = self.hm.lock().unwrap().free_host_userd(old);
             notes.push(format!(
                 "chid {chid}: ring migrated in the host's stream (API {:#x}) after {} ms: {} -> {} entries, left the old ring at GPGet {} ({}), GPFIFO va {:#x}, guest USERD {:#x} -> {:#x}; old private USERD {} [host]",
@@ -4713,6 +5199,9 @@ impl Mirror {
     pub fn promote_deferred_context(&mut self, reg: &Registry, chid: u32) -> Result<(), String> {
         let ch = reg.channel(chid).ok_or("deferred target channel is gone")?;
         let root = reg.vas_key_of(ch).and_then(|key| reg.vas_root(key));
+        if self.channels.get(&chid).is_some_and(|hc| hc.cleanup_quarantined || self.gfxp_quarantined(hc.tsg)) {
+            return Err("owned GFXP cleanup is quarantined".into());
+        }
         let hc = self.channels.get_mut(&chid).filter(|hc| hc.generation == ch.generation)
             .ok_or("deferred target host context is gone")?;
         if root != hc.shadow_root.map(Target::Fb) { return Err("deferred target VAS changed".into()); }
@@ -5185,10 +5674,11 @@ impl Mirror {
         notes.extend(lines);
         let stop = Arc::new(AtomicBool::new(false));
         let intr = self.intr.clone();
+        let generation = intr.producer_generation();
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new()
             .name("host-events".into())
-            .spawn(move || event_loop(events, intr, stop2))
+            .spawn(move || event_loop(events, intr, generation, stop2))
             .ok();
         self.events = Some(Events {
             stop,
@@ -5275,18 +5765,32 @@ impl Mirror {
         guest: (u32, u32),
         notes: &mut Vec<String>,
     ) -> Result<(), String> {
-        let Some(existing) = self.tsgs.get(&key).map(|t| t.guest) else {
+        reg.tsg_generation(guest).ok_or("unknown owned TSG allocation")?;
+        // A worker cell belongs to an allocation too; settle and free an old incarnation
+        // before a recycled grpID can join it, even if no result was absorbed yet.
+        if let Some((old_guest, old_generation)) = self.builds.values()
+            .find(|b| b.tsg_key == key).map(|b| (b.tsg_guest, b.tsg_generation)) {
+            match tsg_reuse(reg, old_guest, old_generation, guest) {
+                TsgReuse::Join => {},
+                TsgReuse::Collision => return Err("another live TSG owns this pending build id".into()),
+                TsgReuse::Stale if !self.free_tsg(key, notes) =>
+                    return Err("old TSG build cleanup refused; cannot reuse its id".into()),
+                TsgReuse::Stale => {},
+            }
+        }
+        let Some((existing, old_generation)) = self.tsgs.get(&key).map(|t| (t.guest, t.generation)) else {
             return Ok(());
         };
-        match tsg_reuse(reg, existing, guest) {
+        match tsg_reuse(reg, existing, old_generation, guest) {
             TsgReuse::Join => Ok(()),
             TsgReuse::Stale => {
                 notes.push(format!(
                     "tsg {key}: host TSG of the freed guest TSG {:#x}/{:#x} dropped before guest TSG {:#x}/{:#x} takes the id [host]",
                     existing.0, existing.1, guest.0, guest.1
                 ));
-                self.free_tsg(key, notes);
-                Ok(())
+                if self.free_tsg(key, notes) { Ok(()) } else {
+                    Err("stale host TSG cleanup refused; cannot reuse its id".into())
+                }
             }
             TsgReuse::Collision => Err(format!(
                 "tsg {key}: guest TSGs {:#x}/{:#x} and {:#x}/{:#x} are both live under one kernel TSG id; refused, stays with the software executor",
@@ -5299,6 +5803,7 @@ impl Mirror {
         &mut self,
         key: TsgKey,
         guest: (u32, u32),
+        generation: u64,
         vas_key: (u32, u32),
         vas_handle: u32,
         engine: u32,
@@ -5336,6 +5841,8 @@ impl Mirror {
                 vas: vas_key,
                 engine,
                 guest,
+                generation,
+                timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
             },
@@ -5393,7 +5900,7 @@ impl Mirror {
         let vas_handle = self.ensure_vas(vas_key, root, entries, &mut notes)?;
         self.check_tsg_reuse(reg, tsg_key, tsg_guest, &mut notes)?;
         let tsg_handle =
-            self.ensure_tsg(tsg_key, tsg_guest, vas_key, vas_handle, engine, &mut notes)?;
+            self.ensure_tsg(tsg_key, tsg_guest, reg.tsg_generation(tsg_guest).ok_or("unknown TSG generation")?, vas_key, vas_handle, engine, &mut notes)?;
 
         let mut h = self.hm.lock().unwrap();
         let mut owned: Vec<u32> = Vec::new();
@@ -5542,11 +6049,9 @@ impl Mirror {
             if objects.is_empty() {
                 return Err("no engine object could be created on the host channel; GPFIFO_SCHEDULE needs one".into());
             }
-            let mut sched = [1u8, 0, 0];
-            let st = h.control(handle, CMD_GPFIFO_SCHEDULE, &mut sched);
-            if st != sys::NV_OK {
-                return Err(format!("host GPFIFO_SCHEDULE: {}", status_name(st)));
-            }
+            let t = self.tsgs.get_mut(&tsg_key).ok_or("missing host TSG at schedule")?;
+            first_schedule(t, reg.tsg_generation(tsg_guest).ok_or("unknown TSG generation")?,
+                reg.timeslice_desired(tsg_guest), handle, |handle, cmd, p| h.control(handle, cmd, p))?;
             let mut tok = [0u8; 4];
             let st = h.control(handle, CMD_GET_WORK_SUBMIT_TOKEN, &mut tok);
             if st != sys::NV_OK {
@@ -5599,8 +6104,10 @@ impl Mirror {
                         fwd_unwaited: 0,
                         userd: None,
                         context_ready: true,
+                        cleanup_quarantined: false,
                         rc_page,
                         gr_capture: None,
+                        gr_capture_incomplete: None,
                     },
                 );
                 Ok((token, notes))
@@ -5842,7 +6349,12 @@ impl Mirror {
 
     /// The guest rang the doorbell of a mirrored channel: ring the host's.
     pub fn doorbell(&mut self, chid: u32) -> Result<String, String> {
-        let token = self.channels.get(&chid).ok_or("not mirrored")?.token;
+        let channel = self.channels.get(&chid).ok_or("not mirrored")?;
+        if channel.cleanup_quarantined || self.gfxp_quarantined(channel.tsg) {
+            return Err("owned GFXP cleanup is quarantined; no host doorbell".into());
+        }
+        let token = channel.token;
+        let generation = channel.generation;
         if self.doorbell.is_none() {
             let (h, map) = self
                 .hm
@@ -5853,7 +6365,18 @@ impl Mirror {
             self.doorbell = Some((h, map));
         }
         let (_, map) = self.doorbell.as_ref().expect("mapped");
-        map.write_u32(DOORBELL_OFFSET, token);
+        {
+            let _write = Span::new(Stage::PhysicalDoorbell, Source::Mirror,
+                Ids { chid: Some(chid), generation: Some(generation) });
+            map.write_u32(DOORBELL_OFFSET, token);
+        }
+        crate::profile::backend_markers::record(
+            crate::profile::backend_markers::Kind::PhysicalDoorbellWritten,
+            crate::profile::backend_markers::Ids {
+                chid: Some(chid), channel_generation: Some(generation),
+                ..crate::profile::backend_markers::Ids::default()
+            },
+        );
         crate::launch::host_doorbell();
         self.stats.doorbells += 1;
         let hc = self.channels.get_mut(&chid).expect("present");
@@ -6005,9 +6528,22 @@ impl Mirror {
         targets.len()
     }
 
+    /// Timeslice controls retain the actual host status and mutated payload. SET is
+    /// accepted into the registry only after NV_OK; a refused live SET changes no policy.
+    pub fn timeslice_control(
+        &mut self, reg: &mut Registry, guest: (u32, u32), cmd: u32, params: &[u8],
+    ) -> Option<(u32, Vec<u8>, String)> {
+        let key = tsg_key_of_guest(reg, guest)?;
+        let t = self.tsgs.get_mut(&key)?;
+        let h = self.hm.lock().unwrap();
+        Some(control_owned_timeslice(t, reg, guest, cmd, params,
+            |handle, cmd, p| h.control(handle, cmd, p)))
+    }
+
     /// A control the guest sent to one of its channels or TSGs, forwarded to the host
-    /// mirror when there is one (`STOP_CHANNEL`, `GPFIFO_SCHEDULE`, TSG `PREEMPT`,
-    /// `SET_TIMESLICE`). `None` when the object has no mirror.
+    /// mirror when there is one (`STOP_CHANNEL`, `GPFIFO_SCHEDULE`, TSG `PREEMPT`).
+    /// Timeslice controls use `timeslice_control` instead.
+    /// `None` when the object has no mirror.
     pub fn forward_control(
         &mut self,
         reg: &Registry,
@@ -6056,8 +6592,9 @@ impl Mirror {
     /// flags 0x109: NON_PRIVILEGED, g_device_nvoc.c) on the mirror's own host device, over
     /// the mirror's own host channel handles of the same host client only; the host RM
     /// deschedules them and waits for their pending work (kernel_fifo_ctrl.c:131-186
-    /// forwards it to the host GSP). Channels of the list without a mirror are left out;
-    /// `None` when none has one. `timeout_us` is the caller's, already capped.
+    /// forwards it to the host GSP). Every listed channel must resolve; success on a
+    /// partial list cannot establish idle for the omitted work. `timeout_us` is capped
+    /// by the caller.
     pub fn idle_channels(
         &self,
         reg: &Registry,
@@ -6065,11 +6602,10 @@ impl Mirror {
         flags: u32,
         timeout_us: u32,
     ) -> Option<(u32, String)> {
-        let hosts: Vec<(u32, u32)> = list
-            .iter()
-            .filter_map(|&(c, h)| self.host_channel_of(reg, c, h))
-            .take(IDLE_MAX_CHANNELS)
-            .collect();
+        let hosts = match idle_targets(list, |c, h| self.host_channel_of(reg, c, h)) {
+            Ok(hosts) => hosts,
+            Err(error) => return Some(error),
+        };
         if hosts.is_empty() {
             return None;
         }
@@ -6129,6 +6665,12 @@ impl Mirror {
             .collect();
         if hosts.is_empty() {
             return None;
+        }
+        if !disable && hosts.iter().any(|(chid, _)| {
+            self.channels.get(chid).is_some_and(|hc| hc.cleanup_quarantined || self.gfxp_quarantined(hc.tsg))
+        }) {
+            return Some((sys::NV_ERR_INVALID_STATE as u32,
+                "owned GFXP cleanup is quarantined; scheduling enable refused".into()));
         }
         let h = self.hm.lock().unwrap();
         let mut worst = sys::NV_OK;
@@ -6293,6 +6835,10 @@ impl Mirror {
         let Some(mut owned) = self.tsgs.get_mut(&key).and_then(|t| t.gfxp.take()) else {
             return true;
         };
+        owned.quarantined = true;
+        let prior_ready: Vec<(u32, (bool, bool))> = self.channels.iter_mut()
+            .filter(|(_, hc)| hc.tsg == key)
+            .map(|(chid, hc)| (*chid, hc.quarantine_cleanup())).collect();
         let host_tsg = self.tsgs.get(&key).map(|t| t.handle);
         // The TSG's host channels, idled before the BIND to WFI (the context must not run).
         let hosted: Vec<(u32, u32)> = self
@@ -6314,31 +6860,30 @@ impl Mirror {
                 return false;
             }
         }
-        if owned.bind_attempted {
-            let host = self.hm.lock().unwrap();
-            let bind = host_tsg.map_or(sys::NV_OK, |t| bind_gfxp(&host, t, 0, &[0; 5]));
-            let (get, mode) = hosted
-                .first()
-                .map_or((sys::NV_OK, 0), |(_, hc)| get_gfxp_mode(&host, *hc));
-            if bind != sys::NV_OK || get != sys::NV_OK || mode != 0 {
-                notes.push(format!("tsg {key}: ERROR GFXP BIND WFI/GET: bind {}, get {}, mode {mode:#x}; retained",
-                    status_name(bind), status_name(get)));
-                drop(host);
-                self.tsgs.get_mut(&key).unwrap().gfxp = Some(owned);
-                return false;
-            }
-            owned.bound = false;
-        }
         self.worker.wait_all();
         self.worker.wait_idle();
         let mut host = self.hm.lock().unwrap();
-        if let Err(e) = release_gfxp(&mut host, self.slots.as_mut(), self.reservation, &mut owned) {
+        let mut cleanup = GfxpCleanup {
+            host: &mut host, slots: self.slots.as_mut(), reservation: self.reservation,
+        };
+        let result = match host_tsg {
+            Some(tsg) => cleanup_gfxp(&mut cleanup, tsg, hosted.first().map(|(_, h)| *h), false, &mut owned),
+            None => Err("GFXP cleanup lacks its owning host TSG; retained".into()),
+        };
+        if let Err(e) = result {
             notes.push(format!("tsg {key}: ERROR {e}; retained"));
             drop(host);
             self.tsgs.get_mut(&key).unwrap().gfxp = Some(owned);
             return false;
         }
         drop(host);
+        // An engine-object free can leave its channel alive. Successful detach
+        // restores normal publication; a previously quarantined channel stays held.
+        for (chid, prior) in prior_ready {
+            if let Some(hc) = self.channels.get_mut(&chid) {
+                hc.restore_after_cleanup(prior);
+            }
+        }
         notes.push(format!(
             "tsg {key}: owned GFXP back to WFI, slot {} freed [host]",
             owned.slot
@@ -6564,6 +7109,36 @@ impl Mirror {
         }
     }
 
+    /// Move the mirror's ownership spelling with the registry's surviving DUP handle.
+    /// Host handles and shadow-root membership stay in place: RM still owns the same
+    /// objects, and only the guest's name for their VAS has changed.
+    fn rehome_vas_for_free(
+        &mut self,
+        reg: &Registry,
+        h_client: u32,
+        h_object: u32,
+        notes: &mut Vec<String>,
+    ) {
+        for (old, heirs) in reg.vas_rehomes_for_free(h_client, h_object) {
+            let heir = heirs[0];
+            // The boot path already settles these before FREE. Settle here as well so
+            // a direct mirror free cannot leave a late build carrying the old key.
+            let building: Vec<_> = self.builds.iter()
+                .filter(|(_, b)| b.vas_key == old)
+                .map(|(chid, _)| *chid)
+                .collect();
+            for chid in building {
+                self.settle_build(chid, notes);
+            }
+            if rekey_host_vas(&mut self.vas, &mut self.tsgs, old, heir) {
+                notes.push(format!(
+                    "vaspace {:#x}/{:#x}: host VAS retained under surviving DUP {:#x}/{:#x} [host]",
+                    old.0, old.1, heir.0, heir.1
+                ));
+            }
+        }
+    }
+
     /// The guest freed `h_object` of `h_client` (or the client itself): free the host
     /// mirrors that stood for it, channels before TSGs before VA spaces. The set-B ranges
     /// of a freed guest channel whose host TSG outlives this free stay out of set A until
@@ -6601,6 +7176,7 @@ impl Mirror {
     /// [`Mirror::free_object`] without the set-B holds.
     fn free_host_objects(&mut self, reg: &Registry, h_client: u32, h_object: u32) -> Vec<String> {
         let mut notes = Vec::new();
+        self.rehome_vas_for_free(reg, h_client, h_object, &mut notes);
         if let Some((chid, generation, class, _)) = reg.engine_object(h_client, h_object) {
             if self.video_pending.get(&chid).is_some_and(|(handle, _, _)| *handle == h_object) {
                 self.video_pending.remove(&chid);
@@ -6780,6 +7356,18 @@ impl Mirror {
             ));
         }
         notes
+    }
+
+    /// PREPARE/reset barrier for a VMM-owned interrupt tree. The old event
+    /// thread and host channel work must be gone before an epoch can advance.
+    pub fn quiesce_for_local_irq(&mut self) -> Result<Vec<String>, String> {
+        let notes = self.reset();
+        if !self.channels.is_empty() || !self.tsgs.is_empty() || !self.vas.is_empty()
+            || !self.shadows.is_empty() || self.events.is_some()
+        {
+            return Err("host mirror retained a producer after local IRQ quiesce".into());
+        }
+        Ok(notes)
     }
 
     pub fn summary(&self) -> String {
@@ -7295,7 +7883,8 @@ impl Drop for Mirror {
 
 /// The event thread: wait on the event ctl fds; drain each record; raise the guest
 /// vector of the engine (non-stall) or count the RC.
-fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, stop: Arc<AtomicBool>) {
+fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, generation: u64, stop: Arc<AtomicBool>) {
+    use crate::profile::backend_markers::{self, Ids, Kind};
     use std::os::fd::AsRawFd;
     let mut fds: Vec<libc::pollfd> = events
         .iter()
@@ -7309,7 +7898,10 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, stop: 
     let mut gate = crate::launch::gate_hold().map(crate::launch::Gate::new);
     let raise_mask = |mask: u64| {
         for v in (0..64).filter(|v| mask & (1u64 << v) != 0) {
-            intr.raise(v);
+            backend_markers::record(Kind::VectorRaiseRequested, Ids {
+                producer_generation: Some(generation), vector: Some(v), ..Ids::default()
+            });
+            intr.raise_in_generation(generation, v);
         }
     };
     while !stop.load(Ordering::SeqCst) {
@@ -7339,6 +7931,10 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, stop: 
             }
             let (ev, vector) = &events[i];
             let recs = ev.drain();
+            backend_markers::record(Kind::HostNotifierObserved, Ids {
+                producer_generation: Some(generation), vector: *vector,
+                notifier: Some(ev.notifier), ..Ids::default()
+            });
             match vector {
                 Some(vec) => {
                     crate::launch::host_event();
@@ -7352,7 +7948,11 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, stop: 
                             Some(held) => raise_mask(held),
                         }
                     }
-                    let msi = intr.raise(*vec);
+                    backend_markers::record(Kind::VectorRaiseRequested, Ids {
+                        producer_generation: Some(generation), vector: Some(*vec),
+                        notifier: Some(ev.notifier), ..Ids::default()
+                    });
+                    let msi = intr.raise_in_generation(generation, *vec);
                     crate::launch::raised();
                     intr.note(format!(
                         "event: host notifier {:#x} fired ({} record(s)) -> guest vector {vec}{} [host]",
@@ -7413,6 +8013,104 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn idle_targets_require_every_channel_without_truncation() {
+        let list = [(1, 10), (2, 20), (3, 30)];
+        assert_eq!(
+            idle_targets(&list, |client, channel| Some((client + 100, channel + 200))).unwrap(),
+            vec![(101, 210), (102, 220), (103, 230)]
+        );
+        let missing = idle_targets(&list, |client, channel| {
+            (client != 3).then_some((client, channel))
+        }).unwrap_err();
+        assert_eq!(missing.0, crate::gspmem::NV_ERR_NOT_SUPPORTED);
+        assert!(missing.1.contains("0x3/0x1e"));
+        let too_long = vec![(1, 10); IDLE_MAX_CHANNELS + 1];
+        let rejected = idle_targets(&too_long, |_, _| panic!("oversized list must not resolve"))
+            .unwrap_err();
+        assert_eq!(rejected.0, crate::gspmem::NV_ERR_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn capture_publishes_the_sampled_userd_when_the_guest_advances_during_capture() {
+        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("capture-userd-race");
+        let page: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
+        let ptr = page.as_mut_ptr();
+        let guest = base + 0x2000;
+        let mut u = ShadowUserd {
+            storage: crate::hostmem::HostUserd::for_test(page), guest, entries: 16,
+            published_put: Some(2), harvested: None, next: None,
+        };
+        u.storage.write_u32(0x8c, 2);
+        for (off, value) in [(0x40, 0x1234u32), (0x4c, 1), (0x8c, 3)] {
+            assert!(mem.write(guest + off, &value.to_le_bytes()));
+        }
+        let mut fb = crate::fb::FakeFb::new(1 << 20);
+        let mut ranges = Vec::new();
+        let result = u.publish_after_capture(&mut GpuMem { fb: &mut fb, sys: &mem }, 0x10000, |_gm, va, entries, start, put| {
+            // SAFETY: this test alone owns the leaked page. GPPut must still be old.
+            assert_eq!(unsafe { std::ptr::read_volatile(ptr.add(0x8c) as *const u32) }, 2);
+            ranges.push((va, entries, start, put));
+            for (off, value) in [(0x40, 0x5678u32), (0x4c, 2), (0x8c, 4)] {
+                assert!(mem.write(guest + off, &value.to_le_bytes()));
+            }
+        });
+        assert_eq!(result, Ok((3, false)));
+        assert_eq!(ranges, [(0x10000, 16, 2, 3)]);
+        assert_eq!((u.storage.read_u32(0x40), u.storage.read_u32(0x4c), u.storage.read_u32(0x8c)), (0x1234, 1, 3));
+        assert!(u.pending(&mem), "the later guest submission must remain pending");
+        std::mem::forget(u);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn capture_keeps_both_migration_cursors_and_captures_before_either_publication() {
+        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("capture-userd-migration");
+        let old_page: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
+        let new_page: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
+        let (old_ptr, new_ptr) = (old_page.as_mut_ptr(), new_page.as_mut_ptr());
+        let (guest, next_guest) = (base + 0x2000, base + 0x3000);
+        let mut u = ShadowUserd {
+            storage: crate::hostmem::HostUserd::for_test(old_page), guest, entries: 8,
+            published_put: Some(5), harvested: None,
+            next: Some(Box::new(NextRing {
+                storage: crate::hostmem::HostUserd::for_test(new_page), guest: next_guest,
+                entries: 64, published_put: None, harvested: None, initial_get: 0,
+                api: 0x4000_007e, owner: 0, object: 0, owner_generation: 0, host_object: 0, gpfifo_va: 0x20000, since: Instant::now(),
+            })),
+        };
+        u.storage.write_u32(0x8c, 5);
+        assert!(mem.write(guest + 0x8c, &6u32.to_le_bytes()));
+        assert!(mem.write(next_guest + 0x8c, &3u32.to_le_bytes()));
+        let mut fb = crate::fb::FakeFb::new(1 << 20);
+        let mut ranges = Vec::new();
+        assert_eq!(u.publish_after_capture(&mut GpuMem { fb: &mut fb, sys: &mem }, 0x10000, |_gm, va, entries, start, put| {
+            // Both snapshots must precede even the old ring's publication, which
+            // could let the host execute the migration and start fetching the new one.
+            // SAFETY: only this test touches the leaked pages.
+            unsafe {
+                assert_eq!(std::ptr::read_volatile(old_ptr.add(0x8c) as *const u32), 5);
+                assert_eq!(std::ptr::read_volatile(new_ptr.add(0x8c) as *const u32), 0);
+            }
+            ranges.push((va, entries, start, put));
+            assert!(mem.write(next_guest + 0x8c, &4u32.to_le_bytes()));
+        }), Ok((6, false)));
+        assert_eq!(ranges, [(0x10000, 8, 5, 6), (0x20000, 64, 0, 3)]);
+        assert_eq!(u.next.as_ref().unwrap().storage.read_u32(0x8c), 3, "new USERD reuses its original sample");
+        u.storage.write_u32(0x88, 6);
+        u.next.as_ref().unwrap().storage.write_u32(0x88, 1);
+        let (old, _) = u.settle().expect("the host moved to the captured new ring");
+        ranges.clear();
+        assert_eq!(u.publish_after_capture(&mut GpuMem { fb: &mut fb, sys: &mem }, 0x20000, |_gm, va, entries, start, put| {
+            ranges.push((va, entries, start, put));
+        }), Ok((4, false)));
+        assert_eq!(ranges, [(0x20000, 64, 3, 4)], "settlement must not reuse old-ring put 6 or skip the new prefix");
+        assert!(!u.pending(&mem));
+        std::mem::forget(old);
+        std::mem::forget(u);
+        let _ = std::fs::remove_file(path);
+    }
+
     /// The USERD poller's view of one channel without the device lock (execution.md §9.11):
     /// the GPU-owned words go to the guest's USERD when the host's moved, a guest GPPut not
     /// yet published is pending, and a channel not ready or freed is left alone.
@@ -7456,6 +8154,61 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn remove_registered_next_scopes_and_retains_on_host_failure() {
+        fn slot(owner: u32, object: u32) -> Arc<UserdSlot> {
+            let old: &'static mut [u8; 4096] = Box::leak(Box::new([0; 4096]));
+            let new: &'static mut [u8; 4096] = Box::leak(Box::new([0; 4096]));
+            UserdSlot::new(ShadowUserd {
+                storage: crate::hostmem::HostUserd::for_test(old), guest: 0, entries: 8,
+                published_put: None, harvested: None,
+                next: Some(Box::new(NextRing {
+                    storage: crate::hostmem::HostUserd::for_test(new), guest: 0x1000,
+                    entries: 8, published_put: None, harvested: None, initial_get: 0,
+                    api: 7, owner, object, owner_generation: 3, host_object: 19,
+                    gpfifo_va: 0, since: Instant::now(),
+                })),
+            }, true)
+        }
+        let a = slot(11, 13);
+        let b = slot(12, 14); // The same API number on a different 0x5080 object.
+        let slots = [(2, &b), (8, &a)];
+        let (chid, selected) = find_registered_next(slots.into_iter(), 11, 13, 7).unwrap();
+        assert_eq!(chid, 8, "skip an earlier channel with the same API on another owner");
+        assert!(Arc::ptr_eq(&selected, &a));
+        assert!(find_registered_next(slots.into_iter(), 11, 14, 7).is_none());
+        let mut calls = 0;
+        assert!(remove_registered_next(&a, 11, 13, 7, None, |_| { calls += 1; sys::NV_OK }).is_err());
+        assert_eq!(calls, 0, "missing live object must not issue host REMOVE");
+        assert!(remove_registered_next(&a, 11, 13, 7, Some((4, 19)), |_| { calls += 1; sys::NV_OK }).is_err());
+        assert_eq!(calls, 0, "wrong generation must not issue host REMOVE");
+        assert!(remove_registered_next(&a, 11, 13, 7, Some((3, 20)), |_| { calls += 1; sys::NV_OK }).is_err());
+        assert_eq!(calls, 0, "wrong host object must not issue host REMOVE");
+        assert!(remove_registered_next(&a, 11, 13, 7, Some((3, 19)), |_| {
+            assert!(a.cell.try_lock().is_ok(), "the slot lock must be free during host REMOVE");
+            calls += 1;
+            crate::gspmem::NV_ERR_NOT_SUPPORTED
+        }).is_err());
+        assert_eq!(calls, 1);
+        assert!(a.with(|u| u.next.is_some()).unwrap());
+        assert!(b.with(|u| u.next.is_some()).unwrap());
+        assert!(remove_registered_next(&a, 11, 13, 7, Some((3, 19)), |_| {
+            assert!(a.cell.try_lock().is_ok()); calls += 1; sys::NV_OK
+        }).is_ok());
+        assert_eq!(calls, 2);
+        assert!(a.with(|u| u.next.is_none()).unwrap());
+        assert!(b.with(|u| u.next.is_some()).unwrap(), "equal API on another owner is untouched");
+        assert!(remove_registered_next(&b, 11, 13, 7, Some((3, 19)), |_| {
+            panic!("wrong owner must not issue host REMOVE")
+        }).is_err());
+        assert!(remove_registered_next(&b, 12, 14, 7, Some((3, 19)), |_| {
+            assert!(b.cell.try_lock().is_ok());
+            b.with(|u| u.next.as_mut().unwrap().guest = 0x2000);
+            sys::NV_OK
+        }).is_err(), "a changed pending registration must not be taken");
+        assert!(b.with(|u| u.next.is_some()).unwrap());
+    }
+
     /// KNOWN BUG #1 (Windows step 23): a ring migration of a host channel. Until the host
     /// fetched on the new ring both rings are published and harvested (the host reads the
     /// old USERD up to the deferred method and the new one after it); once its GPGet moved
@@ -7485,6 +8238,7 @@ mod tests {
                 harvested: None,
                 initial_get: 0,
                 api: 0x4000_007e,
+                owner: 0, object: 0, owner_generation: 0, host_object: 0,
                 gpfifo_va: 0x2_2538_0000,
                 since: Instant::now(),
             })),
@@ -7493,14 +8247,14 @@ mod tests {
         assert!(mem.write(old_guest + 0x8c, &6u32.to_le_bytes()));
         assert!(mem.write(new_guest + 0x8c, &0u32.to_le_bytes()));
         assert!(u.pending(&mem));
-        assert_eq!(u.publish(&GpuMem { fb: &mut fb, sys: &mem }), Ok(6));
+        assert_eq!(u.publish(&mut GpuMem { fb: &mut fb, sys: &mem }), Ok(6));
         assert_eq!(u.storage.read_u32(0x8c), 6);
         assert_eq!(u.next.as_ref().unwrap().storage.read_u32(0x8c), 0);
         assert!(!u.pending(&mem));
         // The guest goes on on the new ring before the host reached the method.
         assert!(mem.write(new_guest + 0x8c, &3u32.to_le_bytes()));
         assert!(u.pending(&mem), "new-ring entries are pending");
-        u.publish(&GpuMem { fb: &mut fb, sys: &mem }).unwrap();
+        u.publish(&mut GpuMem { fb: &mut fb, sys: &mem }).unwrap();
         assert_eq!(u.next.as_ref().unwrap().storage.read_u32(0x8c), 3);
         assert_eq!(u.storage.read_u32(0x8c), 6, "the old ring stays where the method is");
         // The host consumed the old ring up to the method: not settled yet.
@@ -7891,17 +8645,136 @@ mod tests {
         assert_eq!(tsg_key_of(&reg, reg.channel(6).unwrap()).0, grp(10, 2, 0x30));
         // Reuse: the same guest TSG joins; a freed TSG's id taken by a new TSG is stale; two
         // live TSGs under one id collide.
-        assert_eq!(tsg_reuse(&reg, (1, 0x30), (1, 0x30)), TsgReuse::Join);
-        assert_eq!(tsg_reuse(&reg, (1, 0x30), (1, 0x31)), TsgReuse::Collision);
+        let generation = reg.tsg_generation((1, 0x30)).unwrap();
+        assert_eq!(tsg_reuse(&reg, (1, 0x30), generation, (1, 0x30)), TsgReuse::Join);
+        assert_eq!(tsg_reuse(&reg, (1, 0x30), generation, (1, 0x31)), TsgReuse::Collision);
         reg.record_free(1, 0x30);
         reg.record_alloc(1, 0x10, 0x32, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(Some(7)));
-        assert_eq!(tsg_reuse(&reg, (1, 0x30), (1, 0x32)), TsgReuse::Stale);
+        assert_eq!(tsg_reuse(&reg, (1, 0x30), generation, (1, 0x32)), TsgReuse::Stale);
         assert_eq!(tsg_key_of_guest(&reg, (1, 0x32)), Some(grp(7, 1, 0x32)));
         assert_eq!(tsg_key_of_guest(&reg, (1, 0x30)), None);
         // Keys sort and print.
         assert!(TsgKey::Grp(1) < TsgKey::Handle(0, 0));
         assert_eq!(TsgKey::Grp(7).to_string(), "grpID 7");
         assert_eq!(TsgKey::Handle(1, 0x30).to_string(), "0x1/0x30");
+    }
+
+    fn timeslice_host(reg: &Registry, guest: (u32, u32)) -> HostTsg {
+        HostTsg { handle: 0x700, vas: (1, 0x20), engine: 1, guest,
+            generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None,
+            gfxp: None, preempt: TsgPreempt::default() }
+    }
+
+    #[test]
+    fn timeslice_latest_revision_precedes_reverse_member_commits_and_rebuild() {
+        let mut reg = registry();
+        let guest = (1, 0x30);
+        reg.record_alloc(1, 0x10, guest.1, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(Some(7)));
+        let first = reg.accept_timeslice(guest, 2000).unwrap();
+        let mut host = timeslice_host(&reg, guest); // build holds no desired snapshot
+        let latest = reg.accept_timeslice(guest, 0).unwrap();
+        assert!(latest.revision > first.revision);
+        let mut calls = Vec::new();
+        for channel in [0x42, 0x41] { // reverse member commit order
+            first_schedule(&mut host, latest.generation, reg.timeslice_desired(guest), channel,
+                |handle, cmd, p| { calls.push((handle, cmd, p.to_vec())); sys::NV_OK }).unwrap();
+        }
+        assert_eq!(calls.iter().map(|c| c.1).collect::<Vec<_>>(),
+            [v::CMD_TSG_SET_TIMESLICE, CMD_GPFIFO_SCHEDULE, CMD_GPFIFO_SCHEDULE]);
+        assert_eq!(calls[0].2, 0u64.to_le_bytes());
+        assert_eq!(host.timeslice_applied, Some(latest));
+        // Host eviction resets only the physical applied state, not guest policy.
+        let mut rebuilt = timeslice_host(&reg, guest);
+        let mut commands = Vec::new();
+        first_schedule(&mut rebuilt, latest.generation, reg.timeslice_desired(guest), 0x43,
+            |_, cmd, _| { commands.push(cmd); sys::NV_OK }).unwrap();
+        assert_eq!(commands, [v::CMD_TSG_SET_TIMESLICE, CMD_GPFIFO_SCHEDULE]);
+        assert_eq!(reg.timeslice_desired(guest), Some(latest));
+    }
+
+    #[test]
+    fn timeslice_host_refusal_retains_policy_and_blocks_first_schedule() {
+        let mut reg = registry();
+        let guest = (1, 0x30);
+        reg.record_alloc(1, 0x10, guest.1, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(Some(7)));
+        let old = reg.accept_timeslice(guest, u64::MAX).unwrap();
+        let mut host = timeslice_host(&reg, guest);
+        host.timeslice_applied = Some(old);
+        let (st, _, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+            v::CMD_TSG_SET_TIMESLICE, &[0; 7], |_, _, _| panic!("invalid payload must not reach host"));
+        assert_eq!(st, sys::NV_ERR_INVALID_ARGUMENT);
+        let (st, _, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+            v::CMD_TSG_SET_TIMESLICE, &0u64.to_le_bytes(), |_, _, _| sys::NV_ERR_INVALID_ARGUMENT);
+        assert_eq!(st, sys::NV_ERR_INVALID_ARGUMENT);
+        assert_eq!(reg.timeslice_desired(guest), Some(old));
+        assert_eq!(host.timeslice_applied, Some(old));
+        host.timeslice_applied = None; // rebuilt host has not applied the accepted request
+        let mut commands = Vec::new();
+        assert!(first_schedule(&mut host, old.generation, reg.timeslice_desired(guest), 0x41,
+            |_, cmd, p| { commands.push(cmd); assert_eq!(p, u64::MAX.to_le_bytes());
+                sys::NV_ERR_INVALID_STATE }).is_err());
+        assert_eq!(commands, [v::CMD_TSG_SET_TIMESLICE]);
+        assert_eq!(host.timeslice_applied, None);
+        assert_eq!(reg.timeslice_desired(guest), Some(old));
+        // Live GET preserves output mutation and even refusal status.
+        let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+            v::CMD_TSG_GET_TIMESLICE, &[0; 8], |_, _, p| {
+                p.copy_from_slice(&77u64.to_le_bytes()); sys::NV_ERR_INVALID_STATE
+            });
+        assert_eq!((st, p), (sys::NV_ERR_INVALID_STATE, 77u64.to_le_bytes().to_vec()));
+        assert_eq!(reg.timeslice_desired(guest), Some(old));
+        // A successful live SET accepts the new exact input at a fresh revision.
+        let (st, _, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+            v::CMD_TSG_SET_TIMESLICE, &0u64.to_le_bytes(), |_, _, _| sys::NV_OK);
+        assert_eq!(st, sys::NV_OK);
+        let accepted = reg.timeslice_desired(guest).unwrap();
+        assert_eq!(accepted.microseconds, 0);
+        assert!(accepted.revision > old.revision);
+        assert_eq!(host.timeslice_applied, Some(accepted));
+        let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+            v::CMD_TSG_GET_TIMESLICE, &[0; 8], |_, _, p| {
+                p.copy_from_slice(&88u64.to_le_bytes()); sys::NV_OK
+            });
+        assert_eq!((st, p), (sys::NV_OK, 88u64.to_le_bytes().to_vec()));
+        assert_eq!(reg.timeslice_desired(guest), Some(accepted));
+    }
+
+    #[test]
+    fn timeslice_reallocation_and_client_free_cannot_reuse_old_host_generation() {
+        let mut reg = registry();
+        let guest = (1, 0x30);
+        for free_client in [false, true] {
+            reg.record_alloc(1, 0x10, guest.1, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(Some(7)));
+            let old = reg.accept_timeslice(guest, 1).unwrap();
+            let mut host = timeslice_host(&reg, guest);
+            reg.record_free(1, if free_client { 1 } else { guest.1 });
+            assert_eq!(reg.timeslice_desired(guest), None);
+            reg.record_alloc(1, 0x10, guest.1, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(Some(7)));
+            assert_eq!(tsg_reuse(&reg, guest, old.generation, guest), TsgReuse::Stale);
+            assert_eq!(reg.timeslice_desired(guest), None);
+            let generation = reg.tsg_generation(guest).unwrap();
+            assert_ne!(generation, old.generation);
+            assert!(first_schedule(&mut host, generation, None, 0x41,
+                |_, _, _| panic!("recycled TSG must not submit any host control")).is_err());
+            let (st, _, _) = control_owned_timeslice(&mut host, &mut reg, guest,
+                v::CMD_TSG_SET_TIMESLICE, &[0; 8], |_, _, _| panic!("stale host TSG"));
+            assert_eq!(st, sys::NV_ERR_INVALID_STATE);
+        }
+        let generation = reg.tsg_generation(guest).unwrap();
+        reg.accept_timeslice(guest, 10);
+        // A direct allocation replacing the tuple also clears policy and stale grpID.
+        reg.record_alloc(1, 0x10, guest.1, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(None));
+        assert_ne!(reg.tsg_generation(guest), Some(generation));
+        assert_eq!(reg.timeslice_desired(guest), None);
+        assert_eq!(reg.tsg_id(guest), None);
+        let generation = reg.tsg_generation(guest).unwrap();
+        reg.accept_timeslice(guest, 99);
+        let gpfifo = crate::fixture::rtx2070().chip.data().channel.gpfifo;
+        reg.record_alloc(1, 0x10, guest.1, gpfifo, &channel_params(10, Some(7)));
+        assert_eq!(reg.tsg(guest), None);
+        assert_eq!(reg.timeslice_desired(guest), None);
+        assert_ne!(reg.tsg_generation(guest), Some(generation));
+        assert_eq!(tsg_reuse(&reg, guest, generation, guest), TsgReuse::Stale);
     }
 
     /// Run P30: the eviction of a TSG's context through its last channel, which never rang,
@@ -8319,6 +9192,67 @@ mod tests {
         assert!(reg.record_free(0xb4, 0xb4).is_empty());
         assert_eq!(reg.vas_root((0xb4, 0xbeef_0300)), None);
         assert!(exclusions_of(&reg, ROOT, size).is_empty());
+    }
+
+    #[test]
+    fn host_vas_and_tsg_follow_surviving_dup_until_last_client_frees() {
+        const ROOT: u64 = 0x1_3567_7000;
+        const OWNER: (u32, u32) = (0xb1, 0x3);
+        const FIRST_HEIR: (u32, u32) = (0xb3, 0xbfef_0001);
+        const LAST_HEIR: (u32, u32) = (0xb4, 0xbeef_0300);
+        let key = TsgKey::Grp(10);
+        // Both freeing the owner's VAS handle and freeing its whole client must
+        // leave the other client's already-built host channel dependencies live.
+        for (freed_object, shadow_only) in [OWNER.1, OWNER.0]
+            .into_iter()
+            .flat_map(|object| [(object, false), (object, true)])
+        {
+            let (mut reg, chid) = dup_vas_world(ROOT);
+            let mut vas = if shadow_only {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(OWNER, HostVas { handle: 0x71, root: ROOT })])
+            };
+            let mut tsgs = BTreeMap::from([(key, HostTsg {
+                handle: 0x72,
+                vas: OWNER,
+                engine: 1,
+                guest: (0xb4, 0x30),
+                generation: reg.tsg_generation((0xb4, 0x30)).unwrap(),
+                timeslice_applied: None,
+                gfxp: None,
+                preempt: TsgPreempt::default(),
+            })]);
+            let plan = reg.vas_rehomes_for_free(OWNER.0, freed_object);
+            assert_eq!(plan, vec![(OWNER, vec![FIRST_HEIR, LAST_HEIR])]);
+            assert_eq!(rekey_host_vas(&mut vas, &mut tsgs, OWNER, plan[0].1[0]), !shadow_only);
+            reg.record_free(OWNER.0, freed_object);
+            assert_eq!(reg.vas_key_of(reg.channel(chid).unwrap()), Some(FIRST_HEIR));
+            assert!(!vas.contains_key(&OWNER));
+            assert_eq!(vas.get(&FIRST_HEIR).map(|v| v.handle), (!shadow_only).then_some(0x71));
+            assert_eq!(tsgs.get(&key).unwrap().vas, FIRST_HEIR);
+            assert_eq!(tsgs.get(&key).unwrap().handle, 0x72);
+            // The production client-free scan must no longer choose the old owner.
+            assert_eq!(vas.keys().filter(|k| k.0 == OWNER.0).count(), 0);
+            assert_eq!(tsgs.values().filter(|t| t.vas == OWNER).count(), 0);
+
+            let plan = reg.vas_rehomes_for_free(FIRST_HEIR.0, FIRST_HEIR.0);
+            assert_eq!(plan, vec![(FIRST_HEIR, vec![LAST_HEIR])]);
+            assert_eq!(rekey_host_vas(&mut vas, &mut tsgs, FIRST_HEIR, plan[0].1[0]), !shadow_only);
+            reg.record_free(FIRST_HEIR.0, FIRST_HEIR.0);
+            assert_eq!(reg.vas_key_of(reg.channel(chid).unwrap()), Some(LAST_HEIR));
+            assert_eq!(vas.get(&LAST_HEIR).map(|v| v.handle), (!shadow_only).then_some(0x71));
+            assert_eq!(tsgs.get(&key).unwrap().vas, LAST_HEIR);
+            assert_eq!(vas.keys().filter(|k| k.0 == FIRST_HEIR.0).count(), 0);
+            assert_eq!(tsgs.values().filter(|t| t.vas == FIRST_HEIR).count(), 0);
+
+            // With no DUP heir, the final client's ordinary teardown must see
+            // the host VAS and TSG under its own key and release them.
+            assert!(reg.vas_rehomes_for_free(LAST_HEIR.0, LAST_HEIR.0).is_empty());
+            assert_eq!(vas.keys().filter(|k| k.0 == LAST_HEIR.0).count(), usize::from(!shadow_only));
+            assert_eq!(tsgs.get(&key).unwrap().vas, LAST_HEIR);
+            assert_eq!(tsgs.values().filter(|t| t.guest.0 == LAST_HEIR.0).count(), 1);
+        }
     }
 
     /// The owner freed last (the channels' client first): the behaviour before the re-home.
@@ -9131,6 +10065,200 @@ mod tests {
         }
         assert!(p[56..88].iter().all(|byte| *byte == 0), "unused and CPU-pointer fields stay zero");
         assert!(p[92..].iter().all(|byte| *byte == 0), "CILP and routing fields stay zero");
+    }
+
+    #[derive(Default)]
+    struct GfxpCleanupFake {
+        idle_status: u32,
+        bind_status: u32,
+        get_status: u32,
+        mode: u32,
+        release_error: bool,
+        calls: Vec<(&'static str, u32)>,
+        slots_returned: usize,
+    }
+
+    impl GfxpCleanupHost for GfxpCleanupFake {
+        fn idle(&mut self, channel: u32) -> u32 {
+            self.calls.push(("idle", channel));
+            self.idle_status
+        }
+
+        fn bind_wfi(&mut self, tsg: u32) -> u32 {
+            self.calls.push(("bind", tsg));
+            self.bind_status
+        }
+
+        fn mode(&mut self, channel: u32) -> (u32, u32) {
+            self.calls.push(("get", channel));
+            (self.get_status, self.mode)
+        }
+
+        fn release(&mut self, owned: &mut OwnedGfxp) -> Result<(), String> {
+            self.calls.push(("release", owned.slot as u32));
+            assert!(!owned.bind_attempted, "release requires verified detach or no attempted bind");
+            assert!(!owned.bound);
+            // A partial unmap succeeded, but freeing its virtual object can fail.
+            owned.buffers[0].mapped = false;
+            if self.release_error {
+                return Err("injected virtual free failure".into());
+            }
+            owned.buffers.clear();
+            self.slots_returned += 1;
+            Ok(())
+        }
+    }
+
+    fn gfxp_cleanup_fixture() -> OwnedGfxp {
+        OwnedGfxp {
+            slot: 3,
+            bind_attempted: true,
+            bound: true,
+            quarantined: false,
+            buffers: vec![OwnedGfxpBuffer {
+                virtual_handle: Some(0x44), va: 0x10000, len: 0x2000, mapped: true,
+            }],
+        }
+    }
+
+    fn assert_gfxp_backing_retained(host: &GfxpCleanupFake, owned: &OwnedGfxp) {
+        assert!(owned.quarantined);
+        assert!(owned.bind_attempted);
+        assert_eq!(owned.slot, 3);
+        assert_eq!(owned.buffers.len(), 1);
+        assert_eq!(owned.buffers[0].virtual_handle, Some(0x44));
+        assert!(owned.buffers[0].mapped);
+        assert_eq!(host.slots_returned, 0);
+        assert!(host.calls.iter().all(|(op, _)| *op != "release"));
+    }
+
+    #[test]
+    fn gfxp_attach_failure_retains_backing_until_detach_and_get_confirm_wfi() {
+        for (bind_status, get_status, mode, calls) in [
+            (0x51, 0, 0, vec![("bind", 0x22)]),
+            (0, 0x51, 0, vec![("bind", 0x22), ("get", 0x33)]),
+            (0, 0, 1, vec![("bind", 0x22), ("get", 0x33)]),
+        ] {
+            let mut host = GfxpCleanupFake { bind_status, get_status, mode, ..Default::default() };
+            let mut owned = gfxp_cleanup_fixture();
+            owned.bound = false; // The original BIND/GET failed: its effects are uncertain.
+            assert!(cleanup_gfxp(&mut host, 0x22, Some(0x33), false, &mut owned).is_err());
+            assert_eq!(host.calls, calls);
+            assert_gfxp_backing_retained(&host, &owned);
+        }
+    }
+
+    #[test]
+    fn gfxp_token_failure_requires_idle_before_detach_or_release() {
+        // The same gate used after SCHEDULE succeeds and GET_WORK_SUBMIT_TOKEN fails.
+        for (idle_status, bind_status, get_status, mode, calls) in [
+            (0x51, 0, 0, 0, vec![("idle", 0x33)]),
+            (0, 0x51, 0, 0, vec![("idle", 0x33), ("bind", 0x22)]),
+            (0, 0, 0x51, 0, vec![("idle", 0x33), ("bind", 0x22), ("get", 0x33)]),
+            (0, 0, 0, 1, vec![("idle", 0x33), ("bind", 0x22), ("get", 0x33)]),
+        ] {
+            let mut host = GfxpCleanupFake { idle_status, bind_status, get_status, mode, ..Default::default() };
+            let mut owned = gfxp_cleanup_fixture();
+            assert!(cleanup_gfxp(&mut host, 0x22, Some(0x33), true, &mut owned).is_err());
+            assert_eq!(host.calls, calls);
+            assert_gfxp_backing_retained(&host, &owned);
+        }
+        let mut host = GfxpCleanupFake::default();
+        let mut owned = gfxp_cleanup_fixture();
+        cleanup_gfxp(&mut host, 0x22, Some(0x33), true, &mut owned).unwrap();
+        assert_eq!(host.calls, [("idle", 0x33), ("bind", 0x22), ("get", 0x33), ("release", 3)]);
+        assert_eq!(host.slots_returned, 1);
+        assert!(owned.buffers.is_empty());
+    }
+
+    #[test]
+    fn gfxp_cleanup_without_live_channel_cannot_invent_a_successful_get() {
+        let mut host = GfxpCleanupFake::default();
+        let mut owned = gfxp_cleanup_fixture();
+        assert!(cleanup_gfxp(&mut host, 0x22, None, false, &mut owned).is_err());
+        assert!(host.calls.is_empty());
+        assert_gfxp_backing_retained(&host, &owned);
+    }
+
+    #[test]
+    fn gfxp_partial_release_keeps_the_remaining_ledger_and_slot_for_retry() {
+        let mut host = GfxpCleanupFake { release_error: true, ..Default::default() };
+        let mut owned = gfxp_cleanup_fixture();
+        assert!(cleanup_gfxp(&mut host, 0x22, Some(0x33), false, &mut owned).is_err());
+        assert!(owned.quarantined);
+        assert!(!owned.bind_attempted, "detach was verified before the partial release");
+        assert!(!owned.bound);
+        assert_eq!(owned.buffers[0].virtual_handle, Some(0x44));
+        assert!(!owned.buffers[0].mapped);
+        assert_eq!(host.slots_returned, 0);
+        host.release_error = false;
+        host.calls.clear();
+        // Once detached, a failed release can finish without rediscovering a channel.
+        cleanup_gfxp(&mut host, 0x22, None, false, &mut owned).unwrap();
+        assert_eq!(host.calls, [("release", 3)]);
+        assert_eq!(host.slots_returned, 1);
+        assert!(owned.buffers.is_empty());
+    }
+
+    #[test]
+    fn gfxp_mapping_failure_before_bind_releases_without_a_detach_call() {
+        let mut host = GfxpCleanupFake::default();
+        let mut owned = gfxp_cleanup_fixture();
+        owned.bind_attempted = false;
+        owned.bound = false;
+        cleanup_gfxp(&mut host, 0x22, None, false, &mut owned).unwrap();
+        assert_eq!(host.calls, [("release", 3)]);
+        assert_eq!(host.slots_returned, 1);
+    }
+
+    #[test]
+    fn gfxp_channel_quarantine_survives_successful_buffer_cleanup_and_promotion() {
+        let slot = Arc::new(UserdSlot {
+            cell: Mutex::new(UserdCell { userd: None, ready: true }),
+        });
+        let mut channel = HostChannel {
+            generation: 1,
+            handle: 0x33,
+            tsg: TsgKey::Handle(1, 2),
+            token: 0,
+            objects: Vec::new(),
+            engine_map: BTreeMap::new(),
+            pages: Vec::new(),
+            created: Instant::now(),
+            doorbells: 0,
+            shadow_root: Some(0x1000),
+            fwd_put: None,
+            fwd_unwaited: 0,
+            userd: Some(slot.clone()),
+            context_ready: true,
+            cleanup_quarantined: false,
+            rc_page: None,
+            gr_capture: None,
+            gr_capture_incomplete: None,
+        };
+        // Ordinary successful cleanup preserves the existing publication state.
+        let prior = channel.quarantine_cleanup();
+        assert!(!channel.context_ready);
+        assert!(!slot.cell().ready);
+        channel.restore_after_cleanup(prior);
+        assert!(channel.context_ready);
+        assert!(slot.cell().ready);
+
+        // A failed build first enters permanent channel quarantine. A later
+        // engine-object free may successfully detach and remove OwnedGfxp entirely.
+        channel.quarantine_cleanup();
+        let prior = channel.quarantine_cleanup();
+        let mut host = GfxpCleanupFake::default();
+        let mut owned = gfxp_cleanup_fixture();
+        cleanup_gfxp(&mut host, 0x22, Some(channel.handle), true, &mut owned).unwrap();
+        assert!(owned.buffers.is_empty());
+        assert_eq!(host.slots_returned, 1);
+        drop(owned);
+        channel.restore_after_cleanup(prior);
+        channel.set_context_ready(true); // The shared promotion/publication guard.
+        assert!(channel.cleanup_quarantined);
+        assert!(!channel.context_ready);
+        assert!(!slot.cell().ready, "the USERD poller must stay disabled too");
     }
 
     #[test]

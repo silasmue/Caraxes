@@ -33,6 +33,7 @@ SERVER = pathlib.Path(os.environ.get('CH_SERVER', str(S / 'P43-build/vfio-user-n
 FB_MIB = int(os.environ.get('CH_FB_MIB', '4096'))
 MEM_GIB = int(os.environ.get('CH_MEM_GIB', '8'))
 VRAM_NEED_MIB = FB_MIB + 1536
+SCORED = os.environ.get('CH_SCORED', '0') == '1'
 env = {k: v for k, v in os.environ.items() if not k.startswith(('CARAXES_', 'WIN_'))}
 # CH_BIN: another Cloud Hypervisor binary (run-ch-gpu.sh WIN_CH), e.g. a fork build with a fix.
 if os.environ.get('CH_BIN'):
@@ -59,6 +60,20 @@ for kv in os.environ.get('CH_DEV_EXTRA', '').split():
     k, v = kv.split('=', 1)
     DEV[k] = v
 
+# A scored run retains GPU behavior and removes investigation overhead. Instrumented
+# runs remain the default; collect latency/trap distributions in a separate run.
+if SCORED:
+    # Default off; CH_DEV_EXTRA="CARAXES_DLOCK_STATS=1" permits a same-binary A/B
+    # with detailed lock statistics alone. Other scored diagnostics stay off.
+    DEV.setdefault('CARAXES_DLOCK_STATS', '0')
+    for key in ('CARAXES_PROFILE', 'CARAXES_GR_CAPTURE', 'CARAXES_LAUNCH_TIMING',
+                'CARAXES_SEMAPHORE_DIAG', 'CARAXES_TRACE_ACCESSES',
+                'CARAXES_MIRROR_DIAG', 'CARAXES_SHADOW_CHANNEL_DIAG',
+                'CARAXES_DEFERRED_API_CAPTURE', 'CARAXES_DUMP_KERNEL'):
+        DEV[key] = '0'
+    DEV.pop('CARAXES_RECORD_HOST', None)
+    DEV['WIN_GPU_TRACE'] = '0'
+
 
 def die(msg):
     sys.exit(f'ERROR: {msg}')
@@ -81,7 +96,7 @@ def ssh_user():
 
 def ssh(script, timeout=600, check=False):
     r = subprocess.run(['ssh', *ssh_base(), f'{ssh_user()}@{GUEST_IP}', script], capture_output=True,
-                       text=True, timeout=timeout)
+                       text=True, encoding='utf-8', errors='replace', timeout=timeout)
     if check and r.returncode:
         die(f'ssh exit {r.returncode}: {r.stderr.strip()[:300]}')
     return r
@@ -207,9 +222,12 @@ def start(name, gpu=True):
     out.mkdir(exist_ok=False)
     e = dict(env, WIN_CH_SERIAL=str(out / 'serial.log'))
     st = {'epoch': int(time.time()), 'hypervisor': 'cloud-hypervisor', 'gpu': gpu, 'mem_gib': MEM_GIB,
+          'scored': SCORED,
           'dmesg_lines': len(dmesg()), 'uptime': uptime()}
     if gpu:
-        e.update(DEV, WIN_GPU_SERVER=str(SERVER), CARAXES_RECORD_HOST=str(out / 'host-controls.tsv'))
+        e.update(DEV, WIN_GPU_SERVER=str(SERVER))
+        if not SCORED:
+            e['CARAXES_RECORD_HOST'] = str(out / 'host-controls.tsv')
         st.update(binary=SERVER.name, sha256=hashlib.sha256(SERVER.read_bytes()).hexdigest())
         src = SERVER.parent / 'source.json'
         if src.exists():
@@ -226,9 +244,10 @@ def start(name, gpu=True):
             subprocess.run([str(HERE / 'gpu-up-host.sh')], env=e, stdout=f, stderr=subprocess.STDOUT, check=True,
                            start_new_session=True)
         st['win_device_pid'] = int((S / 'gpu.pid').read_text())
-        # The device removes a stale display-ctl when it starts; arm the automatic scanout
-        # dump now (window 0's new frames, at most one per 3 s, the last 10 kept).
-        (S / 'display-ctl').write_text('dump auto\n')
+        # Automatic scanout snapshots are diagnostic work, excluded from scored runs.
+        # The device removes a stale display-ctl when it starts.
+        if not SCORED:
+            (S / 'display-ctl').write_text('dump auto\n')
     with (out / 'ch.log').open('w') as f:
         p = subprocess.Popen([str(HERE / 'run-ch-gpu.sh')], env=e, stdout=f, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True)
@@ -322,7 +341,7 @@ def pack(script, args, tag, wait_s, user=None):
     wrapper = rf'''$ErrorActionPreference = "Stop"
 Remove-Item -Force -ErrorAction SilentlyContinue {base}-exit.txt
 $a = @("-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File","{base}.ps1"{("," + arglist) if args else ""})
-$p = Start-Process powershell.exe -ArgumentList $a -PassThru -RedirectStandardOutput {base}-out.txt -RedirectStandardError {base}-err.txt
+$p = Start-Process powershell.exe -ArgumentList $a -WindowStyle Hidden -PassThru -RedirectStandardOutput {base}-out.txt -RedirectStandardError {base}-err.txt
 $null = $p.Handle
 if (-not $p.WaitForExit({wait_s * 1000})) {{ $p.Kill(); $r = "PROBE_TIMEOUT {wait_s} s" }} else {{ $r = "PROBE_EXIT=" + $p.ExitCode }}
 Set-Content -Encoding ascii {base}-exit.txt $r
@@ -333,7 +352,7 @@ Set-Content -Encoding ascii {base}-exit.txt $r
     os.unlink(t.name)
     prin = (f"New-ScheduledTaskPrincipal -UserId '{user}' -LogonType Interactive -RunLevel Limited" if user
             else "New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest")
-    r = ssh(rf'''$act = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File {base}-run.ps1'
+    r = ssh(rf'''$act = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File {base}-run.ps1'
 $prin = {prin}
 $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds {wait_s + 120}) -AllowStartIfOnBatteries
 Register-ScheduledTask -Force -TaskName caraxes-{tag} -Action $act -Principal $prin -Settings $set | Out-Null

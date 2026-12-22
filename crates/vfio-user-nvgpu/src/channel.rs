@@ -549,13 +549,9 @@ impl Channel {
     }
 }
 
-/// The device clock's epoch: one per device process, the base of `NV_PTIMER_TIME_0/1`,
-/// the usermode TIME_0/1, semaphore timestamps, the time correlation, and the display
-/// engine's vblank clock and notifier timestamps (display/engine.rs), so every time the
-/// guest reads or finds in memory is on one base. A function-level reset does not restart
-/// it: the RM sets PTIMER to the wall-clock time before every GSP boot
-/// (`kernel_gsp.c:5677-5682`, `tmrSetCurrentTime_GV100`, timer_gv100.c:47-72), so on the
-/// card the timer never goes back across a reset either.
+/// Logical GSP OS and interval clock epoch, kept across function reset. Pure
+/// emulation also uses it for GPU time; host execution selects a private physical
+/// GPU timer through `Registry::gpu_clock` without changing this logical epoch.
 pub fn device_epoch() -> std::time::Instant {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     *EPOCH.get_or_init(std::time::Instant::now)
@@ -578,6 +574,20 @@ pub struct SoftwareEvent {
 /// `NV01_DEVICE_0`.
 const NV01_DEVICE_0_CLASS: u32 = 0x80;
 
+/// An accepted guest request; application to a physical TSG is tracked separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimesliceRequest {
+    pub generation: u64,
+    pub revision: u64,
+    pub microseconds: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TsgPolicy {
+    generation: u64,
+    desired: Option<TimesliceRequest>,
+}
+
 pub struct Registry {
     /// The chip's channel, copy and UVM software classes.
     classes: ChannelClasses,
@@ -597,6 +607,7 @@ pub struct Registry {
     /// g_kernel_channel_group_nvoc.h:123-129; set at kernel_channel_group_api.c:442-455,
     /// honoured by the GSP build at :273-285), by (hClient, hTsg).
     tsg_ids: BTreeMap<(u32, u32), u32>,
+    tsg_policy: BTreeMap<(u32, u32), TsgPolicy>,
     /// (hClient, hCtxShare) → hVASpace (`FERMI_CONTEXT_SHARE_A`): GR channels name their
     /// VAS only through their context share (cuda-lookahead.md §5 item 2).
     ctxshares: BTreeMap<(u32, u32), u32>,
@@ -630,11 +641,12 @@ pub struct Registry {
     client_share: BTreeMap<u32, u32>,
     /// ChID → channel.
     channels: BTreeMap<u32, Channel>,
-    /// Last generation assigned to an accepted channel allocation.
-    channel_generation: u64,
-    /// Device clock base for semaphore timestamps: [`device_epoch`], shared with PTIMER
-    /// and the display engine and kept across a function-level reset.
+    /// Last generation assigned to an accepted channel or TSG allocation.
+    allocation_generation: u64,
+    /// Logical GSP CPU/display-interval epoch, preserved across function reset.
+    /// GPU timestamps select `gpu_clock` separately during host execution.
     start: Option<std::time::Instant>,
+    gpu_clock: Option<crate::gpuclock::GpuClock>,
     pub doorbells: u64,
     /// TLB invalidates the software executor ran into (`MEM_OP` MMU_TLB_INVALIDATE):
     /// the page directory (`None`: all), for the host mirrors of the same page
@@ -698,6 +710,7 @@ impl Registry {
             server_pdes: BTreeMap::new(),
             tsgs: BTreeMap::new(),
             tsg_ids: BTreeMap::new(),
+            tsg_policy: BTreeMap::new(),
             ctxshares: BTreeMap::new(),
             aliases: BTreeMap::new(),
             promoted: BTreeMap::new(),
@@ -707,8 +720,9 @@ impl Registry {
             client_device: BTreeMap::new(),
             client_share: BTreeMap::new(),
             channels: BTreeMap::new(),
-            channel_generation: 0,
+            allocation_generation: 0,
             start: Some(device_epoch()),
+            gpu_clock: None,
             doorbells: 0,
             tlb_invalidates: Vec::new(),
             memop_hold: None,
@@ -1265,6 +1279,23 @@ impl Registry {
         self.channels.get_mut(&chid)
     }
 
+    /// Whether submitted software work has finished. Unrung guest stores are not a
+    /// submission; GSP's idle RPC additionally reads the current USERD pointers.
+    pub fn software_channel_idle(&self, chid: u32) -> Option<bool> {
+        let ch = self.channels.get(&chid)?;
+        if ch.mirrored {
+            return None;
+        }
+        Some(
+            !ch.software_failed
+                && ch.resume.is_none()
+                && ch.acquire_wait.is_none()
+                && !ch.budget_stop
+                && ch.deferred.is_none()
+                && ch.gp_get == ch.gp_put_seen % ch.gpfifo_entries.max(1),
+        )
+    }
+
     /// The channel and its USERD GPPut as the guest published it, when both are known. A
     /// USERD in VRAM is read through the FB store's watched copy (`FakeFb::watched_dword`,
     /// a map lookup after the first read); one in guest RAM is read directly.
@@ -1301,7 +1332,10 @@ impl Registry {
         // Only the token-less ioeventfd reader compares against `gp_put_seen` (`pending`),
         // and it excludes the token pool (main.rs): with the pool on, the fast ring path
         // (launch.rs `FAST_ENV`) spares the read, an uncached one for a USERD in the pool.
-        if crate::launch::fast() && self.tokens.is_some() {
+        if crate::launch::fast()
+            && self.tokens.is_some()
+            && self.channels.get(&chid).is_some_and(|ch| ch.mirrored)
+        {
             return;
         }
         if let Some((_, gp_put)) = self.gp_put_of(mem, chid) {
@@ -1314,6 +1348,70 @@ impl Registry {
     /// `(hVASpace, engineType)` of a guest TSG.
     pub fn tsg(&self, key: (u32, u32)) -> Option<(u32, u32)> {
         self.tsgs.get(&key).copied()
+    }
+
+    /// Retire only the old owned allocation and its children. The generation check
+    /// preserves a replacement already installed by another allocation path.
+    pub fn retire_tsg_allocation(&mut self, key: (u32, u32), generation: u64) -> bool {
+        if self.tsg_policy.get(&key).is_none_or(|p| p.generation != generation) {
+            return false;
+        }
+        self.retire_owned_channels(key.0, key.1, false);
+        self.tsgs.remove(&key);
+        self.tsg_ids.remove(&key);
+        self.tsg_policy.remove(&key);
+        self.promoted.remove(&key);
+        self.retain_live_preemption();
+        self.set_b_changed();
+        true
+    }
+
+    // Shared by real FREE and accepted TSG replacement. Replacement always uses
+    // object scope, even if an unusual guest tuple has hObject == hClient.
+    fn retire_owned_channels(&mut self, h_client: u32, h_object: u32, all: bool) {
+        let owned = |c: &Channel| c.h_client == h_client
+            && (all || c.h_object == h_object || c.h_parent == h_object);
+        if let Some(pool) = self.tokens.as_mut() {
+            for c in self.channels.values().filter(|c| owned(c)) {
+                pool.release(c.chid);
+            }
+        }
+        self.channels.retain(|_, c| !owned(c));
+    }
+
+    fn retain_live_preemption(&mut self) {
+        if !self.preempt.is_empty() {
+            let (tsgs, channels) = (&self.tsgs, &self.channels);
+            self.preempt.retain(|k| tsgs.contains_key(k)
+                || channels.values().any(|c| (c.h_client, c.h_object) == *k));
+        }
+    }
+
+    /// Identity of the current owned TSG, or a bare channel's internal TSG.
+    pub fn tsg_generation(&self, key: (u32, u32)) -> Option<u64> {
+        let key = self.resolve(key);
+        self.tsg_policy.get(&key).map(|p| p.generation).or_else(|| {
+            self.channels.values().find(|c| (c.h_client, c.h_object) == key
+                && !self.tsgs.contains_key(&(c.h_client, c.h_parent))).map(|c| c.generation)
+        })
+    }
+
+    pub fn timeslice_desired(&self, key: (u32, u32)) -> Option<TimesliceRequest> {
+        self.tsg_policy.get(&self.resolve(key))?.desired
+    }
+
+    /// Commit only an accepted SET; host refusal leaves both desired and revision intact.
+    pub fn accept_timeslice(&mut self, key: (u32, u32), microseconds: u64) -> Option<TimesliceRequest> {
+        let key = self.resolve(key);
+        let p = self.tsg_policy.get_mut(&key)?;
+        let request = TimesliceRequest {
+            generation: p.generation,
+            revision: p.desired.map_or(1, |r| r.revision.checked_add(1)
+                .expect("TSG timeslice revision exhausted")),
+            microseconds,
+        };
+        p.desired = Some(request);
+        Some(request)
     }
 
     /// The channel's VAS key as the registry resolves it (through DUP aliases), with
@@ -1517,9 +1615,28 @@ impl Registry {
         self.start
     }
 
-    /// Nanoseconds of the device clock (semaphore timestamps, usermode TIME_0/1).
+    /// Logical GSP OS time in ns. GPU timestamps use `gpu_now_ns`.
     pub fn now_ns(&self) -> u64 {
         self.start.map_or(0, |s| s.elapsed().as_nanos() as u64)
+    }
+
+    /// GPU timestamps use the physical timer with host execution; GSP OS time
+    /// continues to use `now_ns`. The provider survives function reset.
+    pub fn gpu_now_ns(&self) -> u64 {
+        self.gpu_clock.as_ref().map_or_else(|| self.now_ns(), |c| c.now_ns())
+    }
+
+    pub fn uses_physical_gpu_clock(&self) -> bool {
+        self.gpu_clock.as_ref().is_some_and(|clock| clock.is_physical())
+    }
+
+    pub fn gpu_clock(&self) -> crate::gpuclock::GpuClock {
+        self.gpu_clock.clone().unwrap_or_else(||
+            crate::gpuclock::GpuClock::emulated(self.start.unwrap_or_else(device_epoch)))
+    }
+
+    pub fn set_gpu_clock(&mut self, clock: crate::gpuclock::GpuClock) {
+        self.gpu_clock = Some(clock);
     }
 
     /// Record an allocation of one of the classes this module cares about.
@@ -1532,6 +1649,11 @@ impl Registry {
         h_class: u32,
         params: &[u8],
     ) -> Option<String> {
+        // Retire an old TSG and its members before installing any replacement.
+        // New channel/TSG allocations below must survive post-allocation cleanup.
+        if let Some(generation) = self.tsg_policy.get(&(h_client, h_object)).map(|p| p.generation) {
+            self.retire_tsg_allocation((h_client, h_object), generation);
+        }
         match h_class {
             NV01_DEVICE_0_CLASS => {
                 // A client handle can be reused after FREE. Every new device allocation
@@ -1579,6 +1701,12 @@ impl Registry {
                 let vas = rd32(params, TSG_HVASPACE);
                 let engine = rd32(params, TSG_ENGINE_TYPE);
                 self.tsgs.insert((h_client, h_object), (vas, engine));
+                self.allocation_generation = self.allocation_generation.checked_add(1)
+                    .expect("allocation generation exhausted");
+                self.tsg_policy.insert((h_client, h_object), TsgPolicy {
+                    generation: self.allocation_generation, desired: None,
+                });
+                self.tsg_ids.remove(&(h_client, h_object));
                 // 615 appends internalFlags (28 bytes; 610 has 20 and no such field).
                 let grp = crate::ver::layouts()
                     .tsg_internal_flags
@@ -1595,8 +1723,8 @@ impl Registry {
                 ))
             }
             c if c == self.classes.gpfifo => {
-                self.channel_generation = self
-                    .channel_generation
+                self.allocation_generation = self
+                    .allocation_generation
                     .checked_add(1)
                     .expect("channel generation exhausted");
                 let flags = rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_flags);
@@ -1636,7 +1764,7 @@ impl Registry {
                     mirrored: false,
                     stopped: false,
                     chid,
-                    generation: self.channel_generation,
+                    generation: self.allocation_generation,
                     engine_type: rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_engineType),
                     alloc_flags: flags,
                     gpfifo_va: rd64(
@@ -1863,15 +1991,6 @@ impl Registry {
         if !all {
             notes.extend(self.retain_device_default(h_client, h_object));
         }
-        let parent_gone = |c: &Channel| {
-            c.h_client == h_client && (all || c.h_object == h_object || c.h_parent == h_object)
-        };
-        // A freed channel gives its doorbell token back (docs/caraxes/doorbell-token-pool.md).
-        if let Some(pool) = self.tokens.as_mut() {
-            for c in self.channels.values().filter(|c| parent_gone(c)) {
-                pool.release(c.chid);
-            }
-        }
         // Freeing a TSG owns and tears down its child channels. An engine-object FREE
         // removes only that exact client-scoped handle from its owning live channel.
         for c in self
@@ -1885,19 +2004,15 @@ impl Registry {
                 c.engine_objects.remove(i);
             }
         }
-        self.channels.retain(|_, c| !parent_gone(c));
+        self.retire_owned_channels(h_client, h_object, all);
         self.tsgs
             .retain(|(c, h), _| *c != h_client || !(all || *h == h_object));
         self.tsg_ids
             .retain(|(c, h), _| *c != h_client || !(all || *h == h_object));
+        self.tsg_policy
+            .retain(|(c, h), _| *c != h_client || !(all || *h == h_object));
         // A preemption request lives as long as its guest TSG or bare channel.
-        if !self.preempt.is_empty() {
-            let (tsgs, channels) = (&self.tsgs, &self.channels);
-            self.preempt.retain(|k| {
-                tsgs.contains_key(k)
-                    || channels.values().any(|c| (c.h_client, c.h_object) == *k)
-            });
-        }
+        self.retain_live_preemption();
         self.vaspaces
             .retain(|(c, h), _| *c != h_client || !(all || *h == h_object));
         let live = &self.vaspaces;
@@ -1987,21 +2102,10 @@ impl Registry {
     /// shadow re-sync mapped over the host's GR context (31 refused fixed VA allocations per
     /// teardown; docs/research/va-alloc-bursts-2026-09-26.md).
     fn rehome_duplicated_vas(&mut self, h_client: u32, h_object: u32) -> Vec<String> {
-        let all = h_client == h_object;
-        let freed = |k: &(u32, u32)| k.0 == h_client && (all || k.1 == h_object);
-        let owners: Vec<(u32, u32)> = self.vaspaces.keys().copied().filter(freed).collect();
+        let rehomes = self.vas_rehomes_for_free(h_client, h_object);
         let mut notes = Vec::new();
-        for old in owners {
-            // `record_dup` stores the resolved source, so an alias names its VAS directly.
-            let heirs: Vec<(u32, u32)> = self
-                .aliases
-                .iter()
-                .filter(|(d, s)| **s == old && !freed(d))
-                .map(|(d, _)| *d)
-                .collect();
-            let Some(&heir) = heirs.first() else {
-                continue;
-            };
+        for (old, heirs) in rehomes {
+            let heir = heirs[0];
             self.set_b_changed();
             self.aliases.remove(&heir);
             for d in &heirs[1..] {
@@ -2038,6 +2142,32 @@ impl Registry {
             ));
         }
         notes
+    }
+
+    /// The surviving DUP handles that keep each freed VAS alive. The mirror and registry
+    /// must choose the same first heir before either changes its ownership keys.
+    pub(crate) fn vas_rehomes_for_free(
+        &self,
+        h_client: u32,
+        h_object: u32,
+    ) -> Vec<((u32, u32), Vec<(u32, u32)>)> {
+        let all = h_client == h_object;
+        let freed = |k: &(u32, u32)| k.0 == h_client && (all || k.1 == h_object);
+        self.vaspaces
+            .keys()
+            .copied()
+            .filter(freed)
+            .filter_map(|old| {
+                // `record_dup` stores the resolved source, so an alias names its VAS directly.
+                let heirs: Vec<_> = self
+                    .aliases
+                    .iter()
+                    .filter(|(d, s)| **s == old && !freed(d))
+                    .map(|(d, _)| *d)
+                    .collect();
+                (!heirs.is_empty()).then_some((old, heirs))
+            })
+            .collect()
     }
 
     /// The ChID of guest channel `(h_client, h_channel)`, if recorded.
@@ -2388,7 +2518,7 @@ impl Registry {
     /// Consume the channel's GPFIFO from GPGet up to GPPut.
     fn run(&mut self, mem: &mut GpuMem, chid: u32) -> Vec<String> {
         let mut notes = Vec::new();
-        let now = self.now_ns();
+        let now = self.gpu_now_ns();
         let classes = self.classes;
         let Some(root) = self.channels.get(&chid).and_then(|c| self.root_of(c)) else {
             notes.push(format!("chid {chid}: VAS root unknown, nothing run"));
@@ -2418,6 +2548,9 @@ impl Registry {
             notes.push(format!("chid {chid}: USERD {userd:?} unreadable"));
             return notes;
         };
+        // The software idle predicate follows the put actually consumed by this run,
+        // including clock-driven retries that do not pass through note_rung.
+        ch.gp_put_seen = gp_put;
         let entries = ch.gpfifo_entries.max(1);
         let mut guard = 0u32;
         let mut held = false;
@@ -4804,6 +4937,7 @@ mod tests {
             if reg.blocked_software_channels().is_empty() {
                 break;
             }
+            assert_eq!(reg.software_channel_idle(9), Some(false), "sliced CE work is not idle");
             assert_eq!(
                 sys.read_u32(0x4000_1004),
                 Some(0),
@@ -4813,6 +4947,7 @@ mod tests {
             assert!(runs < 64, "never finished");
         }
         assert!(runs > 1, "the fill was not sliced");
+        assert_eq!(reg.software_channel_idle(9), Some(true));
         assert!(ce_slices_pending());
         assert_eq!(sys.read_u32(0x4000_1004), Some(1));
         assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 1);
@@ -5318,6 +5453,7 @@ mod tests {
         let (mut fb, sys, path, mut reg) = software_fixture("ce-acquire-recheck", &pb);
         reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9);
         assert_eq!(reg.blocked_software_channels(), vec![9]);
+        assert_eq!(reg.software_channel_idle(9), Some(false));
         assert_eq!(
             reg.channel(9).and_then(|c| c.acquire_wait).map(|w| (w.va, w.payload, w.op)),
             Some((0x1000_9000, 7, AcquireOp::Geq))
@@ -5330,6 +5466,7 @@ mod tests {
         reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9);
         assert!(reg.blocked_software_channels().is_empty());
         assert_eq!(reg.channel(9).and_then(|c| c.acquire_wait), None);
+        assert_eq!(reg.software_channel_idle(9), Some(true));
         assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 1);
         std::fs::remove_file(path).ok();
     }
@@ -5853,6 +5990,8 @@ mod tests {
     fn uvm_style_pushes_execute() {
         let (mut fb, sys, path, _root) = world("channel");
         let mut reg = Registry::new(classes());
+        let (clock, _) = crate::gpuclock::GpuClock::for_test(1_791_558_986_000_000_000);
+        reg.set_gpu_clock(clock);
         // A VAS whose root arrives by COPY_SERVER_RESERVED_PDES, a TSG, a channel.
         reg.record_alloc(1, 0x10, 0x20, FERMI_VASPACE_A, &[]);
         let mut pdes = vec![0u8; 40 + 24 * 6];
@@ -5926,7 +6065,7 @@ mod tests {
         assert_eq!(sys.read_u32(0x4000_1000), Some(7));
         assert_eq!(mem.read_u32(Target::Fb(0x101000)), Some(7));
         assert_eq!(sys.read_u32(0x4000_2000), Some(0x55));
-        assert_ne!(sys.read_u64(0x4000_2008), Some(0));
+        assert_eq!(sys.read_u64(0x4000_2008), Some(1_791_558_986_000_000_000));
         assert_eq!(mem.read_u32(Target::Fb(0x20_0000 + USERD_GP_GET)), Some(2));
         let ch = reg.channels().next().unwrap();
         assert_eq!(ch.entries_done, 2);

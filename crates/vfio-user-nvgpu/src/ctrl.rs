@@ -60,6 +60,12 @@ pub struct Answer {
     pub note: String,
 }
 
+/// A reached host forwarding leaf either returns an answer or retains its continuation.
+pub enum ControlFlow {
+    Deferred(crate::nvml::DeferredLegacy),
+    Failed(String),
+}
+
 impl Answer {
     fn ok(params: Vec<u8>, label: &'static str, note: impl Into<String>) -> Self {
         Answer {
@@ -126,9 +132,9 @@ fn diagnostic_push_methods(
             1,
         ),
         // Legacy incrementing/non-incrementing formats: TERT_OP must be zero,
-        // The reference decoder's COUNT is 27:18 and ADDRESS is the byte-aligned 12:2 field.
+        // C46F COUNT_OLD is 28:18 and ADDRESS_OLD is the byte-aligned 12:2 field.
         0 | 2 if sec_op == 2 || (hdr >> 16) & 3 == 0 => (
-            ((hdr >> 18) & 0x3FF) as usize,
+            ((hdr >> 18) & 0x7FF) as usize,
             ((hdr >> 13) & 7) as usize,
             hdr & 0x1FFC,
             if sec_op == 0 { 2 } else { 0 },
@@ -173,6 +179,8 @@ fn diagnostic_push_methods(
 
 /// What the device knows about the guest's objects and the addresses it was given.
 pub struct Dispatcher {
+    /// Normal RPC trace descriptions/fingerprints. Standalone dispatchers retain diagnostics.
+    pub(crate) rpc_diagnostics: bool,
     host: Option<Box<dyn HostRm>>,
     /// The chip's tables (engines, interrupts, memsys, ...).
     chip: &'static ChipData,
@@ -319,7 +327,6 @@ pub fn route_token(reg: &crate::channel::Registry, token: u32, host_owner: Optio
 const MIRROR_FORWARDED: &[u32] = &[
     v::CMD_CHANNEL_STOP,
     v::CMD_TSG_PREEMPT,
-    v::CMD_TSG_SET_TIMESLICE,
     v::CMD_CHANNEL_GPFIFO_SCHEDULE,
     v::CMD_TSG_GPFIFO_SCHEDULE,
 ];
@@ -341,6 +348,7 @@ impl Dispatcher {
         objects.insert((INTERNAL_CLIENT, INTERNAL_DEVICE), NV01_DEVICE_0);
         objects.insert((INTERNAL_CLIENT, INTERNAL_SUBDEVICE), NV20_SUBDEVICE_0);
         Dispatcher {
+            rpc_diagnostics: true,
             host,
             chip,
             objects,
@@ -2200,6 +2208,37 @@ impl Dispatcher {
         h_class: u32,
         params: &[u8],
     ) -> Answer {
+        let key = (h_client, h_object);
+        let old_tsg = self.channels.tsg(key).and_then(|_| self.channels.tsg_generation(key));
+        let old_class = self.objects.get(&key).copied();
+        let mut answer = self.alloc_inner(h_client, h_object, h_parent, h_class, params);
+        if answer.status == NV_OK {
+            if let Some(generation) = old_tsg {
+                // The ordinary registry path retires before insertion; early display/
+                // family paths retire afterward only if the old generation still exists.
+                self.channels.retire_tsg_allocation(key, generation);
+                if let Some(m) = self.mirror.as_mut() {
+                    for note in m.retire_replaced_channels(&self.channels) {
+                        answer.note.push_str("; ");
+                        answer.note.push_str(&note);
+                    }
+                }
+            }
+        } else if old_tsg.is_some() {
+            // A refused replacement did not retire the prior owned allocation.
+            if let Some(class) = old_class { self.objects.insert(key, class); }
+        }
+        answer
+    }
+
+    fn alloc_inner(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+        h_parent: u32,
+        h_class: u32,
+        params: &[u8],
+    ) -> Answer {
         if self.channels.engine_object(h_client, h_object).is_some()
             || self
                 .mirror
@@ -2389,7 +2428,51 @@ impl Dispatcher {
     /// facts where they fit (recorded.rs); what stays NOT_SUPPORTED carries the first
     /// request bytes in its note, so a trace shows what the guest asked.
     pub fn control(&mut self, h_client: u32, h_object: u32, cmd: u32, params: &[u8]) -> Answer {
-        let mut answer = self.control_inner(h_client, h_object, cmd, params);
+        match self.begin_control(h_client, h_object, cmd, params, None) {
+            Ok(answer) => answer,
+            Err(_) => unreachable!("synchronous control cannot defer"),
+        }
+    }
+
+    pub(crate) fn begin_control(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+        cmd: u32,
+        params: &[u8],
+        service: Option<&crate::host_control::Service>,
+    ) -> Result<Answer, ControlFlow> {
+        let answer = self.control_inner(h_client, h_object, cmd, params, service)?;
+        Ok(self.finish_control(h_client, h_object, cmd, params, answer))
+    }
+
+    pub(crate) fn finish_host_control(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+        request: &crate::nvml::DeferredLegacy,
+        result: crate::host_control::Answer,
+    ) -> Answer {
+        let answer = crate::nvml::finish_legacy(
+            request.cmd,
+            &request.params,
+            result.params,
+            result.status,
+            request.diagnostics,
+        );
+        crate::recorded::record_host(request.cmd, answer.status, &request.params, &answer.params);
+        // Real host results never re-enter recorded or diagnostic fallback.
+        self.finish_control(h_client, h_object, request.cmd, &request.params, answer)
+    }
+
+    fn finish_control(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+        cmd: u32,
+        params: &[u8],
+        mut answer: Answer,
+    ) -> Answer {
         // Compression per VM slice: the forwarded and replayed FB info is this VM's; without
         // it, the FB info says no compression, as every other answer does (D16).
         match self.compression() {
@@ -2514,33 +2597,47 @@ impl Dispatcher {
         }
     }
 
-    fn control_inner(&mut self, h_client: u32, h_object: u32, cmd: u32, params: &[u8]) -> Answer {
+    fn control_inner(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+        cmd: u32,
+        params: &[u8],
+        service: Option<&crate::host_control::Service>,
+    ) -> Result<Answer, ControlFlow> {
+        // These controls carry persistent guest policy. Never replace a real host
+        // refusal with a recorded/diagnostic ACK, or discard the host GET output.
+        if matches!(cmd, v::CMD_TSG_SET_TIMESLICE | v::CMD_TSG_GET_TIMESLICE) {
+            if let Some(a) = self.timeslice_control(h_client, h_object, cmd, params) {
+                return Ok(a);
+            }
+        }
         // The Windows KMD's graphics-preemption pool (GR_GFX_POOL_QUERY_SIZE and the three
         // pool controls) gets recorded.rs's answer: the pool is the KMD's own heap memory,
         // part of the VM's slice; the host context's GFXP comes from a slot bound at its
         // build (gfxpslot.rs). Refusing it unloads the KMD (P39: Code 43).
         if cmd == CMD_GR_CTXSW_PREEMPTION_BIND && self.mirror.is_some() {
-            return self.preemption_bind(params);
+            return Ok(self.preemption_bind(params));
         }
         if matches!(cmd, 0x5080_0101..=0x5080_0104) && self.deferred_context.enabled {
-            return self.register_deferred(h_client, h_object, cmd, params);
+            return Ok(self.register_deferred(h_client, h_object, cmd, params));
         }
         // The channel migration of the deferred-context model (Windows: the deferred API
         // family is refused as legacy_uncalled otherwise, gsp-dtable.py FAMILIES).
         if cmd == crate::deferred::CMD_UPDATE_CHANNEL_INFO && self.deferred_context.enabled {
-            return self.update_channel_info(params);
+            return Ok(self.update_channel_info(params));
         }
         // This control used to be a Windows-only recorded acknowledgement. It changes the
         // device's live VA-space association, so model it before every recorded override.
         if cmd == CMD_DMA_SET_DEFAULT_VASPACE {
-            return self.set_default_vaspace(h_client, h_object, params);
+            return Ok(self.set_default_vaspace(h_client, h_object, params));
         }
         // Compression per VM slice: the compbit-store controls are this VM's, ahead of the
         // chip table (D16 refusals) and of the recorded CARAXES_WIN_COMPBIT answer, which
         // carries the host's store addresses (compression.rs).
         if let Some(view) = self.compression() {
             if let Some(a) = crate::compression::answer(&view, cmd, params) {
-                return a;
+                return Ok(a);
             }
         }
         let facts = crate::recorded::Facts {
@@ -2552,10 +2649,10 @@ impl Dispatcher {
             && !(self.host.is_some() && crate::recorded::PREFER_RECORDED.contains(&cmd))
         {
             if let Some(r) = crate::recorded::answer(cmd, params, &facts) {
-                return r;
+                return Ok(r);
             }
         }
-        let a = self.control_modelled(h_client, h_object, cmd, params);
+        let a = self.control_modelled(h_client, h_object, cmd, params, service)?;
         if a.label.starts_with("host") {
             crate::recorded::record_host(cmd, a.status, params, &a.params);
         }
@@ -2569,9 +2666,9 @@ impl Dispatcher {
         let unmodelled = a.status == NV_ERR_NOT_SUPPORTED
             && (a.label == "unanswered" || a.label.contains("no host"));
         if !(unmodelled || host_refused) || !known {
-            return a;
+            return Ok(a);
         }
-        match crate::recorded::answer(cmd, params, &facts) {
+        Ok(match crate::recorded::answer(cmd, params, &facts) {
             Some(mut r) => {
                 r.note = format!("{} (was: {} [{}])", r.note, a.note, a.label);
                 r
@@ -2597,7 +2694,7 @@ impl Dispatcher {
                 a.note.push_str(&format!("; request {head}"));
                 a
             }
-        }
+        })
     }
 
     fn set_default_vaspace(&mut self, h_client: u32, h_device: u32, params: &[u8]) -> Answer {
@@ -2659,13 +2756,46 @@ impl Dispatcher {
             .filter(|&n| (1..32).contains(&n))
     }
 
+    fn timeslice_control(&mut self, h_client: u32, h_object: u32, cmd: u32, params: &[u8]) -> Option<Answer> {
+        let reply = |status, p: Vec<u8>, note: String| Answer {
+            status, params: p, label: "guest (TSG timeslice policy)", note,
+        };
+        if params.len() != 8 {
+            return Some(reply(nvrm_sys::NV_ERR_INVALID_ARGUMENT, params.to_vec(),
+                "TSG timeslice requires exactly eight bytes".into()));
+        }
+        let guest = self.channels.resolve((h_client, h_object));
+        if self.objects.get(&guest) != Some(&v::KEPLER_CHANNEL_GROUP_A)
+            || self.channels.tsg(guest).is_none() {
+            return Some(reply(nvrm_sys::NV_ERR_INVALID_ARGUMENT, params.to_vec(),
+                "TSG timeslice requires a live owned TSG".into()));
+        }
+        if let Some((st, p, note)) = self.mirror.as_mut()
+            .and_then(|m| m.timeslice_control(&mut self.channels, guest, cmd, params)) {
+            return Some(Answer { status: st, params: p,
+                label: "host (owned TSG timeslice)", note });
+        }
+        if cmd == v::CMD_TSG_SET_TIMESLICE {
+            let value = u64::from_le_bytes(params.try_into().unwrap());
+            let request = self.channels.accept_timeslice(guest, value).unwrap();
+            return Some(reply(NV_OK, params.to_vec(), format!(
+                "TSG timeslice {value} us accepted at revision {}; deferred until host TSG exists", request.revision)));
+        }
+        self.channels.timeslice_desired(guest).map(|r| reply(NV_OK,
+            r.microseconds.to_le_bytes().to_vec(),
+            "TSG GET returns accepted guest request; no physical TSG exists".into()))
+        // No known native initial default: preserve the original fallback when no
+        // SET has been accepted and no host TSG exists.
+    }
+
     fn control_modelled(
         &mut self,
         h_client: u32,
         h_object: u32,
         cmd: u32,
         params: &[u8],
-    ) -> Answer {
+        service: Option<&crate::host_control::Service>,
+    ) -> Result<Answer, ControlFlow> {
         // STOP_CHANNEL: once it returns, the guest kernel writes PREEMPTIVE_REMOVAL into the
         // channel's error notifier itself (kchannelNotifyRc, kernel_channel.c:1903). The RC
         // scan (boot.rs `scan_channel_errors`) must not report that as a host RC.
@@ -2685,11 +2815,11 @@ impl Dispatcher {
                 if let Some((st, note)) =
                     m.forward_control(&self.channels, h_client, h_object, cmd, params)
                 {
-                    return Answer::ok(
+                    return Ok(Answer::ok(
                         params.to_vec(),
                         "host (forwarded to the mirror object; the guest sees NV_OK)",
                         format!("{note}; host status {st:#x}"),
-                    );
+                    ));
                 }
             }
         }
@@ -2706,7 +2836,7 @@ impl Dispatcher {
                 &mut self.uvm,
                 self.host.as_mut(),
             ) {
-                return a;
+                return Ok(a);
             }
         }
         if cmd == v::CMD_DMA_SET_PAGE_DIRECTORY || cmd == v::CMD_DMA_UNSET_PAGE_DIRECTORY {
@@ -2741,12 +2871,12 @@ impl Dispatcher {
                         a.note.push_str(&notes.join("; "));
                     }
                 }
-                return a;
+                return Ok(a);
             }
         }
         // The display controls (docs/caraxes/display-ab.md) live in display/mod.rs.
         if let Some(a) = self.display.control(cmd, params) {
-            return a;
+            return Ok(a);
         }
         // Graphics static-info rows (docs/caraxes/phase5-rpcs.md rows 35, 39-52) live in kgr.rs.
         // Pure emulation with `CARAXES_EMU_GR=1`: a whole TU106 GR from the recordings.
@@ -2769,7 +2899,7 @@ impl Dispatcher {
             // A chip with the MIG model reserves the GR global buffers per GPU instance
             // (families/mig.rs, `global_ctx_buffers`).
             crate::families::mig::global_ctx_buffers(&self.families, cmd, &mut a);
-            return a;
+            return Ok(a);
         }
         // The guest's GR preemption request (cuda.rs, preempt.rs): NV_OK as before, recorded
         // per guest TSG; its compute mode is bound on the host TSG at the build, or now when
@@ -2782,7 +2912,7 @@ impl Dispatcher {
                     a.note.push_str(&format!("; {n}"));
                 }
             }
-            return a;
+            return Ok(a);
         }
         // The CUDA path's synthesized and derived rows (E5c) live in cuda.rs.
         if let Some(a) = crate::cuda::answer_control(
@@ -2792,7 +2922,7 @@ impl Dispatcher {
             &mut self.channels,
             self.host.as_mut(),
         ) {
-            return a;
+            return Ok(a);
         }
         // The controls nvidia-uvm causes (docs/caraxes/uvm.md) live in uvm.rs.
         if let Some(a) = crate::uvm::answer(
@@ -2805,13 +2935,13 @@ impl Dispatcher {
             &mut self.uvm,
             self.host.as_mut(),
         ) {
-            return a;
+            return Ok(a);
         }
         // The feature families the chip models (families/): ahead of the host forwards of
         // public.rs and nvml.rs, whose host card has neither ECC nor MIG, and of the
         // refusals of chipctl.rs.
         if let Some(a) = self.families.control(h_client, h_object, cmd, params) {
-            return a;
+            return Ok(a);
         }
         let n = params.len();
         // The kernel's internal client is known under the handles the device chose; a
@@ -2846,28 +2976,36 @@ impl Dispatcher {
         if let Some(a) =
             crate::public::answer_for_layout(&mut pctx, cmd, params, self.fb_layout.as_ref())
         {
-            return a;
+            return Ok(a);
         }
         // nvidia-smi telemetry and identity (docs/caraxes/nvml.md) live in nvml.rs.
-        if let Some(a) = crate::nvml::answer(
+        if let Some(service) = service.filter(|_| self.host.is_some()) {
+            match crate::nvml::defer_legacy(service, cmd, params, self.rpc_diagnostics) {
+                Ok(Some(request)) => return Err(ControlFlow::Deferred(request)),
+                Ok(None) => {}
+                Err(error) => return Err(ControlFlow::Failed(error)),
+            }
+        }
+        if let Some(a) = crate::nvml::answer_with_diagnostics(
             self.chip,
             cmd,
             class,
             params,
             self.host.as_mut(),
             &self.profile,
+            self.rpc_diagnostics,
         ) {
-            return a;
+            return Ok(a);
         }
         // Real compression (zbc.rs): the guest kernel's ZBC-surface flag, which the
         // chip-data rules acknowledge otherwise.
         if let Some(a) = self.dstate.zbc_referenced(cmd, params) {
-            return a;
+            return Ok(a);
         }
         // Category E refusals per feature family and the category A chip-data table
         // (chipctl.rs, docs/caraxes/gsp-surface.md §3).
         if let Some(a) = crate::chipctl::answer(self.chip, cmd, params) {
-            return a;
+            return Ok(a);
         }
         // Category D: the models (dmodel.rs, rc.rs, zbc.rs; R2 and the open MODEL rows), then
         // the rule table (R0), docs/caraxes/gsp-plan/d-device-model.md.
@@ -2890,9 +3028,9 @@ impl Dispatcher {
             .control(&mut dcx, cmd, params)
             .or_else(|| crate::dmodel::answer(cmd, params))
         {
-            return a;
+            return Ok(a);
         }
-        match cmd {
+        Ok(match cmd {
             // 0x20800A36: chip info for a 610 guest, the fabric-probe sync for a 615
             // guest (the id was reused; `ver::Id0A36`).
             CMD_INTERNAL_GPU_GET_CHIP_INFO => self.id_0a36(crate::ver::layouts().ctrl_0a36, params),
@@ -3168,12 +3306,31 @@ impl Dispatcher {
                 label: "synthesized fallback (no host: sizes unknown)",
                 note: "engine context properties: not supported".into(),
             }),
-            // The zcull save buffer of a guest 3D channel: recorded. The host context of a
-            // mirrored channel keeps its default zcull mode (GLOBAL), which only matters when
-            // the channel is preempted mid-frame (display-e.md, open items).
+            // Guest ZCULL bindings are recorded without host translation. Measured mirrored
+            // contexts use NO_CTXSW (1): tables reset on context switches, without separate
+            // buffer save/restore (ctrl2080gr.h). ZCULL can still operate within a context.
             CMD_GR_CTXSW_ZCULL_BIND => {
-                let g32 = |o: usize| params.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-                let g64 = |o: usize| params.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+                // The fixed SDK ABI includes four trailing alignment bytes. A short
+                // payload must not become a successful all-zero binding in the log.
+                if params.len() != std::mem::size_of::<nvrm_sys::NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS>() {
+                    return Ok(Answer {
+                        status: v::NV_ERR_INVALID_ARGUMENT,
+                        params: params.to_vec(),
+                        label: "guest (invalid ZCULL binding)",
+                        note: format!("gr ctxsw zcull bind: expected 24 bytes, received {}", params.len()),
+                    });
+                }
+                let g32 = |o: usize| u32::from_le_bytes(params[o..o + 4].try_into().unwrap());
+                let g64 = |o: usize| u64::from_le_bytes(params[o..o + 8].try_into().unwrap());
+                let mode = g32(16);
+                if mode > 2 {
+                    return Ok(Answer {
+                        status: v::NV_ERR_INVALID_ARGUMENT,
+                        params: params.to_vec(),
+                        label: "guest (invalid ZCULL binding)",
+                        note: format!("gr ctxsw zcull bind: invalid mode {mode:#x}"),
+                    });
+                }
                 Answer::ok(
                     params.to_vec(),
                     "guest (recorded; not applied to the host context)",
@@ -3182,7 +3339,7 @@ impl Dispatcher {
                         g32(0),
                         g32(4),
                         g64(8),
-                        g32(16)
+                        mode
                     ),
                 )
             }
@@ -3192,7 +3349,7 @@ impl Dispatcher {
                 label: "unanswered",
                 note: format!("control {cmd:#x} on {h_object:#x} (class {class:#x}, {n} bytes): not supported"),
             },
-        }
+        })
     }
 
     /// 0x20800A36 as the guest's driver version means it (`ver::Id0A36`, chosen by the
@@ -3271,10 +3428,222 @@ mod tests {
         Dispatcher::new(f.chip.data(), &f.identity(4 << 30), host)
     }
 
+    fn timeslice_promote(d: &mut Dispatcher, object: u32) {
+        let mut p = vec![0; v::PROMOTE_PARAMS_SIZE];
+        p[v::PROMOTE_H_CHAN_CLIENT..v::PROMOTE_H_CHAN_CLIENT + 4].copy_from_slice(&1u32.to_le_bytes());
+        p[v::PROMOTE_H_OBJECT..v::PROMOTE_H_OBJECT + 4].copy_from_slice(&object.to_le_bytes());
+        p[v::PROMOTE_ENTRY_COUNT..v::PROMOTE_ENTRY_COUNT + 4].copy_from_slice(&1u32.to_le_bytes());
+        let e = v::PROMOTE_ENTRIES;
+        p[e + 8..e + 16].copy_from_slice(&0x2000u64.to_le_bytes());
+        p[e + 16..e + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        p[e + 28..e + 30].copy_from_slice(&2u16.to_le_bytes());
+        d.channels.record_promote_ctx(&p);
+        assert_eq!(d.channels.promoted((1, object)).unwrap().len(), 1);
+    }
+
+    fn timeslice_child(d: &mut Dispatcher, object: u32, parent: u32, chid: u32) -> Vec<u8> {
+        type Abi = nvrm_sys::V610;
+        let mut p = vec![0; <Abi as nvrm_sys::RmAbi>::ALLOC_CHANNEL_PARAMS_SIZE as usize];
+        let off = <Abi as nvrm_sys::RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_flags;
+        let flags = ((chid / 8) << 12) | ((chid % 8) << 8);
+        p[off..off + 4].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(d.alloc(1, object, parent, d.chip.channel.gpfifo, &p).status, NV_OK);
+        p
+    }
+
+    #[test]
+    fn early_timeslice_controls_preserve_exact_value_and_validate_owned_tsg() {
+        let mut d = dispatcher(None);
+        let guest = (1, 0x30);
+        d.alloc(1, guest.1, 0x10, v::KEPLER_CHANNEL_GROUP_A,
+            &vec![0; crate::ver::layouts().tsg_size]);
+        // Unset GET follows the original fallback; no native default is invented.
+        assert!(d.timeslice_control(guest.0, guest.1, v::CMD_TSG_GET_TIMESLICE, &[0; 8]).is_none());
+        for value in [0u64, u64::MAX, 0x1_0000_0001] {
+            let a = d.control(guest.0, guest.1, v::CMD_TSG_SET_TIMESLICE, &value.to_le_bytes());
+            assert_eq!(a.status, NV_OK, "{}", a.note);
+            assert!(a.note.contains("deferred"));
+            let a = d.control(guest.0, guest.1, v::CMD_TSG_GET_TIMESLICE, &[0; 8]);
+            assert_eq!(a.status, NV_OK);
+            assert_eq!(a.params, value.to_le_bytes());
+        }
+        let desired = d.channels.timeslice_desired(guest);
+        for cmd in [v::CMD_TSG_SET_TIMESLICE, v::CMD_TSG_GET_TIMESLICE] {
+            for n in [0, 1, 7, 9, 16] {
+                assert_eq!(d.control(1, guest.1, cmd, &vec![0; n]).status, nvrm_sys::NV_ERR_INVALID_ARGUMENT);
+                assert_eq!(d.channels.timeslice_desired(guest), desired);
+            }
+            assert_eq!(d.control(2, guest.1, cmd, &[0; 8]).status, nvrm_sys::NV_ERR_INVALID_ARGUMENT);
+            assert_eq!(d.control(1, 0x31, cmd, &[0; 8]).status, nvrm_sys::NV_ERR_INVALID_ARGUMENT);
+        }
+        d.free(1, guest.1);
+        assert_eq!(d.channels.timeslice_desired(guest), None);
+        assert_eq!(d.control(1, guest.1, v::CMD_TSG_GET_TIMESLICE, &[0; 8]).status, nvrm_sys::NV_ERR_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn timeslice_policy_is_retired_by_accepted_display_and_family_replacements() {
+        let mut display = dispatcher(None);
+        display.display.enabled = true;
+        let f = crate::fixture::rtx2070();
+        let chip = crate::chip::by_name("gh100").unwrap();
+        let family = Dispatcher::new(chip.data(), &f.identity(4 << 30), None);
+        let mut mig_params = vec![0; 12];
+        mig_params[8..12].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+        for (mut d, class, p) in [
+            (display, v::display::NVC570_DISPLAY, Vec::new()),
+            (family, 0xC637, mig_params),
+        ] {
+            let guest = (1, 0x30);
+            assert_eq!(d.alloc(1, guest.1, 0x10, v::KEPLER_CHANNEL_GROUP_A,
+                &vec![0; crate::ver::layouts().tsg_size]).status, NV_OK);
+            assert_eq!(d.control(1, guest.1, v::CMD_TSG_SET_TIMESLICE,
+                &2000u64.to_le_bytes()).status, NV_OK);
+            let generation = d.channels.tsg_generation(guest).unwrap();
+            timeslice_promote(&mut d, guest.1);
+            timeslice_promote(&mut d, 0x99);
+            d.channels.tokens = Some(crate::tokens::TokenPool::new(4));
+            timeslice_child(&mut d, 0x40, guest.1, 9);
+            timeslice_child(&mut d, 0x51, 0x10, 10);
+            d.channels.tokens.as_mut().unwrap().assign(9);
+            let other_token = d.channels.tokens.as_mut().unwrap().assign(10);
+            if class == 0xC637 {
+                let refused = d.alloc(1, guest.1, 0x10, class, &[0; 12]);
+                assert_ne!(refused.status, NV_OK);
+                assert_eq!(d.objects.get(&guest), Some(&v::KEPLER_CHANNEL_GROUP_A));
+                assert_eq!(d.channels.tsg_generation(guest), Some(generation));
+                assert!(d.channels.channel(9).is_some());
+                assert!(d.channels.promoted(guest).is_some());
+                assert_eq!(d.control(1, guest.1, v::CMD_TSG_GET_TIMESLICE, &[0; 8]).params,
+                    2000u64.to_le_bytes());
+            }
+            let a = d.alloc(1, guest.1, 0x10, class, &p);
+            assert_eq!(a.status, NV_OK, "{}", a.note);
+            assert_eq!(d.objects.get(&guest), Some(&class));
+            assert_eq!(d.channels.tsg(guest), None);
+            assert_eq!(d.channels.tsg_id(guest), None);
+            assert_eq!(d.channels.timeslice_desired(guest), None);
+            assert!(d.channels.promoted(guest).is_none());
+            assert!(d.channels.promoted((1, 0x99)).is_some());
+            assert!(d.channels.channel(9).is_none(), "old TSG child survived replacement");
+            assert!(d.channels.channel(10).is_some(), "unrelated child was retired");
+            assert_eq!(d.channels.tokens.as_ref().unwrap().token_of(9), None);
+            assert_eq!(d.channels.tokens.as_ref().unwrap().token_of(10), other_token);
+            for cmd in [v::CMD_TSG_SET_TIMESLICE, v::CMD_TSG_GET_TIMESLICE] {
+                assert_eq!(d.control(1, guest.1, cmd, &[0; 8]).status,
+                    nvrm_sys::NV_ERR_INVALID_ARGUMENT);
+            }
+            // Even if an allocation path accidentally leaves registry state behind,
+            // the actual allocated class must still authorize a TSG control.
+            d.channels.record_alloc(1, 0x10, guest.1, v::KEPLER_CHANNEL_GROUP_A,
+                &vec![0; crate::ver::layouts().tsg_size]);
+            assert_ne!(d.channels.tsg_generation(guest), Some(generation));
+            assert_eq!(d.control(1, guest.1, v::CMD_TSG_SET_TIMESLICE, &[0; 8]).status,
+                nvrm_sys::NV_ERR_INVALID_ARGUMENT);
+        }
+    }
+
+    #[test]
+    fn timeslice_tsg_replacement_retires_old_children_and_preserves_new_allocation() {
+        for object in [0x30, 1] {
+            let mut d = dispatcher(None);
+            let guest = (1, object);
+            let p = vec![0; crate::ver::layouts().tsg_size];
+            d.alloc(1, object, 0x10, v::KEPLER_CHANNEL_GROUP_A, &p);
+            let old = d.channels.accept_timeslice(guest, 2000).unwrap();
+            timeslice_promote(&mut d, object);
+            timeslice_promote(&mut d, 0x99);
+            d.channels.tokens = Some(crate::tokens::TokenPool::new(4));
+            timeslice_child(&mut d, 0x40, object, 9);
+            timeslice_child(&mut d, 0x51, 0x10, 10);
+            d.channels.tokens.as_mut().unwrap().assign(9);
+            let other_token = d.channels.tokens.as_mut().unwrap().assign(10);
+            assert_eq!(d.alloc(1, object, 0x10, v::KEPLER_CHANNEL_GROUP_A, &p).status, NV_OK);
+            let generation = d.channels.tsg_generation(guest).unwrap();
+            assert_ne!(generation, old.generation);
+            assert_eq!(d.channels.timeslice_desired(guest), None);
+            assert!(d.channels.promoted(guest).is_none());
+            assert!(d.channels.promoted((1, 0x99)).is_some());
+            assert!(d.channels.channel(9).is_none());
+            assert!(d.channels.channel(10).is_some());
+            assert_eq!(d.channels.tokens.as_ref().unwrap().token_of(9), None);
+            assert_eq!(d.channels.tokens.as_ref().unwrap().token_of(10), other_token);
+            // A delayed cleanup for the old generation cannot delete the replacement.
+            assert!(!d.channels.retire_tsg_allocation(guest, old.generation));
+            assert_eq!(d.channels.tsg_generation(guest), Some(generation));
+            timeslice_child(&mut d, 0x41, object, 11);
+            timeslice_promote(&mut d, object);
+            // Replacing a TSG with a bare channel must preserve that new channel.
+            timeslice_child(&mut d, object, 0x10, 12);
+            assert!(d.channels.channel(11).is_none());
+            assert!(d.channels.channel(12).is_some());
+            assert!(d.channels.channel(10).is_some());
+            assert_eq!(d.channels.tsg(guest), None);
+            assert_eq!(d.channels.timeslice_desired(guest), None);
+            assert!(d.channels.promoted(guest).is_none());
+            assert!(d.channels.promoted((1, 0x99)).is_some());
+        }
+    }
+
+    #[test]
+    fn zcull_binding_validates_fixed_abi_and_modes_before_acknowledging() {
+        // Embedded handles can belong to a different client than the kernel caller.
+        // Keep the existing valid-request echo; this test does not qualify translation.
+        struct NoForward;
+        impl HostRm for NoForward {
+            fn control(&mut self, _: u32, _: u32, _: &mut [u8]) -> u32 {
+                panic!("a modeled ZCULL binding must not reach generic host forwarding");
+            }
+        }
+        assert_eq!(
+            std::mem::size_of::<nvrm_sys::NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS>(),
+            24
+        );
+        let mut d = dispatcher(Some(Box::new(NoForward)));
+        let call = |d: &mut Dispatcher, p: &[u8]| {
+            d.control(
+                INTERNAL_CLIENT,
+                INTERNAL_SUBDEVICE,
+                CMD_GR_CTXSW_ZCULL_BIND,
+                p,
+            )
+        };
+        let mut p = vec![0u8; 24];
+        put32(&mut p, 0, 0xc1d000c4);
+        put32(&mut p, 4, 0xff040029);
+        p[8..16].copy_from_slice(&0x1234000bf000u64.to_le_bytes());
+        p[20..24].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]); // ABI padding is preserved.
+        for mode in 0..=2 {
+            put32(&mut p, 16, mode);
+            let a = call(&mut d, &p);
+            assert_eq!(a.status, NV_OK, "{}", a.note);
+            assert_eq!(a.params, p);
+            assert!(a
+                .note
+                .contains("client 0xc1d000c4 channel 0xff040029 va 0x1234000bf000"));
+            assert!(a.note.ends_with(&format!("mode {mode}")));
+            assert!(a.label.contains("not applied to the host context"));
+        }
+        for n in 0..24 {
+            let a = call(&mut d, &p[..n]);
+            assert_eq!(a.status, v::NV_ERR_INVALID_ARGUMENT, "length {n}");
+            assert_eq!(a.params, p[..n]);
+        }
+        let mut long = p.clone();
+        long.push(0);
+        assert_eq!(call(&mut d, &long).status, v::NV_ERR_INVALID_ARGUMENT);
+        for mode in [3, u32::MAX] {
+            put32(&mut p, 16, mode);
+            let a = call(&mut d, &p);
+            assert_eq!(a.status, v::NV_ERR_INVALID_ARGUMENT, "{}", a.note);
+            assert_eq!(a.params, p);
+        }
+    }
+
     #[test]
     fn diagnostic_push_decoder_handles_legacy_and_one_inc_formats() {
         let words = [
-            (1 << 28) | (2 << 18),
+            2 << 18,
             0xC597,
             0x1234,
             (2 << 29) | (2 << 18) | 0x118,
@@ -3295,7 +3664,43 @@ mod tests {
         let hdr = words[i];
         i += 1;
         let (_, third) = diagnostic_push_methods(&words, &mut i, hdr);
-        assert_eq!(third, vec![(0, 0xE0, 0x11), (0, 0xE4, 0x22), (0, 0xE4, 0x33)]);
+        assert_eq!(
+            third,
+            vec![(0, 0xE0, 0x11), (0, 0xE4, 0x22), (0, 0xE4, 0x33)]
+        );
+    }
+
+    #[test]
+    fn diagnostic_legacy_count_bit_28_keeps_header_like_words_in_payload() {
+        for count in [1024usize, 1025] {
+            for sec_op in [0u32, 2] {
+                let hdr = (sec_op << 29) | ((count as u32) << 18) | 0x118;
+                let payload: Vec<u32> = (0..count)
+                    .map(|i| if i % 2 == 0 { 0x20010000 } else { 0x5540 })
+                    .collect();
+                let mut words = vec![hdr];
+                words.extend_from_slice(&payload);
+                words.extend_from_slice(&[0x20010000, 0x1c597]);
+                let mut i = 1;
+                let (end, decoded) = diagnostic_push_methods(&words, &mut i, hdr);
+                assert!(!end);
+                assert_eq!(i, count + 1);
+                assert_eq!(decoded.len(), count);
+                for (offset, &(subch, addr, data)) in decoded.iter().enumerate() {
+                    assert_eq!(subch, 0);
+                    assert_eq!(
+                        addr,
+                        0x118 + if sec_op == 0 { 4 * offset as u32 } else { 0 }
+                    );
+                    assert_eq!(data, payload[offset]);
+                }
+                let next = words[i];
+                i += 1;
+                let (_, binding) = diagnostic_push_methods(&words, &mut i, next);
+                assert_eq!(binding, vec![(0, 0, 0x1c597)]);
+                assert_eq!(i, words.len());
+            }
+        }
     }
 
     #[test]

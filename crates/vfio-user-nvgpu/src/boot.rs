@@ -93,6 +93,19 @@ const L2_OP_BUSY: u32 = 0b11;
 /// clears when it takes over a client-provided USERD.
 const USERD_SIZE: usize = 512;
 
+struct PendingHostControl {
+    request: crate::nvml::DeferredLegacy,
+    header: RpcHeader,
+    prefix: Vec<u8>,
+    frame: crate::ver::RmControlFrame,
+    client: u32,
+    object: u32,
+    size: usize,
+    records: Option<Vec<(RpcHeader, Vec<u8>)>>,
+    rpc_started: Option<std::time::Instant>,
+    control_started: Option<std::time::Instant>,
+}
+
 pub struct BootModel {
     chip: &'static dyn Chip,
     regs: Registers,
@@ -116,6 +129,11 @@ pub struct BootModel {
     rusd: crate::rusd::Rusd,
     /// A request split over CONTINUATION_RECORDs that is still being assembled.
     pending: Option<(crate::msgq::Message, usize)>,
+    host_control: Option<crate::host_control::Service>,
+    pending_host: Option<PendingHostControl>,
+    host_fault: Option<String>,
+    async_status_pending: bool,
+    queue_table: Option<(u64, u64)>,
     /// Memory registered with `ALLOC_MEMORY` and the GSP-side event buffers on it
     /// (gspmem.rs, docs/caraxes/gsp-plan/rpc-functions.md §4.1).
     pub gspmem: crate::gspmem::GspMemory,
@@ -135,6 +153,8 @@ pub struct BootModel {
     pool_observe: std::collections::HashMap<u32, ([u64; 5], u64, Vec<u64>)>,
     /// L2 cache operations started / forwarded to the host / host failures (trace).
     pub l2_op_counts: (u64, u64, u64),
+    #[cfg(test)]
+    pub(crate) l2_host_for_test: bool,
     bar2_block: u32,
     pub bar_faults: u32,
     /// The CPU interrupt tree (MSI source).
@@ -268,6 +288,11 @@ impl BootModel {
             unanswered: Vec::new(),
             rusd: Default::default(),
             pending: None,
+            host_control: None,
+            pending_host: None,
+            host_fault: None,
+            async_status_pending: false,
+            queue_table: None,
             gspmem: crate::gspmem::GspMemory::new(),
             fb: {
                 let mut fb = FakeFb::for_layout(&layout).with_mmu_format(&d.gmmu.mmu_format);
@@ -281,6 +306,8 @@ impl BootModel {
             bar2_observe: Default::default(),
             pool_observe: Default::default(),
             l2_op_counts: (0, 0, 0),
+            #[cfg(test)]
+            l2_host_for_test: false,
             bar2_block: 0,
             bar_faults: 0,
             // The display raises its vector from its clock thread (display/engine.rs).
@@ -313,7 +340,15 @@ impl BootModel {
         self.fast.clone()
     }
 
+    pub fn set_gpu_clock(&mut self, clock: crate::gpuclock::GpuClock) {
+        self.ctrl.channels.set_gpu_clock(clock.clone());
+        self.fast.set_gpu_clock(clock.clone());
+        self.ctrl.display.eng().set_gpu_clock(clock.clone());
+        self.rusd.set_gpu_clock(clock);
+    }
+
     fn set_fast(&mut self, f: std::sync::Arc<crate::fastread::FastReads>) {
+        f.set_gpu_clock(self.ctrl.channels.gpu_clock());
         self.fb.set_fast(f.clone());
         self.fast = f;
     }
@@ -350,6 +385,8 @@ impl BootModel {
         self.fb.set_private(self.layout.private_ranges());
         let r = self.regs;
         self.intr = IntrTree::new(r.intr_tree, r.intr_tree_size).with_shared(shared.clone());
+        let clock = hm.lock().unwrap().gpu_clock().map_err(|e| format!("physical GPU clock: {e}"))?;
+        self.set_gpu_clock(clock);
         self.ctrl.mirror = Some(Mirror::new(hm.clone(), shared.clone(), self.chip.data(), &self.layout)?);
         self.exec = Some((hm, shared));
         Ok(self)
@@ -427,20 +464,81 @@ impl BootModel {
 
     /// The USERD poller's rings under the device lock (ctrl.rs `ring_userd_pending`).
     pub fn ring_userd_pending(&mut self, mem: &GuestMemory, chids: &[u32]) -> Vec<String> {
-        self.ctrl.ring_userd_pending(
+        if self.fb.bar2_area().is_none() {
+            return self.ctrl.ring_userd_pending(
+                &mut crate::channel::GpuMem {
+                    fb: &mut self.fb,
+                    sys: mem,
+                },
+                chids,
+            );
+        }
+        // The off-lock poller's candidates are checked under D before any BAR2 scan.
+        let pending = {
+            let mut gm = crate::channel::GpuMem {
+                fb: &mut self.fb,
+                sys: mem,
+            };
+            chids
+                .iter()
+                .copied()
+                .filter(|&chid| {
+                    self.ctrl
+                        .mirror
+                        .as_mut()
+                        .is_some_and(|m| m.userd_pending(&self.ctrl.channels, &mut gm, chid))
+                })
+                .collect::<Vec<_>>()
+        };
+        self.ring_private_userds(mem, &pending, |ctrl, gm, chids| {
+            ctrl.ring_userd_pending(gm, chids)
+        })
+    }
+
+    pub fn poll_shadow_userds(&mut self, mem: &GuestMemory) -> Vec<String> {
+        if self.fb.bar2_area().is_none() {
+            return self.ctrl.poll_shadow_userds(&mut crate::channel::GpuMem {
+                fb: &mut self.fb,
+                sys: mem,
+            });
+        }
+        let pending = {
+            let mut gm = crate::channel::GpuMem {
+                fb: &mut self.fb,
+                sys: mem,
+            };
+            self.ctrl
+                .mirror
+                .as_mut()
+                .map(|m| m.poll_userds(&self.ctrl.channels, &mut gm))
+                .unwrap_or_default()
+        };
+        self.ring_private_userds(mem, &pending, |ctrl, gm, chids| {
+            ctrl.ring_userd_pending(gm, chids)
+        })
+    }
+
+    /// A private USERD's GPPut publication starts the engine even without a trapped
+    /// doorbell. Complete the normal BAR2 hand-over before submission can publish it.
+    /// Empty polls leave owed flushes to the clock and do not scan live BAR2 pages.
+    fn ring_private_userds(
+        &mut self,
+        mem: &GuestMemory,
+        chids: &[u32],
+        ring: impl FnOnce(&mut Dispatcher, &mut crate::channel::GpuMem, &[u32]) -> Vec<String>,
+    ) -> Vec<String> {
+        if chids.is_empty() {
+            return Vec::new();
+        }
+        self.bar2_before_ring_chids(mem, chids);
+        ring(
+            &mut self.ctrl,
             &mut crate::channel::GpuMem {
                 fb: &mut self.fb,
                 sys: mem,
             },
             chids,
         )
-    }
-
-    pub fn poll_shadow_userds(&mut self, mem: &GuestMemory) -> Vec<String> {
-        self.ctrl.poll_shadow_userds(&mut crate::channel::GpuMem {
-            fb: &mut self.fb,
-            sys: mem,
-        })
     }
 
     /// Send unsolicited messages (events.rs) on the status queue and raise GSP
@@ -1252,10 +1350,18 @@ impl BootModel {
         )
     }
 
+    /// Match normal RPC diagnostics to the device's trace sink. This is a construction-time
+    /// choice: a trace stopped later by the disk-space guard may still format diagnostics.
+    pub(crate) fn set_rpc_diagnostics(&mut self, on: bool) {
+        self.ctrl.rpc_diagnostics = on;
+    }
+
     /// Give the device a host RM connection for the forwardable RPCs.
     pub fn with_host(mut self, host: Box<dyn HostRm>) -> Self {
+        let diagnostics = self.ctrl.rpc_diagnostics;
         self.ctrl = Dispatcher::new(self.chip.data(), &self.identity, Some(host))
             .with_layout(self.layout);
+        self.set_rpc_diagnostics(diagnostics);
         self
     }
 
@@ -1326,6 +1432,12 @@ impl BootModel {
         self.chip
     }
 
+    /// Retained graphics capture on request; no RC or GPU-state change is needed.
+    pub fn gr_capture_lines(&mut self, mem: &GuestMemory, chid: u32) -> Vec<String> {
+        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+        self.ctrl.mirror.as_ref().map_or_else(Vec::new, |m| m.gr_capture_notes(&gm, chid))
+    }
+
     /// The FB address space the guest is told (the profile size without a reservation).
     pub fn fb_bytes(&self) -> u64 {
         self.layout.addr_space
@@ -1346,6 +1458,12 @@ impl BootModel {
     /// Back to the post-GFW state, as a function-level reset would leave the card.
     /// The host RM connection survives.
     pub fn reset(&mut self) {
+        if let Err(error) = self.retire_host_control() {
+            self.host_fault = Some(error);
+            return;
+        }
+        let gpu_clock = self.ctrl.channels.gpu_clock();
+        let host_control = self.host_control.clone();
         let host = self.ctrl.take_host();
         let exec = self.exec.take();
         // The pool's size and counters survive; every assignment goes with the channels.
@@ -1360,18 +1478,24 @@ impl BootModel {
             fresh.ctrl = Dispatcher::new(self.chip.data(), &self.identity, Some(h))
                 .with_layout(self.layout);
         }
+        fresh.set_gpu_clock(gpu_clock.clone());
         if let Some((hm, shared)) = exec {
             // Cannot fail once it succeeded (the layout's reservation is unchanged).
             fresh = match fresh.with_exec(hm, shared) {
                 Ok(f) => f,
                 Err(e) => {
                     eprintln!("vfio-user-nvgpu: reset: host execution not re-attached: {e}");
-                    BootModel::new(self.chip, self.layout, self.identity.clone())
+                    let mut failed = BootModel::new(self.chip, self.layout, self.identity.clone());
+                    failed.set_gpu_clock(gpu_clock.clone());
+                    failed.host_fault = Some(format!("reset: host execution not re-attached: {e}"));
+                    failed
                 }
             };
         }
         self.fb.carry_bar1_pool(&fresh.fb);
         self.fb.carry_bar2_area(&mut fresh.fb);
+        fresh.host_control = host_control;
+        fresh.set_rpc_diagnostics(self.ctrl.rpc_diagnostics);
         fresh.ctrl.channels.tokens = tokens;
         // The persistent settings (ECC and MIG mode) survive, and what was pending applies.
         fresh.ctrl.families.after_reset(&self.ctrl.families);
@@ -1384,6 +1508,237 @@ impl BootModel {
         self.fast.reset();
         fresh.set_fast(self.fast.clone());
         *self = fresh;
+    }
+
+    pub fn with_host_control(mut self, service: crate::host_control::Service) -> Self {
+        self.host_control = Some(service);
+        self
+    }
+
+    pub fn host_control(&self) -> Option<crate::host_control::Service> {
+        self.host_control.clone()
+    }
+
+    /// Prepare the changing memory view only for the opt-in RUSD publisher.
+    pub fn prepare_rusd_memory(&self, mem: &mut GuestMemory) {
+        if self.rusd.enabled() { mem.view(); }
+    }
+
+    pub fn retire_rusd_unmap(&mut self, mem: &GuestMemory, address: u64, size: u64) {
+        self.rusd.retire_unmap(mem, address, size);
+    }
+
+    pub fn host_control_error(&self) -> Option<String> {
+        self.host_fault
+            .clone()
+            .or_else(|| self.host_control.as_ref().and_then(|s| s.check().err()))
+            .or_else(|| {
+                self.host_control
+                    .as_ref()
+                    .and_then(|_| self.queues.as_ref()?.v2()?.failed.clone())
+            })
+    }
+
+    /// Device serialization excludes the completion pump during this worker-only drain.
+    pub fn retire_host_control(&mut self) -> Result<(), String> {
+        let result = self
+            .host_control
+            .as_ref()
+            .map_or(Ok(()), |service| service.retire());
+        if self.pending_host.is_some() {
+            crate::profile::window("host control: retired RPC", 1);
+        }
+        self.pending_host = None;
+        self.async_status_pending = false;
+        result
+    }
+
+    pub fn queue_backing_overlaps(&self, mem: &GuestMemory, address: u64, size: u64) -> bool {
+        let overlaps = |at: u64, len: u64| {
+            mem.translate(at, len).is_none_or(|gpa| {
+                gpa < address.saturating_add(size) && address < gpa.saturating_add(len)
+            })
+        };
+        self.host_control.is_some()
+            && (self.pages.iter().any(|p| overlaps(*p, 4096))
+                || self.queue_table.is_some_and(|(at, len)| overlaps(at, len)))
+    }
+
+    pub fn retire_queue(&mut self) -> Result<(), String> {
+        self.retire_host_control()?;
+        self.pending = None;
+        self.queues = None;
+        self.pages.clear();
+        self.queue_table = None;
+        Ok(())
+    }
+
+    /// A real worker result is committed under Device; the worker never uses guest RAM.
+    pub fn complete_host_control(&mut self, mem: &GuestMemory) -> Result<Vec<String>, String> {
+        if let Some(error) = self.host_control_error() {
+            return Err(error);
+        }
+        let Some(service) = self.host_control.clone() else {
+            return Ok(Vec::new());
+        };
+        let Some(mut pending) = self.pending_host.take() else {
+            return Ok(Vec::new());
+        };
+        let mut notes = Vec::new();
+        let finish_started = crate::profile::on().then(std::time::Instant::now);
+        let lock_started = crate::dlock::stats_enabled().then(std::time::Instant::now);
+        if pending.records.is_none() {
+            let Some(result) = service.take(pending.request.ticket)? else {
+                self.pending_host = Some(pending);
+                return Ok(notes);
+            };
+            if let Some(ready) = result.ready_at {
+                crate::profile::record(
+                    crate::profile::Key::Window("host control: ready to Device"),
+                    ready.elapsed(),
+                    1,
+                    None,
+                    "",
+                );
+            }
+            let a = self.ctrl.finish_host_control(
+                pending.client,
+                pending.object,
+                &pending.request,
+                result,
+            );
+            if let Some(t) = pending.control_started {
+                crate::profile::record(
+                    crate::profile::Key::Control(pending.request.cmd),
+                    t.elapsed(),
+                    0,
+                    Some(a.status),
+                    a.label,
+                );
+            }
+            if self.ctrl.rpc_diagnostics || a.status != rpc::NV_OK {
+                notes.push(format!(
+                    "ctrl {:#x}: {} -> status {:#x} [{}]",
+                    pending.request.cmd, a.note, a.status, a.label
+                ));
+            }
+            let payload = Self::control_reply(
+                pending.prefix.clone(),
+                pending.frame,
+                pending.request.cmd,
+                pending.size,
+                a,
+            );
+            let max = crate::msgq::v2::MAX_RPC_SIZE - v::RPC_HEADER_SIZE;
+            let mut records = Vec::with_capacity(2);
+            for (i, chunk) in payload.chunks(max).enumerate() {
+                let mut header = RpcHeader::reply(&pending.header, rpc::NV_OK, chunk.len());
+                if i != 0 {
+                    header.function = rpc::FN_CONTINUATION_RECORD;
+                    header.sequence = header.sequence.wrapping_add(i as u32);
+                }
+                records.push((header, chunk.to_vec()));
+            }
+            pending.records = Some(records);
+        }
+        let queues = self
+            .queues
+            .as_mut()
+            .ok_or("host-control completion lost its queue epoch")?;
+        let before = queues
+            .v2()
+            .ok_or("host-control completion requires MsgqV2")?
+            .write_ptr;
+        let qm = QueueMemory::new(mem, &self.pages);
+        let admission = queues.send_batch(&qm, pending.records.as_ref().expect("prepared reply"));
+        if let Some(t) = finish_started {
+            crate::profile::record(
+                crate::profile::Key::Window("host control: finish and serialize"),
+                t.elapsed(),
+                1,
+                None,
+                "",
+            );
+        }
+        if let Some(t) = lock_started {
+            crate::dlock::work(
+                "rpc finish",
+                format!("ctrl {:#x}", pending.request.cmd),
+                t.elapsed(),
+            );
+        }
+        let accepted = admission?;
+        if !accepted {
+            self.pending_host = Some(pending);
+            return Ok(notes);
+        }
+        self.async_status_pending = true;
+        let visible = queues.v2().expect("v2").write_ptr != before;
+        let held = queues.held() != 0;
+        service.committed(pending.request.ticket)?;
+        if let Some(t) = pending.rpc_started {
+            crate::profile::record(
+                crate::profile::Key::Rpc(pending.header.function),
+                t.elapsed(),
+                0,
+                None,
+                "",
+            );
+        }
+        if visible {
+            self.status_available();
+        }
+        self.async_status_pending = held;
+        if let Some(pa) = self.libos_args_pa {
+            notes.extend(self.service_queues(mem, pa));
+        }
+        Ok(notes)
+    }
+
+    fn control_reply(
+        mut prefix: Vec<u8>,
+        frame: crate::ver::RmControlFrame,
+        cmd: u32,
+        size: usize,
+        a: crate::ctrl::Answer,
+    ) -> Vec<u8> {
+        prefix.resize(frame.params, 0);
+        prefix[v::RM_CONTROL_STATUS..v::RM_CONTROL_STATUS + 4]
+            .copy_from_slice(&a.status.to_le_bytes());
+        if let (true, Some(f)) = (cmd & v::CMD_GSS_LEGACY_BIT != 0, frame.rmctrl_flags) {
+            let flags = crate::nvml::legacy_reply_flags(cmd, a.status);
+            prefix[f..f + 4].copy_from_slice(&flags.to_le_bytes());
+            if let (true, Some(r)) = (flags != 0, frame.access_right) {
+                prefix[r..r + 4].copy_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        let mut out = a.params;
+        out.resize(size, 0);
+        prefix.extend_from_slice(&out);
+        prefix
+    }
+
+    fn status_available(&mut self) {
+        self.gsp_swgen0 = true;
+        self.events_posted = true;
+        if self.ctrl.display.enabled {
+            crate::display::engine::ticker().raise_gsp();
+        } else {
+            let gsp = v::MC_ENGINE_IDX
+                .iter()
+                .find(|(name, _)| *name == "GSP")
+                .map(|(_, i)| *i);
+            if let Some(entry) = self
+                .chip
+                .data()
+                .interrupts
+                .entries
+                .iter()
+                .find(|e| Some(e.mc_idx as u32) == gsp)
+            {
+                self.intr.trigger(entry.vector_stall);
+            }
+        }
     }
 
     pub fn libos_args_pa(&self) -> Option<u64> {
@@ -1417,7 +1772,7 @@ impl BootModel {
     /// (fastread.rs), so both paths keep one guard.
     pub fn ptimer_read(&mut self, hi: bool) -> u32 {
         self.fast.note_locked_time();
-        self.fast.ptimer_read(self.ctrl.channels.now_ns(), hi)
+        self.fast.ptimer_read(self.ctrl.channels.gpu_now_ns(), hi)
     }
 
     /// The time registers' BAR0 offsets: PTIMER TIME_0, TIME_1, usermode TIME_0, TIME_1.
@@ -1504,7 +1859,11 @@ impl BootModel {
                 return format!("l2 {op:?}: complete (no host operation)")
             }
         };
-        if self.exec.is_none() {
+        let executing = self.exec.is_some();
+        // Tests inject only host-execution presence; the actual BAR and HostRm routes run.
+        #[cfg(test)]
+        let executing = executing || self.l2_host_for_test;
+        if !executing {
             return format!("l2 {op:?}: complete (no host execution, no cache behind the model)");
         }
         let t = std::time::Instant::now();
@@ -1578,7 +1937,7 @@ impl BootModel {
             if off == self.regs.usermode_time_0 || off == self.regs.usermode_time_1 {
                 self.fast.note_locked_time();
             }
-            return Some(self.vf.read32(off, self.ctrl.channels.now_ns()));
+            return Some(self.vf.read32(off, self.ctrl.channels.gpu_now_ns()));
         }
         Some(match self.reg(off) {
             Some(Reg::Bar0Window) => self.bar0_window,
@@ -1729,6 +2088,7 @@ impl BootModel {
                 notes.extend(w.notes);
                 match w.event {
                     Some(BootEvent::BooterUnload { arg }) => {
+                        if let Err(error) = self.retire_host_control() { self.host_fault = Some(error); return Some(notes); }
                         // B5: nothing to save; the device's state lives in its process.
                         self.sr_meta_pa = Some(arg);
                         notes.push(format!(
@@ -1740,6 +2100,7 @@ impl BootModel {
                         notes.extend(self.resume(mem, pa));
                     }
                     Some(BootEvent::WprMeta { pa }) => {
+                        if let Err(error) = self.retire_host_control() { self.host_fault = Some(error); return Some(notes); }
                         self.suspended = None;
                         self.wpr_meta_pa = Some(pa);
                         // A Booter Load that is not a resume starts a new GSP-RM: the CPU
@@ -1968,13 +2329,24 @@ impl BootModel {
                 self.ctrl.pending_channels(&gm)
             }
         };
+        self.bar2_before_ring_chids(mem, &chids);
+    }
+
+    /// The same hand-over for channels identified by private USERD polling, rather than
+    /// by a doorbell token. The caller has already checked which channels are pending.
+    fn bar2_before_ring_chids(&mut self, mem: &GuestMemory, chids: &[u32]) {
+        let replicas = self
+            .fb
+            .pool_mut()
+            .as_ref()
+            .is_some_and(|p| p.has_replicas());
         // A flush owed is settled by the BAR2 sync below with every replica merged.
         let owed = self.fb.bar2_flush_pending();
         if self.fb.bar2_area().is_some() {
-            self.bar2_doorbell_sync(mem, &chids);
+            self.bar2_doorbell_sync(mem, chids);
         }
         if replicas && !owed {
-            self.pool_before_ring(&chids);
+            self.pool_before_ring(chids);
         }
     }
 
@@ -2191,6 +2563,9 @@ impl BootModel {
     /// doorbell, then answer everything in the command queue.
     fn service_queues(&mut self, mem: &GuestMemory, libos_args_pa: u64) -> Vec<String> {
         let mut notes = Vec::new();
+        if self.host_control_error().is_some() || self.pending_host.is_some() {
+            return notes;
+        }
         if self.queues.is_none() && self.auto_guest && !self.detect_guest(mem, libos_args_pa, &mut notes) {
             notes.push("queues: not linked (the guest's ABI is not known yet)".into());
             return notes;
@@ -2212,10 +2587,19 @@ impl BootModel {
         }
         let pages = std::mem::take(&mut self.pages);
         let mut queues = self.queues.take().expect("linked");
+        let before = queues.v2().map(|q| q.write_ptr);
         {
             let qm = QueueMemory::new(mem, &pages);
             notes.extend(queues.retry_held(&qm));
+            if self.host_control.is_some() {
+                if let Some(error) = queues.v2().and_then(|q| q.failed.clone()) {
+                    self.host_fault = Some(error);
+                }
+            }
             loop {
+                if self.host_control_error().is_some() {
+                    break;
+                }
                 let mut msg = match queues.receive(&qm) {
                     Ok(Some(m)) => m,
                     Ok(None) => break,
@@ -2328,18 +2712,24 @@ impl BootModel {
                 };
                 let t_rpc = crate::profile::on().then(std::time::Instant::now);
                 // The device lock's work table and the hold's tags (dlock.rs).
-                let t_work = std::time::Instant::now();
-                let work_key = rpc::work_key(h.function, &msg.payload);
-                notes.push(format!(
-                    "rx seq {} {} ({}) sequence {} length {} {integrity} {}: {}",
-                    msg.seq_num,
-                    rpc::function_name(h.function),
-                    h.function,
-                    sequence,
-                    h.length,
-                    if msg.checksum_ok { "ok" } else { "BAD" },
-                    rpc::describe(h.function, &msg.payload)
-                ));
+                let work = crate::dlock::stats_enabled().then(|| {
+                    (
+                        std::time::Instant::now(),
+                        rpc::work_key(h.function, &msg.payload),
+                    )
+                });
+                if self.ctrl.rpc_diagnostics || !msg.checksum_ok {
+                    notes.push(format!(
+                        "rx seq {} {} ({}) sequence {} length {} {integrity} {}: {}",
+                        msg.seq_num,
+                        rpc::function_name(h.function),
+                        h.function,
+                        sequence,
+                        h.length,
+                        if msg.checksum_ok { "ok" } else { "BAD" },
+                        rpc::describe(h.function, &msg.payload)
+                    ));
+                }
                 // B7: a 615 client that did not opt in to the unstable RPC interface
                 // speaks GMCAPI only (gmcapi_system_info.h:200-203; boot-exchange.md
                 // §3.4): its RM RPCs are refused.
@@ -2471,15 +2861,71 @@ impl BootModel {
                                 .ok_or_else(|| format!("the new USERD {t:?} is unreadable"))?;
                             Ok((t, get))
                         });
-                        let a = match gm
+                        let mut a = match gm
                             .or_else(|| crate::chip::physical::answer(self.chip.data(), cmd, params))
                         {
                             Some(a) => a,
                             None => {
-                                self.ctrl
-                                    .control(w(v::RM_CONTROL_H_CLIENT), h_object, cmd, params)
+                                let service = self.host_control.as_ref().filter(|_| {
+                                    self.transport == GspTransport::MsgqV2 && msg.gmcapi.is_none()
+                                        && params.len() == size && at.checked_add(size).is_some_and(|end| end <= p.len())
+                                });
+                                match self.ctrl.begin_control(w(v::RM_CONTROL_H_CLIENT), h_object, cmd, params, service) {
+                                    Ok(a) => a,
+                                    Err(crate::ctrl::ControlFlow::Deferred(request)) => {
+                                        self.pending_host = Some(PendingHostControl {
+                                            request, header: h, prefix: p[..at].to_vec(), frame,
+                                            client: w(v::RM_CONTROL_H_CLIENT), object: h_object, size,
+                                            records: None, rpc_started: t_rpc, control_started: t_ctl,
+                                        });
+                                        if let Some((start, key)) = work {
+                                            crate::dlock::work("rpc prepare", key, start.elapsed());
+                                        }
+                                        break;
+                                    }
+                                    Err(crate::ctrl::ControlFlow::Failed(error)) => {
+                                        self.host_fault = Some(error);
+                                        break;
+                                    }
+                                }
                             }
                         };
+                        if let Some(error) = self.host_control_error() {
+                            self.host_fault = Some(error);
+                            break;
+                        }
+                        if self.rusd.enabled() && a.status == rpc::NV_OK {
+                            if cmd == v::CMD_INTERNAL_INIT_USER_SHARED_DATA {
+                                let abi = crate::ver::guest();
+                                let fb = self.ctrl.profile.fb_bytes;
+                                let f = crate::rusd::Facts {
+                                    bar1_kib: 0x4_0000,
+                                    bar1_avail_kib: 0x3_9F80,
+                                    pma_total: fb,
+                                    pma_free: fb - fb / 8,
+                                };
+                                match crate::rusd::Rusd::decode_init(abi, params)
+                                    .and_then(|(init, pa)| self.rusd.init(mem, abi, init, pa, &f)) {
+                                    Ok(note) => notes.push(note),
+                                    Err(error) => {
+                                        a.status = v::NV_ERR_INVALID_ARGUMENT;
+                                        a.note = format!("rusd: init refused: {error}");
+                                        a.label = "guest (RUSD validation)";
+                                    }
+                                }
+                            } else if cmd == v::CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL {
+                                let poll = params.get(..12).ok_or("truncated RUSD polling parameters")
+                                    .map(|p| (u64::from_le_bytes(p[..8].try_into().unwrap()), u32::from_le_bytes(p[8..12].try_into().unwrap())));
+                                match poll.and_then(|(mask, interval)| self.rusd.set_poll(mask, interval).map_err(|_| "invalid RUSD internal polling interval").map(|()| (mask, interval))) {
+                                    Ok((mask, interval)) => notes.push(format!("rusd: poll mask {mask:#x}, interval {interval} ms")),
+                                    Err(error) => {
+                                        a.status = v::NV_ERR_INVALID_ARGUMENT;
+                                        a.note = format!("rusd: poll refused: {error}");
+                                        a.label = "guest (RUSD validation)";
+                                    }
+                                }
+                            }
+                        }
                         if let Some(t) = t_ctl {
                             crate::profile::record(
                                 crate::profile::Key::Control(cmd),
@@ -2489,58 +2935,25 @@ impl BootModel {
                                 a.label,
                             );
                         }
-                        notes.push(format!(
-                            "ctrl {cmd:#x}: {} -> status {:#x} [{}]",
-                            a.note, a.status, a.label
-                        ));
+                        if self.ctrl.rpc_diagnostics
+                            || a.status != rpc::NV_OK
+                            || a.label == "unanswered"
+                        {
+                            notes.push(format!(
+                                "ctrl {cmd:#x}: {} -> status {:#x} [{}]",
+                                a.note, a.status, a.label
+                            ));
+                        }
                         if a.label == "unanswered" {
                             self.unanswered.push(a.note.clone());
                         }
-                        if crate::rusd::enabled() {
-                            let now = self.ctrl.channels.now_ns();
-                            if cmd == v::CMD_INTERNAL_INIT_USER_SHARED_DATA {
-                                let pa = params
-                                    .get(v::RUSD_PHYS_ADDR..v::RUSD_PHYS_ADDR + 8)
-                                    .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
-                                let fb = self.ctrl.profile.fb_bytes;
-                                let f = crate::rusd::Facts {
-                                    bar1_kib: 0x4_0000,
-                                    bar1_avail_kib: 0x3_9F80,
-                                    pma_total: fb,
-                                    pma_free: fb - fb / 8,
-                                };
-                                notes.push(self.rusd.init(mem, pa, now, &f));
-                            } else if cmd == v::CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL {
-                                let mask = params
-                                    .get(..8)
-                                    .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
-                                self.rusd.set_poll(mask);
-                                notes.push(format!("rusd: poll mask {mask:#x}"));
-                            }
-                            self.rusd.refresh(mem, now);
-                        }
-                        let mut reply = p[..at.min(p.len())].to_vec();
-                        reply.resize(at, 0);
-                        let st = v::RM_CONTROL_STATUS;
-                        reply[st..st + 4].copy_from_slice(&a.status.to_le_bytes());
-                        if let (true, Some(f)) =
-                            (cmd & v::CMD_GSS_LEGACY_BIT != 0, frame.rmctrl_flags)
-                        {
-                            // GSS legacy: the guest caches the reply by its rmctrlFlags
-                            // (rpc.c:10899-10905 of 615): CACHEABLE for the proven static
-                            // answers when CARAXES_LEGACY_CACHEABLE=1, 0 for the rest and
-                            // by default (nvml.rs `legacy_reply_flags`); with the flag the
-                            // access right is written 0. A 570 frame has no such field.
+                        if cmd & v::CMD_GSS_LEGACY_BIT != 0 && frame.rmctrl_flags.is_some() {
                             let flags = crate::nvml::legacy_reply_flags(cmd, a.status);
-                            reply[f..f + 4].copy_from_slice(&flags.to_le_bytes());
-                            if let (true, Some(r)) = (flags != 0, frame.access_right) {
-                                reply[r..r + 4].copy_from_slice(&0u32.to_le_bytes());
+                            if flags != 0 {
                                 notes.push(format!("ctrl {cmd:#x}: reply rmctrlFlags {flags:#x} (the guest caches it)"));
                             }
                         }
-                        let mut out = a.params;
-                        out.resize(size, 0);
-                        reply.extend_from_slice(&out);
+                        let reply = Self::control_reply(p[..at.min(p.len())].to_vec(), frame, cmd, size, a);
                         Some((rpc::NV_OK, reply))
                     }
                     rpc::FN_GSP_RM_ALLOC => {
@@ -2768,10 +3181,9 @@ impl BootModel {
                         Some((st, msg.payload[..n].to_vec()))
                     }
                     crate::gsprpc::FN_IDLE_CHANNELS => {
-                        // Resolved through the channel registry, idle when USERD GPGet
-                        // caught up with GPPut; mirrored channels through the host RM's
-                        // idle on the mirror's own host objects (gsprpc.rs; rpc-functions.md
-                        // §4.2).
+                        // Mirrored completion requires authoritative host RM idle on
+                        // the mirror objects. Software completion additionally checks
+                        // retained work and readable live USERD pointers.
                         let chans = &self.ctrl.channels;
                         let mirror = self.ctrl.mirror.as_ref();
                         let fb = &mut self.fb;
@@ -2781,21 +3193,20 @@ impl BootModel {
                         let (st, note) = crate::gsprpc::idle_channels(&msg.payload, |c, h| {
                             let ch = chans.channels().find(|x| x.h_client == c && x.h_object == h)?;
                             let word = |off: u64| match ch.userd {
-                                Some(crate::fb::Target::Fb(pa)) => Some(crate::fb::Target::Fb(pa + off)),
-                                Some(crate::fb::Target::Sys(pa)) => Some(crate::fb::Target::Sys(pa + off)),
+                                Some(crate::fb::Target::Fb(pa)) => pa.checked_add(off).map(crate::fb::Target::Fb),
+                                Some(crate::fb::Target::Sys(pa)) => pa.checked_add(off).map(crate::fb::Target::Sys),
                                 _ => None,
                             };
                             let gm = crate::channel::GpuMem { fb: &mut *fb, sys: mem };
                             // NV_RAMUSERD GP_GET 0x88, GP_PUT 0x8C (clc46f.h:61-62).
-                            let (get, put) = match (word(0x88), word(0x8C)) {
-                                (Some(g), Some(p)) => (gm.read_u32(g).unwrap_or(0), gm.read_u32(p).unwrap_or(0)),
-                                _ => (0, 0),
-                            };
+                            let (get, put) = if ch.mirrored { (0, 0) }
+                                else { (gm.read_u32(word(0x88)?)?, gm.read_u32(word(0x8C)?)?) };
                             Some(crate::gsprpc::ChannelIdle {
                                 chid: ch.chid,
                                 mirrored: ch.mirrored,
                                 gp_get: get,
                                 gp_put: put,
+                                software_busy: !ch.mirrored && chans.software_channel_idle(ch.chid) != Some(true),
                             })
                         }, host_idle);
                         notes.push(note);
@@ -2894,18 +3305,26 @@ impl BootModel {
                         Some((rpc::NV_ERR_NOT_SUPPORTED, msg.payload.clone()))
                     }
                 };
+                if let Some(error) = self.host_control_error() {
+                    self.host_fault = Some(error);
+                    break;
+                }
                 if let Some((result, payload)) = reply {
                     if let Some(g) = msg.gmcapi {
                         // A GMCAPI response is one MCTP/NVDM element (possibly spanning
                         // several queue slots), never an RM continuation series. Preserve
                         // the request's full 64-bit sequence for the kernel's waiter.
                         match queues.send_gmcapi_response(&qm, &g, result, &payload) {
-                            Ok(seq) => notes.push(format!(
-                                "tx seq {seq} reply {} sequence {} result {result:#x} length {}",
-                                crate::gmcapi::command_name(g.id()),
-                                g.sequence,
-                                crate::gmcapi::HEADER_SIZE + payload.len()
-                            )),
+                            Ok(seq) => {
+                                if self.ctrl.rpc_diagnostics || result != rpc::NV_OK {
+                                    notes.push(format!(
+                                        "tx seq {seq} reply {} sequence {} result {result:#x} length {}",
+                                        crate::gmcapi::command_name(g.id()),
+                                        g.sequence,
+                                        crate::gmcapi::HEADER_SIZE + payload.len()
+                                    ));
+                                }
+                            }
                             Err(e) => notes.push(format!("send: {e}")),
                         }
                     } else {
@@ -2915,12 +3334,16 @@ impl BootModel {
                         let first_len = payload.len().min(max_rpc - v::RPC_HEADER_SIZE);
                         let hdr = RpcHeader::reply(&h, result, first_len);
                         match queues.send(&qm, &hdr, &payload[..first_len]) {
-                            Ok(seq) => notes.push(format!(
-                                "tx seq {seq} reply {} sequence {} result {result:#x} length {}",
-                                rpc::function_name(h.function),
-                                h.sequence,
-                                hdr.length
-                            )),
+                            Ok(seq) => {
+                                if self.ctrl.rpc_diagnostics || result != rpc::NV_OK {
+                                    notes.push(format!(
+                                        "tx seq {seq} reply {} sequence {} result {result:#x} length {}",
+                                        rpc::function_name(h.function),
+                                        h.sequence,
+                                        hdr.length
+                                    ));
+                                }
+                            }
                             Err(e) => notes.push(format!("send: {e}")),
                         }
                         let mut sent = first_len;
@@ -2934,10 +3357,14 @@ impl BootModel {
                                 ..RpcHeader::reply(&h, result, chunk)
                             };
                             match queues.send(&qm, &cont, &payload[sent..sent + chunk]) {
-                                Ok(seq) => notes.push(format!(
-                                    "tx seq {seq} continuation sequence {sequence} length {}",
-                                    cont.length
-                                )),
+                                Ok(seq) => {
+                                    if self.ctrl.rpc_diagnostics || result != rpc::NV_OK {
+                                        notes.push(format!(
+                                            "tx seq {seq} continuation sequence {sequence} length {}",
+                                            cont.length
+                                        ));
+                                    }
+                                }
                                 Err(e) => {
                                     notes.push(format!("send continuation: {e}"));
                                     break;
@@ -2947,11 +3374,13 @@ impl BootModel {
                         }
                     }
                 }
-                let spent = t_work.elapsed();
-                if spent >= std::time::Duration::from_millis(1) {
-                    crate::dlock::tag(|| format!("rpc {work_key} {} ms", spent.as_millis()));
+                if let Some((t_work, work_key)) = work {
+                    let spent = t_work.elapsed();
+                    if spent >= std::time::Duration::from_millis(1) {
+                        crate::dlock::tag(|| format!("rpc {work_key} {} ms", spent.as_millis()));
+                    }
+                    crate::dlock::work("rpc", work_key, spent);
                 }
-                crate::dlock::work("rpc", work_key, spent);
                 if let Some(t) = t_rpc {
                     crate::profile::record(
                         crate::profile::Key::Rpc(h.function),
@@ -2969,8 +3398,16 @@ impl BootModel {
                 ));
             }
         }
+        let visible = queues.v2().map(|q| q.write_ptr) != before;
+        let held = queues.held() != 0;
         self.pages = pages;
         self.queues = Some(queues);
+        if self.async_status_pending && visible && self.host_control_error().is_none() {
+            self.status_available();
+        }
+        if !held {
+            self.async_status_pending = false;
+        }
         notes
     }
 
@@ -3325,6 +3762,9 @@ impl BootModel {
                 None => false,
             };
             if recreated {
+                if self.host_control.is_some() {
+                    if let Err(error) = self.retire_queue() { self.host_fault = Some(error); }
+                }
                 self.queues = None;
                 notes.push("queues: QUEUE_HEAD written 0 (command queue created anew); link dropped until GSP-RM starts again".into());
             }
@@ -3335,9 +3775,21 @@ impl BootModel {
                     q.cpu_read_ptr = v;
                 }
                 let qm = QueueMemory::new(mem, &pages);
+                let before = queues.v2().map(|q| q.write_ptr);
                 notes.extend(queues.retry_held(&qm));
+                if self.host_control.is_some() {
+                    if let Some(error) = queues.v2().and_then(|q| q.failed.clone()) { self.host_fault = Some(error); }
+                }
+                let visible = queues.v2().map(|q| q.write_ptr) != before;
+                let held = queues.held() != 0;
+                if self.async_status_pending && visible && self.host_fault.is_none() { self.status_available(); }
+                if !held { self.async_status_pending = false; }
             }
             self.pages = pages;
+            match self.complete_host_control(mem) {
+                Ok(done) => notes.extend(done),
+                Err(error) => self.host_fault = Some(error),
+            }
         }
         notes
     }
@@ -3464,8 +3916,15 @@ impl BootModel {
     /// the page table, check the CPU's command-queue header and write ours
     /// (`msgq::v2::QueueStateV2::link`). No GSP_INIT_DONE: the 615 kernel does not wait
     /// for it.
-    fn link_queues_v2(&mut self, mem: &GuestMemory, libos_args_pa: u64) -> Result<Vec<String>, String> {
+    fn link_queues_v2(
+        &mut self,
+        mem: &GuestMemory,
+        libos_args_pa: u64,
+    ) -> Result<Vec<String>, String> {
         use crate::msgq::v2::{QueueArgs, QueueStateV2};
+        if self.host_control.is_some() {
+            self.retire_queue()?;
+        }
         let mut notes = Vec::new();
         let rmargs = Self::find_rmargs(mem, libos_args_pa, &mut notes)?;
         let args = QueueArgs::read(mem, rmargs)?;
@@ -3500,6 +3959,10 @@ impl BootModel {
         notes.push(format!(
             "queues linked (v2): cmd {:?}; status header written (size {:#x}, {} slots); pointers in QUEUE_HEAD/TAIL(0), MSGQ_HEAD/TAIL(0); no GSP_INIT_DONE",
             q.cmd, q.stat.size, q.stat.msg_count
+        ));
+        self.queue_table = Some((
+            args.shared_mem_pa,
+            u64::from(args.page_table_entry_count) * 8,
         ));
         self.pages = pages;
         self.queues = Some(crate::msgq::QueueState::from_v2(q));
@@ -3605,10 +4068,23 @@ impl BootModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::chip::turing::local_memory_range;
     use crate::falcon;
+
+    pub(crate) fn host_reply_state(b: &BootModel) -> (bool, usize, u32) {
+        let q = b.queues.as_ref().unwrap();
+        (
+            b.pending_host.is_some(),
+            q.held(),
+            q.v2().unwrap().write_ptr,
+        )
+    }
+
+    pub(crate) fn break_host_reply_page(b: &mut BootModel, index: usize) {
+        b.pages[index] = 0xdead_0000_0000;
+    }
 
     /// Compression per VM slice turns the quickstart's scrub key from a requirement into a
     /// warning (compression.rs `guest_key_warnings`); off keeps today's warnings.
@@ -4405,9 +4881,9 @@ mod tests {
         pub b: BootModel,
         pub mem: GuestMemory,
         pub path: std::path::PathBuf,
-        pages: Vec<u64>,
-        cpu: crate::msgq::v2::tests::Cpu,
-        sequence: u32,
+        pub(crate) pages: Vec<u64>,
+        pub(crate) cpu: crate::msgq::v2::tests::Cpu,
+        pub(crate) sequence: u32,
     }
 
     const CMD_HEAD: u64 = 0x0011_0C00;
@@ -4535,6 +5011,7 @@ mod tests {
         );
         assert!(response.is_response());
 
+        guest.b.set_rpc_diagnostics(false);
         let malformed = crate::gmcapi::Header {
             sequence: 0x2_0000_0001,
             ..request
@@ -4694,6 +5171,67 @@ mod tests {
         assert_ne!(reply[v::RM_ALLOC_PARAMS + crate::gspmem::BIND_BIND_ID], 0);
         assert!(g.b.gspmem.has_goe_bind());
         c
+    }
+
+    /// Turning trace descriptions off preserves the wire reply, including fragmented
+    /// requests/replies, and retains failed controls and the unanswered summary.
+    #[test]
+    fn rpc_diagnostics_do_not_change_replies_or_hide_failures() {
+        let mut outcomes = Vec::new();
+        for diagnostics in [true, false] {
+            let mut q = Guest615::boot(if diagnostics {
+                "rpcdiag-on"
+            } else {
+                "rpcdiag-off"
+            });
+            assert!(
+                q.b.ctrl.rpc_diagnostics,
+                "standalone default retains diagnostics"
+            );
+            q.b.set_rpc_diagnostics(diagnostics);
+            let (notes, success) = q.rpc(
+                crate::gsprpc::FN_DUMP_PROTOBUF_COMPONENT,
+                &vec![0u8; crate::gsprpc::DUMP_FIXED],
+            );
+            assert_eq!(notes.iter().any(|n| n.starts_with("rx seq ")), diagnostics);
+            assert_eq!(notes.iter().any(|n| n.starts_with("tx seq ")), diagnostics);
+            assert_eq!(
+                Guest615::reply(&success, crate::gsprpc::FN_DUMP_PROTOBUF_COMPONENT)
+                    .unwrap()
+                    .0,
+                rpc::NV_OK
+            );
+
+            let params = vec![0x5a; 70_000];
+            let request = control_request(
+                crate::ctrl::INTERNAL_CLIENT,
+                crate::ctrl::INTERNAL_SUBDEVICE,
+                0xdead_0001,
+                &params,
+            );
+            let cap = crate::ver::element_layout().max_rpc_size() - v::RPC_HEADER_SIZE;
+            let (_, first) = q.rpc(rpc::FN_GSP_RM_CONTROL, &request[..cap]);
+            assert!(first.is_empty(), "wait for the request's continuation");
+            let (notes, failure) = q.rpc(rpc::FN_CONTINUATION_RECORD, &request[cap..]);
+            assert_eq!(failure.len(), 2, "large reply still publishes a continuation");
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.starts_with("ctrl 0xdead0001:") && n.contains("unanswered")),
+                "{notes:?}"
+            );
+            assert!(!q.b.unanswered.is_empty());
+            outcomes.push((success, failure, q.b.unanswered.clone()));
+            q.b.reset();
+            assert_eq!(
+                q.b.ctrl.rpc_diagnostics, diagnostics,
+                "reset preserves the sink choice"
+            );
+        }
+        assert_eq!(
+            outcomes[0], outcomes[1],
+            "identical reply headers, sequences and payloads"
+        );
     }
 
     /// The conditional RPCs through the queue (gsprpc.rs): each gets the answer of
@@ -5048,12 +5586,22 @@ mod tests {
     }
 
     fn memfd_model(defer: bool) -> (BootModel, u64, crate::bar2area::SharedView) {
+        memfd_model_with_store(defer, None)
+    }
+
+    fn memfd_model_with_store(
+        defer: bool,
+        store: Option<Box<dyn crate::fb::FbStore>>,
+    ) -> (BootModel, u64, crate::bar2area::SharedView) {
         use crate::bar2area::{Bar2Area, Config};
         const MIB: u64 = 1 << 20;
         let (base, end) = (0x400_0000u64, 0x800_0000u64);
         let layout = crate::fb::FbLayout::reserved(32 * MIB, 256 * MIB, base, end).unwrap();
         let f = crate::fixture::rtx2070();
         let mut b = BootModel::new(f.chip, layout, f.identity(256 * MIB));
+        if let Some(store) = store {
+            b.fb = b.fb.with_store(store);
+        }
         let vid = |a: u64| ((a >> 12) << 8) | 0b010;
         let pte = |a: u64| ((a >> 12) << 8) | 1;
         let (bar2, _) = layout.bar_roots().unwrap();
@@ -5669,6 +6217,209 @@ mod tests {
         w.b.doorbell_pending(&w.mem);
         assert_eq!(w.vram(x), 0xE1);
         assert_eq!(w.stats().doorbell_syncs, 1);
+    }
+
+    /// The USERD poller's engine start must hand over memfd push/data before the real
+    /// private USERD publishes GPPut. A newer submission between pre-sync and sampling
+    /// is covered by the after-sample fence; empty polls do not scan or settle a flush.
+    #[test]
+    fn private_userd_rings_sync_bar2_data_and_leave_idle_polls_alone() {
+        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("bar2-private-ring");
+        let guest_userd = base + 0x2000;
+        assert!(mem.write(guest_userd, &[0u8; 0x100]));
+        let host: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
+        let host_ptr = host.as_mut_ptr() as usize;
+        let slot = crate::mirror::UserdSlot::for_test(
+            crate::hostmem::HostUserd::for_test(host),
+            guest_userd,
+            32,
+        );
+        for owed in [false, true] {
+            let mut w = doorbell_world(true, false, DB_BASE + 0x50_0000, DB_BASE + 0x60_0000, true);
+            w.guest.store_word(2, 0, 0x1111);
+            if owed {
+                let mut word = [0u8; 4];
+                w.b.bar_access(&mem, 3, 0x1f000, &mut word, false);
+                assert!(w.b.fb.bar2_flush_pending());
+            }
+            let stats = w.stats();
+            assert!(w
+                .b
+                .ring_private_userds(&mem, &[], |_, _, _| panic!("idle poll must not ring"))
+                .is_empty());
+            assert!(
+                w.b.ring_userd_pending(&mem, &[5]).is_empty(),
+                "no mirror: stale poller candidate"
+            );
+            assert!(w.b.poll_shadow_userds(&mem).is_empty());
+            assert_eq!(w.stats().syncs, stats.syncs, "idle/stale polls do not scan");
+            assert_eq!(w.b.fb.bar2_flush_pending(), owed);
+            let put = if owed { 3u32 } else { 1u32 };
+            assert!(mem.write(guest_userd + 0x8c, &put.to_le_bytes()));
+            assert!(
+                slot.poll(&mem),
+                "actual private USERD has a pending submission"
+            );
+            let (x, guest) = (w.x, &w.guest);
+            w.b.ring_private_userds(&mem, &[5], |_, gm, chids| {
+                assert_eq!(chids, [5]);
+                let mut bytes = [0u8; 8];
+                gm.fb.read_raw(x, &mut bytes);
+                assert_eq!(
+                    u64::from_le_bytes(bytes),
+                    0x1111,
+                    "pre-sync copied observed data"
+                );
+                assert!(
+                    !gm.fb.bar2_flush_pending(),
+                    "owed flush settled before submission"
+                );
+                // A newer GPPut and its data arrive after Boot's pre-sync. Publication
+                // must include the matching new Store bytes, not only the new USERD.
+                guest.store_word(2, 0, 0x2222);
+                assert!(mem.write(guest_userd + 0x8c, &(put + 1).to_le_bytes()));
+                assert_eq!(slot.publish_for_test(gm), Ok(put + 1));
+                gm.fb.read_raw(x, &mut bytes);
+                assert_eq!(u64::from_le_bytes(bytes), 0x2222);
+                Vec::new()
+            });
+            // SAFETY: the test owns this leaked page for its whole lifetime.
+            assert_eq!(
+                unsafe { std::ptr::read_volatile((host_ptr + 0x8c) as *const u32) },
+                put + 1
+            );
+            assert!(
+                !slot.poll(&mem),
+                "the exact sampled submission was forwarded"
+            );
+            assert_eq!(
+                w.stats().settled_doorbell - stats.settled_doorbell,
+                u64::from(owed)
+            );
+        }
+        std::fs::remove_file(path).ok();
+    }
+
+    /// Observe the backing Store's flush before either old/new-ring commit word is
+    /// published. Guest GPPut changes during capture must not replace either sample.
+    #[test]
+    fn private_userd_data_is_flushed_before_both_captured_ring_publications() {
+        struct FenceStore {
+            inner: crate::fb::HostRamStore,
+            hosts: [usize; 2],
+            flushes: std::sync::Arc<std::sync::Mutex<Vec<(u64, [u32; 2])>>>,
+        }
+        impl crate::fb::FbStore for FenceStore {
+            fn read(&self, pa: u64, data: &mut [u8]) {
+                self.inner.read(pa, data);
+            }
+            fn write(&mut self, pa: u64, data: &[u8]) {
+                self.inner.write(pa, data);
+            }
+            fn flush(&self) {
+                let mut data = [0u8; 8];
+                self.inner.read(DB_BASE + 0x10_0000, &mut data);
+                // SAFETY: only this test accesses the two leaked host pages.
+                let puts = self
+                    .hosts
+                    .map(|ptr| unsafe { std::ptr::read_volatile((ptr + 0x8c) as *const u32) });
+                self.flushes
+                    .lock()
+                    .unwrap()
+                    .push((u64::from_le_bytes(data), puts));
+            }
+        }
+        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("bar2-private-migrate");
+        let (old_guest, new_guest) = (base + 0x2000, base + 0x3000);
+        for guest in [old_guest, new_guest] {
+            assert!(mem.write(guest, &[0u8; 0x100]));
+        }
+        let old: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
+        let new: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
+        let hosts = [old.as_mut_ptr() as usize, new.as_mut_ptr() as usize];
+        let slot = crate::mirror::UserdSlot::for_test(
+            crate::hostmem::HostUserd::for_test(old),
+            old_guest,
+            32,
+        );
+        slot.next_for_test(crate::hostmem::HostUserd::for_test(new), new_guest, 64);
+        let flushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut b, x, guest) = memfd_model_with_store(
+            true,
+            Some(Box::new(FenceStore {
+                inner: crate::fb::HostRamStore::default(),
+                hosts,
+                flushes: flushes.clone(),
+            })),
+        );
+        assert!(mem.write(old_guest + 0x8c, &1u32.to_le_bytes()));
+        assert!(mem.write(new_guest + 0x8c, &2u32.to_le_bytes()));
+        guest.store_word(2, 0, 0x3333);
+        let mut word = [0u8; 4];
+        b.bar_access(&mem, 3, 0x1f000, &mut word, false);
+        assert!(b.fb.bar2_flush_pending());
+        flushes.lock().unwrap().clear();
+        let mut captures = Vec::new();
+        assert_eq!(
+            slot.capture_for_test(
+                &mut crate::channel::GpuMem {
+                    fb: &mut b.fb,
+                    sys: &mem
+                },
+                |va, _, _, put| {
+                    captures.push((va, put));
+                    if va == 0x10000 {
+                        // Both ring snapshots already exist. These later submissions remain
+                        // pending even though this sync can conservatively copy their data.
+                        assert!(mem.write(old_guest + 0x8c, &3u32.to_le_bytes()));
+                        assert!(mem.write(new_guest + 0x8c, &4u32.to_le_bytes()));
+                        guest.store_word(2, 0, 0x4444);
+                    }
+                }
+            ),
+            Ok((1, false))
+        );
+        assert_eq!(captures, [(0x10000, 1), (0x20000, 2)]);
+        assert_eq!(vram_u64(&b, x), 0x4444);
+        let observed = flushes.lock().unwrap();
+        assert!(!observed.is_empty(), "Store was flushed before publication");
+        assert!(observed
+            .iter()
+            .all(|&(bytes, puts)| bytes == 0x4444 && puts == [0, 0]));
+        drop(observed);
+        // SAFETY: only this test accesses its leaked host pages.
+        assert_eq!(
+            hosts.map(|ptr| unsafe { std::ptr::read_volatile((ptr + 0x8c) as *const u32) }),
+            [1, 2]
+        );
+        assert!(
+            slot.poll(&mem),
+            "later puts 3/4 were not accidentally forwarded"
+        );
+        assert!(!b.fb.bar2_flush_pending());
+        assert_eq!(b.fb.bar2_area().unwrap().stats().settled_doorbell, 1);
+        // Without a memfd, production publication retains its existing old/new-ring
+        // path and does not add a backing-store data scan or flush.
+        flushes.lock().unwrap().clear();
+        let mut plain = crate::fb::FakeFb::new(1 << 20).with_store(Box::new(FenceStore {
+            inner: crate::fb::HostRamStore::default(),
+            hosts,
+            flushes: flushes.clone(),
+        }));
+        assert_eq!(
+            slot.publish_for_test(&mut crate::channel::GpuMem {
+                fb: &mut plain,
+                sys: &mem
+            }),
+            Ok(3)
+        );
+        assert!(flushes.lock().unwrap().is_empty());
+        // SAFETY: only this test accesses its leaked host pages.
+        assert_eq!(
+            hosts.map(|ptr| unsafe { std::ptr::read_volatile((ptr + 0x8c) as *const u32) }),
+            [3, 4]
+        );
+        std::fs::remove_file(path).ok();
     }
 
     /// vm10-boot8's failure: a channel whose USERD page is behind the BAR2 memfd (the guest

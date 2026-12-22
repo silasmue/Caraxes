@@ -1,8 +1,9 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Windows test pack
 
-PowerShell scripts for the Windows 11 guest on the synthetic GPU (stock driver 617.14). They run as
-SYSTEM through the QEMU guest agent; stock Windows and driver components only (PowerShell 5.1, C# 5).
+PowerShell scripts for the Windows 11 guest on the synthetic GPU (stock driver 617.14),
+plus host-side result validation. Guest scripts use stock components (PowerShell 5.1,
+C# 5) and run as SYSTEM or in the signed-in session through the owned test runner.
 
 ## What the image has (2026-09-28, read-only inspection of windows-plain/win11.qcow2)
 
@@ -19,6 +20,7 @@ SYSTEM through the QEMU guest agent; stock Windows and driver components only (P
 |---|---|
 | `smoke.ps1` | Device Manager name, status and problem code; registry adapter strings; `nvidia-smi -L`, `--query-gpu`, `-q`; `vulkaninfo --summary`; the D3D11 and D3D12 gates; TDR/nvlddmkm events |
 | `d3d11-render.ps1` | D3D11 triangle, clear, triangle, each read back and verified |
+| `d3d11-benchmark.ps1` | Bounded offscreen fill, ALU, depth and memory cases; GPU timestamp/disjoint queries, separate CPU encode/Flush/wait times, JSONL and readback validation. `-ValidateOnly` compiles and checks helpers without opening a GPU; `-DispatchMiB 1\|16` controls memory dispatch granularity. |
 | `d3d12-probe.ps1` | D3D12 device, 100 fence-signal round trips, a compute dispatch of 256 words read back |
 | `cuda-probe.ps1` | deviceQuery, PTX JIT vector add (1 Mi floats), launch cost, pinned copy bandwidth |
 | `nvenc-probe.ps1` | NVENC through the NVENC API (no ffmpeg), the twin of caraxes/tools/nvenc-probe.c: P1 ULL CBR, the same pattern and ENC line; `-Mode lock` (driver input buffers filled by the CPU, as on Linux) or `-Mode vram` (8 frames in CUDA memory, registered and mapped: the encoder alone) |
@@ -29,9 +31,87 @@ SYSTEM through the QEMU guest agent; stock Windows and driver components only (P
 | `soak-media.ps1` | the display soak's media load (signed-in session): Edge plays local 1080p60 H.264 and VP9 clips in loops with a dropped-frame overlay, a YouTube video, a WebGL page on ANGLE's Vulkan backend; logs the GPU engines' utilization and nvidia-smi's decoder use; decode seen and no TDR = PASS |
 | `cuda-loop.ps1` | cuda-probe.ps1 round after round for `-Minutes` (the soak's CUDA load) |
 | `dxgk-etw.ps1` | `-Action start` a DxgKrnl ETW session (all keywords) into C:\etw\dxgk.etl, `-Action stop` it and summarise the events (names by count, TDR/timeout/reset events) from tracerpt's CSV |
+| `process-trace.ps1` | WMI process starts, stops and unsigned exit status; exit-37 self-test before readiness; bounded recording with a stop file |
+| `firestrike-file-identity.ps1` | Fixed installed Fire Strike x64 path, two SHA256 reads, stable file metadata/version and exact Authenticode details; refuses live ICF workloads; starts no benchmark |
+| `validate-firestrike-diagnostic.py` | Host-side qualification of an owned, instrumented Fire Strike packet: fresh archive, four successful process lifetimes, matching preset and driver health |
 | `display-mode.ps1` | the modes EnumDisplaySettings lists, a change to `-Width`x`-Height` and back (signed-in user's session) |
 | `steam-3dmark.ps1` | `-Install` Steam silently, `-Prefer` NVIDIA GPU for 3DMark, `-Collect` result scores |
+| `3dmark-launch.ps1` | Launch installed Steam app 223850 in the signed-in desktop and wait for its 3DMark window; reuse an existing process |
 | `showcase.ps1` | the screenshots of docs/vfio/showcase.md: Device Manager, the GPU's driver tab, Task Manager's GPU page, dxdiag's display tab; elevated in the signed-in session (caraxes/runs/win-2026-09-30/showcase-hi.sh) |
+| `display-name.ps1` | report the single present PCI NVIDIA RTX 2070; `-Apply` sets its Device Manager FriendlyName to `Leandro VFIO RTX 2070`, with a JSON backup; optional `-DriverDescription` also tests its DriverDesc; `-Restore` restores original values and absence |
+
+Run `display-name.ps1` without switches to report names. Elevated `display-name.ps1 -Apply`
+changes FriendlyName through SetupAPI; `-Apply -DriverDescription` additionally changes only
+the selected device's software-key `DriverDesc`. The backup defaults to
+`C:\ProgramData\Leandro\display-name-backup.json` (`-BackupPath` overrides it); repeated applies
+preserve the original FriendlyName. `-Restore` is repeatable and refuses a different device
+instance or software key. It restores both tracked names, so to keep FriendlyName after an
+unsuccessful DriverDesc experiment, run `-Restore` and then `-Apply` without `-DriverDescription`.
+Replacement uses a same-directory `.previous.json` recovery copy, removed only after the new
+backup validates; if retained after failure, inspect it before another apply.
+The script does not restart the GPU. On the measured Windows 11 / stock 617.14 boot, FriendlyName
+alone showed `Leandro VFIO RTX 2070` in fresh Device Manager and Task Manager windows. DXGI remains
+unverified. Driver reinstall or device recreation can replace these guest names.
+
+## 3DMark startup
+
+Run the launcher in the signed-in desktop, with a wrapper longer than its
+120-second default wait:
+
+```sh
+PACK_WAIT_S=180 python caraxes/runs/win11-2026-09-25/run44.py upack 3dmark-launch.ps1
+```
+
+Require task exit 0 and the `READY` line, then confirm the requested UI page.
+Window presence alone does not establish that its controls have loaded. `-ReadySeconds`
+accepts 30–180 seconds. The script checks the current session every 500 ms,
+uses a monotonic deadline and requires a window titled exactly `3DMark`.
+An existing current-session process is reused. SYSTEM/session 0, a missing
+Steam executable and a Steam error window fail explicitly.
+
+## Process exit tracing
+
+`firestrike-file-identity.ps1` emits bounded JSON for an owned read-only query.
+Its signature status is evidence, including non-Valid results; it does not approve
+a payload. Use an external timeout and retain stdout/stderr before validation.
+
+Run `process-trace.ps1` as LocalSystem in a dedicated PowerShell 5.1 process during
+an owned diagnostic session. Use a fresh output directory and allow the task
+wrapper more time than the collector's duration:
+
+```sh
+PACK_WAIT_S=660 python caraxes/runs/win11-2026-09-25/run44.py pack process-trace.ps1 \
+  -OutputDirectory 'C:\Users\Public\caraxes\process-trace-01' -DurationSeconds 600
+```
+
+- Wait for `ready.json`. It proves both WMI subscriptions observed an owned
+  `cmd.exe` start and stop with exit status 37, matching its direct exit code.
+- `process-events.jsonl` records process names, PIDs, parent PIDs, session IDs,
+  event and observation times, and unsigned exit status in decimal and hex.
+  Live command-line lookup for 3DMark is best effort; absence is inconclusive.
+- Create the output directory's `stop` file to finish early. Accept cleanup only
+  with task exit 0, `finished.json` reason `stop_marker` or `deadline`, and empty
+  `cleanup_errors`. A VM shutdown is not a clean collector stop.
+- Stop names may be truncated and parent PIDs may be zero. Match compatible names
+  and the corresponding start/stop instance; PIDs can be reused within one trace.
+  WMI event times are provider creation
+  times, not exact process birth or exit times; callback order can differ.
+- Preserve raw files locally: process metadata can contain private machine data.
+  These traces diagnose completion; runs with tracing do not establish a speedup.
+
+Validate a completed host-side diagnostic packet with:
+
+```sh
+python3 tools/windows/validate-firestrike-diagnostic.py CASE_RUNTIME_DIR --output REPORT.json
+```
+
+The packet must retain its frozen manifest, run identity, fresh archive, reviewed
+UI page, process trace, pre/post driver health and clean teardown. The validator
+pairs PID lifetimes by event time, including truncated stop names and later PID
+reuse. It rejects incomplete results, nonzero workload exits and identical FPS
+values requiring investigation. The create-only report omits private XML and
+command lines; it qualifies an instrumented local run, without online or native
+render validation.
 
 ## Order (stop at the first failure)
 
