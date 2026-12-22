@@ -95,7 +95,7 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
 | 3DMark Fire Strike (DX11), graphics score | 23186 (published median) | - | - | 17859 (2026-12-22) | [g] |
 | 3DMark Time Spy (DX12), graphics score | 9300 (published median) | - | - | 5260 (2026-12-22) | [g] |
 | 3DMark Steel Nomad (DX12), score | 2094 (published median) | - | - | 2092 (2026-12-22, other work on the host) | [g] |
-| 3DMark Time Spy Extreme (DX12), graphics score | - | - | - | 2394 (2026-12-22, other work on the host); two of four runs hung ([known issue 11](vfio/known-issues.md)) | |
+| 3DMark Time Spy Extreme (DX12), graphics score | - | - | - | 2394 (2026-12-22, other work on the host); two of five runs hung ([known issue 11](vfio/known-issues.md)) | |
 
 - glmark2 `build` on the same binary this morning: 4501 to 4756, and 432 once
   (`caraxes/runs/gate-2026-09-30/stack/RESULT.md`).

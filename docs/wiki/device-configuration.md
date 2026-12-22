@@ -70,7 +70,7 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
 | Switch (default off) | Linux 615 | nouveau + NVK | Windows | A/B owed |
 |---|---|---|---|---|
 | `DOORBELL_TOKENS=64` | set | set | not set | pool tokens beside the guest tokens |
-| `BAR2_MEMFD=1` | set | set | not set | Windows |
+| `BAR2_MEMFD=1` | set | set | not set | none: slower on Windows (below) |
 | `MSI_REARM_IOEVENTFD=1` | set | set | not set | Windows |
 | `DISPLAY_PAGE=1` | set | not set | not set | Windows |
 | `ALLOC_LAZY=1` | set | not set | not set | nouveau, Windows |
@@ -84,6 +84,8 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
   `x_readonly_mmap_areas`) and `core_scheduling=off` for the vCPUs. Heaven 163.1 and 160.3 fps against 130.3 and
   129.7 with the tree page read-only and these switches off, Superposition 90.5 and 89.4 against 78.2 and 80.1.
   `BAR2_MEMFD=1` together with `COMPRESSION=slice` made each doorbell slower there (p50 313 to 322 us against 42 us).
+  `BAR2_MEMFD=1` without compression is slow there too: 3DMark Time Spy graphics 1937 against 5260 with BAR2 trapped,
+  a doorbell reached the card after 308 us on average (one run, other work on the host). It stays off on Windows.
 - Linux keeps `DISPLAY_PAGE=1`: `ro` has no kick page, and vkmark with immediate present fell from 6520 to 1651.
 - `EMU_GR` and `PREFER_RECORDED` act only in pure emulation (Windows bring-up); `EMU_GR` breaks
   the Linux emu-boot. Both, `WIN_ACKS` and `LPWR_2806_OK` answer from the chip's recorded
