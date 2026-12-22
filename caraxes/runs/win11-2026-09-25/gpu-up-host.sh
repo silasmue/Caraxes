@@ -20,7 +20,7 @@ HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 if [[ -n ${WIN_BAR1_POOL_MIB:-} ]]; then
     [[ ${WIN_HOST_MODE:-rm} == exec ]] || die "WIN_BAR1_POOL_MIB requires host execution"
-    [[ $WIN_BAR1_POOL_MIB =~ ^[1-9][0-9]*$ ]] || die "WIN_BAR1_POOL_MIB must be a positive integer"
+    [[ $WIN_BAR1_POOL_MIB =~ ^[0-9]+$ ]] || die "WIN_BAR1_POOL_MIB must be an integer (0: no pool)"
 fi
 # Host sharing (2026-09-26): the Linux queue holds /mnt/vmstore/caraxes/linux-busy while it uses the
 # GPU; a host-RM Windows run holds win-busy from here until gpu-down.sh removes it.
