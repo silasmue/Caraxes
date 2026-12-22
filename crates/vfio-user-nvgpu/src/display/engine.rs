@@ -216,6 +216,8 @@ pub struct Ticker {
     raise_for_ack: AtomicU64,
     raise_for_wake: AtomicU64,
     next_due: AtomicU64,
+    /// The thread's scheduler time slice, 0 for the scheduler's own ([`SLICE_ENV`]).
+    slice_us: AtomicU64,
     /// The flips the guest wrote to memory ([`KICKS_ENV`]).
     kicks: Mutex<Option<Arc<Kicks>>>,
     /// [`now_ns`] of the last immediate (tearing) flip, 0 for none.
@@ -224,6 +226,22 @@ pub struct Ticker {
     /// the device lock stayed taken.
     pub kicks_taken: AtomicU64,
     pub kicks_left: AtomicU64,
+}
+
+/// The scheduler time slice the clock thread asks for, in microseconds, with no timer slack
+/// (poll.rs `wake_promptly`): 100 to 100000, the kernel's own bounds. Unset or `0` leaves both
+/// alone. 500 measured best (docs/vfio/display-own-clock.md §8): long enough for a tick (about
+/// 60 us) and for the flips before it (161 to 426 us). A shorter slice woke as promptly, but
+/// the thread lost the CPU before the flips were done.
+pub const SLICE_ENV: &str = "CARAXES_CLOCK_SLICE_US";
+
+/// The slice of `CARAXES_CLOCK_SLICE_US`, None for none.
+pub fn clock_slice_requested(v: Option<&str>) -> Result<Option<Duration>, String> {
+    match v.map(str::trim).filter(|v| !v.is_empty()).map_or(Ok(0), str::parse) {
+        Ok(0) => Ok(None),
+        Ok(us @ 100..=100_000) => Ok(Some(Duration::from_micros(us))),
+        _ => Err(format!("{SLICE_ENV}={}: 0 or 100 to 100000 microseconds", v.unwrap_or_default())),
+    }
 }
 
 /// `1`: the display clock takes the flips the guest wrote to the kick page (chan_page.rs)
@@ -250,7 +268,8 @@ pub const RELAXED_WAIT_MS: i32 = 10;
 /// (`Ticker::next_look`). The last look leaves time for the kick, which held the device for
 /// 161 to 426 us on average (runs of 2026-12-22); a flip written after it is latched one tick
 /// later. The earlier ones take most flips while there is time: with the last one alone, the
-/// scheduler made the clock pay for that work with a late tick.
+/// scheduler made the clock pay for that work with a late tick (docs/vfio/display-own-clock.md
+/// §8).
 const KICK_LEAD_NS: u64 = 1_000_000;
 /// The pause between two tries for the device lock.
 const KICK_RETRY: Duration = Duration::from_micros(50);
@@ -353,6 +372,11 @@ pub fn ticker() -> &'static Arc<Ticker> {
 }
 
 impl Ticker {
+    /// The clock thread's scheduler time slice, before [`Ticker::attach`] starts it.
+    pub fn set_slice(&self, slice: Option<Duration>) {
+        self.slice_us.store(slice.map_or(0, |s| s.as_micros() as u64), Ordering::Relaxed);
+    }
+
     /// Attach the interrupt path and start the thread (once).
     pub fn attach(self: &Arc<Self>, intr: Arc<IntrShared>, vector: u32) {
         self.vector.store(vector, Ordering::Relaxed);
@@ -362,7 +386,15 @@ impl Ticker {
             let me = self.clone();
             let h = std::thread::Builder::new()
                 .name("display-ticker".into())
-                .spawn(move || me.run())
+                .spawn(move || {
+                    let slice = Duration::from_micros(me.slice_us.load(Ordering::Relaxed));
+                    if !slice.is_zero() {
+                        if let Err(e) = crate::poll::wake_promptly(slice) {
+                            eprintln!("vfio-user-nvgpu: display clock: no time slice of {} us ({e}); its ticks may come later on a busy host ({SLICE_ENV})", slice.as_micros());
+                        }
+                    }
+                    me.run()
+                })
                 .expect("spawn the display ticker");
             *t = Some(h.thread().clone());
         }
@@ -3001,6 +3033,12 @@ mod tests {
         t.set_head(1, 0, 0);
         assert!(!t.paced());
 
+        assert_eq!(clock_slice_requested(None), Ok(None));
+        assert_eq!(clock_slice_requested(Some("0")), Ok(None));
+        assert_eq!(clock_slice_requested(Some("100")), Ok(Some(Duration::from_micros(100))));
+        for bad in ["99", "100001", "-1", "on"] {
+            assert!(clock_slice_requested(Some(bad)).unwrap_err().contains(bad));
+        }
         assert_eq!(clock_kicks_requested(None, true), Ok(false));
         assert_eq!(clock_kicks_requested(Some("0"), false), Ok(false));
         assert_eq!(clock_kicks_requested(Some("1"), true), Ok(true));
@@ -3036,6 +3074,210 @@ mod tests {
         eventually("no tick", || t.driven.load(Ordering::Relaxed) > 0);
         let timing = t.timing();
         assert_eq!((timing.late.n, timing.caught_up), (0, 1));
+    }
+
+    /// The path of page flips through memory without a card: the real clock thread, reactor,
+    /// interrupt page and kick page, and a guest thread that flips once per frame. Prints
+    /// how often the reactor and the clock ran and how late the guest got its interrupts,
+    /// per switch. Alone, because the clock is the process's:
+    /// `cargo test --release -p vfio-user-nvgpu --lib -- --ignored --nocapture flip_path`
+    #[test]
+    #[ignore = "a measurement of about a minute"]
+    fn measure_the_flip_path() {
+        use crate::display::chan_page::{self, ChanPage};
+        use crate::intr::LEAF;
+        use crate::intr_page::{Config, IntrPage, Mapping, PageHook, TAG};
+        use crate::poll::{Mode, Pin, Reactor};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        const TREE: u64 = 0xb8_1000;
+        const VECTOR: u32 = 76;
+        const SECONDS: u64 = 10;
+        let leaf = LEAF + 4 * u64::from(VECTOR / 32);
+        let schedstat = |tid: &str| {
+            let s = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).unwrap();
+            let f: Vec<u64> = s.split_whitespace().map(|x| x.parse().unwrap()).collect();
+            (f[0] as f64 / 1e6, f[2])
+        };
+        ticker().set_slice(clock_slice_requested(std::env::var(SLICE_ENV).ok().as_deref()).unwrap());
+        ticker().attach(IntrShared::new(), VECTOR);
+        // The thread names itself once it runs.
+        eventually("no clock thread", || {
+            std::fs::read_dir("/proc/self/task").unwrap().flatten().any(|t| {
+                std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim() == "display-ticker")
+            })
+        });
+        let clock_tid = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .find(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim() == "display-ticker"))
+            .map(|t| t.file_name().to_string_lossy().into_owned())
+            .unwrap();
+        println!("load {}", std::fs::read_to_string("/proc/loadavg").unwrap().trim());
+        println!("direct kicks flip | reactor waits/s  runs/s  cpu ms/s | clock runs/s cpu ms/s late p50/p99 us, >=1 ms | MSIs/flip again/flip missed frames | interrupt p50/p99/max us");
+        for (direct, clock_kicks, work) in [
+            (false, false, 5),
+            (true, false, 5),
+            (true, true, 5),
+            (false, false, 13),
+            (true, false, 13),
+            (true, true, 13),
+        ] {
+            let intr = IntrShared::new();
+            // SAFETY: a plain syscall; checked.
+            let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+            assert!(raw >= 0);
+            // SAFETY: a new descriptor that nothing else owns.
+            let mut msi = unsafe { std::fs::File::from_raw_fd(raw) };
+            intr.set_msi_fd(Some(msi.try_clone().unwrap()));
+            intr.set_msi_enabled(true);
+            let identity = crate::fixture::rtx2070().chip.data().identity;
+            let page =
+                IntrPage::create(16 << 20, TREE, identity, intr.clone(), Config::default()).unwrap();
+            let kicks = ChanPage::create(&page).unwrap();
+            let (hook, wake) = PageHook::new(page.clone()).unwrap();
+            intr.attach_page(wake);
+            if direct {
+                assert!(intr.attach_direct(&page));
+            }
+            let mut fb = FakeFb::new(16 << 20);
+            let mut e = engine_with_head(&mut fb);
+            e.irq = IrqHome::Local(FeIrq::new(4));
+            // The device: the FB store and the display behind one lock.
+            let device = Arc::new(Mutex::new((fb, e)));
+            let run_kicks = {
+                let kicks = kicks.clone();
+                move |d: &mut (FakeFb, Engine)| {
+                    chan_page::poll(&kicks, |_, put| {
+                        for (m, v) in [
+                            (W_SET_CONTEXT_DMA_ISO, 0x40),
+                            (W_SET_SIZE, 1920 | (1080 << 16)),
+                            (W_SET_PRESENT_CONTROL, 1),
+                        ] {
+                            d.1.window_method(0, m, v);
+                        }
+                        d.1.window_update(0, now_ns(), &mut d.0, &GuestMemory::new());
+                        // What a kick costs with the card (runs of 2026-12-22).
+                        let t = Instant::now();
+                        while t.elapsed() < Duration::from_micros(200) {
+                            std::hint::spin_loop();
+                        }
+                        Some(put)
+                    })
+                }
+            };
+            let (d, run) = (device.clone(), run_kicks.clone());
+            let mut hook = hook.with_kicks(kicks.clone(), Arc::new(move || run(&mut d.lock().unwrap())));
+            *ticker().kicks.lock().unwrap() = None;
+            if clock_kicks {
+                hook = hook.with_relaxed_wait(RELAXED_WAIT_MS, Box::new(|| ticker().paced()));
+                let (w, d, run) = (kicks.clone(), device.clone(), run_kicks.clone());
+                ticker().set_kicks(Kicks {
+                    waiting: Box::new(move || w.waiting()),
+                    take: Box::new(move || d.try_lock().map(|mut d| run(&mut d)).is_ok()),
+                });
+            }
+            let d = device.clone();
+            ticker().set_driver(Arc::new(move || {
+                let Ok(mut d) = d.try_lock() else { return false };
+                let (fb, e) = &mut *d;
+                e.tick_io(now_ns(), &mut DeviceIo { fb, mem: &GuestMemory::new() })
+            }));
+            *ticker().intr.lock().unwrap() = Some(intr.clone());
+            *ticker().timing.lock().unwrap() = TickTiming::default();
+            let (t0, p) = {
+                let h = &device.lock().unwrap().1.heads[0];
+                (h.t0_ns, h.period_ns)
+            };
+            // engine_with_head's core UPDATE is at time 1000: the head runs since then.
+            ticker().set_head(0, p, t0);
+            let config = crate::poll::Config {
+                mode: Mode::Hybrid { idle: Duration::from_micros(200) },
+                pin: Pin::None,
+            };
+            let stats = Reactor::new("flips", config, None)
+                .unwrap()
+                .spawn_hooked(Vec::new(), |_, _, _| {}, Some(Box::new(hook)))
+                .unwrap();
+            let guest = Mapping::new(page.raw_fd(), TREE).unwrap();
+            let window = page.map_page(chan_page::BASE).unwrap();
+            let bit = 1u32 << (VECTOR % 32);
+            while stats.tid.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            let tid = stats.tid.load(Ordering::Relaxed).to_string();
+            let (reactor0, clock0) = (schedstat(&tid), schedstat(&clock_tid));
+            let waits0 = stats.blocking_waits.load(Ordering::Relaxed);
+            let flips0 = device.lock().unwrap().1.windows[0].flips;
+            let start = Instant::now();
+            let (mut late, mut msis, mut stalls, mut unseen) = (Vec::new(), 0u64, 0u64, 0u64);
+            window.word(0).store(1, Ordering::Release);
+            let first = now_ns();
+            while start.elapsed() < Duration::from_secs(SECONDS) {
+                let mut fd = libc::pollfd { fd: msi.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: one valid pollfd.
+                if unsafe { libc::poll(&mut fd, 1, 100) } == 0 {
+                    // The first flip displaces nothing, so it raises nothing. Later the clock or
+                    // the reactor got no CPU; a completion without its interrupt is a lost one.
+                    stalls += 1;
+                    unseen += u64::from(device.lock().unwrap().1.with_irq(|i| i.awaken_win != 0));
+                    window.word(0).fetch_add(1, Ordering::Release);
+                    continue;
+                }
+                let now = now_ns();
+                let mut b = [0u8; 8];
+                std::io::Read::read_exact(&mut msi, &mut b).unwrap();
+                msis += u64::from_ne_bytes(b);
+                // The handler: the tree's ack, then the display's (a trapped write).
+                if guest.word(leaf).load(Ordering::Acquire) & !TAG & bit == 0 {
+                    continue;
+                }
+                guest.word(leaf).store(bit, Ordering::Release);
+                let had = {
+                    let mut d = device.lock().unwrap();
+                    d.1.with_irq(|i| std::mem::take(&mut i.awaken_win))
+                };
+                if had == 0 {
+                    continue;
+                }
+                late.push((now - t0) % p / 1000);
+                // The next frame: some milliseconds of work, then the flip's PUT.
+                std::thread::sleep(Duration::from_millis(work));
+                window.word(0).fetch_add(1, Ordering::Release);
+            }
+            let secs = start.elapsed().as_secs_f64();
+            let (reactor1, clock1) = (schedstat(&tid), schedstat(&clock_tid));
+            let waits = stats.blocking_waits.load(Ordering::Relaxed) - waits0;
+            let flips = device.lock().unwrap().1.windows[0].flips - flips0;
+            let ticks = (now_ns() - first) / p;
+            late.sort_unstable();
+            let q = |f: f64| late[((late.len() - 1) as f64 * f) as usize];
+            let t = ticker().timing();
+            println!(
+                "{:6} {:5} {work:2}ms | {:9.0} {:9.0} {:9.2} | {:7.0} {:8.2} {:>10}/{} {}/{} | {:.2} {:.2} {} of {} | {}/{}/{} ({stalls} stall(s), {unseen} lost)",
+                direct,
+                clock_kicks,
+                waits as f64 / secs,
+                (reactor1.1 - reactor0.1) as f64 / secs,
+                (reactor1.0 - reactor0.0) / secs,
+                (clock1.1 - clock0.1) as f64 / secs,
+                (clock1.0 - clock0.0) / secs,
+                t.late.quantile(0.5),
+                t.late.quantile(0.99),
+                t.late.over_ms,
+                t.late.n,
+                msis as f64 / flips as f64,
+                page.stats.again.load(Ordering::Relaxed) as f64 / flips as f64,
+                ticks.saturating_sub(flips),
+                ticks,
+                q(0.5),
+                q(0.99),
+                q(1.0),
+            );
+            stats.stop.store(true, Ordering::Relaxed);
+            ticker().set_head(0, 0, 0);
+            ticker().set_want(0, false);
+            assert!(flips > 0);
+        }
     }
 
     /// With a driver, a tick raises the vector only while the display's interrupt line is

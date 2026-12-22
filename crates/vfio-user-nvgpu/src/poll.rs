@@ -383,6 +383,43 @@ pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Let the calling thread run soon after its timer expires on a busy host, without a
+/// privilege: no timer slack (50 us by default), and a scheduler time slice of `slice`. The
+/// fair scheduler (EEVDF, Linux 6.12) runs the thread with the earliest deadline, and a
+/// short slice is an early deadline; its share of the CPU stays the same. Another policy
+/// than the fair one, or a kernel without own slices, is an error and changes no slice.
+pub fn wake_promptly(slice: Duration) -> std::io::Result<()> {
+    // SAFETY: plain prctl on the calling thread; an unsupported option returns an error.
+    if unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong, 0, 0, 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let size = std::mem::size_of::<libc::sched_attr>() as u32;
+    let get = || {
+        // SAFETY: sched_attr is plain integers, for which zero is valid.
+        let mut a: libc::sched_attr = unsafe { std::mem::zeroed() };
+        // SAFETY: pid 0 is the calling thread; the kernel writes at most `size` bytes.
+        if unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &mut a, size, 0) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(a)
+    };
+    // The thread's own policy and nice value stay.
+    let mut a = get()?;
+    if ![libc::SCHED_OTHER, libc::SCHED_BATCH].contains(&(a.sched_policy as i32)) {
+        return Err(std::io::Error::other(format!("scheduling policy {}", a.sched_policy)));
+    }
+    a.size = size;
+    a.sched_runtime = slice.as_nanos() as u64;
+    // SAFETY: as above; the kernel reads `size` bytes.
+    if unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &a, 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if get()?.sched_runtime != a.sched_runtime {
+        return Err(std::io::Error::other("the kernel has no time slice per thread"));
+    }
+    Ok(())
+}
+
 /// The cores a pinned reader may take: the allowed ones except CPU 0 (the host's
 /// housekeeping and most interrupts land there). Checked at start so that a poll mode
 /// refuses to start when no core can be chosen.
@@ -791,6 +828,43 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread gets its slice and timer slack without a privilege and keeps its nice value;
+    /// another policy is refused, not changed.
+    #[test]
+    fn a_thread_asks_for_prompt_wake_ups() {
+        let attr = || {
+            // SAFETY: as in `wake_promptly`.
+            unsafe {
+                let mut a: libc::sched_attr = std::mem::zeroed();
+                let size = std::mem::size_of::<libc::sched_attr>();
+                assert_eq!(libc::syscall(libc::SYS_sched_getattr, 0, &mut a, size, 0), 0);
+                a
+            }
+        };
+        std::thread::spawn(move || {
+            // A nice value of its own, one above what the tests run with.
+            let nice = (attr().sched_nice + 1).min(19);
+            // SAFETY: plain syscalls on the calling thread.
+            assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as u32, nice) }, 0);
+            let slice = Duration::from_micros(500);
+            match wake_promptly(slice) {
+                Ok(()) => assert_eq!(attr().sched_runtime, slice.as_nanos() as u64),
+                Err(e) => assert!(e.to_string().contains("no time slice"), "{e}"),
+            }
+            assert_eq!((attr().sched_policy, attr().sched_nice), (libc::SCHED_OTHER as u32, nice));
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0) }, 1);
+            // SCHED_IDLE needs no privilege.
+            // SAFETY: a valid sched_param for the calling thread.
+            let idle = libc::sched_param { sched_priority: 0 };
+            assert_eq!(unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &idle) }, 0);
+            assert!(wake_promptly(slice).unwrap_err().to_string().contains("policy"));
+            assert_eq!(attr().sched_policy, libc::SCHED_IDLE as u32);
+        })
+        .join()
+        .unwrap();
+    }
 
     /// Unset: hybrid with host execution, off without; a polling mode pins at start.
     #[test]

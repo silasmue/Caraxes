@@ -78,6 +78,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_BAR2_FLUSH_PAGE", Open, "trap", "memory: the BAR2 flush page untrapped (needs a GPU run)"),
     var("CARAXES_INTR_DIRECT", Open, "on with the page", "0: the reactor completes every interrupt instead of the raising thread"),
     var("CARAXES_CLOCK_KICKS", Open, "off", "1: the display clock takes page flips from the kick page before its tick, and the reactor sleeps up to 10 ms while it expects no guest store (needs a GPU run)"),
+    var("CARAXES_CLOCK_SLICE_US", Open, "off", "500: a scheduler time slice of 500 us and no timer slack for the display clock thread, so that it wakes on time on a busy host (100 to 100000; needs a GPU run)"),
     var("CARAXES_INTR_GATE_MS", Open, "off", "ms: foreign non-stall events held while idle (no measured change)"),
     var("CARAXES_RPC_IOEVENTFD", Open, "off", "1: the GSP queue head as an ioeventfd (no verdict)"),
     var("CARAXES_HOST_CONTROL_OFFLOCK", Open, "0", "1: experimental ordered A612/A613 host controls outside Device; 615 MsgqV2 trapped head only"),

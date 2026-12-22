@@ -1341,6 +1341,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         board: a.board_data.display.clone(),
     });
     if a.display {
+        use vfio_user_nvgpu::display::engine;
+        let slice = engine::clock_slice_requested(std::env::var(engine::SLICE_ENV).ok().as_deref());
+        engine::ticker().set_slice(slice.map_err(anyhow::Error::msg)?);
         vfio_user_nvgpu::display::set_intr_shared(intr_shared.clone());
         // Connector commands for the display (hotplug with a new EDID, unplug, plug):
         // `echo edid-alt > <state dir>/display-ctl` (docs/caraxes/display-cd.md).

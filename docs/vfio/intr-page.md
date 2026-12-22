@@ -1186,8 +1186,8 @@ than at the poll (the J/K A/B, §12.6).
   can slip one frame.
 - `CARAXES_CLOCK_KICKS=1` (2026-12-22, off, no run on the card yet): the display clock takes the
   flips itself. It looks 8.3, 4.2 and 1 ms before each tick of an active head at 60 Hz (engine.rs
-  `Ticker::next_look`), so the reactor need not wake 800 times per second for them. What the
-  reactor looked for in every millisecond, and what stays:
+  `Ticker::next_look`), so the reactor need not wake 800 times per second for them. Numbers:
+  display-own-clock.md §8. What the reactor looked for in every millisecond, and what stays:
 
   | Reason | With the switch |
   |---|---|
