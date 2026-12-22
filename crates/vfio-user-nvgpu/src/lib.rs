@@ -23,6 +23,7 @@ pub mod classes;
 pub mod compression;
 pub mod compslice;
 pub mod config;
+pub mod confine;
 pub mod ctrl;
 pub mod cuda;
 pub mod device;

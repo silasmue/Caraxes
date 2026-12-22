@@ -2247,6 +2247,24 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             "vfio-user-nvgpu: vfio-user server idle poll {vfio_idle_poll:?} ({VFIO_IDLE_POLL_ENV}); CPU-for-latency diagnostic"
         );
     }
+    // From here on the device opens by name only what lies in these directories: device-ctl,
+    // display-ctl, the DMA table, dumps and the persistent settings.
+    let record = std::env::var_os(vfio_user_nvgpu::recorded::RECORD_HOST_ENV).map(PathBuf::from);
+    let dirs: Vec<PathBuf> = [
+        Some(socket),
+        a.trace.as_deref(),
+        a.dma_ranges.as_deref(),
+        vfio_user_nvgpu::families::persist_path().map(PathBuf::as_path),
+        record.as_deref(),
+        profile::requested().then(|| profile::prefix(a.trace.as_deref())).as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|p| p.parent().map(Path::to_path_buf))
+    .collect();
+    for l in vfio_user_nvgpu::confine::confine(&dirs).context("confine the process")? {
+        eprintln!("vfio-user-nvgpu: {l}");
+    }
     let result = loop {
         let r = if vfio_idle_poll == IdlePollMode::Off {
             server.run(&mut backend)
@@ -2465,6 +2483,9 @@ fn main() -> Result<()> {
     } else {
         Privilege::none()
     };
+    if a.selftest.is_none() {
+        vfio_user_nvgpu::confine::start().context("confine the process")?;
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Some(socket) = &a.selftest {
         let cfg = config_space(&a)?;

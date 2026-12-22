@@ -83,8 +83,11 @@ pub const VARS: &[Var] = &[
     var("CARAXES_LEGACY_CACHEABLE", Open, "off", "1: experimental CACHEABLE on sampled GSS-legacy candidates"),
     var("CARAXES_SLOT_CLEAR", Open, "1", "0: the device does not clear an uncompressed VRAM slot at start, at exit and between two clients (about 0.2 s per GiB each)"),
     var("CARAXES_SLICE_REST", Open, "1", "0: endless software channel work may keep a whole host core busy (no longer pause after 200 ms of it)"),
+    var("CARAXES_LANDLOCK", Open, "1", "0: the running device may open every file of its user (confine.rs)"),
+    var("CARAXES_SECCOMP", Open, "log", "1: a system call the running device does not need is refused; log: only logged by the kernel; 0: no filter (confine.rs)"),
     var("CARAXES_EXT_CONFIG", Open, "off", "1: the extended config space in the config region too"),
     // Diagnostics and overrides.
+    var("CARAXES_DUMPABLE", Diag, "off", "1: a debugger can attach and a crash can write a core file, which holds the guest's RAM"),
     var("CARAXES_DLOCK_STATS", Diag, "1", "0: skip detailed lock/part statistics; locking and GPU behavior are unchanged"),
     var("CARAXES_PROFILE", Diag, "off", "1: the per-device profile (SIGUSR2 and exit dumps)"),
     var("CARAXES_PROFILE_HOST_TIMELINE", Diag, "off", "1: bounded A612/A613 timestamps alongside the profile"),

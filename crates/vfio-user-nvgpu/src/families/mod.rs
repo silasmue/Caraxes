@@ -74,6 +74,10 @@ pub fn set_persist_path(p: PathBuf) -> Result<(), String> {
         .map_err(|_| "the persist file is set twice".to_string())
 }
 
+pub fn persist_path() -> Option<&'static PathBuf> {
+    PERSIST_PATH.get()
+}
+
 fn load_persist() -> Persist {
     let Some(p) = PERSIST_PATH.get() else {
         return Persist::default();
