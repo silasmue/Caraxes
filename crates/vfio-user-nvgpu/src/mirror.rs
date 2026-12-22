@@ -9006,7 +9006,8 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
                     let msi = intr.raise_in_generation(generation, *vec);
                     crate::launch::raised();
                     intr.note_with(|| format!(
-                        "event: host notifier {:#x} fired ({} record(s)) -> guest vector {vec}{} [host]",
+                        "event: at {} us: host notifier {:#x} fired ({} record(s)) -> guest vector {vec}{} [host]",
+                        crate::trace::micros(),
                         ev.notifier,
                         recs.len(),
                         if msi { ", MSI" } else { ", no MSI (disabled or no fd)" }

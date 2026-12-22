@@ -136,6 +136,15 @@ pub fn value(data: &[u8]) -> String {
     }
 }
 
+/// When the first trace of this process started ([`micros`]).
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// The trace's clock for a line that is written later, by another thread: a note of the event
+/// thread waits until the device's next access.
+pub fn micros() -> u128 {
+    START.get().map_or(0, |t| t.elapsed().as_micros())
+}
+
 impl Trace {
     pub fn new(path: Option<&Path>) -> Result<Self> {
         let out = match path {
@@ -146,9 +155,10 @@ impl Trace {
             }
             None => None,
         };
+        let start = Instant::now();
         Ok(Trace {
             out,
-            start: Instant::now(),
+            start: *START.get_or_init(|| start),
             reads: [0; 9],
             writes: [0; 9],
             unnamed: BTreeMap::new(),
