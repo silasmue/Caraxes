@@ -2,8 +2,8 @@
 # Cloud Hypervisor patches
 
 Apply the patches in numeric order to the tag in [CH_VERSION](../CH_VERSION),
-currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005 and 0007 for the
-Leandro VFIO device (v2); each group also applies without the other. 0007 needs 0005.
+currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005, 0007 and 0009 for the
+Leandro VFIO device (v2); each group also applies without the other. 0007 and 0009 need 0005.
 `tools/build.sh ch` fetches, patches and builds it. The
 [manual setup](../docs/virtio/vm-preparation.md#build-and-patch-cloud-hypervisor)
 shows the equivalent commands. The patches are `git format-patch` output, so
@@ -11,7 +11,8 @@ shows the equivalent commands. The patches are `git format-patch` output, so
 
 The patches extend Cloud Hypervisor's generic vhost-user device
 (`--generic-vhost-user`) and the vhost-user backend channel; 0005 extends the
-vfio-user client (`--user-device`), and 0007 adds read-only mmap areas to it. None of
+vfio-user client (`--user-device`), 0007 adds read-only mmap areas to it, and 0009 region
+accesses through shared memory. None of
 them refers to NVIDIA or to Leandro; virtio-nvrm is one user, the Leandro VFIO device another.
 
 | Patch | Change | Files |
@@ -20,6 +21,7 @@ them refers to NVIDIA or to Leandro; virtio-nvrm is one user, the Leandro VFIO d
 | [0003](0003-generic-vhost-user-refused-request.patch) | Keep serving the backend channel after a refused request. Upstream commit `4ba01039fd8d`, newer than v55.0; drop it once CH_VERSION contains it | `virtio-devices/src/vhost_user/mod.rs` |
 | [0005](0005-vfio-user-region-io-fds.patch) | vfio-user region I/O fds: request `VFIO_USER_DEVICE_GET_REGION_IO_FDS` for each BAR and register the server's ioeventfd sub-regions with KVM (exact length and datamatch), moved with the BAR, removed with the device; a region the server refuses stays trapped. One INFO line per region (registered of offered, descriptors received, datamatch range). Builds against [../vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md) beside the tree ([Patch 0005](#patch-0005-vfio-user-region-io-fds), [Datamatch sub-regions at one offset](#datamatch-sub-regions-at-one-offset)) | `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `hypervisor/src/vm.rs`, `hypervisor/src/kvm/mod.rs`, `pci/src/vfio.rs`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/ioevents.rs` and its tests, `vmm/src/device_manager.rs` |
 | [0007](0007-vfio-user-readonly-mmap-areas.patch) | Read-only vfio-user mmap areas: `--user-device ...,x_readonly_mmap_areas=[<region>:<offset>:<size>,...]` maps those parts of a region's sparse areas as read-only KVM slots, so reads stay direct and writes trap to the region protocol. An area outside one readable mmap area of its region, unaligned or overlapping another fails device creation. The areas stay read-only when firmware moves the BAR | `docs/vfio-user.md`, `pci/src/lib.rs`, `pci/src/vfio_user.rs`, `vm-allocator/src/guest_memory.rs`, `vmm/src/api/openapi/cloud-hypervisor.yaml`, `vmm/src/config.rs`, `vmm/src/device_manager.rs`, `vmm/src/vm_config.rs` |
+| [0009](0009-vfio-user-region-shmem.patch) | Offer the vfio-user capability `x_region_shmem`: a server that takes it gets trapped region accesses of up to 8 bytes through a request slot in a sealed memfd instead of the socket ([README.caraxes.md](../vendor/vfio-user-rs/README.caraxes.md)); without it nothing changes. Off in the device unless `CARAXES_BAR_SHMEM=1` | `vmm/src/device_manager.rs`, `vmm/src/seccomp_filters.rs`, `docs/vfio-user.md` |
 
 Dropped with the move from v53.0 to v55.0 (2026-12-22); the last commit that has them is
 `c1065733`:
