@@ -58,6 +58,15 @@ impl BootModel {
         self.uvm = Some(p);
     }
 
+    /// After a request of the guest and before its answer. nvidia-uvm registers the fault buffer
+    /// anew with every first CUDA program and reads the pointers right after: they start at 0.
+    pub(super) fn restart_faults(&mut self) {
+        if let Some(port) = self.uvm.as_mut().filter(|_| std::mem::take(&mut self.ctrl.uvm.fault_restart)) {
+            self.vf.restart_faults(REPLAYABLE);
+            port.queue.restart();
+        }
+    }
+
     /// Do what the guest's nvidia-uvm asked for in the pushes that ran since the last call.
     pub(super) fn uvm_answers(&mut self, mem: &GuestMemory) -> Vec<String> {
         if self.ctrl.channels.fault_ops.is_empty() {
@@ -76,10 +85,6 @@ impl BootModel {
             let (Some(port), Some(mirror)) = (&mut self.uvm, &mut self.ctrl.mirror) else { break };
             let (reg, buffers, vf) = (&self.ctrl.channels, &mut self.ctrl.uvm, &mut self.vf);
             let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
-            if std::mem::take(&mut buffers.fault_restart) {
-                vf.restart_faults(REPLAYABLE);
-                port.queue.restart();
-            }
             for op in ops {
                 let t = mirror.uvm_op(reg, &mut gm, op, port.queue.read(vf, buffers));
                 port.queue.extend(t.give);

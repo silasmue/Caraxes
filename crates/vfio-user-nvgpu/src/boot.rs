@@ -3325,6 +3325,7 @@ impl BootModel {
                             let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
                             notes.extend(self.ctrl.start_resumed(&mut gm));
                         }
+                        self.restart_faults();
                         if self.rusd.enabled() && a.status == rpc::NV_OK {
                             if cmd == v::CMD_INTERNAL_INIT_USER_SHARED_DATA {
                                 let abi = crate::ver::guest();
