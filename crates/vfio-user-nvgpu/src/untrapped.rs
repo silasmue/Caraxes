@@ -39,28 +39,41 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+/// What a held invalidate may take at the median (docs/roadmap.md "Next", step 3).
+const HELD_GOAL: Duration = Duration::from_micros(100);
+
 /// Findings logged at most (the counters are complete).
 const LOG_FIRST: usize = 16;
 
+/// The shadow roots whose invalidates the guest waits for, from the `(root, untrapped)` of
+/// every host channel. On page tables of ours (`own_tables`, owntables.rs) all of them: a plan
+/// is applied in about 100 us there, an invalidate is finished when the guest is told so, as
+/// on the card, and no doorbell inherits work. That includes plans that only remove mappings:
+/// the guest hands the pages to another process once the invalidate is done. Through the host
+/// RM one mapping takes about 32 us, so only the roots that cannot be caught at the doorbell
+/// are held (`untrapped`).
+pub fn roots_to_hold(own_tables: bool, channels: impl Iterator<Item = (u64, bool)>) -> BTreeSet<u64> {
+    channels.filter(|(_, untrapped)| own_tables || *untrapped).map(|(root, _)| root).collect()
+}
+
 /// Whether a guest MMU invalidate of `pdb` (`None`: `ALL_PDB`) must be planned and applied
-/// before it returns: it names the shadow root of a mirrored channel whose USERD the guest
-/// writes without a trap.
-pub fn must_hold(pdb: Option<u64>, untrapped: &BTreeSet<u64>) -> bool {
+/// before it returns: it names one of the `roots` to hold ([`roots_to_hold`]).
+pub fn must_hold(pdb: Option<u64>, roots: &BTreeSet<u64>) -> bool {
     match pdb {
-        Some(r) => untrapped.contains(&r),
-        None => !untrapped.is_empty(),
+        Some(r) => roots.contains(&r),
+        None => !roots.is_empty(),
     }
 }
 
 /// The roots a held invalidate of `pdb` (`None`: `ALL_PDB`) waits for, when it holds
-/// ([`must_hold`]): the root it names, or for `ALL_PDB` every root whose GPPut store does not
-/// trap. Only those host channels can fetch the guest's next work without a doorbell; every
-/// other root's channel runs after a doorbell barrier that plans and waits for its root
-/// (mirror.rs `gr_shadow_doorbell`), so the invalidate's completion does not wait for it.
-pub fn held_roots(pdb: Option<u64>, untrapped: &BTreeSet<u64>) -> Vec<u64> {
+/// ([`must_hold`]): the root it names, or for `ALL_PDB` every one of the `roots` to hold. Any
+/// other root has no host channel, or its channel runs after a doorbell barrier that plans
+/// and waits for the root (mirror.rs `gr_shadow_doorbell`), so the invalidate's completion
+/// does not wait for it.
+pub fn held_roots(pdb: Option<u64>, roots: &BTreeSet<u64>) -> Vec<u64> {
     match pdb {
         Some(r) => vec![r],
-        None => untrapped.iter().copied().collect(),
+        None => roots.iter().copied().collect(),
     }
 }
 
@@ -111,6 +124,8 @@ pub fn ran_ahead(fwd: u32, get: u32, put: u32, entries: u32) -> bool {
 pub struct HoldStats {
     /// Invalidates held until the worker applied their plan, and the time.
     pub held: u64,
+    /// Those that took at most [`HELD_GOAL`].
+    pub held_in_goal: u64,
     pub held_total: Duration,
     pub held_max: Duration,
     /// Software `MEM_OP` invalidates of a shadow root whose push waited until the worker
@@ -134,6 +149,7 @@ pub struct HoldStats {
 impl HoldStats {
     pub fn note_held(&mut self, d: Duration) {
         self.held += 1;
+        self.held_in_goal += u64::from(d <= HELD_GOAL);
         self.held_total += d;
         self.held_max = self.held_max.max(d);
     }
@@ -172,10 +188,12 @@ impl HoldStats {
 
     pub fn summary(&self) -> String {
         format!(
-            "untrapped GPPut: {} invalidate(s) held until applied ({} ms in total, longest {} us); {} software MEM_OP invalidate(s) of a shadow root planned and waited for under the device lock ({} ms in total, longest {} us), {} of them applied later without it; {} doorbell(s) found the host channel ahead of them, {} of them with plans pending, {} with plans of the channel's own root pending (docs/caraxes/bar1-pool.md §9)",
+            "untrapped GPPut: {} invalidate(s) held until applied ({} ms in total, longest {} us, {} within {} us); {} software MEM_OP invalidate(s) of a shadow root planned and waited for under the device lock ({} ms in total, longest {} us), {} of them applied later without it; {} doorbell(s) found the host channel ahead of them, {} of them with plans pending, {} with plans of the channel's own root pending (docs/caraxes/bar1-pool.md §9)",
             self.held,
             self.held_total.as_millis(),
             self.held_max.as_micros(),
+            self.held_in_goal,
+            HELD_GOAL.as_micros(),
             self.memop_held,
             self.memop_total.as_millis(),
             self.memop_max.as_micros(),
@@ -212,6 +230,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// Through the host RM only the roots of untrapped channels are held; on page tables of
+    /// ours every root with a host channel, and no root without one.
+    #[test]
+    fn own_page_tables_hold_every_root_with_a_host_channel() {
+        let channels = [(0xA000, true), (0xA000, false), (0xB000, false)];
+        let rm = roots_to_hold(false, channels.into_iter());
+        assert_eq!(rm, [0xA000].into());
+        assert!(!must_hold(Some(0xB000), &rm));
+        let own = roots_to_hold(true, channels.into_iter());
+        assert_eq!(own, [0xA000, 0xB000].into());
+        assert!(must_hold(Some(0xB000), &own));
+        assert_eq!(held_roots(None, &own), vec![0xA000, 0xB000]);
+        assert!(!must_hold(Some(0xC000), &own), "a root no host channel runs on");
+        assert!(!must_hold(None, &roots_to_hold(true, [].into_iter())));
+    }
 
     /// An invalidate is held when it names a root with an untrapped USERD, or every root
     /// while there is one; never when no mirrored channel has an untrapped USERD.
@@ -278,7 +312,7 @@ mod tests {
         s.note_held(Duration::from_micros(300));
         s.note_held(Duration::from_micros(100));
         assert_eq!((s.held, s.held_max), (2, Duration::from_micros(300)));
-        assert!(s.summary().contains("2 invalidate(s) held"));
+        assert!(s.summary().contains("2 invalidate(s) held until applied (0 ms in total, longest 300 us, 1 within 100 us)"));
         s.note_memop_held(Duration::from_micros(3123), true);
         assert_eq!((s.memop_held, s.memop_max), (1, Duration::from_micros(3123)));
         assert!(s

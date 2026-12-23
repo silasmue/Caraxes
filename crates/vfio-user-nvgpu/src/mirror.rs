@@ -2916,8 +2916,9 @@ impl Mirror {
                 Ok(l) => {
                     if l.enabled() {
                         eprintln!(
-                            "vfio-user-nvgpu: alloc lazy: on, shadow plans at the next shadow doorbell or channel creation, deadline {} [{}]",
+                            "vfio-user-nvgpu: alloc lazy: on, shadow plans at the next shadow doorbell or channel creation, deadline {}; not while the shadows are on page tables of ours ({}) [{}]",
                             l.deadline().map_or("none".into(), |d| format!("{} ms", d.as_millis())),
+                            crate::owntables::ENV,
                             crate::lazy::ENV
                         );
                     }
@@ -3326,17 +3327,18 @@ impl Mirror {
         // A root whose channel's GPPut store does not trap (untrapped.rs): the invalidate is
         // the last point before the host channel may run the guest's next work, so the plan
         // is made and applied before the guest continues, with everything deferred so far.
-        let untrapped = self.untrapped_roots(reg, gm.fb);
-        if crate::untrapped::must_hold(pdb, &untrapped) {
+        // On page tables of ours that holds for every root with a host channel.
+        let waiting = self.roots_to_hold(reg, gm.fb);
+        if crate::untrapped::must_hold(pdb, &waiting) {
             // The invalidate's scope (docs/caraxes/execution.md §8): the card completes it
             // when the TLB holds no stale translation for its target. The target root, or
-            // for ALL_PDB every root whose host channel may fetch without a trapped
-            // doorbell, is planned now and TRIGGER reads busy until the worker applied
-            // those roots' jobs, which it takes before other roots' (invgate.rs). Other
-            // roots are not in the hold: their host channels run only after a doorbell,
-            // whose barrier plans and waits for them, so they follow the lazy rule below.
+            // for ALL_PDB every root in `waiting`, is planned now and TRIGGER reads busy
+            // until the worker applied those roots' jobs, which it takes before other roots'
+            // (invgate.rs). Other roots are not in the hold: they have no host channel, or
+            // it runs only after a doorbell whose barrier plans and waits for them, so they
+            // follow the rule below.
             let t0 = Instant::now();
-            let held = crate::untrapped::held_roots(pdb, &untrapped);
+            let held = crate::untrapped::held_roots(pdb, &waiting);
             match pdb {
                 Some(_) => self.held_scope.0 += 1,
                 None => {
@@ -3369,6 +3371,11 @@ impl Mirror {
         use crate::lazy::OnInvalidate;
         // A plan submitted here is not waited for before the guest continues (the evidence
         // counter of `note_ran_ahead`).
+        if self.own_tables {
+            // Deferring saves host RM calls, and tables of ours need none per page.
+            self.unwaited += 1;
+            return self.shadow_resync(reg, gm, pdb);
+        }
         match self.lazy.on_invalidate(pdb, Instant::now()) {
             OnInvalidate::Plan(p) => {
                 self.unwaited += 1;
@@ -3544,17 +3551,25 @@ impl Mirror {
     /// (untrapped.rs): a USERD page that lives in the BAR1 pool (the guest CPU reaches it
     /// through the pool area), or a USERD in guest RAM.
     pub fn untrapped_roots(&self, reg: &Registry, fb: &FakeFb) -> std::collections::BTreeSet<u64> {
-        self.channels
-            .iter()
-            .filter_map(|(chid, c)| {
-                let r = c.shadow_root?;
-                match reg.channel(*chid).and_then(|ch| ch.userd)? {
-                    Target::Fb(u) if fb.remap(u) != u => Some(r),
-                    Target::Sys(_) => Some(r),
-                    _ => None,
-                }
-            })
-            .collect()
+        crate::untrapped::roots_to_hold(false, self.channel_roots(reg, fb))
+    }
+
+    /// The shadow roots whose invalidate the guest waits for (untrapped.rs `roots_to_hold`).
+    fn roots_to_hold(&self, reg: &Registry, fb: &FakeFb) -> std::collections::BTreeSet<u64> {
+        crate::untrapped::roots_to_hold(self.own_tables, self.channel_roots(reg, fb))
+    }
+
+    /// Per host channel on a shadow: its root, and whether the guest writes its GPPut without
+    /// a trap.
+    fn channel_roots<'a>(&'a self, reg: &'a Registry, fb: &'a FakeFb) -> impl Iterator<Item = (u64, bool)> + 'a {
+        self.channels.iter().filter_map(|(chid, c)| {
+            let untrapped = match reg.channel(*chid).and_then(|ch| ch.userd) {
+                Some(Target::Fb(u)) => fb.remap(u) != u,
+                Some(Target::Sys(_)) => true,
+                _ => false,
+            };
+            Some((c.shadow_root?, untrapped))
+        })
     }
 
     /// `(GPGet, GPPut, GPFIFO entries)` of guest channel `chid`, read from its USERD where

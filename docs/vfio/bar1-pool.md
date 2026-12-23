@@ -460,6 +460,9 @@ Tests (`cargo test -p vfio-user-nvgpu`, 349 plus 2):
 ### 9.1 The refinement: hold only plans that add or change mappings (2026-09-25)
 
 > **Not ported to dev (history merge of 2026-09-28):** the code below conflicts with dev's held invalidate (invgate.rs, execution.md §8) and its reworked shadow build; the reasons and a port proposal are in `/mnt/vmstore/caraxes/cleanup-2026-09-28/merge-notes.md`.
+> Not to be ported either (2026-12-23): the argument below looks at the VM as a whole. Inside the
+> guest, a page freed by one process goes to another once the invalidate is done, and until the plan
+> is applied the first one's channels still reach it. On the card they do not.
 
 Records: `caraxes/runs/opt-ctxcreate-2026-09-25/` (`part1`, `part1-allocburn`, `after-allocburn`,
 `final-allocburn`; README there). Design and numbers of the context creation: ctx-create.md.

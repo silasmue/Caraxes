@@ -52,11 +52,18 @@ applies it to every channel. Four things must then be finished earlier, and a fi
 
 Item 1 needs a fast apply. Page tables the device writes itself (`LEA_OWN_TABLES=1`, integ) take
 about 100 us for 16,384 entries; through the host RM one mapping takes about 32 us. CUDA, Vulkan
-and nouveau pass on them, and Windows completed Steel Nomad. A plan that only removes mappings
-need not be waited for at all ([bar1-pool.md](bar1-pool.md) §9.1, built once, not ported). The scope
-matters: holding invalidates behind other roots' work once kept a game on its loading screen for 20
-minutes ([execution.md](execution.md) §8.1). A host on the RM path is too slow for this rule; it keeps the
-lazy plans and rings through the device.
+and nouveau pass on them, and Windows completed Steel Nomad.
+
+- **Built on 2026-12-23, not run on a card:** with own page tables the rule holds for every root with
+  a host channel, and `ALLOC_LAZY` is not used (`untrapped::roots_to_hold`). The look at the doorbell
+  stays and counts what it still finds.
+- **Removed mappings are waited for too.** A variant that let them go on
+  ([bar1-pool.md](bar1-pool.md) §9.1) was built once and is not taken: the guest gives freed pages to
+  another process once the invalidate is done, and the old one could still reach them.
+- **The scope matters.** Holding invalidates behind other roots' work once kept a game on its loading
+  screen for 20 minutes ([execution.md](execution.md) §8.1).
+- **A host on the RM path is too slow for this rule.** It keeps the lazy plans and rings through the
+  device.
 
 After a channel was taken off the card and put back, the device rings it once itself: such a
 channel does not look at its ring again on its own.
