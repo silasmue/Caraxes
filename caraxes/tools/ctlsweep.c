@@ -16,6 +16,14 @@
 //
 // Output: one line per control, "id name size object status", then "COV ctlsweep ok N sent,
 // M NV_OK, K skipped (no object)". Build: gcc -O2 -Wall -o ctlsweep ctlsweep.c
+//
+// `ctlsweep -d [name]` adds the answer as a last column: <hex>, or <len>:<hex> when it ends in
+// zero bytes, `~` in front when a second request right after it was answered differently. The
+// same binary on the host and in the guest gives two files ctlsweep-cmp.py lays side by side;
+// -d leaves the display, diagnostic and I2C objects out, and the controls that go out on a bus
+// (I2C, the lighting behind it, the PCIe link's eye and lane registers), so on a host it touches
+// no monitor and no link. An information list (GET_INFO_V2: a count, then {index, data} pairs)
+// answers nothing to zeroes: -d asks it for one index after the other, "name[index]".
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -95,7 +103,25 @@ static uint32_t alloc(uint32_t hc, uint32_t parent, uint32_t h, uint32_t cls, vo
     return a.status;
 }
 
+// The answer as recorded-controls.py writes one: trailing zero bytes cut, the length in front.
+static void dump(const unsigned char *p, const unsigned char *again, uint32_t len) {
+    uint32_t n = len;
+    while (n && !p[n - 1]) n--;
+    printf("\t%s", memcmp(p, again, len) ? "~" : "");
+    if (n < len) printf("%u:", len);
+    for (uint32_t i = 0; i < n; i++) printf("%02x", p[i]);
+}
+
+static int on_a_bus(const char *name) {
+    return strstr(name, "_I2C_") || strstr(name, "_ILLUM") || strstr(name, "_EOM_") || strstr(name, "_UPHY_");
+}
+
+static int info_list(const char *name) { return strstr(name, "_GET_INFO_V2") || strstr(name, "_FIFO_GET_INFO"); }
+
 int main(int argc, char **argv) {
+    int dumps = argc > 1 && !strcmp(argv[1], "-d");
+    argc -= dumps;
+    argv += dumps;
     const char *only = argc > 1 ? argv[1] : NULL;  // a name substring, for a rerun of one
     fd = open("/dev/nvidiactl", O_RDWR);
     if (fd < 0) {
@@ -135,9 +161,9 @@ int main(int argc, char **argv) {
     have[OBJ_DEVICE] = alloc(hc, hc, h[OBJ_DEVICE], NV01_DEVICE_0, &dp, sizeof dp) == 0;
     uint32_t sub = 0;
     have[OBJ_SUBDEVICE] = have[OBJ_DEVICE] && alloc(hc, h[OBJ_DEVICE], h[OBJ_SUBDEVICE], NV20_SUBDEVICE_0, &sub, sizeof sub) == 0;
-    have[OBJ_DISPCOMMON] = have[OBJ_DEVICE] && alloc(hc, h[OBJ_DEVICE], h[OBJ_DISPCOMMON], NV04_DISPLAY_COMMON, NULL, 0) == 0;
-    have[OBJ_DIAG] = have[OBJ_SUBDEVICE] && alloc(hc, h[OBJ_SUBDEVICE], h[OBJ_DIAG], NV20_SUBDEVICE_DIAG, NULL, 0) == 0;
-    have[OBJ_I2C] = have[OBJ_SUBDEVICE] && alloc(hc, h[OBJ_SUBDEVICE], h[OBJ_I2C], NV40_I2C, NULL, 0) == 0;
+    have[OBJ_DISPCOMMON] = !dumps && have[OBJ_DEVICE] && alloc(hc, h[OBJ_DEVICE], h[OBJ_DISPCOMMON], NV04_DISPLAY_COMMON, NULL, 0) == 0;
+    have[OBJ_DIAG] = !dumps && have[OBJ_SUBDEVICE] && alloc(hc, h[OBJ_SUBDEVICE], h[OBJ_DIAG], NV20_SUBDEVICE_DIAG, NULL, 0) == 0;
+    have[OBJ_I2C] = !dumps && have[OBJ_SUBDEVICE] && alloc(hc, h[OBJ_SUBDEVICE], h[OBJ_I2C], NV40_I2C, NULL, 0) == 0;
     have[OBJ_ZBC] = have[OBJ_SUBDEVICE] && alloc(hc, h[OBJ_SUBDEVICE], h[OBJ_ZBC], GF100_ZBC_CLEAR, NULL, 0) == 0;
     printf("# objects:");
     for (int o = 0; o < OBJ_N; o++) printf(" %s=%s", OBJ_NAME[o], have[o] ? "yes" : "no");
@@ -151,12 +177,27 @@ int main(int argc, char **argv) {
             printf("%#010x\t%s\t%u\t%s\t%s\t%s\tno object\n", e->id, e->name, e->size, OBJ_NAME[e->obj], e->priv, e->prov);
             continue;
         }
-        void *p = calloc(1, e->size);
+        if (dumps && on_a_bus(e->name)) continue;
+        unsigned char *p = calloc(1, e->size + 1), *again = calloc(1, e->size + 1);
+        for (uint32_t i = 0; dumps && info_list(e->name) && i < (e->size - 4) / 8; i++) {
+            uint32_t *q = (uint32_t *)p, st;
+            memset(p, 0, e->size);
+            q[0] = 1;
+            q[1] = i;
+            st = ctrl(hc, h[e->obj], e->id, p, e->size);
+            printf("%#010x\t%s[%#x]\t%u\t%s\t%s\t%s\t%#x\t%#x\n", e->id, e->name, i, e->size, OBJ_NAME[e->obj], e->priv,
+                   e->prov, st, q[2]);
+        }
+        memset(p, 0, e->size);
         uint32_t st = ctrl(hc, h[e->obj], e->id, p, e->size);
-        free(p);
+        if (dumps) ctrl(hc, h[e->obj], e->id, again, e->size);
         sent++;
         ok += st == 0;
-        printf("%#010x\t%s\t%u\t%s\t%s\t%s\t%#x\n", e->id, e->name, e->size, OBJ_NAME[e->obj], e->priv, e->prov, st);
+        printf("%#010x\t%s\t%u\t%s\t%s\t%s\t%#x", e->id, e->name, e->size, OBJ_NAME[e->obj], e->priv, e->prov, st);
+        if (dumps) dump(p, again, e->size);
+        putchar('\n');
+        free(p);
+        free(again);
         fflush(stdout);
     }
     printf("COV ctlsweep ok %d sent, %d NV_OK, %d skipped (no object)\n", sent, ok, skipped);

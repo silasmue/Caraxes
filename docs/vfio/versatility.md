@@ -194,8 +194,11 @@ python3 caraxes/tools/gsp-classlist.py --ogkm <tree> --chip GB206 --capture cara
 ### The GSP-RM control table
 
 `gsp/<image>-controls-<driver>.tsv` lists the RM controls one GSP-RM image exports: id,
-parameter size, flags and access right. Interface facts only. There is one table per image,
-not per chip; `gsp_image` of `chip.toml` names the image that serves the chip.
+parameter size, flags and access right. Interface facts only. There is one table per image
+and driver version, not per chip; `gsp_image` of `chip.toml` names the image that serves the
+chip. The table below is 615.71.09's; 620.85.02 has 2045 controls (1302 named) in tu10x and
+2004 (1261 named) in ga10x
+([real-gsp-comparison-2026-12-23.md](../research/real-gsp-comparison-2026-12-23.md)).
 
 | Image | Controls | Chips | Chip family in the open tree |
 |---|---|---|---|
@@ -217,7 +220,7 @@ not per chip; `gsp_image` of `chip.toml` names the image that serves the chip.
 - The control surface is the driver's, not the chip's: all 1996 controls of ga10x are in
   tu10x with the same size and flags. tu10x has 41 more (vGPU host and `NV_CE_UTILS`).
 - A table answers nothing. A refusal of `ctrl.rs` names what the firmware has for the
-  control, for a guest of the table's driver:
+  control, from the table of the guest's own driver:
   `the GB206 GSP-RM (gsp_ga10x.bin of 615.71.09) has this control: 136 bytes, flags 0x44`.
 - Test: 798 controls of the open tree's 615 surface are in each image at the open tree's
   sizes; five are not exported (`chipctl::gsp_controls_tests`).

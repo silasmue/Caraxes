@@ -167,8 +167,9 @@ pub struct ChipData {
     /// `ga10x`), by the open tree's chip-family table.
     pub gsp_image: Option<String>,
     /// The RM controls that image exports (`gsp/<image>-controls-<driver>.tsv`, chipctl.rs):
-    /// one table per image, shared by the chips it serves. `None` without `gsp_image`.
-    pub gsp_controls: Option<&'static crate::chipctl::GspControls>,
+    /// one table per driver version, shared by the chips the image serves. `None` without
+    /// `gsp_image`.
+    pub gsp_controls: Option<&'static [crate::chipctl::GspControls]>,
 }
 
 impl ChipData {

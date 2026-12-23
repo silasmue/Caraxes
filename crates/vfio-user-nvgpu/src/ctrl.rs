@@ -2810,10 +2810,8 @@ impl Dispatcher {
                     a.note.push_str(&why);
                 }
                 // What the chip's own firmware has for the control (chipctl.rs).
-                let fw = self.chip.gsp_controls;
-                if let Some(n) =
-                    fw.and_then(|t| t.note(&self.chip.short_name, cmd, params.len()))
-                {
+                let (fw, chip) = (self.chip.gsp_controls.unwrap_or(&[]), &self.chip.short_name);
+                if let Some(n) = crate::chipctl::firmware_note(fw, chip, cmd, params.len()) {
                     a.note.push_str(&n);
                 }
                 a

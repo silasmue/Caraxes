@@ -713,12 +713,11 @@ fn config_block(c: &ConfigView) -> Vec<String> {
         "chip data: recorded answers: {}; GSP-RM control table: {}",
         vfio_user_nvgpu::recorded::describe(a.chip.data()),
         match a.chip.data().gsp_controls {
-            Some(t) => format!(
-                "gsp_{}.bin, {} controls of driver {}",
-                t.image,
-                t.controls.len(),
-                t.driver
-            ),
+            Some(t) => t
+                .iter()
+                .map(|t| format!("gsp_{}.bin of {}, {} controls", t.image, t.driver, t.controls.len()))
+                .collect::<Vec<_>>()
+                .join(" and "),
             None => "none".to_string(),
         }
     ));
