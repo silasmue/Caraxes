@@ -33,6 +33,9 @@ sudo setcap cap_sys_admin+p <target dir>/release/examples/uvm-probe
 <target dir>/release/examples/uvm-probe --go      # at most 30 s, one PASS or FAIL line per step
 ```
 
+Two more runs: `--go --preempt` measures whether an open fault keeps the graphics engine from other
+contexts; `--go --stop-open` stops a channel with an open fault, with the price below.
+
 A driver or kernel update needs a new build. nvidia.ko cannot be unloaded while the module is loaded.
 
 **A bug in a kernel module can freeze or corrupt the whole host.** Save your work first.
@@ -53,6 +56,12 @@ A driver or kernel update needs a new build. nvidia.ko cannot be unloaded while 
 
 Closing the file does step 8 for all channels, also when the process was killed. A fault that stays
 open for `timeout_ms` stops its channel.
+
+**Before a stop, close the open faults.** The RM cannot preempt a channel whose shader waits for a
+page; it gives up after 4.1 s, with an Xid. So, for each open fault: map a scratch page there,
+invalidate the TLB, `LUVM_ACK`; go on until the channel's work has ended, then `LUVM_STOP`. The timeout
+and the closing of the file cannot do this for the caller, because the module does not know the page
+tables. They are only a fallback, and cost the 4.1 s.
 
 **Ownership.** All handles are the caller's own. The RM lets a kernel client duplicate an object only
 if its client belongs to the current process (`cliresShareCallback_IMPL`), and that is all
@@ -87,7 +96,8 @@ it again.
 | What | What you would see |
 |---|---|
 | Context buffers not or wrongly mapped at `LUVM_BIND`. The module cannot check it. | Xid 31 or 44 on our channel, perhaps a reset of the graphics engine, which the desktop shares |
-| Stopping a channel with an open fault: the preemption may time out | probably Xid 43, 45 or 109 on our channel, a stop that takes seconds |
+| Stopping a channel with an open fault: the preemption times out | a stop of 4.1 s, Xid 109 and then Xid 31 on our channel |
+| A fault that stays open: "replayable faults prevent the execution of other channels" (nvidia-uvm, `uvm_gpu_non_replayable_faults.c`) | the desktop and other VMs stand still until the repair (measured with `--preempt`); after about 4 s Xid 109 on our channel |
 | A packet that arrives more than 20 ms after the stop, when another program has the instance block already. nvidia-uvm flushes the buffer here, which is not open to us. | `faults of stopped channel ... still arrive`; at worst nvidia-uvm ends a CUDA program for a fault it did not cause |
 | Suspend with an open session | not handled; close the sessions first |
 
@@ -95,8 +105,17 @@ it again.
 
 - In the source of 620.85.02: every call above, its order, and what nvidia-uvm does with an unknown
   instance pointer. In the build: the layouts of the shared structures.
-- Only a run can show: that the bound context really loads, how long a repair takes, how often an
-  open fault repeats, and how the RM stops a channel in that state. The probe prints all four.
+- In a run (RTX 2070, 620.85.02, 2026-12-23), all 11 steps of the probe:
+  - The bound context loads: 10 context buffers, 6844 KiB. Front end and shaders run on our tables.
+  - Repair, median of 64 faults, from the packet: read here after 40 us, repaired after 77 us, shader
+    done after 129 us. The longest took 9.9 ms.
+  - An open fault repeats 57,815 times a second. No fault was dropped.
+  - A stop with an open fault took 4.1 s: Xid 109, then Xid 31, both on our channel. A new channel
+    worked right after it.
+- An open fault keeps every other context off the graphics engine, in WFI and in CILP mode alike
+  (`--preempt`, same day): next to a fault left open for 298 ms, none of a neighbour's 298 releases
+  finished before the repair; without a fault their median is 399 us. So a caller must repair
+  fast, and must end a channel whose fault nobody repairs.
 
 ## Limits
 

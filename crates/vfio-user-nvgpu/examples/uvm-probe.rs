@@ -15,30 +15,44 @@
 //! 7. a write to an unmapped page;
 //! 8. two pages in one launch, one of them without a page table;
 //! 9. 64 pages one after the other, for the latency;
-//! 10. a fault nobody repairs, ended by stopping the channel;
+//! 10. only with `--stop-open`: a fault nobody repairs, ended by stopping the channel. That takes
+//!     4 s, holds up the desktop and leaves Xid 109 and 31 in dmesg;
 //! 11. a new channel: a mapped access and a repaired fault.
+//!
+//! With `--preempt`: does an open fault keep the graphics engine from other contexts? Steps 1 to 5,
+//! then a neighbour: a second compute channel in an ordinary VA space of the RM's, which submits a
+//! semaphore release every millisecond. Its latency for 300 ms
+//!
+//! 12. while our channel is idle;
+//! 13. while a fault of ours is open, in the default preemption mode;
+//! 14. the same with a channel in compute-instruction-level preemption (CILP).
+//!
+//! The fault is repaired after these 300 ms on every path; the RM would end the channel after 4.3 s.
+//! The desktop may stand still for as long as a fault is open.
 //!
 //! What faults replayably: accesses of the shader cores (SM and TEX: loads, stores, atomics) and of
 //! GCC (instructions, constants). The front end's inline write, the QMD fetch, host methods and copy
 //! engines do not; steps 5 to 11 therefore launch a shader. An inline write to an unmapped page
 //! would end the channel (Xid 31), so the probe never tries one.
 //!
-//! It allocates 16 MiB of VRAM and one graphics context, needs CAP_SYS_ADMIN (two root handovers,
-//! one admin channel, one LUVM_ATTACH), and frees everything. It does nothing without `--go` and
-//! ends itself after 30 s; the module then cleans up behind it.
+//! It allocates 16 MiB of VRAM and one graphics context (`--preempt`: two), needs CAP_SYS_ADMIN (two
+//! root handovers, one admin channel, one LUVM_ATTACH), and frees everything. It does nothing without
+//! `--go` and ends itself after 30 s; the module then cleans up behind it.
 //!
-//! Run: uvm-probe --go   (`sudo setcap cap_sys_admin+p` on the binary first)
+//! Run: uvm-probe --go [--preempt | --stop-open]   (`sudo setcap cap_sys_admin+p` on the binary first)
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use nvrm_abi::nvgpu::nvos32_attr;
+use nvrm_abi::nvgpu::{nvos32_attr, nvos46_flags};
 use nvrm_abi::sys;
 use vfio_user_nvgpu::hostabi::{self, ChannelAllocParams};
 use vfio_user_nvgpu::hostmem::{HostMemory, Window};
+use vfio_user_nvgpu::preempt::{self, CtxswHost};
 use vfio_user_nvgpu::privilege::Privilege;
 
 const MIB: u64 = 1 << 20;
@@ -53,13 +67,17 @@ const ENGINE_COPY3: u32 = 0x0C;
 const CMD_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
 const CMD_GPFIFO_SCHEDULE: u32 = 0xA06F_0103;
 const CMD_GET_WORK_SUBMIT_TOKEN: u32 = 0xC36F_0108;
+const CMD_GET_CTX_BUFFER_SIZE: u32 = 0x2080_1218;
 const SETPD_ALL_CHANNELS: u32 = 1 << 3;
 const VAS_EXTERNALLY_OWNED: u32 = 1 << 3;
 const VAS_ENABLE_PAGE_FAULTING: u32 = 1 << 6;
 const DOORBELL: usize = 0x90;
 const USERD_GP_PUT: u64 = 0x8C;
-const RING: u32 = 64;
+const RING: u32 = 512;
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the neighbour is watched. A fault next to it is open for less than 300 ms, repair included.
+const WINDOW: Duration = Duration::from_millis(298);
+const BEAT: Duration = Duration::from_millis(1);
 
 // The VRAM object. Each tree is PD3, PD2, PD1, PD0, then page tables.
 const HELPER_TREE: u64 = 0;
@@ -72,6 +90,9 @@ const WORK: u64 = 4 * MIB;
 const WORK_STEP: u64 = 0x8_0000; // per channel
 const DATA: u64 = 8 * MIB;
 const SCRATCH: u64 = 12 * MIB;
+/// The neighbour's 2 MiB, mapped by the RM at `NEIGHBOUR_VA` of its own VA space.
+const NEIGHBOUR: u64 = 14 * MIB;
+const NEIGHBOUR_VA: u64 = 0x10_0000_0000;
 
 // A channel's pages, from its base.
 const GPFIFO: u64 = 0;
@@ -82,6 +103,7 @@ const OUT: u64 = 0x4000;
 const CONSTS: u64 = 0x5000; // 16 x 512 bytes
 const QMDS: u64 = 0x7000; // 16 x 256 bytes
 const PROGRAM: u64 = 0x1_0000;
+const NEIGHBOUR_PUSH: u64 = 0x1_0000; // one per ring entry
 
 const HELPER_VA: u64 = 0x20_0000;
 /// Below 2^40: the context's address keeps no more bits (own-tables-probe.rs).
@@ -478,6 +500,9 @@ impl Vram {
 struct Channel {
     base: u64,
     va: u64,
+    /// The first of `pushes` slots of 512 bytes, used in turn.
+    push: u64,
+    pushes: u32,
     handle: u32,
     tsg: u32,
     token: u32,
@@ -505,7 +530,7 @@ impl Channel {
             hm.alloc_object(tsg, GPFIFO_CLASS, as_bytes(&mut cp), "probe-channel")
         };
         let handle = r.map_err(|st| anyhow!("channel: {st:#x}"))?;
-        Ok(Channel { base, va, handle, tsg, token: 0, put: 0, seq: 0 })
+        Ok(Channel { base, va, push: PUSH, pushes: 8, handle, tsg, token: 0, put: 0, seq: 0 })
     }
 
     fn schedule(&mut self, hm: &HostMemory) -> Result<()> {
@@ -527,7 +552,7 @@ impl Channel {
     /// Submit `words`, which release `self.seq`.
     fn submit(&mut self, v: &Vram, ring: &dyn Fn(u32), words: &[u32]) {
         assert!(words.len() <= 128);
-        let slot = PUSH + u64::from(self.put % 8) * 512;
+        let slot = self.push + u64::from(self.put % self.pushes) * 512;
         v.w32(self.base + slot, words);
         let entry = (self.va + slot) & 0xFF_FFFF_FFFC | (words.len() as u64) << 42;
         v.w64(self.base + GPFIFO + 8 * u64::from(self.put % RING), entry);
@@ -573,10 +598,16 @@ fn invalidate(ch: &mut Channel, v: &Vram, ring: &dyn Fn(u32), pdb: u64) -> Resul
     ch.run(v, ring, &p).context("TLB invalidate")
 }
 
-fn vaspace(hm: &mut HostMemory, flags: u32) -> Result<u32> {
+/// A semaphore release by the compute front end, not by the host unit: it needs the context on the
+/// graphics engine.
+fn release(sem: u64, seq: u32) -> [u32; 5] {
+    [inc(1, 0x1B00, 4), (sem >> 32) as u32, sem as u32, seq, 1 << 28]
+}
+
+fn vaspace(hm: &mut HostMemory, flags: u32, size: u64) -> Result<u32> {
     let mut vp = sys::NV_VASPACE_ALLOCATION_PARAMETERS {
         flags,
-        vaSize: 1 << 40,
+        vaSize: size,
         bigPageSize: 64 * 1024,
         ..Default::default()
     };
@@ -745,8 +776,9 @@ impl Rig<'_> {
         Ok(GVA + first * HUGE)
     }
 
-    /// A compute channel in the VA space, `n`th of this run, bound and scheduled.
-    fn open_channel(&mut self, hm: &mut HostMemory, n: u64) -> Result<String> {
+    /// A compute channel in the VA space, `n`th of this run, bound and scheduled; `cilp`: with
+    /// compute-instruction-level preemption.
+    fn open_channel(&mut self, hm: &mut HostMemory, n: u64, cilp: bool) -> Result<String> {
         let (base, va) = (WORK + n * WORK_STEP, GVA + n * WORK_STEP);
         let ch = Channel::new(hm, self.v, self.vas, ENGINE_GRAPHICS, base, va, false)?;
         hm.alloc_engine_object(ch.handle, COMPUTE_CLASS, &[], "probe-compute")
@@ -754,6 +786,7 @@ impl Rig<'_> {
         let mut r = Retain { h_channel: ch.handle, ..Default::default() };
         ioctl(&self.luvm.f, RETAIN, &mut r).with_context(|| format!("LUVM_RETAIN: {:#x}", r.rm_status))?;
         let id = r.channel;
+        let (handle, tsg) = (ch.handle, ch.tsg);
         self.ch = Some((ch, id));
         let mut b = Bind { channel: id, count: r.resources, ..Default::default() };
         let mut bytes = 0;
@@ -764,10 +797,16 @@ impl Rig<'_> {
         self.flush()?;
         ioctl(&self.luvm.f, BIND, &mut b).with_context(|| format!("LUVM_BIND: {:#x}", b.rm_status))?;
         self.ch.as_mut().expect("just set").0.schedule(hm)?;
-        Ok(format!(
+        let mut text = format!(
             "channel {}:{} TSG {} VEID {}, instance {:#x}; {} context buffers, {} KiB",
             r.runlist, r.chid, r.tsg, r.subctx as i32, r.instance, r.resources, bytes / 1024
-        ))
+        );
+        if cilp {
+            let before = context_size(hm, handle);
+            set_cilp(hm, handle, tsg)?;
+            text += &format!(" (with alignment: {before}, in CILP {})", context_size(hm, handle));
+        }
+        Ok(text)
     }
 
     /// Stop the channel, let the module and the RM free it.
@@ -794,7 +833,7 @@ impl Rig<'_> {
         let ch = self.channel();
         let out = ch.va + OUT;
         let (sem, seq) = ch.next();
-        let p = [
+        let mut p = vec![
             inc(1, 0, 1),
             COMPUTE_CLASS,
             inc(1, 0x2A0, 2), // SET_SHADER_SHARED_MEMORY_WINDOW_A/B
@@ -812,12 +851,8 @@ impl Rig<'_> {
             1 | 1 << 4,
             non_inc(1, 0x1B4, 1),
             value,
-            inc(1, 0x1B00, 4),
-            (sem >> 32) as u32,
-            sem as u32,
-            seq,
-            1 << 28,
         ];
+        p.extend(release(sem, seq));
         let t = ch.run(v, ring, &p).context("compute front end")?;
         let got = v.r32(ch.base + OUT);
         ensure!(got == value, "the inline write left {got:#x}, not {value:#x}");
@@ -900,6 +935,85 @@ impl Rig<'_> {
         Ok(())
     }
 
+    /// Watch the neighbour for `WINDOW`. With `page` (VA, VRAM offset, value) a shader's read of it
+    /// faults first and waits all the while; then the page comes, whatever happened.
+    fn contest(&mut self, n: &mut Neighbour, page: Option<(u64, u64, u32)>) -> Result<String> {
+        let (v, ring) = (self.v, self.ring);
+        let repeats = self.luvm.stats()?.repeats;
+        let start = Instant::now();
+        if let Some((va, ..)) = page {
+            self.launch(READ, va, 0, 0);
+        }
+        let early = self.hold(n, start, page.map(|p| p.0));
+        if let Some((va, off, _)) = page {
+            self.map(va, v.pa + off)?;
+            for f in std::mem::take(&mut self.open) {
+                self.luvm.ack(&f)?;
+            }
+        }
+        let (open, repaired) = (start.elapsed(), Instant::now());
+        let repeats = self.luvm.stats()?.repeats - repeats;
+        let early = early?;
+
+        let mut ended = None;
+        while ended.is_none() || !n.sent.is_empty() {
+            ensure!(
+                repaired.elapsed() < Duration::from_millis(500),
+                "500 ms after the window: shader {}, {} releases outstanding; {}",
+                if ended.is_some() { "done" } else { "not done" },
+                n.sent.len(),
+                self.stats_line()
+            );
+            n.beat(v, ring, false);
+            for f in self.luvm.faults()? {
+                self.luvm.ack(&f)?;
+                ensure!(page.is_some_and(|p| p.0 == f.va), "unexpected fault: {}", f.describe());
+                self.stale += 1;
+            }
+            if ended.is_none() && self.channel().done(v) {
+                ended = Some(repaired.elapsed());
+            }
+        }
+        let t = std::mem::take(&mut n.done);
+        let mut text = format!(
+            "{} releases, median {:.0} us, longest {:.0} us",
+            t.len(),
+            median(t.clone()),
+            us(t.iter().copied().max().unwrap_or(0))
+        );
+        if let Some((va, _, value)) = page {
+            let got = v.r32(self.channel().base + OUT);
+            ensure!(got == value, "the read returned {got:#x}, not {value:#x}; neighbour: {text}");
+            self.settle(&[va])?;
+            text += &format!(
+                "; {early} finished before the repair; fault open for {:.1} ms, {repeats} repeats, \
+                 shader done {:.0} us after the repair, right value",
+                open.as_secs_f64() * 1e3,
+                ended.unwrap_or_default().as_secs_f64() * 1e6
+            );
+        }
+        Ok(text)
+    }
+
+    /// The window itself: how many releases were done at its end.
+    fn hold(&mut self, n: &mut Neighbour, start: Instant, va: Option<u64>) -> Result<usize> {
+        while va.is_some() && self.open.is_empty() {
+            ensure!(start.elapsed() < Duration::from_millis(100), "no fault in 100 ms");
+            self.luvm.wait();
+            self.open = self.luvm.faults()?;
+        }
+        if let Some(f) = self.open.first() {
+            ensure!(Some(f.va) == va && f.flags & F_REPLAYABLE != 0, "unexpected fault: {}", f.describe());
+        }
+        n.next = Instant::now();
+        while start.elapsed() < WINDOW {
+            n.beat(self.v, self.ring, true);
+        }
+        let v = self.v;
+        ensure!(va.is_none() || !self.channel().done(v), "the shader ended with its page still missing");
+        Ok(n.done.len())
+    }
+
     fn stats_line(&self) -> String {
         match self.luvm.stats() {
             Ok(s) => format!(
@@ -926,6 +1040,79 @@ impl Rig<'_> {
     }
 }
 
+/// Compute-instruction-level preemption, as CUDA asks for it: on the TSG, after the context buffers
+/// are retained and bound and the TSG is scheduled, before any work.
+fn set_cilp(hm: &HostMemory, channel: u32, tsg: u32) -> Result<()> {
+    let mut p = sys::NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS {
+        flags: preempt::FLAG_CILP_SET,
+        hChannel: tsg,
+        cilpPreemptMode: preempt::COMPUTE_CILP,
+        ..Default::default()
+    };
+    let st = hm.control(hm.subdevice(), preempt::CMD_SET_CTXSW_PREEMPTION_MODE, as_bytes(&mut p));
+    ensure!(st == 0, "GR_SET_CTXSW_PREEMPTION_MODE: {st:#x}");
+    let m = hm.modes(channel);
+    ensure!(m.ok() && m.cilp == preempt::COMPUTE_CILP, "CILP was accepted and is not set: {}", m.describe());
+    Ok(())
+}
+
+/// The RM's size of all context buffers of a channel, each start aligned.
+fn context_size(hm: &HostMemory, channel: u32) -> String {
+    let mut p = sys::NV2080_CTRL_GR_GET_CTX_BUFFER_SIZE_PARAMS { hChannel: channel, ..Default::default() };
+    match hm.control(hm.subdevice(), CMD_GET_CTX_BUFFER_SIZE, as_bytes(&mut p)) {
+        0 => format!("{} KiB", p.totalBufferSize / 1024),
+        st => format!("refused {st:#x}"),
+    }
+}
+
+/// An ordinary compute channel in an ordinary VA space: to ours what the desktop or a VM is.
+struct Neighbour {
+    ch: Channel,
+    /// Submitted, not seen done yet.
+    sent: VecDeque<(u32, Instant)>,
+    /// The latencies of the others, in ns.
+    done: Vec<u64>,
+    next: Instant,
+}
+
+impl Neighbour {
+    fn new(hm: &mut HostMemory, v: &Vram, ring: &dyn Fn(u32)) -> Result<Self> {
+        let vas = vaspace(hm, 0, 1 << 47)?;
+        let range = hm
+            .alloc_virtual_fixed(vas, NEIGHBOUR_VA, HUGE, None, false)
+            .map_err(|st| anyhow!("neighbour's virtual range: {st:#x}"))?;
+        let small = nvos46_flags::PAGE_SIZE_4KB;
+        let st = hm.map_dma_fixed(range, v.handle, NEIGHBOUR, HUGE, NEIGHBOUR_VA, small, false, None, false, false);
+        ensure!(st == 0, "neighbour's mapping: {st:#x}");
+        let mut ch = Channel::new(hm, v, vas, ENGINE_GRAPHICS, NEIGHBOUR, NEIGHBOUR_VA, false)?;
+        (ch.push, ch.pushes) = (NEIGHBOUR_PUSH, RING);
+        hm.alloc_engine_object(ch.handle, COMPUTE_CLASS, &[], "probe-compute")
+            .map_err(|st| anyhow!("neighbour's compute object: {st:#x}"))?;
+        ch.schedule(hm)?;
+        let (sem, seq) = ch.next();
+        let mut p = vec![inc(1, 0, 1), COMPUTE_CLASS];
+        p.extend(release(sem, seq));
+        ch.run(v, ring, &p).context("neighbour's first push")?;
+        Ok(Neighbour { ch, sent: VecDeque::new(), done: Vec::new(), next: Instant::now() })
+    }
+
+    /// Note what is done and, with `submit`, send the next release when it is due.
+    fn beat(&mut self, v: &Vram, ring: &dyn Fn(u32), submit: bool) {
+        let at = v.r32(self.ch.base + SEM);
+        let now = Instant::now();
+        while self.sent.front().is_some_and(|s| s.0 <= at) {
+            let (_, t) = self.sent.pop_front().expect("just seen");
+            self.done.push((now - t).as_nanos() as u64);
+        }
+        if submit && now >= self.next && self.sent.len() < RING as usize - 1 {
+            let (sem, seq) = self.ch.next();
+            self.sent.push_back((seq, now));
+            self.ch.submit(v, ring, &release(sem, seq));
+            self.next += BEAT;
+        }
+    }
+}
+
 fn pass(step: u32, text: String) {
     println!("PASS {step:2}: {text}");
 }
@@ -939,11 +1126,48 @@ fn median(mut t: Vec<u64>) -> f64 {
     us(t[t.len() / 2])
 }
 
-/// Steps 3 to 11. `step` says where it is, for the FAIL line.
-fn steps(r: &mut Rig, hm: &mut HostMemory, step: &mut u32) -> Result<()> {
+/// What the caller asked for beyond the normal run.
+#[derive(Clone, Copy)]
+struct Options {
+    preempt: bool,
+    stop_open: bool,
+}
+
+/// Page `i` of the data, and the word at its start.
+fn data(i: u64) -> u64 {
+    DATA + i * PAGE
+}
+
+fn value(i: u64) -> u32 {
+    0xCA7A_0000 | i as u32
+}
+
+/// Steps 12 to 14.
+fn preemption(r: &mut Rig, hm: &mut HostMemory, step: &mut u32) -> Result<()> {
+    let page = |i: u64| Some((FAULT_VA + i * PAGE, data(i), value(i)));
+
+    *step = 12;
+    let mut n = Neighbour::new(hm, r.v, r.ring)?;
+    pass(12, format!("neighbour, our channel idle: {}", r.contest(&mut n, None)?));
+
+    *step = 13;
+    let mode = hm.modes(r.channel().handle).describe();
+    pass(13, format!("neighbour, fault open, {mode}: {}", r.contest(&mut n, page(120))?));
+    r.close_channel(hm, false)?;
+
+    *step = 14;
+    let what = r.open_channel(hm, 1, true)?;
+    println!("probe: {what}");
+    r.front_end(0x1111_0003)?;
+    let mode = hm.modes(r.channel().handle).describe();
+    pass(14, format!("neighbour, fault open, {mode}: {}", r.contest(&mut n, page(121))?));
+    r.close_channel(hm, false)?;
+    Ok(())
+}
+
+/// Steps 3 to 11, or 3 to 5 and 12 to 14. `step` says where it is, for the FAIL line.
+fn steps(r: &mut Rig, hm: &mut HostMemory, step: &mut u32, o: Options) -> Result<()> {
     let v = r.v;
-    let data = |i: u64| DATA + i * PAGE;
-    let value = |i: u64| 0xCA7A_0000 | i as u32;
     for i in 0..256 {
         v.w32(data(i), &[value(i)]);
     }
@@ -969,6 +1193,10 @@ fn steps(r: &mut Rig, hm: &mut HostMemory, step: &mut u32) -> Result<()> {
     ensure!(s.faults[0].access == ACCESS_READ, "{}", s.faults[0].describe());
     ensure!(v.r32(out) == value(2), "the read returned {:#x}, not {:#x}", v.r32(out), value(2));
     pass(5, format!("{}; repaired, right value {:.0} us after the packet", s.faults[0].describe(), us(s.done)));
+
+    if o.preempt {
+        return preemption(r, hm, step);
+    }
 
     *step = 6;
     let before = r.luvm.stats()?;
@@ -1019,25 +1247,29 @@ fn steps(r: &mut Rig, hm: &mut HostMemory, step: &mut u32) -> Result<()> {
         ),
     );
 
-    *step = 10;
     let va = FAULT_VA + 100 * PAGE;
-    r.launch(READ, va, 0, 0);
-    let t = Instant::now();
-    while r.open.is_empty() {
-        ensure!(t.elapsed() < TIMEOUT, "no fault in {TIMEOUT:?}");
-        r.luvm.wait();
-        r.open = r.luvm.faults()?;
+    if o.stop_open {
+        *step = 10;
+        r.launch(READ, va, 0, 0);
+        let t = Instant::now();
+        while r.open.is_empty() {
+            ensure!(t.elapsed() < TIMEOUT, "no fault in {TIMEOUT:?}");
+            r.luvm.wait();
+            r.open = r.luvm.faults()?;
+        }
+        ensure!(r.open[0].va == va, "unexpected fault: {}", r.open[0].describe());
+        let before = r.luvm.stats()?;
+        std::thread::sleep(Duration::from_millis(200));
+        let repeats = r.luvm.stats()?.repeats - before.repeats;
+        ensure!(!r.channel().done(v), "the shader ended with its page still missing");
+        let took = r.close_channel(hm, true)?;
+        pass(10, format!("an open fault repeats {} times a second; the stop took {took:?}", repeats * 5));
+    } else {
+        r.close_channel(hm, false)?;
     }
-    ensure!(r.open[0].va == va, "unexpected fault: {}", r.open[0].describe());
-    let before = r.luvm.stats()?;
-    std::thread::sleep(Duration::from_millis(200));
-    let repeats = r.luvm.stats()?.repeats - before.repeats;
-    ensure!(!r.channel().done(v), "the shader ended with its page still missing");
-    let took = r.close_channel(hm, true)?;
-    pass(10, format!("an open fault repeats {} times a second; the stop took {took:?}", repeats * 5));
 
     *step = 11;
-    let what = r.open_channel(hm, 1)?;
+    let what = r.open_channel(hm, 1, false)?;
     let out = WORK + WORK_STEP + OUT;
     r.front_end(0x1111_0002)?;
     r.launch(READ, FAULT_VA + 2 * PAGE, 0, 0);
@@ -1063,7 +1295,7 @@ fn gpu_uuid(hm: &HostMemory) -> Result<[u8; 16]> {
     Ok(uuid)
 }
 
-fn probe(hm: &mut HostMemory, v: &Vram, step: &mut u32) -> Result<()> {
+fn probe(hm: &mut HostMemory, v: &Vram, step: &mut u32, o: Options) -> Result<()> {
     *step = 1;
     let luvm = Luvm::open()?;
     let uuid = gpu_uuid(hm)?;
@@ -1076,7 +1308,7 @@ fn probe(hm: &mut HostMemory, v: &Vram, step: &mut u32) -> Result<()> {
         v.w64(HELPER_TREE + 4 * PAGE + 8 * i, pte(v.pa + HELPER_WORK + i * PAGE));
     }
     v.w.flush();
-    let vas = vaspace(hm, VAS_EXTERNALLY_OWNED)?;
+    let vas = vaspace(hm, VAS_EXTERNALLY_OWNED, 1 << 40)?;
     set_root(hm, vas, v.pa + HELPER_TREE)?;
     let mut helper = Channel::new(hm, v, vas, ENGINE_COPY3, HELPER_WORK, HELPER_VA, true)?;
     let mut ce = [0u8; 8];
@@ -1096,7 +1328,7 @@ fn probe(hm: &mut HostMemory, v: &Vram, step: &mut u32) -> Result<()> {
     }
     v.w32(WORK + PROGRAM, &TOUCH);
     v.w.flush();
-    let vas = vaspace(hm, VAS_EXTERNALLY_OWNED | VAS_ENABLE_PAGE_FAULTING)?;
+    let vas = vaspace(hm, VAS_EXTERNALLY_OWNED | VAS_ENABLE_PAGE_FAULTING, 1 << 40)?;
     set_root(hm, vas, v.pa + TREE)?;
     let mut a = Attach {
         gpu_uuid: uuid,
@@ -1121,9 +1353,9 @@ fn probe(hm: &mut HostMemory, v: &Vram, step: &mut u32) -> Result<()> {
         open: Vec::new(),
         stale: 0,
     };
-    let result = r.open_channel(hm, 0).and_then(|what| {
+    let result = r.open_channel(hm, 0, false).and_then(|what| {
         pass(2, what);
-        steps(&mut r, hm, step)
+        steps(&mut r, hm, step, o)
     });
     println!("probe: {}; {} packets came after their page was mapped", r.stats_line(), r.stale);
     if result.is_err() {
@@ -1139,9 +1371,17 @@ fn probe(hm: &mut HostMemory, v: &Vram, step: &mut u32) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    if !std::env::args().any(|a| a == "--go") {
-        bail!("this runs on the host's GPU; pass --go");
+    let (mut go, mut o) = (false, Options { preempt: false, stop_open: false });
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "--go" => go = true,
+            "--preempt" => o.preempt = true,
+            "--stop-open" => o.stop_open = true,
+            _ => bail!("unknown argument {a}"),
+        }
     }
+    ensure!(!(o.preempt && o.stop_open), "--preempt and --stop-open are two runs");
+    ensure!(go, "this runs on the host's GPU; pass --go");
     // SAFETY: plain syscall. The default action ends the process; the kernel closes its files.
     unsafe { libc::alarm(30) };
     let privilege = Privilege::init(true)?;
@@ -1150,7 +1390,7 @@ fn main() -> Result<()> {
     let mut hm = HostMemory::open(privilege)?;
     let v = Vram::new(&mut hm)?;
     let mut step = 0;
-    let r = probe(&mut hm, &v, &mut step);
+    let r = probe(&mut hm, &v, &mut step, o);
     match &r {
         Ok(()) => println!("probe: result: PASS"),
         Err(e) => println!("FAIL {step:2}: {e:#}\nprobe: result: FAIL"),
