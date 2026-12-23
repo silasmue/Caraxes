@@ -164,6 +164,11 @@ impl RingGate {
         self.st().pool_steps
     }
 
+    /// Whether any root is held.
+    pub fn any_hold(&self) -> bool {
+        !self.st().holds.is_empty()
+    }
+
     /// Whether a hold names `root`.
     pub fn held(&self, root: u64) -> bool {
         self.st().holds.values().any(|rs| rs.contains(&root))

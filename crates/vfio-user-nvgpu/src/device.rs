@@ -272,6 +272,7 @@ pub fn spawn_token_reader_hooked(
     rpc: Option<(u64, File)>,
     routes: Routes,
 ) -> std::io::Result<Arc<crate::poll::ReaderStats>> {
+    let early = crate::early::requested().map_err(std::io::Error::other)?;
     let tokens = readers.len();
     let values: Vec<u32> = guest.iter().map(|(v, _)| *v).collect();
     readers.extend(guest.into_iter().map(|(_, f)| f));
@@ -284,12 +285,36 @@ pub fn spawn_token_reader_hooked(
     };
     let rearm_at = extra(rearm);
     let rpc_at = extra(rpc);
+    let mut slots = crate::early::Slots::new(tokens);
+    let mut page: Option<crate::early::Page> = None;
+    let mut rest: Vec<(usize, u64)> = Vec::new();
     reactor.spawn_hooked(
         readers,
         move |rings, seen, st| {
+            use crate::early::GATE;
             if routes.terminal_fault.as_ref().is_some_and(|fault| fault.load(Ordering::Acquire)) {
                 return;
             }
+            // The armed pool tokens reach the card first (early.rs); the rest takes the lock.
+            let rings = if let Some(page) = page.as_ref() {
+                rest.clear();
+                for r in rings {
+                    let now = std::time::Instant::now();
+                    if r.0 < tokens && slots.ring(&GATE, r.0, now, || page.clear(), |t| page.write(t)) {
+                        crate::launch::host_doorbell();
+                        crate::hostboost::activity();
+                        st.ring(seen, Some(now));
+                    } else {
+                        rest.push(*r);
+                    }
+                }
+                if rest.is_empty() {
+                    return;
+                }
+                &rest[..]
+            } else {
+                rings
+            };
             // The MSI re-arm with the interrupt page: taken by the page, never waiting for
             // the device mutex (`Routes`).
             let routed_rearm = match (rearm_at, routes.intr_page.as_ref()) {
@@ -305,15 +330,14 @@ pub fn spawn_token_reader_hooked(
             if routed_rearm.is_some() && rings.iter().all(|r| Some(r.0) == routed_rearm) {
                 return;
             }
+            let before = GATE.count();
             let mut d = crate::dlock::lock(&device, "doorbell/re-arm/rpc eventfds");
             st.lock_wait.record(seen.elapsed());
             crate::launch::mark(crate::launch::Step::Lock);
-            if rearm_at.is_none() && rpc_at.is_none() && values.is_empty() {
-                return d.doorbell_tokens(doorbell, rings, &mut |host| st.ring(seen, host));
-            }
             for r in rings.iter().filter(|r| Some(r.0) != routed_rearm) {
                 match (rearm_at, rpc_at) {
                     _ if r.0 < tokens => {
+                        d.note_early(r.0, slots.take_owed(r.0));
                         d.doorbell_tokens(doorbell, std::slice::from_ref(r), &mut |host| {
                             st.ring(seen, host)
                         })
@@ -326,6 +350,16 @@ pub fn spawn_token_reader_hooked(
                     (Some((i, offset)), _) if r.0 == i => d.msi_rearm_ioeventfd(offset, r.1),
                     (_, Some((i, offset))) if r.0 == i => d.rpc_ioeventfd(offset, r.1),
                     _ => {}
+                }
+            }
+            if early {
+                let quiet = d.early_quiet();
+                slots.renew(&GATE, before, quiet);
+                for r in rings.iter().filter(|r| quiet && r.0 < tokens) {
+                    slots.arm(r.0, d.early_token(r.0));
+                }
+                if quiet && page.as_ref().is_none_or(|p| !p.alive()) {
+                    page = d.early_page();
                 }
             }
         },
@@ -1276,6 +1310,26 @@ impl Device {
             for n in notes {
                 self.trace.event(&n);
             }
+        }
+    }
+
+    /// Early rings (early.rs), for the token reader: [`crate::boot::BootModel::early_quiet`]
+    /// and the functions after it.
+    pub fn early_quiet(&self) -> bool {
+        self.bar0.boot().is_some_and(|b| b.early_quiet())
+    }
+
+    pub fn early_token(&mut self, slot: usize) -> Option<crate::early::Armed> {
+        self.bar0.boot_mut()?.early_token(slot)
+    }
+
+    pub fn early_page(&self) -> Option<crate::early::Page> {
+        self.bar0.boot()?.early_page()
+    }
+
+    pub fn note_early(&mut self, slot: usize, n: u64) {
+        if let Some(b) = self.bar0.boot_mut() {
+            b.note_early(slot, n);
         }
     }
 

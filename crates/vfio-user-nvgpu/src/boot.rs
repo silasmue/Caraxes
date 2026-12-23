@@ -1637,6 +1637,64 @@ impl BootModel {
         notes
     }
 
+    /// Whether nothing is pending that a doorbell would have to wait for (early.rs).
+    pub fn early_quiet(&self) -> bool {
+        self.ctrl.mirror.as_ref().is_some_and(|m| m.early_quiet()) && !self.fb.bar2_flush_pending()
+    }
+
+    /// What pool token slot `slot` needs to ring the card before the device lock (early.rs),
+    /// right after a full ring of it with [`Self::early_quiet`]: its channel's host token, and
+    /// until when the full ring's checks stand. `None` when a ring of this channel has work of
+    /// its own.
+    pub fn early_token(&mut self, slot: usize) -> Option<crate::early::Armed> {
+        let chid = self.ctrl.channels.tokens.as_ref()?.chid(crate::tokens::TokenPool::token(slot))?;
+        let token = self.ctrl.mirror.as_ref()?.early_token(chid)?;
+        Some(crate::early::Armed { token, until: self.early_until(chid)? })
+    }
+
+    /// Until when a ring of channel `chid` finds no memory to write back: `None` while its
+    /// BAR2 pages are compared at every doorbell ([`Self::bar2_doorbell_sync`]) or it sees
+    /// replicas of the BAR1 pool.
+    fn early_until(&mut self, chid: u32) -> Option<std::time::Instant> {
+        let mut until = std::time::Instant::now() + crate::early::ARMED_FOR;
+        if self.fb.bar2_area().is_some() {
+            if !self.fb.bar2_area()?.flush_is_seen() {
+                return None;
+            }
+            let e = self.bar2_observed(chid)?;
+            until = until.min(e.compared.filter(|_| !e.ring_here)? + crate::bar2area::DOORBELL_RECHECK);
+        }
+        if self.fb.pool_mut().as_ref().is_some_and(|p| p.has_replicas()) && !self.pool_observed(chid)?.is_empty() {
+            return None;
+        }
+        Some(until)
+    }
+
+    /// The card's doorbell page for early rings, once the mirror mapped it.
+    pub fn early_page(&self) -> Option<crate::early::Page> {
+        Some(crate::early::Page {
+            page: self.ctrl.mirror.as_ref()?.doorbell_page()?,
+            flush: self.fb.bar2_area().and_then(|a| a.deferred_flush()),
+            posted: self.ctrl.mirror.as_ref()?.ring_gate(),
+        })
+    }
+
+    /// `n` early rings of slot `slot` since its last full ring.
+    pub fn note_early(&mut self, slot: usize, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let token = crate::tokens::TokenPool::token(slot);
+        let chid = self.ctrl.channels.tokens.as_mut().and_then(|p| {
+            p.stats.eventfd_rings += n;
+            p.stats.eventfd_writes += n;
+            p.chid(token)
+        });
+        if let (Some(chid), Some(m)) = (chid, self.ctrl.mirror.as_mut()) {
+            m.note_early(chid, n);
+        }
+    }
+
     /// BAR0 offset of the usermode doorbell (`NOTIFY_CHANNEL_PENDING`).
     pub fn usermode_doorbell(&self) -> u64 {
         self.regs.usermode_doorbell
@@ -6545,6 +6603,28 @@ pub(crate) mod tests {
             assert_eq!(w.vram(z + 0x88) >> 32, put);
         }
         assert_eq!((w.stats().doorbell_syncs, w.stats().doorbells_spared), (3, 0));
+    }
+
+    /// A channel's doorbell may pass the device lock (early.rs) only while the last compare of
+    /// its BAR2 pages stands: never for a guest whose flush is not seen, nor with its ring
+    /// behind BAR2, and at most until the next compare is due.
+    #[test]
+    fn an_early_ring_stands_on_the_last_compare_of_the_channels_pages() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(true, false, y_userd, inst, true);
+        w.ring();
+        assert_eq!(w.b.early_until(5), None, "the guest's flush is not seen");
+        w.b.fb.bar2_area_mut().unwrap().note_flush_read_of(0);
+        let until = w.b.early_until(5).expect("compared at the ring");
+        assert!(until <= w.b.bar2_observe[&5].compared.unwrap() + crate::bar2area::DOORBELL_RECHECK);
+        w.b.bar2_observe.get_mut(&5).unwrap().compared = None;
+        assert_eq!(w.b.early_until(5), None, "never compared");
+        let mut w = doorbell_world(false, false, DB_BASE + 0x11_0000, inst, true);
+        w.b.fb.bar2_area_mut().unwrap().note_flush_read_of(0);
+        w.ring();
+        assert_eq!(w.b.early_until(5), None, "its USERD is behind BAR2");
+        assert_eq!(w.b.early_until(6), None, "no such channel");
+        assert!(!w.b.early_quiet(), "no host channels at all");
     }
 
     /// Nothing the channel could observe is behind BAR2: no sync at its doorbell. Once its

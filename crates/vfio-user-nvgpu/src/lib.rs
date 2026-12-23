@@ -35,6 +35,7 @@ pub mod events;
 pub mod dmodel;
 pub mod deferred;
 pub mod devce;
+pub mod early;
 pub mod falcon;
 pub mod fastread;
 pub mod families;

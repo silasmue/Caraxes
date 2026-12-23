@@ -834,7 +834,7 @@ fn spawn_soak_thread(
                 }
                 next += every;
                 let (counts, vectors) = {
-                    let d = device.lock().unwrap_or_else(PoisonError::into_inner);
+                    let d = vfio_user_nvgpu::dlock::lock(&device, "soak line");
                     (d.soak_counts(), d.vector_summary())
                 };
                 let label = format!("{}s", every.as_secs());
@@ -2100,9 +2100,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 h.with_kicks(
                     k.clone(),
                     Arc::new(move || {
-                        d.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .poll_display_kicks()
+                        vfio_user_nvgpu::dlock::lock(&d, "display kicks").poll_display_kicks()
                     }),
                 )
             }
@@ -2352,16 +2350,12 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                     // release is there, as the host re-evaluates an acquire (channel.rs
                     // `AcquireWait`), not at the next doorbell of any channel.
                     if vfio_user_nvgpu::channel::acquire_waits_pending() {
-                        d.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .recheck_acquires();
+                        vfio_user_nvgpu::dlock::lock(&d, "acquire recheck").recheck_acquires();
                     }
                     // Guest RAM registered off the loop joins the table without waiting
                     // for the next access (registrar.rs).
                     if vfio_user_nvgpu::registrar::registrations_done() {
-                        d.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .apply_registrations();
+                        vfio_user_nvgpu::dlock::lock(&d, "registrations").apply_registrations();
                     }
                 }
             })
@@ -2393,7 +2387,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                     n += 1;
                     let t0 = std::time::Instant::now();
                     let mut lines = {
-                        let mut device = d.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut device = vfio_user_nvgpu::dlock::lock(&d, "device-ctl");
                         match gr {
                             Some(chid) => device.gr_capture_dump(chid),
                             None => device.state_dump(),
@@ -2457,7 +2451,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         if r.is_err() || !client_waiting(&waiting, RECONNECT_WINDOW) {
             break r;
         }
-        let mut d = device.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut d = vfio_user_nvgpu::dlock::lock(&device, "client change");
         if let Err(e) = d.client_gone() {
             eprintln!(
                 "vfio-user-nvgpu: a new client connected, but the previous client's state was not released ({e}); ending the session"
@@ -2501,7 +2495,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         pump.join()
             .map_err(|_| anyhow::anyhow!("host-control completion pump panicked"))?;
     }
-    let mut device = device.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut device = vfio_user_nvgpu::dlock::lock(&device, "exit");
     // The soak line at exit, before the teardown (what the guest's session left held), and
     // after it (what survived the teardown: every host object count should be 0).
     eprintln!(

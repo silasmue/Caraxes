@@ -363,6 +363,8 @@ fn try_lock_with_stats<'a, T>(m: &'a Mutex<T>, label: &'static str, on: bool) ->
 
 impl<'a, T> Held<'a, T> {
     fn new(guard: MutexGuard<'a, T>, label: &'static str, on: bool) -> Self {
+        // No doorbell passes the device from here on (early.rs).
+        crate::early::GATE.taken();
         if on && DEPTH.with(|d| d.replace(d.get() + 1)) == 0 {
             HOLD_TAGS.with(|t| t.borrow_mut().clear());
         }

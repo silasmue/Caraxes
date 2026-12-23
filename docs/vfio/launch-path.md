@@ -296,12 +296,34 @@ releases; MSIs for raises per launch life 774 to 1547 (A) against 620 to 757 (B)
 | `CARAXES_INTR_GATE_MS` | off | a hold of 1 to 1000 ms: the gate of §4, hot for ten holds after a host doorbell; the device log gets `intr gate:` at the end |
 | `CARAXES_LAUNCH_FAST=2` | off | `1` plus the lean evidence of §3a; the `launch fast:` line adds the skipped ran-ahead reads |
 | `CARAXES_INTR_DIRECT` | on with the interrupt page | the direct completion of §3b, `0` off; the `intr page` summary adds `intr page direct: N raise(s)` |
+| `CARAXES_EARLY_RING` | on | `0`: every doorbell of a pool token takes the full path (§7) |
 | `CARAXES_DOORBELL_POLL_ADAPT_US` | off | hybrid only, at least the idle time: the adaptive spin window's cap (§5); `doorbell poll` shows the last window |
 
 Records: `before/` (the first series, per metric, stopped after rlprobe's second rep when the load
 made a serial comparison useless), `ab/` (the interleaved A/B), `ab-rl-noadapt/`,
 `gate-after/` (the cuda gate with B's switches), each with `setup.txt`, `hostwatch.txt` and
 `host-xid.txt`. Scripts: `env.sh`, `bench.sh`, `ab.sh`, `gate.sh`, `stop.sh`.
+
+## 7. The early ring (`CARAXES_EARLY_RING`, 2026-12-23)
+
+A full ring takes the device lock and checks what stands between the guest's doorbell and the
+card. In a loop of short kernels nothing does. So a full ring that found nothing arms its token
+slot, and the reactor writes the slot's next doorbells to the card before it takes the lock
+(`early.rs`). `0` turns it off.
+
+- **Armed when** no plan is deferred or being applied, no root is held, no ring or build waits,
+  the channel is built and simply rung, its USERD is the guest's own page, no BAR1 replica of its
+  memory exists, and its BAR2 pages were compared less than 1 ms ago by a guest whose flush the
+  device sees ([bar2-memfd.md](bar2-memfd.md) §3 rule 4).
+- **Disarmed by** anybody who takes the device lock: every trapped access, every RPC, every
+  invalidate, the display clock. Asked again at each ring: a flush owed and posted doorbells,
+  which arrive without the lock.
+- **Excluded from holds.** A holder first announces itself, then waits for a ring under way; a
+  ring first announces itself, then looks for a holder. So a ring is either complete before the
+  holder's first action or takes the full path. Test: `early::no_early_ring_lands_inside_a_hold`.
+- **Bound:** 1 ms, then one ring takes the full path and counts those before it
+  (`doorbell(s) forwarded (N early)`).
+- Not for Windows: its guests ring their own tokens, not the pool's.
 
 ## Default since 2026-09-29
 

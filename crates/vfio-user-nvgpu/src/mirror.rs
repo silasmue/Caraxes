@@ -709,7 +709,7 @@ pub const CMD_GR_GET_CURRENT_RESIDENT_CHANNEL: u32 = 0x2080_121C;
 pub const CMD_GET_MMU_FAULT_INFO: u32 = 0x906F_0106;
 pub const MMU_FAULT_INFO_SIZE: usize = 104;
 /// `NVC361_NOTIFY_CHANNEL_PENDING` inside the usermode page (clc361.h:33).
-const DOORBELL_OFFSET: usize = 0x90;
+pub const DOORBELL_OFFSET: usize = 0x90;
 const NV_ERR_INVALID_ADDRESS: u32 = 0x1E;
 const PAGE: u64 = 4096;
 /// USERD offsets of GPGet and GPPut (`clc46f.h:61-62`).
@@ -2335,6 +2335,8 @@ pub struct MirrorStats {
     pub channels_created: u64,
     pub channels_freed: u64,
     pub doorbells: u64,
+    /// Of them, written before the device lock was taken (early.rs).
+    pub early_doorbells: u64,
     pub invalidates: u64,
     pub refusals: u64,
     pub max_create_us: u128,
@@ -2666,7 +2668,7 @@ pub struct Mirror {
     /// This mirror's id among the USERD poller's watch list (`publish_userd_watch`).
     watch_id: u64,
     capture_deferred: bool,
-    doorbell: Option<(u32, CpuMap)>,
+    doorbell: Option<(u32, Arc<CpuMap>)>,
     events: Option<Events>,
     /// The device's own privileged channel for `MEM_OP MMU_TLB_INVALIDATE` of the guest's
     /// page directories (invalidate.rs). This is the invalidation path that reaches the
@@ -7137,7 +7139,7 @@ impl Mirror {
                 .unwrap()
                 .map_doorbell()
                 .map_err(|e| format!("host doorbell: {e:#}"))?;
-            self.doorbell = Some((h, map));
+            self.doorbell = Some((h, Arc::new(map)));
         }
         let (_, map) = self.doorbell.as_ref().expect("mapped");
         {
@@ -7160,6 +7162,44 @@ impl Mirror {
             "doorbell: guest chid {chid} -> host token {token:#x} written to the host doorbell page ({} on this channel) [host]",
             hc.doorbells
         ))
+    }
+
+    /// Whether nothing at all stands between a doorbell and the card (early.rs): no plan
+    /// deferred or being applied, no hold, no ring or build waiting.
+    pub fn early_quiet(&self) -> bool {
+        !self.plans_pending()
+            && self.builds.is_empty()
+            && self.held_rings.is_empty()
+            && !self.ring_gate.any_hold()
+            && !self.capture_deferred
+    }
+
+    /// The host token channel `chid`'s next doorbell writes, when that write is all its ring
+    /// does (early.rs): built, not quarantined, no capture, and its USERD the guest's own page.
+    pub fn early_token(&self, chid: u32) -> Option<u32> {
+        let hc = self.channels.get(&chid)?;
+        (hc.context_ready
+            && !hc.cleanup_quarantined
+            && !self.gfxp_quarantined(hc.tsg)
+            && hc.gr_capture.is_none()
+            && hc.userd.is_none())
+        .then_some(hc.token)
+    }
+
+    /// The host's doorbell page, once a doorbell mapped it.
+    pub fn doorbell_page(&self) -> Option<std::sync::Weak<CpuMap>> {
+        self.doorbell.as_ref().map(|(_, map)| Arc::downgrade(map))
+    }
+
+    /// `n` early rings of `chid` went to the card since its last ring here. What they
+    /// forwarded was not read, so the ran-ahead evidence starts again.
+    pub fn note_early(&mut self, chid: u32, n: u64) {
+        if let Some(hc) = self.channels.get_mut(&chid) {
+            hc.doorbells += n;
+            hc.fwd_put = None;
+        }
+        self.stats.doorbells += n;
+        self.stats.early_doorbells += n;
     }
 
     /// The end of the guest FB a guest leaf may map: the device's private pages at the top
@@ -8568,11 +8608,12 @@ impl Mirror {
     pub fn summary(&self) -> String {
         let s = &self.stats;
         format!(
-            "mirror: {} channel(s) created, {} freed, {} live; {} doorbell(s) forwarded, {} TLB invalidate(s) ({} MEM_OP push(es), {} slow), {} refusal(s), longest mirror build {} us; events raised {}, MSIs {} (coalesced {}), host RC events {}{}; {}; {}",
+            "mirror: {} channel(s) created, {} freed, {} live; {} doorbell(s) forwarded ({} early), {} TLB invalidate(s) ({} MEM_OP push(es), {} slow), {} refusal(s), longest mirror build {} us; events raised {}, MSIs {} (coalesced {}), host RC events {}{}; {}; {}",
             s.channels_created,
             s.channels_freed,
             self.channels.len(),
             s.doorbells,
+            s.early_doorbells,
             s.invalidates,
             self.invalidator.as_ref().map_or(0, |i| i.pushes),
             self.invalidator.as_ref().map_or(0, |i| i.slow),
