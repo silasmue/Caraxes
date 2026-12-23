@@ -960,7 +960,8 @@ impl Bar1Pool {
         if self.page_units.is_empty() {
             return;
         }
-        for p in first..=last {
+        let u = &self.page_units;
+        for p in crate::fb::pages_in(first, last, u.len(), |p| u.contains_key(&p), u.keys().copied()) {
             if let Some(us) = self.page_units.get(&p) {
                 for &u in us {
                     if self.units[u].leaf_tables.contains(&p) {
@@ -1006,6 +1007,14 @@ impl Bar1Pool {
                 self.mark_home(*p);
             }
         }
+    }
+
+    /// [`Self::note_pages_unknown`] for every page in `[first, last]`.
+    pub fn note_range_unknown(&mut self, first: u64, last: u64) {
+        let (t, h) = (&self.pt_raw, &self.replica_homes);
+        let mut pages = crate::fb::pages_in(first, last, t.len(), |p| t.contains_key(&p), t.keys().copied());
+        pages.extend(crate::fb::pages_in(first, last, h.len(), |p| h.contains(&p), h.iter().copied()));
+        self.note_pages_unknown(&pages);
     }
 
     /// A raw store write of `len` bytes at `pa` (a pool page, past the remap).

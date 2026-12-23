@@ -3498,7 +3498,7 @@ impl Registry {
                     let pdb = crate::pdbwatch::memop_pdb(h.mem_op[2], data);
                     ch.tlb_invalidates.push(pdb);
                     // The executor's own cached translations end here too (fb.rs `ExecTlb`).
-                    mem.fb.exec_tlb_flush();
+                    mem.fb.exec_tlb_invalidate(pdb);
                     pdb_note = match pdb {
                         Some(p) => format!(" pdb {p:?}"),
                         None => " all pdbs".into(),

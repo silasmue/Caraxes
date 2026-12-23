@@ -84,8 +84,8 @@ physical-mode CE method there faults that channel only.
 
 - The executor's cost was translation: 4 to 7 uncached table words per translation, through
   two BAR1 windows that evicted each other. `FakeFb::translate_pages` (one walk per 2 MiB
-  unit) and the executor TLB (`fb.rs` `ExecTlb`, flushed by table writes and every
-  invalidate) removed most of it (execution.md §9.6, §9.7; lockfree, C67 against C70).
+  unit) and the executor TLB (`fb.rs` `ExecTlb`, flushed by table writes and by
+  the invalidates of its page directory) removed most of it (execution.md §9.6, §9.7; lockfree, C67 against C70).
 - A host mirror's cost is its build, once per channel; its work then runs at native speed.
 
 ## Depth

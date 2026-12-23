@@ -1207,7 +1207,7 @@ impl BootModel {
         ));
         let (h, m, f) = self.fb.exec_tlb_stats();
         s.push(format!(
-            "executor tlb: {h} page hit(s), {m} unit walk(s), {f} flush(es) by a table write or an invalidate (docs/caraxes/execution.md §9.7)"
+            "executor tlb: {h} page hit(s), {m} unit walk(s), {f} page directory flush(es) by a table write or an invalidate (docs/caraxes/execution.md §9.7)"
         ));
         if let Some(a) = self.fb.bar2_area() {
             s.push(a.summary());
@@ -2480,8 +2480,11 @@ impl BootModel {
         self.mmu_invalidate.2 = v;
         self.fast.set_trigger(self.regs.mmu_invalidate, v);
         if v & (1 << 31) != 0 {
-            // The executor's cached translations end at every invalidate (fb.rs `ExecTlb`).
-            self.fb.exec_tlb_flush();
+            // The executor's cached translations of what it names end here (fb.rs `ExecTlb`).
+            let named = (v & 2 == 0).then(|| {
+                crate::pdbwatch::register_pdb(self.mmu_invalidate.0, self.mmu_invalidate.1)
+            });
+            self.fb.exec_tlb_invalidate(named);
             // NV_PFB_PRI_MMU_INVALIDATE_PDB: ADDR 31:4 in 4 KiB units, APERTURE
             // 1:0; UPPER_PDB adds bits 51:32 (fb-model.md §4d).
             let pdb = ((self.mmu_invalidate.0 as u64 >> 4) << 12)
@@ -2519,9 +2522,6 @@ impl BootModel {
             self.fb.flush();
             part("FB flush");
             // The root watch (pdbwatch.rs, fix 2 of run P17): the guest names the root it uses.
-            let named = (v & 2 == 0).then(|| {
-                crate::pdbwatch::register_pdb(self.mmu_invalidate.0, self.mmu_invalidate.1)
-            });
             self.ctrl.channels.note_guest_invalidate(named);
             let forwarded = self.ctrl.mirror_invalidate(&mut self.fb, Some(pdb));
             part("host invalidates");

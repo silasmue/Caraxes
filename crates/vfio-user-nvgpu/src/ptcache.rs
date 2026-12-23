@@ -687,6 +687,14 @@ impl WalkCache {
         self.raw.remove(&page);
     }
 
+    /// [`Self::mark_dirty`] for every table page in `[first, last]`.
+    pub fn mark_range_dirty(&mut self, first: u64, last: u64) {
+        let u = &self.uses;
+        for p in crate::fb::pages_in(first, last, u.len(), |p| u.contains_key(&p), u.keys().copied()) {
+            self.mark_dirty(p);
+        }
+    }
+
     /// Whether the next update has work (never built, a dirty page, unwatchable, or a cut tree
     /// with room again).
     pub fn is_dirty(&self) -> bool {

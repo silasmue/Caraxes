@@ -572,13 +572,17 @@ clock's per-tick work takes the display engine's lock and never D.
 - The executor TLB (`fb.rs` `ExecTlb`): `(root, VA page)` to the page's target, filled by
   `translate_pages` from walks that read only VRAM tables the device tracks (not sysmem, not the
   BAR1 pool, not the private pages), with the table pages recorded.
+  - Kept per page directory, a 2 MiB page as one entry. Until 2026-12-23 it held 4 KiB pages of
+    all address spaces in one map and every invalidate emptied all of it.
   - Flushed by a write to a recorded table page (the BAR TLB's three hooks: device writes,
-    BAR2 memfd syncs, writes of unknown content), by every MMU invalidate (register or the
-    invalidate page) and by every `MEM_OP` TLB invalidate the executor runs.
+    BAR2 memfd syncs, writes of unknown content), by an MMU invalidate (register or the
+    invalidate page) and by a `MEM_OP` TLB invalidate the executor runs. An invalidate that names
+    a page directory flushes only that one; one for all of them flushes everything.
   - That is the card's own rule: an engine may use cached translations until the next
     invalidate, and a guest that changes a PTE invalidates before an engine uses it, so writers
     the device cannot see are covered too.
-  - At most 2^18 entries. Counted: `executor tlb: page hits, unit walks, flushes`, and per long
+  - At most 2^18 entries. Counted: `executor tlb: page hits, unit walks, flushed page
+    directories`, and per long
     software doorbell in its tag (hits, walks, window maps).
 - Bounded runs (`channel.rs` `RUN_BUDGET`, 2 ms): a software channel's run stops between two
   GPFIFO entries once its budget is spent; the slice clock (the `ce-slices` thread, 1 ms, D taken
@@ -593,7 +597,11 @@ clock's per-tick work takes the display engine's lock and never D.
   a third of it; the accesses waiting for D take it in the pause. A CE copy of 1 KiB or more
   that reads VRAM goes to the device CE (the CPU reads VRAM through BAR1 at about 10 MB/s;
   C81: 63512 CPU copies, 19.9 s); memsets and copies from guest RAM stay on the CPU.
+- What a run touches is checked and reported as ranges, not page by page: one contiguous VRAM
+  range is one piece of a CE transfer, and the walk cache, the BAR1 pool and the BAR2 area are
+  asked once per range (`fb.rs` `pages_in`).
 - Tests: `the_executor_tlb_holds_until_a_table_write_or_an_invalidate`,
+  `the_executor_tlb_keeps_whole_pages_and_other_roots`, `pages_in_finds_the_same_both_ways`,
   `a_run_past_its_budget_stops_between_entries_and_continues_in_order`,
   `a_range_translates_as_its_pages_do`.
 - Not done: the executor on its own thread without D. It reads and writes the FB through FakeFb

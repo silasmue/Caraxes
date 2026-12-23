@@ -1278,7 +1278,8 @@ impl Victims {
         if self.pages.is_empty() {
             return;
         }
-        for p in first..=last.min(first + (1 << 20)) {
+        let s = &self.pages;
+        for p in crate::fb::pages_in(first, last, s.len(), |p| s.contains_key(&p), s.keys().copied()) {
             if self.pages.remove(&p).is_some() {
                 self.stamp.remove(&p);
                 self.stats.dropped += 1;
@@ -1522,6 +1523,12 @@ impl Bar2Area {
     /// The memfd offset holding FB address `pa`, when its page is mapped through BAR2.
     pub fn backing(&self, pa: u64) -> Option<u64> {
         self.remap.home(pa / PAGE).map(|va| va * PAGE + pa % PAGE)
+    }
+
+    /// Whether one of the FB pages `[first, last]` is mapped through BAR2.
+    pub fn backs_any(&self, first: u64, last: u64) -> bool {
+        let live = self.live_sorted();
+        live.get(live.partition_point(|p| *p < first)).is_some_and(|p| *p <= last)
     }
 
     /// Read guest FB `[pa, pa + buf.len())` as the device and the GPU see it: VRAM (the

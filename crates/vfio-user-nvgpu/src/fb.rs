@@ -615,39 +615,173 @@ pub fn vram_reads_by_why() -> Vec<(&'static str, u64, u64)> {
         .collect()
 }
 
-/// The software executor's translation cache (docs/caraxes/execution.md §9.7): `(root,
-/// VA page)` to the page's target, filled by [`FakeFb::translate_pages`] from walks that read
+/// Add `n` bytes at `t` to the pieces of a range: to the last one when `t` is the FB behind it.
+fn push_run(out: &mut Vec<(Target, usize)>, t: Target, n: u64) {
+    if let (Some((Target::Fb(a), l)), Target::Fb(b)) = (out.last_mut(), t) {
+        if *a + *l as u64 == b {
+            *l += n as usize;
+            return;
+        }
+    }
+    out.push((t, n as usize));
+}
+
+/// The page of `page_at` for every 4 KiB page of `[from, to)`, as pieces.
+fn push_pages(out: &mut Vec<(Target, usize)>, from: u64, to: u64, page_at: impl Fn(u64) -> Target) {
+    let mut a = from;
+    while a < to {
+        let n = (0x1000 - (a & 0xFFF)).min(to - a);
+        push_run(out, offset(page_at(a), a & 0xFFF), n);
+        a += n;
+    }
+}
+
+fn offset(t: Target, off: u64) -> Target {
+    match t {
+        Target::Fb(pa) => Target::Fb(pa + off),
+        Target::Sys(pa) => Target::Sys(pa + off),
+        other => other,
+    }
+}
+
+/// The pages of a set inside `[first, last]`, by the shorter way: through the range (`has`) or
+/// through the set of `len` pages (`keys`).
+pub fn pages_in(first: u64, last: u64, len: usize, has: impl Fn(u64) -> bool, keys: impl Iterator<Item = u64>) -> Vec<u64> {
+    if last.saturating_sub(first) < len as u64 {
+        (first..=last).filter(|p| has(*p)).collect()
+    } else {
+        keys.filter(|p| (first..=last).contains(p)).collect()
+    }
+}
+
+/// The software executor's translation cache (docs/caraxes/execution.md §9.7): per root and
+/// 2 MiB unit the targets, filled by [`FakeFb::translate_pages`] from walks that read
 /// only VRAM tables the device tracks, with the table pages recorded. A write to a recorded
-/// page flushes it (the BAR TLB's three hooks), and so does every MMU invalidate and every
-/// `MEM_OP` TLB invalidate the executor runs: the card lets an engine use cached translations
-/// until the next invalidate, and a guest that changes a PTE invalidates before an engine uses
-/// it, so writers the device cannot see (the BAR1 pool) are covered too. A walk through a
-/// sysmem table, a pooled or a private table page is not cached.
+/// page flushes its root (the BAR TLB's three hooks), and so does every MMU invalidate and every
+/// `MEM_OP` TLB invalidate that names the root: the card lets an engine use cached translations
+/// until the next invalidate of their page directory, and a guest that changes a PTE invalidates
+/// before an engine uses it, so writers the device cannot see (the BAR1 pool) are covered too. A
+/// walk through a sysmem table, a pooled or a private table page is not cached.
 #[derive(Default)]
 pub struct ExecTlb {
-    map: HashMap<(u64, u64), Target>,
-    pages: std::collections::HashSet<u64>,
+    roots: HashMap<u64, RootTlb>,
+    /// What the units of all roots take ([`EXEC_TLB_MAX`]).
+    slots: usize,
+    /// Pages found here, units walked, roots flushed.
     pub hits: u64,
     pub misses: u64,
     pub flushes: u64,
 }
 
-/// Translations the executor TLB holds at most before it starts over.
+#[derive(Default)]
+struct RootTlb {
+    units: HashMap<u64, TlbUnit>,
+    /// The table pages its walks read.
+    pages: std::collections::HashSet<u64>,
+}
+
+enum TlbUnit {
+    /// One 2 MiB page.
+    Whole(Target),
+    /// The 4 KiB pages walked so far.
+    Pages(Box<[Option<Target>; 512]>),
+}
+
+/// The 4 KiB pages (a 2 MiB page counts as one) the executor TLB holds at most before it starts
+/// over.
 const EXEC_TLB_MAX: usize = 1 << 18;
 
 impl ExecTlb {
     fn flush(&mut self) {
-        if !self.map.is_empty() || !self.pages.is_empty() {
-            self.map.clear();
-            self.pages.clear();
+        self.flushes += self.roots.len() as u64;
+        self.roots.clear();
+        self.slots = 0;
+    }
+
+    fn flush_root(&mut self, root: u64) {
+        if let Some(r) = self.roots.remove(&root) {
+            self.slots -= r.units.values().map(TlbUnit::slots).sum::<usize>();
             self.flushes += 1;
         }
     }
 
-    fn flush_if(&mut self, hit: impl Fn(u64) -> bool) {
-        if self.pages.iter().any(|p| hit(*p)) {
+    /// Flush the roots whose table pages `hit` names.
+    fn flush_if(&mut self, hit: impl Fn(&std::collections::HashSet<u64>) -> bool) {
+        let gone: Vec<u64> = self.roots.iter().filter(|(_, r)| hit(&r.pages)).map(|(k, _)| *k).collect();
+        for r in gone {
+            self.flush_root(r);
+        }
+    }
+
+    /// The pieces of `[from, to)`, inside one unit, when every page of it is cached.
+    fn lookup(&mut self, root: u64, from: u64, to: u64, out: &mut Vec<(Target, usize)>) -> bool {
+        let at = |a: u64| (a >> 12 & 0x1FF) as usize;
+        match self.roots.get(&root).and_then(|r| r.units.get(&(from >> 21))) {
+            Some(TlbUnit::Whole(t)) => push_whole(out, *t, from, to),
+            Some(TlbUnit::Pages(p)) if p[at(from)..=at(to - 1)].iter().all(Option::is_some) => {
+                push_pages(out, from, to, |a| p[at(a)].expect("checked"));
+            }
+            _ => {
+                self.misses += 1;
+                return false;
+            }
+        }
+        self.hits += ((to - 1) >> 12) - (from >> 12) + 1;
+        true
+    }
+
+    /// Keep what a walk through the table pages `tables` found: the whole unit of `from`, or
+    /// the target of each 4 KiB page from `from` on.
+    fn insert(&mut self, root: u64, from: u64, found: Result<Target, &[Target]>, tables: &[Target]) {
+        let need = if found.is_ok() { 1 } else { 512 };
+        if self.slots + need > EXEC_TLB_MAX {
             self.flush();
         }
+        let r = self.roots.entry(root).or_default();
+        r.pages.extend(tables.iter().filter_map(|t| match t {
+            Target::Fb(pa) => Some(pa >> 12),
+            _ => None,
+        }));
+        let old = match found {
+            Ok(t) => r.units.insert(from >> 21, TlbUnit::Whole(t)).map_or(0, |u| u.slots()),
+            Err(ts) => {
+                let unit = r.units.entry(from >> 21);
+                let old = match &unit {
+                    std::collections::hash_map::Entry::Occupied(o) => o.get().slots(),
+                    _ => 0,
+                };
+                let unit = unit.or_insert_with(|| TlbUnit::Pages(Box::new([None; 512])));
+                if let TlbUnit::Whole(_) = unit {
+                    *unit = TlbUnit::Pages(Box::new([None; 512]));
+                }
+                let TlbUnit::Pages(p) = unit else { unreachable!() };
+                for (slot, t) in p[(from >> 12 & 0x1FF) as usize..].iter_mut().zip(ts) {
+                    if matches!(t, Target::Fb(_) | Target::Sys(_)) {
+                        *slot = Some(*t);
+                    }
+                }
+                old
+            }
+        };
+        self.slots = self.slots + need - old;
+    }
+}
+
+impl TlbUnit {
+    fn slots(&self) -> usize {
+        match self {
+            TlbUnit::Whole(_) => 1,
+            TlbUnit::Pages(_) => 512,
+        }
+    }
+}
+
+/// `[from, to)` of a 2 MiB page at `t`. Guest RAM goes page by page: it need not be one mapping
+/// here.
+fn push_whole(out: &mut Vec<(Target, usize)>, t: Target, from: u64, to: u64) {
+    match t {
+        Target::Fb(pa) => push_run(out, Target::Fb(pa + (from & 0x1F_FFFF)), to - from),
+        _ => push_pages(out, from, to, |a| offset(t, a & 0x1F_F000)),
     }
 }
 
@@ -1596,12 +1730,12 @@ impl FakeFb {
             return false;
         }
         if let Some(a) = self.bar2.as_deref() {
-            if (pa >> 12..=(pa + len - 1) >> 12).any(|p| a.backing(p << 12).is_some()) {
+            if a.backs_any(pa >> 12, (pa + len - 1) >> 12) {
                 return false;
             }
         }
         let pool = self.pool.borrow();
-        if let Some(p) = pool.as_ref().filter(|p| !p.table.is_empty()) {
+        if let Some(p) = pool.as_ref().filter(|p| p.table.any_in(pa, len)) {
             let mut moved = false;
             let mut retired = false;
             p.table.for_each_piece(pa, len as usize, |hpa, off, n| {
@@ -1640,8 +1774,7 @@ impl FakeFb {
         let within = |p: u64| p >= first && p <= last;
         if let Some(p) = self.pool.borrow_mut().as_mut() {
             p.note_table_write(first, last);
-            let pages: Vec<u64> = (first..=last).collect();
-            p.note_pages_unknown(&pages);
+            p.note_range_unknown(first, last);
         }
         if self.watched_pages.borrow().iter().any(|p| within(*p)) {
             self.watched.borrow_mut().retain(|k, _| !within(k >> 12));
@@ -1655,13 +1788,9 @@ impl FakeFb {
                 self.bar_tlb_stats.set((h, m, f + 1));
             }
         }
-        self.exec_tlb.borrow_mut().flush_if(within);
+        self.exec_tlb.borrow_mut().flush_if(|t| t.iter().any(|p| within(*p)));
         for c in self.walks.borrow_mut().values_mut() {
-            for p in first..=last {
-                if c.watches(p) {
-                    c.mark_dirty(p);
-                }
-            }
+            c.mark_range_dirty(first, last);
         }
     }
 
@@ -1887,8 +2016,8 @@ impl FakeFb {
         }
         {
             let mut e = self.exec_tlb.borrow_mut();
-            if !e.pages.is_empty() && (pa >> 12..=last).any(|p| e.pages.contains(&p)) {
-                e.flush();
+            if !e.roots.is_empty() {
+                e.flush_if(|t| (pa >> 12..=last).any(|p| t.contains(&p)));
             }
         }
         if let Some(a) = self.bar2.as_deref() {
@@ -1957,10 +2086,7 @@ impl FakeFb {
             }
         }
         {
-            let mut e = self.exec_tlb.borrow_mut();
-            if pages.iter().any(|p| e.pages.contains(p)) {
-                e.flush();
-            }
+            self.exec_tlb.borrow_mut().flush_if(|t| pages.iter().any(|p| t.contains(p)));
         }
         for c in self.walks.borrow_mut().values_mut() {
             for &p in pages {
@@ -2734,9 +2860,9 @@ impl FakeFb {
         (Target::Unmapped { level: 0 }, 0)
     }
 
-    /// [`Self::walk_in`] for every 4 KiB page of `[va, va + len)`: one `(target, bytes)` per
-    /// page piece (the first and last may be partial), each exactly what `walk_in` gives for
-    /// that address. A 2 MiB unit's directory entries are read once and its page-table
+    /// [`Self::walk_in`] for every 4 KiB page of `[va, va + len)`: `(target, bytes)` pieces, a
+    /// page each, with FB pages that follow one another in one piece; each page exactly what
+    /// `walk_in` gives for that address. A 2 MiB unit's directory entries are read once and its page-table
     /// entries in one block per table, so a long range costs a few table reads instead of
     /// five uncached words per page, each of which could evict the window the previous one
     /// mapped (Windows C65: software CE memsets of several MB, 200-540 ms per doorbell under
@@ -2755,20 +2881,8 @@ impl FakeFb {
         if va.checked_add(len).is_none() {
             return vec![(Target::Unmapped { level: 3 }, len as usize)];
         }
-        let page_piece = |a: u64, done: u64| (0x1000 - (a & 0xFFF)).min(len - done);
-        let at = |t: Target, off: u64| match t {
-            Target::Fb(pa) => Target::Fb(pa + off),
-            Target::Sys(pa) => Target::Sys(pa + off),
-            other => other,
-        };
         if self.mmu_v3 {
-            let mut done = 0u64;
-            while done < len {
-                let a = va + done;
-                let n = page_piece(a, done);
-                out.push((self.walk_in(sys, root, a).0, n as usize));
-                done += n;
-            }
+            push_pages(&mut out, va, va + len, |a| self.walk_in(sys, root, a & !0xFFF).0);
             return out;
         }
         let run = |t: Target, first: u64, n: usize| -> Option<Vec<u64>> {
@@ -2786,30 +2900,10 @@ impl FakeFb {
             // The pages of this call inside a's 2 MiB unit share every directory entry.
             let unit_end = (a | 0x1F_FFFF).saturating_add(1);
             let run_end = unit_end.min(va + len);
-            let mut pieces = Vec::new();
-            let mut d = done;
-            while va + d < run_end {
-                let p = va + d;
-                let n = page_piece(p, d);
-                pieces.push((p, n));
-                d += n;
-            }
-            done = d;
+            done = run_end - va;
             // Every page cached (ExecTlb): no table read.
-            {
-                let mut e = self.exec_tlb.borrow_mut();
-                let hit: Option<Vec<Target>> = pieces
-                    .iter()
-                    .map(|&(p, _)| e.map.get(&(rk, p >> 12)).copied())
-                    .collect();
-                if let Some(ts) = hit {
-                    e.hits += pieces.len() as u64;
-                    for (&(p, n), t) in pieces.iter().zip(ts) {
-                        out.push((at(t, p & 0xFFF), n as usize));
-                    }
-                    continue;
-                }
-                e.misses += 1;
+            if self.exec_tlb.borrow_mut().lookup(rk, a, run_end, &mut out) {
+                continue;
             }
             // Directories PD3 -> PD0 (as `walk_in`), and the tables read.
             let dirs = (|| -> Result<(u64, u64, [Target; 4]), Target> {
@@ -2834,18 +2928,19 @@ impl FakeFb {
                     _ => Err(Target::Unmapped { level: 0 }),
                 }
             })();
-            // Per page: its target at offset 0 (what the TLB keeps), the tables read.
-            let mut bases: Vec<Target> = Vec::with_capacity(pieces.len());
+            // Per page: its target at offset 0 (what the TLB keeps), the tables read. Or the
+            // target of the unit's one 2 MiB page.
+            let mut bases: Vec<Target> = Vec::new();
+            let mut whole = None;
             let mut tables: Vec<Target> = Vec::new();
+            let page0 = a & !0xFFF;
             match dirs {
-                Err(t) => bases.extend(pieces.iter().map(|_| t)),
+                Err(t) => bases.resize((((run_end - 1) >> 12) - (a >> 12) + 1) as usize, t),
                 Ok((lo, _, dt)) if lo & 1 == 1 => {
                     // A 2 MiB page: the low qword is a PTE.
                     tables.extend(dt);
-                    for &(p, _) in &pieces {
-                        self.observe_pte(lo);
-                        bases.push(Self::decode_pte(lo, p & 0x1F_F000));
-                    }
+                    self.observe_pte(lo);
+                    whole = Some(Self::decode_pte(lo, 0));
                 }
                 Ok((lo, hi, dt)) => {
                     tables.extend(dt);
@@ -2858,7 +2953,7 @@ impl FakeFb {
                     let small_ptes = small.and_then(|t| run(t, first, (last - first + 1) as usize));
                     let (bfirst, blast) = (first >> 4, last >> 4);
                     let big_ptes = big.and_then(|t| run(t, bfirst, (blast - bfirst + 1) as usize));
-                    for &(p, _) in &pieces {
+                    for p in (page0..run_end).step_by(0x1000) {
                         let i = ((p >> 12) & 0x1FF) - first;
                         if let Some(pte) = small_ptes.as_ref().map(|s| s[i as usize]) {
                             let t = Self::decode_pte(pte, 0);
@@ -2879,8 +2974,9 @@ impl FakeFb {
                     }
                 }
             }
-            for (&(p, n), &t) in pieces.iter().zip(&bases) {
-                out.push((at(t, p & 0xFFF), n as usize));
+            match whole {
+                Some(t) => push_whole(&mut out, t, a, run_end),
+                None => push_pages(&mut out, a, run_end, |p| bases[((p - page0) >> 12) as usize]),
             }
             // Cached only from VRAM tables the device tracks: not through sysmem, the BAR1
             // pool or the private pages.
@@ -2889,33 +2985,29 @@ impl FakeFb {
                     Target::Fb(pa) => !self.is_remapped(pa) && !self.private_overlaps(pa & !0xFFF, 0x1000),
                     _ => false,
                 });
+            let found = match whole {
+                Some(t @ (Target::Fb(_) | Target::Sys(_))) => Ok(t),
+                Some(_) => continue,
+                None => Err(bases.as_slice()),
+            };
             if cacheable {
-                let mut e = self.exec_tlb.borrow_mut();
-                if e.map.len() + pieces.len() > EXEC_TLB_MAX {
-                    e.flush();
-                }
-                for (&(p, _), &t) in pieces.iter().zip(&bases) {
-                    if matches!(t, Target::Fb(_) | Target::Sys(_)) {
-                        e.map.insert((rk, p >> 12), t);
-                    }
-                }
-                for t in &tables {
-                    if let Target::Fb(pa) = *t {
-                        e.pages.insert(pa >> 12);
-                    }
-                }
+                self.exec_tlb.borrow_mut().insert(rk, a, found, &tables);
             }
         }
         out
     }
 
-    /// An MMU invalidate or a `MEM_OP` TLB invalidate: the executor's cached translations go
-    /// ([`ExecTlb`]).
-    pub fn exec_tlb_flush(&self) {
-        self.exec_tlb.borrow_mut().flush();
+    /// An MMU invalidate or a `MEM_OP` TLB invalidate of page directory `root` (`None`: all):
+    /// the executor's cached translations of it go ([`ExecTlb`]).
+    pub fn exec_tlb_invalidate(&self, root: Option<Target>) {
+        let mut e = self.exec_tlb.borrow_mut();
+        match root {
+            Some(r) => e.flush_root(Self::watch_key(r)),
+            None => e.flush(),
+        }
     }
 
-    /// The executor TLB's hits, misses (per 2 MiB unit walked) and flushes.
+    /// The executor TLB's page hits, misses (per 2 MiB unit walked) and flushed roots.
     pub fn exec_tlb_stats(&self) -> (u64, u64, u64) {
         let e = self.exec_tlb.borrow();
         (e.hits, e.misses, e.flushes)
@@ -3734,6 +3826,23 @@ mod tests {
             }
             out
         };
+        // The pieces again page by page; FB pages in a row are one piece.
+        let split = |va: u64, runs: Vec<(Target, usize)>| {
+            let (mut out, mut a) = (Vec::new(), va);
+            for w in runs.windows(2) {
+                assert!(!matches!((w[0], w[1]), ((Target::Fb(a), l), (Target::Fb(b), _)) if a + l as u64 == b), "{w:x?}");
+            }
+            for (t, n) in runs {
+                let end = a + n as u64;
+                let start = a;
+                while a < end {
+                    let n = (0x1000 - (a & 0xFFF)).min(end - a);
+                    out.push((offset(t, a - start), n as usize));
+                    a += n;
+                }
+            }
+            out
+        };
         for (va, len) in [
             (0, 0x60_0000),
             (0x2FF0, 0x40),
@@ -3744,11 +3853,13 @@ mod tests {
             (1 << 47, 0x3000),
             (0x3000, 0),
         ] {
-            assert_eq!(
-                fb.translate_pages(Some(&mem), Target::Fb(root), va, len),
-                by_page(va, len),
-                "{va:#x}+{len:#x}"
-            );
+            for what in ["walked", "maybe cached"] {
+                assert_eq!(
+                    split(va, fb.translate_pages(Some(&mem), Target::Fb(root), va, len)),
+                    by_page(va, len),
+                    "{va:#x}+{len:#x} {what}"
+                );
+            }
         }
         // Without guest memory the sysmem table is unreadable, the same way.
         assert_eq!(
@@ -3788,7 +3899,7 @@ mod tests {
         assert!(mem.write(0x3000, &pte(0x30000).to_le_bytes()));
         let r = Target::Fb(root);
         let tr = |fb: &FakeFb, va: u64, len: u64| fb.translate_pages(Some(&mem), r, va, len);
-        let want = vec![(Target::Fb(0x20010), 0xFF0), (Target::Fb(0x21000), 0x20)];
+        let want = vec![(Target::Fb(0x20010), 0x1010)];
         assert_eq!(tr(&fb, 0x2010, 0x1010), want);
         assert_eq!(fb.exec_tlb_stats(), (0, 1, 0));
         assert_eq!(tr(&fb, 0x2010, 0x1010), want, "from the TLB");
@@ -3800,7 +3911,9 @@ mod tests {
         // An invalidate flushes it as well.
         assert_eq!(tr(&fb, 0x3000, 0x1000), vec![(Target::Fb(0x22000), 0x1000)]);
         let (h, m, f) = fb.exec_tlb_stats();
-        fb.exec_tlb_flush();
+        fb.exec_tlb_invalidate(Some(Target::Fb(0x7000)));
+        assert_eq!(fb.exec_tlb_stats(), (h, m, f), "another page directory's");
+        fb.exec_tlb_invalidate(Some(r));
         assert_eq!(fb.exec_tlb_stats(), (h, m, f + 1));
         assert_eq!(tr(&fb, 0x3000, 0x1000), vec![(Target::Fb(0x22000), 0x1000)]);
         assert_eq!(fb.exec_tlb_stats().1, m + 1);
@@ -3811,6 +3924,63 @@ mod tests {
         assert!(mem.write(0x3000, &pte(0x31000).to_le_bytes()));
         assert_eq!(tr(&fb, 0x20_0000, 0x1000), vec![(Target::Fb(0x31000), 0x1000)]);
         assert_eq!(fb.exec_tlb_stats().1, m + 2);
+    }
+
+    /// A 2 MiB page is one entry and one piece, a table page's write flushes only the roots that
+    /// read it, and the counters of what the TLB holds stay right whatever comes in turn.
+    #[test]
+    fn the_executor_tlb_keeps_whole_pages_and_other_roots() {
+        let mut fb = FakeFb::new(64 << 20);
+        let vid = |addr: u64| ((addr >> 12) << 8) | 0b010;
+        let pte = |pa: u64| ((pa >> 12) << 8) | 1;
+        let mut roots = Vec::new();
+        for i in 0..2u64 {
+            let t = |n: u64| 0x10000 + (8 * i + n) * 0x1000;
+            for n in 0..3 {
+                fb.write_u64(t(n), vid(t(n + 1)));
+            }
+            // Two 2 MiB pages in a row, then a page table.
+            fb.write_u64(t(3), pte(0x40_0000 + i * 0x80_0000));
+            fb.write_u64(t(3) + 16, pte(0x60_0000 + i * 0x80_0000));
+            fb.write_u64(t(3) + 32 + 8, vid(t(4)));
+            fb.write_u64(t(4), pte(0x5000));
+            roots.push((Target::Fb(t(0)), t(3), t(4), 0x40_0000 + i * 0x80_0000));
+        }
+        let held = |fb: &FakeFb| {
+            let e = fb.exec_tlb.borrow();
+            let sum: usize = e.roots.values().flat_map(|r| r.units.values()).map(TlbUnit::slots).sum();
+            assert_eq!(e.slots, sum);
+            sum
+        };
+        for &(r, _, _, pa) in &roots {
+            for _ in 0..2 {
+                assert_eq!(fb.translate_pages(None, r, 0x1010, 0x3F_0000), vec![(Target::Fb(pa + 0x1010), 0x3F_0000)]);
+                assert_eq!(fb.translate_pages(None, r, 0x40_0000, 0x1000), vec![(Target::Fb(0x5000), 0x1000)]);
+            }
+        }
+        assert_eq!((fb.exec_tlb_stats().1, held(&fb)), (6, 2 * 514));
+        // The second root's page directory now names a 2 MiB page where the table was.
+        let (r, pd0, _, _) = roots[1];
+        fb.write_u64(pd0 + 32, pte(0x20_0000));
+        assert_eq!((fb.exec_tlb_stats().2, held(&fb)), (1, 514));
+        assert_eq!(fb.translate_pages(None, r, 0x40_0000, 0x3000), vec![(Target::Fb(0x20_0000), 0x3000)]);
+        assert_eq!(held(&fb), 515);
+        // A range a host engine wrote covers a table page of the first root.
+        fb.note_range_changed(roots[0].2, 0x1000);
+        assert_eq!((fb.exec_tlb_stats().2, held(&fb)), (2, 1));
+        fb.exec_tlb_invalidate(None);
+        assert_eq!((fb.exec_tlb_stats().2, held(&fb)), (3, 0));
+    }
+
+    #[test]
+    fn pages_in_finds_the_same_both_ways() {
+        let set: std::collections::BTreeSet<u64> = [1, 5, 6, 9, 40].into();
+        for (first, last) in [(0, 0), (5, 6), (2, 4), (5, 9), (0, 100), (40, 40), (41, u64::MAX)] {
+            let want: Vec<u64> = set.range(first..=last).copied().collect();
+            for len in [0, 5, if last < 1000 { 1000 } else { 0 }] {
+                assert_eq!(pages_in(first, last, len, |p| set.contains(&p), set.iter().copied()), want);
+            }
+        }
     }
 
     #[test]
