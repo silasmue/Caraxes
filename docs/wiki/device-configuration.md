@@ -86,6 +86,12 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
   `BAR2_MEMFD=1` together with `COMPRESSION=slice` made each doorbell slower there (p50 313 to 322 us against 42 us).
   `BAR2_MEMFD=1` without compression is slow there too: 3DMark Time Spy graphics 1937 against 5260 with BAR2 trapped,
   a doorbell reached the card after 308 us on average (one run, other work on the host). It stays off on Windows.
+- Windows, added on 2026-12-23: `HOST_CONTROL_OFFLOCK=1` with
+  `WIN_EXCEPT=2080a70a,2080a709,2080a801,2080a02f,20803c01,2080a612,2080a613` (the last two
+  are new, and `HOST_CONTROL_OFFLOCK` asks for them). The two power telemetry controls then reach the host
+  without the device lock: 0.9 s of a Steel Nomad and Time Spy run instead of 35 s of Time Spy alone.
+  `SYSMEM_GPU_CACHE=1` gathers scattered guest pages by itself; `CACHED_GATHER=0` maps them page by page, for an
+  A/B run. `GR_CILP=1` faults (host Xid 44).
 - Linux keeps `DISPLAY_PAGE=1`: `ro` has no kick page, and vkmark with immediate present fell from 6520 to 1651.
 - `EMU_GR` and `PREFER_RECORDED` act only in pure emulation (Windows bring-up); `EMU_GR` breaks
   the Linux emu-boot. Both, `WIN_ACKS` and `LPWR_2806_OK` answer from the chip's recorded
