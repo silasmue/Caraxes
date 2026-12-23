@@ -277,6 +277,17 @@ pub enum Target {
     Unmapped { level: u8 },
 }
 
+/// The runs `[start, end)` of marked bytes.
+pub fn marked_runs(mask: &[bool]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        at += mask[at..].iter().position(|m| *m)?;
+        let start = at;
+        at += mask[at..].iter().position(|m| !*m).unwrap_or(mask.len() - at);
+        Some((start, at))
+    })
+}
+
 /// Where the bytes of the FB live. E5b part 1: host RAM ([`HostRamStore`]); part 2
 /// puts the real reserved VRAM behind the same two calls (windows of the reservation
 /// mapped through the host's BAR1, or forwarded writes). Addresses are FB addresses,
@@ -286,6 +297,12 @@ pub trait FbStore: Send {
     fn read(&self, pa: u64, buf: &mut [u8]);
     /// Store `data` at FB address `pa`.
     fn write(&mut self, pa: u64, data: &[u8]);
+    /// Store the bytes of `data` that `mask` marks at FB address `pa`; the others stay as they are.
+    fn write_masked(&mut self, pa: u64, data: &[u8], mask: &[bool]) {
+        for (at, end) in marked_runs(mask) {
+            self.write(pa + at as u64, &data[at..end]);
+        }
+    }
     /// Pages holding data (for the tests and the summary).
     fn pages_touched(&self) -> usize {
         0
@@ -1180,6 +1197,36 @@ impl FbStore for VramStore {
         });
     }
 
+    /// The window is looked up once per piece, not once per run.
+    fn write_masked(&mut self, pa: u64, data: &[u8], mask: &[bool]) {
+        {
+            let mut st = self.stats.borrow_mut();
+            st.writes += 1;
+            st.bytes_written += mask.iter().filter(|m| **m).count() as u64;
+        }
+        self.dirty.set(true);
+        self.pieces(pa, data.len(), |w, a, n, done| {
+            let runs = marked_runs(&mask[done..done + n]).map(|(at, end)| (a + at as u64, &data[done + at..done + end]));
+            match w {
+                Piece::Window(i) => {
+                    let ws = self.windows.borrow();
+                    ws[i].dirty.set(true);
+                    runs.for_each(|(a, d)| ws[i].win.write(a - self.base, d));
+                }
+                Piece::Pinned(i) => runs.for_each(|(a, d)| self.pinned[i].write(a - self.base, d)),
+                Piece::Bar2(i) => {
+                    let ws = self.bar2.borrow();
+                    runs.for_each(|(a, d)| ws[i].win.write(a - self.base, d));
+                }
+                Piece::Outside => {
+                    let mut out = self.outside.borrow_mut();
+                    runs.for_each(|(a, d)| out.write(a, d));
+                }
+                Piece::Unmapped => {}
+            }
+        });
+    }
+
     fn pages_touched(&self) -> usize {
         self.outside.borrow().pages_touched()
     }
@@ -1410,6 +1457,40 @@ impl FakeFb {
             return false;
         }
         self.read(pa, buf)
+    }
+
+    /// The bytes of `data` that `mask` marks, written at FB `pa` for the guest as one write: the
+    /// watches, caches and copies of the pages hear of it once, as after a host engine's write
+    /// ([`Self::note_range_changed`]), and not once per run (a compressed surface's page-table
+    /// update marks four of every eight bytes; Windows spent 177 s in such runs, 1.7 us each).
+    /// False when nothing was written and the caller has to write run by run: the range leaves
+    /// the FB or meets a private page, the BAR2 memfd keeps a copy, or a page has BAR1 replicas.
+    pub fn write_guest_masked(&mut self, pa: u64, data: &[u8], mask: &[bool]) -> bool {
+        let len = data.len() as u64;
+        if len == 0
+            || mask.len() != data.len()
+            || pa.saturating_add(len) > self.size
+            || self.private_overlaps(pa, len)
+            || self.bar2.is_some()
+            || self.pool.borrow().as_ref().is_some_and(|p| p.has_replica_in(pa, len))
+        {
+            return false;
+        }
+        self.check('w', pa, data.len());
+        {
+            let _why = ReadWhy::DataWrite.scope_if_untagged();
+            let pool = self.pool.borrow();
+            let store = &mut self.store;
+            match pool.as_ref().map(|p| &p.table).filter(|t| !t.is_empty()) {
+                None => store.write_masked(pa, data, mask),
+                Some(t) => t.for_each_piece(pa, data.len(), |hpa, off, n| {
+                    store.write_masked(hpa, &data[off..off + n], &mask[off..off + n])
+                }),
+            }
+        }
+        self.note_fast(pa >> 12, (pa + len - 1) >> 12);
+        self.note_range_changed(pa, len);
+        true
     }
 
     /// [`Self::write`] at an address the guest chose: refused at the private pages.
@@ -4531,6 +4612,48 @@ mod tests {
         assert_eq!(u64::from_le_bytes(q), 5);
         // The window below the pool never reaches into it.
         assert!(s.windows_held().iter().all(|(o, l)| o + *l as u64 <= poff || *o >= poff + plen as u64));
+    }
+
+    /// A masked write across several windows stores exactly the marked bytes, and counts
+    /// as one write; over a private page or past the FB's end it writes nothing.
+    #[test]
+    fn a_masked_write_stores_the_marked_bytes_and_nothing_else() {
+        let (base, end) = (0xE900_0000u64, 0x1_E900_0000u64);
+        let src = RamWindows {
+            max_len: 2 << 20,
+            maps: Default::default(),
+            pages: Default::default(),
+        };
+        let l = FbLayout::reserved(4 << 30, 8 << 30, base, end).unwrap();
+        let mut fb = FakeFb::for_layout(&l).with_store(Box::new(VramStore::new(Box::new(src), base, end)));
+        // 16-byte elements with their upper half NO_WRITE, over a window's end; then odd runs.
+        for (pa, len, marked) in [
+            (base + (2 << 20) - 0x1008, 0x2010usize, (|i: usize| i % 16 < 8) as fn(usize) -> bool),
+            (base + 0x33, 0x1234, |i| i % 7 < 3 || i > 0x1230),
+            (base + 0x5000, 0x40, |_| false),
+            (base + 0x6000, 0x40, |_| true),
+        ] {
+            let old: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let new: Vec<u8> = (0..len).map(|i| (i * 13 + 5) as u8).collect();
+            let mask: Vec<bool> = (0..len).map(marked).collect();
+            assert!(fb.write(pa, &old));
+            let writes = fb.vram_stats().unwrap().writes;
+            assert!(fb.write_guest_masked(pa, &new, &mask));
+            assert_eq!(fb.vram_stats().unwrap().writes, writes + 1);
+            let mut got = vec![0u8; len];
+            assert!(fb.read(pa, &mut got));
+            for i in 0..len {
+                assert_eq!(got[i], if mask[i] { new[i] } else { old[i] }, "byte {i} at {pa:#x}");
+            }
+        }
+        assert!(!fb.write_guest_masked(fb.size() - 8, &[0; 16], &[true; 16]), "past the end of the FB");
+        fb.set_private(vec![(base + 0x7000, base + 0x8000)]);
+        assert!(!fb.write_guest_masked(base + 0x6ff8, &[1; 16], &[true; 16]), "over a private page");
+        let mut below = [0u8; 8];
+        assert!(fb.read(base + 0x6ff8, &mut below));
+        assert_eq!(below, [0; 8], "nothing is written, not even below it");
+        assert_eq!(marked_runs(&[]).count(), 0);
+        assert_eq!(marked_runs(&[true, false, false, true, true]).collect::<Vec<_>>(), [(0, 1), (3, 5)]);
     }
 
     #[test]

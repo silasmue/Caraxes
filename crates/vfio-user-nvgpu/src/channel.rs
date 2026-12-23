@@ -4415,8 +4415,8 @@ impl Registry {
             // general remap works in whole destination elements (a row is a whole number of
             // them, so every chunk and slice starts on one).
             let chunk = match shape {
-                // Masked stores cost about 1.7 us per run through the store windows (C91):
-                // 16 KiB keeps a chunk near 2 ms, inside the slice bound.
+                // Masked stores that go run by run cost about 1.7 us each (C91): 16 KiB keeps
+                // such a chunk near 2 ms, inside the slice bound.
                 Some(s) if general => {
                     let e = s.dst_elem() as u64;
                     ((16 << 10) / e).max(1) * e
@@ -4886,8 +4886,9 @@ impl RemapShape {
     }
 }
 
-/// Write the bytes of `data` that `mask` marks over `pieces`, each run of marked bytes in one
-/// write; unmarked bytes (NO_WRITE components) are never touched.
+/// Write the bytes of `data` that `mask` marks over `pieces`; unmarked bytes (NO_WRITE
+/// components) are never touched. A VRAM piece is one write ([`FakeFb::write_guest_masked`])
+/// where that is possible, else each run of marked bytes is.
 fn ce_write_masked(
     mem: &mut GpuMem,
     pieces: &[(Target, usize)],
@@ -4895,32 +4896,30 @@ fn ce_write_masked(
     mask: &[bool],
 ) -> Result<(), String> {
     let _spent = crate::dlock::Spend::new(crate::dlock::Part::Copy);
+    let failed = |mem: &GpuMem| mem.fb.vram_stats().map_or(0, |s| s.failed);
     let mut off = 0usize;
     for &(target, n) in pieces {
-        let mut i = 0usize;
-        while i < n {
-            if !mask[off + i] {
-                i += 1;
+        let (data, mask) = (&data[off..off + n], &mask[off..off + n]);
+        off += n;
+        let before = failed(mem);
+        if let Target::Fb(pa) = target {
+            if mem.fb.write_guest_masked(pa, data, mask) {
+                if failed(mem) != before {
+                    return Err(format!("CE write {target:?}+{n:#x} failed"));
+                }
                 continue;
             }
-            let mut j = i;
-            while j < n && mask[off + j] {
-                j += 1;
-            }
+        }
+        for (i, j) in crate::fb::marked_runs(mask) {
             let at = match target {
                 Target::Fb(pa) => Target::Fb(pa + i as u64),
                 Target::Sys(pa) => Target::Sys(pa + i as u64),
                 t => t,
             };
-            let failed = mem.fb.vram_stats().map_or(0, |s| s.failed);
-            if !mem.write(at, &data[off + i..off + j])
-                || mem.fb.vram_stats().map_or(0, |s| s.failed) != failed
-            {
+            if !mem.write(at, &data[i..j]) || failed(mem) != before {
                 return Err(format!("CE write {at:?}+{:#x} failed", j - i));
             }
-            i = j;
         }
-        off += n;
     }
     Ok(())
 }

@@ -1095,6 +1095,11 @@ impl Bar1Pool {
         (self.replica_gen, self.replicas.iter().map(|(g, r)| (*g, r.x)).collect())
     }
 
+    /// Whether a page of FB `[pa, pa + len)` has a replica.
+    pub fn has_replica_in(&self, pa: u64, len: u64) -> bool {
+        !self.replicas.is_empty() && (pa >> 12..=(pa + len - 1) >> 12).any(|p| self.replica_homes.contains(&p))
+    }
+
     /// Whether there are replicas.
     pub fn has_replicas(&self) -> bool {
         !self.replicas.is_empty()
