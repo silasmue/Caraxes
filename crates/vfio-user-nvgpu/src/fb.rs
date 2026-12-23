@@ -1329,6 +1329,10 @@ pub struct FakeFb {
     /// root's FB address (a sysmem root with bit 63): a guest write to one of its table
     /// pages marks that page dirty, and the next update re-reads only the dirty pages.
     walks: RefCell<std::collections::BTreeMap<u64, crate::ptcache::WalkCache>>,
+    /// Table pages a walk (by its key) read for the first time while they were live in BAR2. The
+    /// memfd may hold what no compare has seen yet; if the guest puts the old bytes back before
+    /// the next compare, that finds no change. So the next table sync has them read again.
+    uncompared: RefCell<Vec<(u64, u64)>>,
     /// The live BAR2 pages among each walk's table pages, as of the walk's tables
     /// generation and the BAR2 live generation ([`Self::bar2_sync_tables`]): key, the two
     /// generations, the pages. The BAR2 walk's own under [`BAR2_WALK_KEY`].
@@ -1405,6 +1409,7 @@ impl FakeFb {
             outside: Outside::default(),
             pte_kinds: RefCell::new(std::collections::BTreeMap::new()),
             walks: RefCell::new(std::collections::BTreeMap::new()),
+            uncompared: RefCell::default(),
             live_tables: RefCell::new(HashMap::new()),
             fast: None,
             table_epoch: Cell::new(0),
@@ -1788,6 +1793,10 @@ impl FakeFb {
         let u = c.update(&reader, full);
         drop(walks);
         self.forget_victims(&u.left);
+        if let Some(a) = self.bar2.as_deref() {
+            let live = u.new.iter().filter(|p| a.is_live(**p));
+            self.uncompared.borrow_mut().extend(live.map(|p| (key, *p)));
+        }
         // The pool checks only the pages this walk started to read (a pooled page that
         // became a table page is evicted at the next poll), not every table page of
         // every walk (docs/caraxes/bar1-pool.md §11).
@@ -2149,6 +2158,12 @@ impl FakeFb {
             self.store.flush();
         }
         self.note_pages_changed(&r.dirty);
+        let mut walks = self.walks.borrow_mut();
+        for (key, page) in self.uncompared.take() {
+            if let Some(c) = walks.get_mut(&key).filter(|c| c.watches(page)) {
+                c.mark_dirty(page);
+            }
+        }
         true
     }
 

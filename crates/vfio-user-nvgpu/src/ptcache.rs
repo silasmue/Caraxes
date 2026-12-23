@@ -503,6 +503,8 @@ pub struct Update {
     /// before it (every page after a full walk): the BAR1 pool checks only these against
     /// its remaps (bar1pool.rs `Bar1Pool::note_new_table_pages`).
     pub added: Vec<u64>,
+    /// Those of `added` it had not watched at all before (fb.rs `FakeFb::uncompared`).
+    pub new: Vec<u64>,
     /// Whether the cache stopped watching a table page in this update.
     pub dropped: bool,
     /// FB ranges `[start, end)` of the leaves this update removed that no changed unit
@@ -1004,6 +1006,12 @@ impl WalkCache {
         added.sort_unstable();
         added.dedup();
         added.retain(|p| uses.contains_key(p));
+        // A page dropped and added again in this update was watched before.
+        let mut new = Vec::new();
+        if !added.is_empty() {
+            let was: std::collections::HashSet<u64> = self.left.iter().copied().collect();
+            new.extend(added.iter().copied().filter(|p| !was.contains(p)));
+        }
         // A dropped leaf that a changed unit maps again (a rebuilt unit, a re-walked
         // directory) is still in the walk: only the rest is gone from it.
         let mut removed = std::mem::take(&mut self.removed);
@@ -1024,6 +1032,7 @@ impl WalkCache {
             reads: self.reads,
             dirty_pages,
             added,
+            new,
             dropped: self.dropped,
             removed: merge_ranges(removed),
             left,

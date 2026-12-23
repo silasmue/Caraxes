@@ -3252,7 +3252,9 @@ impl Mirror {
         // would have synced them. The live table pages are compared and the changed ones
         // marked dirty in the walks, so the plan below re-reads them (C80: without this,
         // host Xid 31 at the KMD's GPFIFO and USERD VAs).
-        // Once per invalidate, however many roots it names (`resync_roots`).
+        // Once per invalidate, however many roots it names (`resync_roots`): the compare covers
+        // the pages watched before the plans. A page a plan links in is read from the memfd as
+        // it is now, and again after the next compare (fb.rs `uncompared`).
         if !self.tables_synced {
             gm.fb.bar2_sync_tables(None, Some(gm.sys));
         }

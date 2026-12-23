@@ -6342,6 +6342,7 @@ pub(crate) mod tests {
         b: BootModel,
         guest: crate::bar2area::SharedView,
         mem: GuestMemory,
+        root: u64,
         x: u64,
         z: u64,
         pt: u64,
@@ -6415,7 +6416,7 @@ pub(crate) mod tests {
         }
         reg.record_alloc(1, 0x10, 0x40, 0xC46F, &p).unwrap();
         assert_eq!(reg.channel(chid).unwrap().structures, vec![(Target::Fb(inst), 0x1000)]);
-        DoorbellWorld { b, guest, mem, x, z, pt }
+        DoorbellWorld { b, guest, mem, root, x, z, pt }
     }
 
     impl DoorbellWorld {
@@ -6761,6 +6762,27 @@ pub(crate) mod tests {
         assert!(s.table_sync_pages >= 1);
         // The walk re-reads the written table page (marked dirty by the sync).
         assert!(w.b.fb.tables_dirty(Target::Fb(DB_BASE + 0x30_0000)));
+    }
+
+    /// A table page a walk links in is read from the BAR2 memfd before any compare saw it. When
+    /// the guest puts the old bytes back before the next compare, that finds no change, and the
+    /// walk must drop the leaf all the same. A sync without a write leaves the walk clean.
+    #[test]
+    fn a_new_table_page_put_back_before_its_first_compare_is_read_again() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(false, true, y_userd, inst, false);
+        let root = Target::Fb(w.root);
+        w.guest.store_word(4, 2, ((DB_BASE + 0x70_0000) >> 12 << 8) | 1);
+        let leaves = |w: &DoorbellWorld| {
+            w.b.fb.walk_update(Some(&w.mem), root, false, 1 << 16);
+            w.b.fb.with_walk(root, |c| c.leaf_count()).unwrap()
+        };
+        assert_eq!(leaves(&w), 2);
+        w.guest.store_word(4, 2, 0);
+        w.b.fb.bar2_sync_tables(None, Some(&w.mem));
+        assert_eq!(leaves(&w), 1);
+        w.b.fb.bar2_sync_tables(None, Some(&w.mem));
+        assert_eq!(w.b.fb.with_walk(root, |c| c.is_dirty()), Some(false));
     }
 
     /// The walks' live table pages (fb.rs `bar2_sync_tables`): an invalidate with the walks'
