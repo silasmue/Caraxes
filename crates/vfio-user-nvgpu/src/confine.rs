@@ -237,7 +237,7 @@ const CALLS: &[libc::c_long] = &[
     // The vfio-user socket and the eventfds. No socket is made, bound or connected any more.
     libc::SYS_accept4, libc::SYS_recvfrom, libc::SYS_recvmsg, libc::SYS_sendto, libc::SYS_sendmsg,
     libc::SYS_shutdown, libc::SYS_poll, libc::SYS_ppoll, libc::SYS_eventfd2,
-    libc::SYS_epoll_create1, libc::SYS_epoll_ctl, libc::SYS_epoll_wait, libc::SYS_epoll_pwait,
+    libc::SYS_epoll_create1, libc::SYS_epoll_ctl, libc::SYS_epoll_wait, libc::SYS_epoll_pwait, libc::SYS_epoll_pwait2,
     // CAP_SYS_ADMIN raised and lowered around the privileged host controls (privilege.rs).
     libc::SYS_capget, libc::SYS_capset,
 ];

@@ -1924,6 +1924,11 @@ impl crate::poll::Hook for PageHook {
         }
     }
 
+    fn short_block(&self, rest: Duration) -> Option<Duration> {
+        let shared = self.um.is_some() && rest < crate::um_page::STAY_NEAR;
+        shared.then_some(crate::um_page::NEAR)
+    }
+
     fn wake_fd(&self) -> Option<RawFd> {
         Some(self.wake.as_raw_fd())
     }
@@ -2811,6 +2816,21 @@ mod tests {
         let n = msis.into_inner();
         assert!(n <= 4 * ROUNDS, "{mode:?}: {n} MSIs for {} raises", 4 * ROUNDS);
         assert_eq!(shared.direct_scans.load(Ordering::Relaxed), 4 * ROUNDS);
+    }
+
+    /// With the doorbell in memory nothing wakes the reactor: it stays near for a while.
+    #[test]
+    fn a_reactor_with_the_doorbell_page_sleeps_briefly_after_work() {
+        use crate::poll::Hook;
+        use crate::um_page::{Layout, UmPage, NEAR, STAY_NEAR};
+        let (p, _shared, _msi, _wake) = page(Config::default());
+        let hook = PageHook::new(p.clone()).unwrap().0;
+        assert_eq!(hook.short_block(Duration::ZERO), None);
+        let layout = Layout::of(&crate::fixture::rtx2070().chip.data().registers).unwrap();
+        let um = UmPage::create(&p, layout, Instant::now()).unwrap();
+        let hook = hook.with_usermode(um, Arc::new(|_| 0));
+        assert_eq!(hook.short_block(Duration::from_millis(3)), Some(NEAR));
+        assert_eq!(hook.short_block(STAY_NEAR), None);
     }
 
     /// The relaxed wait (`CARAXES_CLOCK_KICKS=1`): long only while the display clock paces

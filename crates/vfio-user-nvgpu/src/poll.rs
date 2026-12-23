@@ -134,6 +134,11 @@ impl Wait {
         }
     }
 
+    /// How long ago the last event was.
+    fn rest(&self) -> Option<Duration> {
+        self.last_event.map(|t| t.elapsed())
+    }
+
     /// `epoll_wait` returned events at `at`.
     pub fn saw_events(&mut self, at: Instant) {
         self.last_event = Some(at);
@@ -705,6 +710,12 @@ impl Reactor {
                         st.cpu.store(c as i64, Relaxed);
                     }
                 }
+                // A hook with short waits needs its thread soon after each, also on a busy host.
+                if hook.as_ref().is_some_and(|h| h.short_block(Duration::ZERO).is_some()) {
+                    if let Err(e) = wake_promptly(SHORT_SLICE) {
+                        eprintln!("vfio-user-nvgpu: doorbell {name}: no short time slice: {e}");
+                    }
+                }
                 let wait = Wait::new(self.config.mode);
                 if let Err(e) = run(&ep, &readers, wait, &st, &mut ring, &mut hook) {
                     eprintln!("vfio-user-nvgpu: doorbell {name}: {e}; reader ends, the doorbell eventfds are no longer read");
@@ -722,11 +733,18 @@ pub trait Hook: Send {
     fn poll(&mut self, blocked: bool) -> bool;
     /// The longest blocking wait in milliseconds while the hook runs.
     fn max_block_ms(&self) -> i32;
+    /// The blocking wait `rest` after the last event, when it must be shorter than that.
+    fn short_block(&self, _rest: Duration) -> Option<Duration> {
+        None
+    }
     /// An eventfd other threads write to wake a blocked reactor for the hook.
     fn wake_fd(&self) -> Option<std::os::fd::RawFd>;
     /// Read the wake eventfd after it fired.
     fn drain_wake(&mut self);
 }
+
+/// The time slice of a reactor with short waits ([`Hook::short_block`]).
+const SHORT_SLICE: Duration = Duration::from_micros(100);
 
 /// The epoll data of a hook's wake eventfd (the readers use their index).
 const WAKE: u64 = u64::MAX;
@@ -751,22 +769,25 @@ where
             return Ok(());
         }
         let mut timeout = wait.timeout(Instant::now);
+        let mut short = None;
         iterations += 1;
         st.iterations.store(iterations, Relaxed);
         if timeout < 0 {
             bump(&st.blocking_waits, 1);
             if let Some(h) = hook.as_ref() {
                 timeout = h.max_block_ms().max(1);
+                short = wait.rest().and_then(|r| h.short_block(r));
             }
         }
-        // SAFETY: `events` has room for the count passed.
-        let n = unsafe {
-            libc::epoll_wait(
-                ep.as_raw_fd(),
-                events.as_mut_ptr(),
-                events.len() as i32,
-                timeout,
-            )
+        let (fd, at, len) = (ep.as_raw_fd(), events.as_mut_ptr(), events.len() as i32);
+        let n = match short {
+            Some(d) => {
+                let t = libc::timespec { tv_sec: d.as_secs() as libc::time_t, tv_nsec: d.subsec_nanos().into() };
+                // SAFETY: `events` has room for the count passed; `t` outlives the call.
+                unsafe { libc::epoll_pwait2(fd, at, len, &t, std::ptr::null()) }
+            }
+            // SAFETY: as above.
+            None => unsafe { libc::epoll_wait(fd, at, len, timeout) },
         };
         if n < 0 {
             let e = std::io::Error::last_os_error();

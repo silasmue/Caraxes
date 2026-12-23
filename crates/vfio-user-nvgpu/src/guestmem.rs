@@ -128,6 +128,11 @@ impl GuestMemory {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        // The device pins the guest's RAM before the guest touches it, so whose faults these are
+        // decides the page size, for the vCPUs too. The kernel gives shared memory huge pages
+        // only on request (`shmem_enabled=advise`); refused, the RAM stays in small ones.
+        // SAFETY: the mapping made above; the advice changes no content.
+        unsafe { libc::madvise(ptr, size as usize, libc::MADV_HUGEPAGE) };
         self.regions.push(Region {
             address,
             size,

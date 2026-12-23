@@ -72,6 +72,10 @@ pub const LOOKED_AWAY: Duration = Duration::from_micros(3);
 /// memory. No exit orders the two, so the reactor can see the doorbell before GPPut is on the
 /// card, which then finds nothing to do. So the last doorbell is rung once more this much later.
 pub const AGAIN: Duration = Duration::from_micros(1);
+/// Nothing wakes a sleeping reactor when the guest stores a doorbell. So for this long after
+/// the last one it looks each [`NEAR`], and only then once per millisecond.
+pub const STAY_NEAR: Duration = Duration::from_millis(10);
+pub const NEAR: Duration = Duration::from_micros(30);
 /// A channel not rung for this long is left to the watchdog.
 pub const IN_USE: Duration = Duration::from_millis(100);
 /// The card's timer is read this often; between two reads the host's clock carries it on. A read
