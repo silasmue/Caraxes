@@ -20,6 +20,7 @@ source surveys and measured studies, one document per topic, dated where their n
 | [decisions.md](decisions.md) | The design decisions D1 to D20 with their reasons |
 | [testing.md](testing.md) | The v1 gates against the device: what `sync-tests` copies, the gates of `tools/caraxes-gate.sh`, the verdict rules, the per-test results |
 | [benchmark.md](benchmark.md) | v1, v2 and native on one card (P13): harness, method, the closing series, the findings |
+| [cuda-suite-2026-12-23.md](cuda-suite-2026-12-23.md) | The CUDA suite native, on VirtIO, on VFIO and on VFIO with `leandro_kvm`: latencies, training, llama.cpp, what failed |
 | [workload-gate.md](workload-gate.md) | Real workloads against native: PPO, llama.cpp, a transformer training loop, ResNet-18; the runner and the table |
 
 ## The driver and the GSP
@@ -64,6 +65,7 @@ source surveys and measured studies, one document per topic, dated where their n
 | [doorbell-poll.md](doorbell-poll.md) | The doorbell reactor: blocking, spin and hybrid polling of the token eventfds, measured |
 | [zero-based-fb.md](zero-based-fb.md) | The zero-based framebuffer for Windows: the owned FB at guest address zero over the physical reservation |
 | [uvm.md](uvm.md) | nvidia-uvm on the synthetic device: GPU registration, the channel and copy-engine emulation, the HMM condition |
+| [leandro-kvm.md](leandro-kvm.md) | `LEA_KVM=1`: BAR2 stores taken in KVM through the optional host module; what it costs, what Windows and Linux gain |
 | [alloc-path.md](alloc-path.md) | Where `cuMemAlloc` and `cuMemFree` spend their time: the guest RM's trapped traffic per mapping change and the four steps against it |
 | [ctx-create.md](ctx-create.md) | `cuCtxCreate`: the guest's setup, the host channel builds and the tail; the hold refinement and the shadow prefetch |
 | [launch-path.md](launch-path.md) | Where a short kernel's microseconds go from the guest's doorbell to the host's |
