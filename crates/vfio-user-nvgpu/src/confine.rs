@@ -245,6 +245,8 @@ const CHECKED: &[(libc::c_long, u32, u32, u32)] = &[
     (libc::SYS_ioctl, 1, 0xFF00, (b'F' as u32) << 8),
     (libc::SYS_ioctl, 1, !0, libc::FIONBIO as u32),
     (libc::SYS_ioctl, 1, !0, libc::FIOCLEX as u32),
+    // A window of leandro_kvm taken off its VM (lkvm.rs).
+    (libc::SYS_ioctl, 1, !0, crate::lkvm::UNBIND as u32),
     // No new code.
     (libc::SYS_mmap, 2, libc::PROT_EXEC as u32, 0),
     (libc::SYS_mprotect, 2, libc::PROT_EXEC as u32, 0),

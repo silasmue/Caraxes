@@ -64,6 +64,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_ALLOC_LAZY", Open, "off", "1: shadow plans deferred to the next doorbell (Linux B)"),
     var("CARAXES_SHADOW_BLOCKS", Open, "1", "0: every 2 MiB region of the shadow has its own virtual object and map (shadow.rs, Blocks)"),
     var("LEA_OWN_TABLES", Open, "off", "1: shadow VA spaces on page tables the device writes itself (owntables.rs; needs CAP_SYS_ADMIN, Turing)"),
+    var("LEA_KVM", Open, "off", "1: stores to the interrupt tree and to BAR2 taken in KVM (lkvm.rs; needs the host module leandro_kvm and a VMM that binds its windows)"),
     var("CARAXES_ALLOC_LAZY_MS", Open, "20", "the lazy plans' deadline in ms"),
     var("CARAXES_HOST_BOOST_POLICY", Open, "vm", "vm: finite highest-P-state hints throughout host-exec backend lifetime; activity: prior activity policy; no MHz guarantee"),
     var("CARAXES_HOST_BAR1_FLOOR_MIB", Open, "96", "host BAR1 the pool must leave free (Linux wrappers 64, Windows 96)"),

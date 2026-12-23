@@ -1678,6 +1678,7 @@ impl BootModel {
             page: self.ctrl.mirror.as_ref()?.doorbell_page()?,
             flush: self.fb.bar2_area().and_then(|a| a.deferred_flush()),
             posted: self.ctrl.mirror.as_ref()?.ring_gate(),
+            bar2: None,
         })
     }
 

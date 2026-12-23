@@ -327,6 +327,11 @@ fn summary_with_stats(on: bool) -> Vec<String> {
     out
 }
 
+/// What a lock's value does whenever somebody took it, before the holder's own work.
+pub trait Locked {
+    fn locked(&mut self) {}
+}
+
 /// The device lock taken by `label`; the hold is recorded when the guard is dropped.
 pub struct Held<'a, T> {
     guard: Option<MutexGuard<'a, T>>,
@@ -337,22 +342,22 @@ pub struct Held<'a, T> {
 }
 
 /// Take `m` for `label`.
-pub fn lock<'a, T>(m: &'a Mutex<T>, label: &'static str) -> Held<'a, T> {
+pub fn lock<'a, T: Locked>(m: &'a Mutex<T>, label: &'static str) -> Held<'a, T> {
     lock_with_stats(m, label, stats_enabled())
 }
 
-fn lock_with_stats<'a, T>(m: &'a Mutex<T>, label: &'static str, on: bool) -> Held<'a, T> {
+fn lock_with_stats<'a, T: Locked>(m: &'a Mutex<T>, label: &'static str, on: bool) -> Held<'a, T> {
     let guard = m.lock().unwrap_or_else(PoisonError::into_inner);
     Held::new(guard, label, on)
 }
 
 /// Take `m` for `label` if nobody holds it; `None` while it is held (the display clock
 /// then ticks without it, display/core_path.rs).
-pub fn try_lock<'a, T>(m: &'a Mutex<T>, label: &'static str) -> Option<Held<'a, T>> {
+pub fn try_lock<'a, T: Locked>(m: &'a Mutex<T>, label: &'static str) -> Option<Held<'a, T>> {
     try_lock_with_stats(m, label, stats_enabled())
 }
 
-fn try_lock_with_stats<'a, T>(m: &'a Mutex<T>, label: &'static str, on: bool) -> Option<Held<'a, T>> {
+fn try_lock_with_stats<'a, T: Locked>(m: &'a Mutex<T>, label: &'static str, on: bool) -> Option<Held<'a, T>> {
     let guard = match m.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
@@ -361,19 +366,21 @@ fn try_lock_with_stats<'a, T>(m: &'a Mutex<T>, label: &'static str, on: bool) ->
     Some(Held::new(guard, label, on))
 }
 
-impl<'a, T> Held<'a, T> {
-    fn new(guard: MutexGuard<'a, T>, label: &'static str, on: bool) -> Self {
+impl<'a, T: Locked> Held<'a, T> {
+    fn new(mut guard: MutexGuard<'a, T>, label: &'static str, on: bool) -> Self {
         // No doorbell passes the device from here on (early.rs).
         crate::early::GATE.taken();
         if on && DEPTH.with(|d| d.replace(d.get() + 1)) == 0 {
             HOLD_TAGS.with(|t| t.borrow_mut().clear());
         }
+        let t0 = Instant::now();
+        guard.locked();
         Held {
             guard: Some(guard),
             label,
             detail: None,
             // Retain the public held_for duration even when aggregation is disabled.
-            t0: Instant::now(),
+            t0,
             stats_on: on,
         }
     }
@@ -435,6 +442,9 @@ impl<T> Drop for Held<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Locked for u32 {}
+    impl Locked for () {}
 
     #[test]
     fn statistics_default_on_and_only_explicit_zero_disables_them() {

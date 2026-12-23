@@ -35,6 +35,7 @@ use vfio_user_nvgpu::hostmem::HostMemory;
 use vfio_user_nvgpu::hostrm::HostRmClient;
 use vfio_user_nvgpu::intr::IntrShared;
 use vfio_user_nvgpu::intr_page::{self, IntrPage, PageHook};
+use vfio_user_nvgpu::lkvm;
 use vfio_user_nvgpu::privilege::Privilege;
 use vfio_user_nvgpu::profile;
 use vfio_user_nvgpu::profile::submission_timeline::{Ids, Source, Span, Stage};
@@ -1992,7 +1993,37 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         slot: device.display_slot(),
         mem: device.mem_view(),
     });
+    // Stores KVM takes instead of the VMM (lkvm.rs): the interrupt tree's, which the guest
+    // waits for, and BAR2's, posted. With the local IRQ page the VMM owns the tree; with the
+    // BAR2 memfd the guest's writes do not trap.
+    let (mut tree_window, mut bar2_window) = (None, None);
+    if lkvm::requested().map_err(anyhow::Error::msg)? {
+        let mut offer = |name, index: u32, offset: u64, size: u64, posted_writes: bool| {
+            let w = lkvm::Window::open(name, size).map_err(anyhow::Error::msg)?;
+            let (fd, size) = w.node().context("no node")?;
+            server
+                .add_ioregionfd(index, vfio_user::IoRegionFdSubRegion { offset, size, posted_writes, fd })
+                .map_err(|e| anyhow::anyhow!("window of {name}: {e}"))?;
+            eprintln!(
+                "vfio-user-nvgpu: leandro_kvm: {name}: region {index} {offset:#x}, {size:#x} bytes, offered as an ioregionfd; a client that does not bind it keeps trapping ({}=1)",
+                lkvm::ENV
+            );
+            anyhow::Ok(w)
+        };
+        if let Some(p) = intr_page.as_ref().filter(|_| !local_irq) {
+            let page = vfio_user_nvgpu::intr_page::PAGE;
+            tree_window = Some(offer("interrupt tree", VFIO_PCI_BAR0_REGION_INDEX, p.tree_base(), page, false)?);
+        }
+        if a.boot_model && bar2_region.is_none() {
+            let size = region_size(&a.board_data, 3);
+            let w = offer("BAR2", 3, 0, size, true)?;
+            device.set_bar2_window(w.clone());
+            bar2_window = Some(w);
+        }
+    }
     let routes = Routes {
+        tree_window: tree_window.clone(),
+        bar2_window: bar2_window.clone(),
         terminal_fault: Some(device.terminal_fault_handle()),
         intr_page: intr_page.clone(),
         rearm: intr_page.as_ref().and_then(|_| {
@@ -2281,6 +2312,30 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     } else {
         None
     };
+    let tree_writes = tree_window.clone().zip(intr_page.clone()).map(|(w, p)| {
+        let stop = soak_stop.clone();
+        std::thread::Builder::new().name("lkvm-tree".into()).spawn(move || {
+            // The guest acknowledges with several stores in a row, a few microseconds apart.
+            w.serve(std::time::Duration::from_micros(100), &stop, || {
+                vfio_user_nvgpu::device::take_tree_writes(&w, &p, true)
+            });
+        })
+    }).transpose().context("spawn the interrupt tree's window")?;
+    let bar2_writes = bar2_window.clone().map(|w| {
+        let d = device.clone();
+        let stop = soak_stop.clone();
+        std::thread::Builder::new().name("lkvm-bar2".into()).spawn(move || {
+            w.serve(std::time::Duration::ZERO, &stop, || {
+                if !w.pending() {
+                    return 0;
+                }
+                // Writes come in runs; the device's own work takes them earlier.
+                std::thread::sleep(std::time::Duration::from_micros(100));
+                drop(vfio_user_nvgpu::dlock::lock(&d, "BAR2 writes KVM took"));
+                1
+            });
+        })
+    }).transpose().context("spawn the BAR2 window")?;
     // Private USERD needs progress even before display initialization or in a headless
     // guest. The host sees guest submissions only after the shadow mapping barrier.
     let userd_poll = if std::env::var("CARAXES_SHADOW_USERD").as_deref() == Ok("1") {
@@ -2466,6 +2521,13 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     soak_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = ce_slices.join();
     let _ = device_ctl.join();
+    for (w, t) in [(tree_window, tree_writes), (bar2_window, bar2_writes)] {
+        if let (Some(w), Some(t)) = (w, t) {
+            w.wake();
+            let _ = t.join();
+            eprintln!("vfio-user-nvgpu: {}", w.summary());
+        }
+    }
     if let Some(t) = userd_poll {
         let _ = t.join();
     }
