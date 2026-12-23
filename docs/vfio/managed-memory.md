@@ -24,9 +24,13 @@ binary with `CAP_SYS_ADMIN`. Tested on 2026-12-23: RTX 2070, driver 620, Linux g
 
 ## What was tested
 
-The managed-memory tests, repeated illegal accesses, threads, a guest that uses more memory than the card
-has (2,560 MiB on 1,845 MiB) and the CUDA, PyTorch and `uvm_migration` tests pass, also with
+The managed-memory tests, repeated illegal accesses, threads and the CUDA, PyTorch and `uvm_migration` tests pass, also with
 [`leandro_kvm`](leandro-kvm.md) loaded.
+
+**More than the card has:** 3,648 MiB on 1,845 MiB, written, changed three times and read by the GPU, every word
+right, no Xid. A pass took 22 to 24 s (0.16 GB/s) on a host with twice as much work as cores; there is no
+quiet or native value to compare. The guest's RAM has to hold it: 5,632 MiB on 4,911 MiB ended with the guest
+out of memory at 6 GiB of RAM and passed at 9 GiB.
 
 | 256 MiB | guest | natively |
 |---|---|---|
