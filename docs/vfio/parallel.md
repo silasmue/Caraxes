@@ -144,9 +144,9 @@ Fixes, all in the device:
   maps.
 - When no window can be mapped even at 2 MiB with none held, the access stalls and is retried,
   with an error line every 1000 stalls. It is never dropped.
-- The per-device budget is a launcher option: `CARAXES_BAR1_WINDOWS` (default 2) times
-  `CARAXES_BAR1_WINDOW_MIB` (default 32). The device logs it at startup (`budget 2 x 32 MiB = 64
-  MiB of the host's shared BAR1`). Unit tests cover the eviction under a host that has room for
+- The per-device budget is fixed at 8 windows of 4 MiB (`fb::bar1_budget`; a launcher option
+  until 2026-09-30, 2 x 32 MiB in these runs, then 2 x 16 MiB). The device logs it at startup
+  (`budget 8 x 4 MiB = 32 MiB of the host's shared BAR1`). Unit tests cover the eviction under a host that has room for
   one window, and the stall.
 
 The arithmetic: the host reported about 232 MiB of BAR1 free with the desktop up (host-facts H2).

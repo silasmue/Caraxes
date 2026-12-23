@@ -48,7 +48,7 @@ pub const VARS: &[Var] = &[
     // The knobs (with `--profile`/`--fb-mib` and `--display`).
     var("CARAXES_COMPRESSION", Knob, "off", "off or slice: real compression per VM slice (D16b)"),
     var("CARAXES_DOORBELL_POLL", Knob, "hybrid with --host-exec, else off", "off, hybrid or spin: how the doorbell reactor waits (latency against a core)"),
-    var("CARAXES_BAR1_POOL_MIB", Knob, "32 with --host-exec", "the BAR1 pool in MiB, 0 for none: the host BAR1 this VM takes beside its 2 x 16 MiB windows"),
+    var("CARAXES_BAR1_POOL_MIB", Knob, "32 with --host-exec", "the BAR1 pool in MiB, 0 for none: the host BAR1 this VM takes beside its 8 x 4 MiB windows"),
     var("LEA_VRAM_PROFILE_MIB", Knob, "4096", "the guest FB in MiB when --fb-mib and --profile are not given"),
     // Kept as they are until an A/B decides them.
     var("CARAXES_DOORBELL_TOKENS", Open, "off", "N: the doorbell token pool (Linux B, nouveau: 64; Windows A/B open)"),
@@ -174,8 +174,8 @@ pub const REMOVED: &[Removed] = &[
     gone("CARAXES_BAR1_PT_FB_OFFSET", "deleted with the fixed-layout prototype"),
     gone("CARAXES_BAR1_POOL_WARM", "deleted (A/B)"),
     gone("CARAXES_BAR1_POOL_PIN", "always on"),
-    gone("CARAXES_BAR1_WINDOWS", "fixed at 2"),
-    gone("CARAXES_BAR1_WINDOW_MIB", "fixed at 16"),
+    gone("CARAXES_BAR1_WINDOWS", "fixed at 8"),
+    gone("CARAXES_BAR1_WINDOW_MIB", "fixed at 4"),
     gone("CARAXES_HOST_VRAM_FLOOR_MIB", "fixed at 1024"),
     gone("CARAXES_HOST_BOOST", "always on with --host-exec"),
     gone("CARAXES_LAUNCH_FAST", "always 2"),

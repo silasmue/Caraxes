@@ -51,7 +51,7 @@ pub const POOL_MIB_ENV: &str = "CARAXES_BAR1_POOL_MIB";
 /// this card, docs/caraxes/parallel.md §2).
 pub const MAX_POOL_MIB: u64 = 128;
 /// Host BAR1 one device may hold with a pool: the pool plus its window budget
-/// (`fb::bar1_budget`, 2 x 16 MiB).
+/// (`fb::bar1_budget`, 8 x 4 MiB).
 pub const MAX_HOST_BAR1: u64 = 192 * MIB;
 /// Host BAR1 a new pool must leave free for the host's own clients (the desktop's Vulkan
 /// fails at vkCreateDevice without it, 2026-09-25: a game VM's 128 MiB pool plus a second
@@ -136,7 +136,7 @@ pub fn check_size(layout: &FbLayout, pool: u64, bar1: u64, windows: u64) -> Resu
     }
     if pool + windows > MAX_HOST_BAR1 {
         return Err(format!(
-            "BAR1 pool {} MiB plus the window budget {} MiB exceed the {} MiB of host BAR1 one device may hold (CARAXES_BAR1_POOL_MIB, CARAXES_BAR1_WINDOWS, CARAXES_BAR1_WINDOW_MIB)",
+            "BAR1 pool {} MiB plus the window budget {} MiB exceed the {} MiB of host BAR1 one device may hold (CARAXES_BAR1_POOL_MIB)",
             pool / MIB,
             windows / MIB,
             MAX_HOST_BAR1 / MIB

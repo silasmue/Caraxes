@@ -117,7 +117,7 @@ vfio-user-nvgpu --selftest <socket> [--board-data <name|file>] [--chip <chip>] [
              the presented chip's, leaves no table (those reads stay 0)
 Configuration: one set for every guest OS. With --host-exec every host channel runs on a
   shadow VA space, guest DMA addresses are GPAs, and the interrupt page, the hybrid
-  doorbell reactor, the guest-token ioeventfds, a 32 MiB BAR1 pool (2 x 16 MiB windows
+  doorbell reactor, the guest-token ioeventfds, a 32 MiB BAR1 pool (8 x 4 MiB windows
   beside it) and the host clock boost are on; pure emulation keeps the trapped paths.
   The knobs, besides --profile/--fb-mib and --display:
   CARAXES_COMPRESSION=off|slice  real compression per VM slice (default off, D16b)
@@ -1467,7 +1467,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 .map_err(anyhow::Error::msg)?;
             let (wlen, wn) = vfio_user_nvgpu::fb::bar1_budget();
             eprintln!(
-                "vfio-user-nvgpu: host execution on: FB backed by the reserved VRAM through BAR1 windows (budget {wn} x {} MiB = {} MiB of the host's shared BAR1; CARAXES_BAR1_WINDOWS, CARAXES_BAR1_WINDOW_MIB); guest channels mirrored on the host at their first doorbell; GR0/CE2-CE4 non-stall events forwarded as guest vectors (docs/caraxes/execution.md)",
+                "vfio-user-nvgpu: host execution on: FB backed by the reserved VRAM through BAR1 windows (budget {wn} x {} MiB = {} MiB of the host's shared BAR1); guest channels mirrored on the host at their first doorbell; GR0/CE2-CE4 non-stall events forwarded as guest vectors (docs/caraxes/execution.md)",
                 wlen >> 20,
                 (wlen >> 20) * wn
             );

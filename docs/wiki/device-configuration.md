@@ -23,7 +23,7 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
   coalescing, bulk free, region pool, gathers and worker, the untrapped-GPPut hold, the held
   invalidate, `MEM_OP` invalidates, the video object mirror, the BAR TLB, the forward cache,
   the linear IOVA, the compression clear, the pool pin, the deferred BAR2 memfd flush.
-- Fixed values: BAR1 windows 2 x 16 MiB, host VRAM floor 1024 MiB, `LAUNCH_FAST` 2, map budget
+- Fixed values: BAR1 windows 8 x 4 MiB, host VRAM floor 1024 MiB, `LAUNCH_FAST` 2, map budget
   32768, ZBC entries 4, interrupt page sleep 1 ms and re-trigger 10 ms, reactor idle 200 us.
 - Chosen by the device: the guest tokens (automatic with `--boot-model`), the reactor's core,
   the guest ABI (the guest's GSP boot decides, `--guest-abi` pins,

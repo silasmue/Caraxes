@@ -660,6 +660,8 @@ pub struct VramStats {
 struct Slot {
     win: Box<dyn WindowBacking>,
     last_use: u64,
+    /// Written since its last flush.
+    dirty: Cell<bool>,
 }
 
 /// The reserved host VRAM as the FB backing (E5b part 2, option C): every guest FB
@@ -711,15 +713,22 @@ pub const BAR2_WINDOW: usize = 2 << 20;
 /// long before a BAR2 window is asked for again.
 pub const BAR2_WINDOW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The window: 16 MiB. BAR1 is a shared host resource (256 MiB on this card, no resizable
-/// BAR): the desktop's own mappings, every device's windows and every BAR1 pool come out
-/// of it (P20, docs/caraxes/parallel.md §2; three devices at 3 x 64 MiB exhausted it).
-/// 2 x 16 MiB beside a 32 MiB pool is what every production launcher ran until 2026-09-30
-/// (`CARAXES_BAR1_WINDOWS=2 CARAXES_BAR1_WINDOW_MIB=16`: Linux B 615, nouveau+NVK, the
-/// Windows kit's gpu-up-host.sh).
-pub const VRAM_WINDOW: usize = 16 << 20;
-/// Windows held at once by default.
-pub const VRAM_WINDOWS: usize = 2;
+/// The windows: 8 of 4 MiB. BAR1 is a shared host resource (256 MiB on this card, no
+/// resizable BAR): the desktop's own mappings, every device's windows and every BAR1 pool
+/// come out of it (P20, docs/caraxes/parallel.md §2; three devices at 3 x 64 MiB exhausted
+/// it), so the budget stays at the 32 MiB of the 2 x 16 MiB used until 2026-12-23.
+///
+/// The number counts, not the size: the paging channel of the Windows driver writes a few
+/// bytes each to its page tables, an instance block and the buffer it clears, in turn. With
+/// two windows one write in four mapped one while an encoder starts, 0.6 ms of host RM calls
+/// under the device lock: 38,760 maps in a run of Steel Nomad and Time Spy. A recorded
+/// desktop session needs 2,175 maps with 2 x 16 MiB, 36 with three such windows, and 6 with
+/// 8 x 4 MiB.
+pub const VRAM_WINDOW: usize = 4 << 20;
+/// Windows held at once.
+pub const VRAM_WINDOWS: usize = 8;
+/// One window at a time that clears the slice (hostmem.rs `clear_slice`).
+pub const CLEAR_WINDOW: usize = 16 << 20;
 /// Stalls (1 ms apart, one window map each) of an access for which the host grants no
 /// window at all, before the access fails closed.
 pub const STALL_TRIES: u64 = 3;
@@ -828,7 +837,7 @@ impl VramStore {
                 let tick = self.tick.get() + 1;
                 self.tick.set(tick);
                 let mut ws = self.bar2.borrow_mut();
-                ws.push(Slot { win: w, last_use: tick });
+                ws.push(Slot { win: w, last_use: tick, dirty: Cell::new(false) });
                 Some(ws.len() - 1)
             }
             Err(st) => {
@@ -949,6 +958,7 @@ impl VramStore {
                     ws.push(Slot {
                         win: w,
                         last_use: tick,
+                        dirty: Cell::new(false),
                     });
                     return Some(ws.len() - 1);
                 }
@@ -1156,9 +1166,11 @@ impl FbStore for VramStore {
         self.dirty.set(true);
         let len = data.len();
         self.pieces(pa, len, |w, a, n, done| match w {
-            Piece::Window(i) => self.windows.borrow()[i]
-                .win
-                .write(a - self.base, &data[done..done + n]),
+            Piece::Window(i) => {
+                let ws = self.windows.borrow();
+                ws[i].dirty.set(true);
+                ws[i].win.write(a - self.base, &data[done..done + n]);
+            }
             Piece::Pinned(i) => self.pinned[i].write(a - self.base, &data[done..done + n]),
             Piece::Bar2(i) => self.bar2.borrow()[i]
                 .win
@@ -1180,8 +1192,11 @@ impl FbStore for VramStore {
         if !crate::launch::flush_needed(self.dirty.get()) {
             return;
         }
+        // Every flush reads the card once: only the windows written since their last one.
         for slot in self.windows.borrow().iter() {
-            slot.win.flush();
+            if crate::launch::flush_needed(slot.dirty.replace(false)) {
+                slot.win.flush();
+            }
         }
         for slot in self.bar2.borrow().iter() {
             slot.win.flush();
@@ -3297,10 +3312,10 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    /// The budget: two windows of 16 MiB, 32 MiB of host BAR1 beside the pool.
+    /// The budget: 32 MiB of host BAR1 beside the pool, in eight windows.
     #[test]
-    fn the_bar1_budget_is_two_windows_of_16_mib() {
-        assert_eq!(super::bar1_budget(), (16 << 20, 2));
+    fn the_bar1_budget_is_eight_windows_of_4_mib() {
+        assert_eq!(super::bar1_budget(), (4 << 20, 8));
     }
 
     #[test]
@@ -4249,10 +4264,10 @@ mod tests {
         assert_eq!(flushes.load(Relaxed), 2, "a read stores nothing");
         s.write(base + 0x2000, &3u32.to_le_bytes());
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 4, "a new store is drained again");
+        assert_eq!(flushes.load(Relaxed), 3, "a new store is drained again, the other window has none");
         crate::launch::set_fast_here(false);
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 6, "switch off: every flush runs");
+        assert_eq!(flushes.load(Relaxed), 5, "switch off: every flush runs");
     }
 
     #[test]

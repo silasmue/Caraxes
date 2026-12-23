@@ -2386,7 +2386,7 @@ impl HostMemory {
             None => ("slot: cleared", ""),
         };
         let t = Instant::now();
-        let step = crate::fb::bar1_budget().0 as u64;
+        let step = crate::fb::CLEAR_WINDOW as u64;
         let windows = clear_pieces(r.size, step, |off, len| {
             self.map_reservation(off, len).map(|w| w.fill_zero(off, len))
         })
