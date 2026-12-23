@@ -1040,6 +1040,10 @@ impl DeferredFlush {
     }
 }
 
+/// How long a doorbell may rely on the last compare of its channels' pages when the guest's
+/// flush is seen ([`Bar2Area::flush_is_seen`]): the bound an owed flush has as well.
+pub const DOORBELL_RECHECK: Duration = DEFER_BOUND;
+
 /// Counters for the exit summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bar2Stats {
@@ -1088,6 +1092,9 @@ pub struct Bar2Stats {
     pub doorbells_checked: u64,
     pub doorbells_clean: u64,
     pub doorbells_unknown: u64,
+    /// Doorbells without a compare: the guest's flush is seen and the last compare of the
+    /// rung channels' pages is younger than [`DOORBELL_RECHECK`].
+    pub doorbells_spared: u64,
     pub doorbell_syncs: u64,
     pub doorbell_compared: u64,
     pub doorbell_dirty: u64,
@@ -1289,6 +1296,8 @@ pub struct Bar2Area {
     trapped: Cell<u64>,
     /// The owed flush when flush reads defer ([`Config::defer_flush`]).
     defer: Option<Arc<DeferredFlush>>,
+    /// The guest flushes through a trapped page ([`Self::note_flush_read_of`]).
+    flush_seen: bool,
     /// The drift check's round robin: the last FB page key checked, and when.
     drift_cursor: u64,
     drift_at: Option<std::time::Instant>,
@@ -1332,6 +1341,7 @@ impl Bar2Area {
                     DeferredFlush::default()
                 })
             }),
+            flush_seen: false,
             private: Vec::new(),
             drift_cursor: 0,
             drift_at: None,
@@ -1610,6 +1620,26 @@ impl Bar2Area {
                 Settle::Clock => self.stats.settled_clock += 1,
             }
         }
+    }
+
+    /// A read of a trapped page the guest maps to FB address `pa`. Address 0 names the guest's
+    /// driver: it is NVIDIA's `pReadToFlush` (kern_bus_gv100.c:85-91, :246-248), which the RM
+    /// reads after its BAR2 writes and before it hands them to the GPU. So from here on every
+    /// such write of this guest leaves a flush owed. nouveau reads FB address 0 at another
+    /// BAR2 offset, which does not trap.
+    pub fn note_flush_read_of(&mut self, pa: u64) {
+        self.flush_seen |= pa / PAGE == 0;
+    }
+
+    /// Whether the guest's own flush tells the device of its BAR2 writes
+    /// ([`Self::note_flush_read_of`]); the doorbell rule is then a second line of defence.
+    pub fn flush_is_seen(&self) -> bool {
+        self.flush_seen
+    }
+
+    /// Count a doorbell the rule spared the compare ([`Bar2Stats::doorbells_spared`]).
+    pub fn note_doorbell_spared(&mut self) {
+        self.stats.doorbells_spared += 1;
     }
 
     /// Count an access of a trapped page.
@@ -2035,6 +2065,7 @@ impl Bar2Area {
     /// mapping and the BAR2 walk (the caller has synced).
     pub fn reset_mapping(&mut self) {
         *self.victims.get_mut() = Victims::default();
+        self.flush_seen = false;
         self.remap.clear();
         *self.cache.borrow_mut() = None;
         self.cache_root.set(u64::MAX);
@@ -2056,7 +2087,7 @@ impl Bar2Area {
             format!("{} ({} us)", s.by_point[x as usize], s.point_ns[x as usize] / 1000)
         };
         format!(
-            "full syncs by point: {} flush read(s), {} FB flush(es) ({} NV_UFLUSH_FB_FLUSH write(s)), {} MMU invalidate(s), {} GSP queue head(s), {} BAR2 bind(s), {} doorbell(s) with a flush owed, {} by the clock; MMU invalidates: {} table sync(s) of {} live table page(s) ({} us; walks' live lists {} reused, {} listed), {} of them with a flush owed left to the next engine start; channel doorbells: {} set(s) computed (at most {} live page(s), at most {} live table page(s) left to the invalidate), {} checked, {} with nothing observable behind the memfd, {} with memory the device cannot name (all live pages), {} partial sync(s) ({} page compare(s), {} dirty page(s), {} us total, {} us max)",
+            "full syncs by point: {} flush read(s), {} FB flush(es) ({} NV_UFLUSH_FB_FLUSH write(s)), {} MMU invalidate(s), {} GSP queue head(s), {} BAR2 bind(s), {} doorbell(s) with a flush owed, {} by the clock; MMU invalidates: {} table sync(s) of {} live table page(s) ({} us; walks' live lists {} reused, {} listed), {} of them with a flush owed left to the next engine start; channel doorbells: {} set(s) computed (at most {} live page(s), at most {} live table page(s) left to the invalidate), {} checked, {} with nothing observable behind the memfd, {} with memory the device cannot name (all live pages), {} spared (the guest's flush is seen, compared less than 1 ms before), {} partial sync(s) ({} page compare(s), {} dirty page(s), {} us total, {} us max)",
             p(Point::FlushRead),
             p(Point::FbFlush),
             s.fb_flushes,
@@ -2077,6 +2108,7 @@ impl Bar2Area {
             s.doorbells_checked,
             s.doorbells_clean,
             s.doorbells_unknown,
+            s.doorbells_spared,
             s.doorbell_syncs,
             s.doorbell_compared,
             s.doorbell_dirty,

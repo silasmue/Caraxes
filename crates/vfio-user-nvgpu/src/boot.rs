@@ -68,6 +68,11 @@ struct ObserveEntry {
     stamp: [u64; 5],
     live_gen: u64,
     pages: Vec<u64>,
+    /// The channel's own ring is behind BAR2 (its GPFIFO or USERD), or the device cannot tell:
+    /// the guest writes it before every doorbell and need not flush it.
+    ring_here: bool,
+    /// When these pages were last compared at a doorbell.
+    compared: Option<std::time::Instant>,
 }
 
 /// What an L2 cache-operation register does when the guest starts it.
@@ -1344,6 +1349,9 @@ impl BootModel {
             return format!("fb {pa:#x} REFUSED: the device's private pages");
         }
         if bar == 3 && !write {
+            if let (Target::Fb(pa), Some(a)) = (t, self.fb.bar2_area_mut()) {
+                a.note_flush_read_of(pa);
+            }
             self.publish_flush_page(offset, t);
         }
         match t {
@@ -2526,17 +2534,36 @@ impl BootModel {
         if self.settle_deferred_flush(mem, crate::bar2area::Settle::Doorbell) {
             return;
         }
-        let mut keys = Vec::new();
+        let now = std::time::Instant::now();
+        let relaxed = self.fb.bar2_area().is_some_and(|a| a.flush_is_seen());
+        let mut known: Vec<u32> = Vec::new();
         let mut unknown = false;
+        let mut fresh = relaxed && !chids.is_empty();
         for &chid in chids {
             match self.bar2_observed(chid) {
-                Some(k) => keys.extend(k),
-                None => unknown = true,
+                Some(e) => {
+                    fresh &= !e.ring_here
+                        && e.compared.is_some_and(|t| now.saturating_duration_since(t) < crate::bar2area::DOORBELL_RECHECK);
+                    known.push(chid);
+                }
+                None => (unknown, fresh) = (true, false),
             }
         }
+        if fresh {
+            if let Some(a) = self.fb.bar2_area_mut() {
+                a.note_doorbell_spared();
+            }
+            return;
+        }
+        let mut keys: Vec<u64> = Vec::new();
         if unknown {
             keys = self.fb.bar2_area().map(|a| a.live_keys()).unwrap_or_default();
         } else {
+            for chid in &known {
+                if let Some(e) = self.bar2_observe.get(chid) {
+                    keys.extend_from_slice(&e.pages);
+                }
+            }
             keys.sort_unstable();
             keys.dedup();
         }
@@ -2545,6 +2572,11 @@ impl BootModel {
         }
         if !keys.is_empty() {
             self.fb.bar2_sync_pages(Some(mem), &keys);
+        }
+        for chid in &known {
+            if let Some(e) = self.bar2_observe.get_mut(chid) {
+                e.compared = Some(now);
+            }
         }
     }
 
@@ -2678,7 +2710,7 @@ impl BootModel {
     ///
     /// The ranges are cached per channel while the channel, its root, the walk's leaves and
     /// table pages and the set-B ranges stay; the pages while the live set stays as well.
-    fn bar2_observed(&mut self, chid: u32) -> Option<Vec<u64>> {
+    fn bar2_observed(&mut self, chid: u32) -> Option<&ObserveEntry> {
         let reg = &self.ctrl.channels;
         let ch = reg.channel(chid)?;
         let Some(Target::Fb(root)) = reg.vas_key_of(ch).and_then(|k| reg.vas_root(k)) else {
@@ -2696,12 +2728,12 @@ impl BootModel {
             excl.map_or(0, |(g, _)| g),
         ];
         let live_gen = self.fb.bar2_area()?.live_generation();
-        if let Some(e) = self
+        if self
             .bar2_observe
             .get(&chid)
-            .filter(|e| e.stamp == stamp && e.live_gen == live_gen)
+            .is_some_and(|e| e.stamp == stamp && e.live_gen == live_gen)
         {
-            return Some(e.pages.clone());
+            return self.bar2_observe.get(&chid);
         }
         let live = self.fb.bar2_area()?.live_keys();
         let exclude = excl.map_or(Vec::new(), |(_, r)| r.to_vec());
@@ -2713,16 +2745,37 @@ impl BootModel {
             .fb
             .with_walk(Target::Fb(root), |c| live.iter().filter(|&&k| c.watches(k)).count())
             .unwrap_or(0);
+        let ring_here = self.ring_behind_bar2(chid, root, &live);
         self.fb.bar2_area_mut()?.note_observe_set(pages.len(), tables);
         self.bar2_observe.insert(
             chid,
             ObserveEntry {
                 stamp,
                 live_gen,
-                pages: pages.clone(),
+                pages,
+                ring_here,
+                compared: None,
             },
         );
-        Some(pages)
+        self.bar2_observe.get(&chid)
+    }
+
+    /// Whether channel `chid`'s GPFIFO (a VA of the tree at `root`) or its USERD is among the
+    /// live BAR2 pages `live`; true as well when the device cannot tell where one of them is.
+    fn ring_behind_bar2(&self, chid: u32, root: u64, live: &[u64]) -> bool {
+        let Some(ch) = self.ctrl.channels.channel(chid) else {
+            return true;
+        };
+        let Some(userd) = ch.userd else {
+            return true;
+        };
+        let (lo, hi) = (ch.gpfifo_va, ch.gpfifo_va.saturating_add(ch.gpfifo_entries as u64 * 8));
+        let ring = self.fb.with_walk(Target::Fb(root), |c| {
+            let mapped = c.unit_leaves(lo & !((2 << 20) - 1)).iter().any(|&(va, _, size, _)| va <= lo && lo < va + size);
+            mapped.then(|| c.observed_keys(&[(0, lo), (hi, u64::MAX)], live)).flatten()
+        });
+        ring.flatten().is_none_or(|k| !k.is_empty())
+            || !crate::ptcache::keys_in(&[(userd, USERD_SIZE as u64)], live).is_empty()
     }
 
     /// The keys among `keys` (ascending page keys, FB page numbers and guest-RAM pages with
@@ -6299,6 +6352,18 @@ pub(crate) mod tests {
         fn stats(&self) -> crate::bar2area::Bar2Stats {
             self.b.fb.bar2_area().unwrap().stats()
         }
+        /// The guest reads its flush page (BAR2 0x1f000, trapped).
+        fn flush_read(&mut self) {
+            let mut d = [0u8; 4];
+            self.b.bar_access(&self.mem, 3, 0x1f000, &mut d, false);
+        }
+        /// Channel 5's last compare is within the bound, however slow the test runs, or past it.
+        fn compared(&mut self, within: bool) {
+            let (now, hour) = (std::time::Instant::now(), std::time::Duration::from_secs(3600));
+            let bound = crate::bar2area::DOORBELL_RECHECK;
+            let e = self.b.bar2_observe.get_mut(&5).unwrap();
+            e.compared = if within { Some(now + hour) } else { now.checked_sub(bound) };
+        }
         fn vram(&self, pa: u64) -> u64 {
             vram_u64(&self.b, pa)
         }
@@ -6412,6 +6477,74 @@ pub(crate) mod tests {
         );
         assert!(!w.b.fb.bar2_flush_pending());
         assert!(w.b.fb.bar2_area().unwrap().summary().contains("1 partial sync(s) (1 page compare(s)"));
+    }
+
+    /// The guest's flush read as NVIDIA's driver does it (`pReadToFlush`, FB address 0): from
+    /// then on the device sees every flush, so a doorbell within [`DOORBELL_RECHECK`] of the
+    /// last compare of its channel's pages compares nothing. A write the guest flushed is a
+    /// flush owed, settled at the next doorbell in full; one it did not flush is found by the
+    /// first compare after the bound.
+    ///
+    /// [`DOORBELL_RECHECK`]: crate::bar2area::DOORBELL_RECHECK
+    #[test]
+    fn a_guest_whose_flush_is_seen_is_compared_once_per_bound() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(true, false, y_userd, inst, true);
+        let x = w.x;
+        // The flush page maps FB address 0.
+        w.b.fb.write_u64(DB_BASE + 0x9000 + 8 * 0x1f, 1);
+        let (bar2, _) = w.b.layout.bar_roots().unwrap();
+        assert!(w.b.fb.bar2_sync(Some(bar2), Some(&w.mem)));
+        w.flush_read();
+        assert!(w.b.fb.bar2_area().unwrap().flush_is_seen());
+        // The owed flush is settled by the first doorbell, the second compares x.
+        w.ring();
+        w.ring();
+        let s = w.stats();
+        assert_eq!((s.settled_doorbell, s.doorbell_syncs, s.doorbells_spared), (1, 1, 0));
+        // Within the bound: no compare, unless a flush says there is something.
+        w.compared(true);
+        w.guest.store_word(2, 0, 0xD1);
+        w.ring();
+        let s = w.stats();
+        assert_eq!((s.doorbell_syncs, s.doorbells_spared, w.vram(x)), (1, 1, 0));
+        w.flush_read();
+        w.ring();
+        assert_eq!((w.stats().settled_doorbell, w.vram(x)), (2, 0xD1), "a flushed write is there at the doorbell");
+        // After the bound the doorbell compares again.
+        w.guest.store_word(2, 0, 0xD2);
+        w.compared(false);
+        w.ring();
+        let s = w.stats();
+        assert_eq!((s.doorbell_syncs, w.vram(x)), (2, 0xD2));
+        // Another guest after a reset starts without the assumption.
+        w.b.reset();
+        assert!(!w.b.fb.bar2_area().unwrap().flush_is_seen());
+    }
+
+    /// A guest whose flush read names another FB address (nouveau's does not trap at all) is
+    /// compared at every doorbell, and so is a channel whose USERD the guest writes through
+    /// BAR2, whatever the guest's flush: it need not flush that before it rings.
+    #[test]
+    fn every_doorbell_compares_without_a_seen_flush_or_with_the_ring_behind_bar2() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(true, false, y_userd, inst, true);
+        w.flush_read();
+        assert!(!w.b.fb.bar2_area().unwrap().flush_is_seen());
+        w.ring();
+        for _ in 0..3 {
+            w.ring();
+        }
+        assert_eq!((w.stats().doorbell_syncs, w.stats().doorbells_spared), (3, 0));
+        let mut w = doorbell_world(false, false, DB_BASE + 0x11_0000, inst, true);
+        let z = w.z;
+        w.b.fb.bar2_area_mut().unwrap().note_flush_read_of(0);
+        for put in 1..4u64 {
+            w.guest.store_word(3, 0x8C / 8, put << 32);
+            w.ring();
+            assert_eq!(w.vram(z + 0x88) >> 32, put);
+        }
+        assert_eq!((w.stats().doorbell_syncs, w.stats().doorbells_spared), (3, 0));
     }
 
     /// Nothing the channel could observe is behind BAR2: no sync at its doorbell. Once its

@@ -303,6 +303,16 @@ guest's tables. So no other page needs to trap.
      the tables cost 9.7 us per doorbell, 25 pages compared, 6 dirty pages in 170455 doorbells).
    - A channel whose memory the device cannot name (no VAS root, no cached walk of it) could observe
      anything: every live page is synced.
+   - Since 2026-12-23 a guest whose flush the device does see is compared at most once per
+     millisecond and channel (`DOORBELL_RECHECK`, the bound of an owed flush). Seen means: the
+     trapped page maps FB address 0 (`Bar2Area::note_flush_read_of`), which is `pReadToFlush` of
+     NVIDIA's driver. Its BAR2 writes reach the GPU by rule 3, so the compare is only a second line
+     of defence there. A channel whose own GPFIFO or USERD is behind BAR2 is compared at every
+     doorbell still (the guest rings it without a flush), and so is every channel of nouveau.
+     Reason: about 96 pages per doorbell, some 13 us of the 24 us between two short CUDA kernels.
+     Counted: `... spared (the guest's flush is seen, ...)`. Tests:
+     `a_guest_whose_flush_is_seen_is_compared_once_per_bound`,
+     `every_doorbell_compares_without_a_seen_flush_or_with_the_ring_behind_bar2`.
    The sets are cached per channel (channel, root, walk and table generations, set-B stamp) and
    the live generation. A set is made again from the live pages, not from the VAS's leaves: the
    walk keeps each 2 MiB unit's FB and guest-RAM span, and only a unit whose span holds a live
