@@ -2726,6 +2726,8 @@ pub struct Mirror {
     /// A held invalidate returns at once and its trigger reads busy until the worker
     /// applied the plan (invgate.rs).
     inv_gate: crate::invgate::InvalidateGate,
+    /// The caller of the running [`Mirror::shadow_invalidated`] compared the BAR2 table pages.
+    tables_synced: bool,
     /// Held invalidates by scope: one root, `ALL_PDB` (its untrapped roots), and the roots
     /// the `ALL_PDB` ones held in total.
     held_scope: (u64, u64, u64),
@@ -2916,6 +2918,7 @@ impl Mirror {
             hold: crate::untrapped::HoldStats::default(),
             held_scope: (0, 0, 0),
             inv_gate: Default::default(),
+            tables_synced: false,
             unwaited: 0,
             descs: None,
             video_pending: BTreeMap::new(),
@@ -3217,7 +3220,10 @@ impl Mirror {
         // would have synced them. The live table pages are compared and the changed ones
         // marked dirty in the walks, so the plan below re-reads them (C80: without this,
         // host Xid 31 at the KMD's GPFIFO and USERD VAs).
-        gm.fb.bar2_sync_tables(None, Some(gm.sys));
+        // The register invalidate did it just before (`shadow_invalidated`): not twice.
+        if !std::mem::take(&mut self.tables_synced) {
+            gm.fb.bar2_sync_tables(None, Some(gm.sys));
+        }
         // The exclusions follow the guest's live channels (`exclusions_of`).
         let roots: Vec<u64> = self.shadows.keys().copied().filter(|r| root.is_none_or(|x| x == *r)).collect();
         for r in &roots {
@@ -3260,8 +3266,23 @@ impl Mirror {
 
     /// A guest MMU invalidate of `pdb` (`None`: `ALL_PDB`): re-sync the shadows now, or,
     /// with `CARAXES_ALLOC_LAZY=1`, record the root for the next shadow doorbell or channel
-    /// creation (lazy.rs); past the deadline, plan everything pending now.
+    /// creation (lazy.rs); past the deadline, plan everything pending now. The caller has
+    /// just taken in the guest's table writes through the BAR2 memfd (boot.rs
+    /// `mmu_invalidate_write`), so the first re-sync here does not compare the pages again.
     pub fn shadow_invalidated(
+        &mut self,
+        reg: &Registry,
+        gm: &mut GpuMem,
+        pdb: Option<u64>,
+    ) -> Vec<String> {
+        self.tables_synced = true;
+        let notes = self.shadow_invalidated_synced(reg, gm, pdb);
+        // A deferred plan is made later, after its own compare.
+        self.tables_synced = false;
+        notes
+    }
+
+    fn shadow_invalidated_synced(
         &mut self,
         reg: &Registry,
         gm: &mut GpuMem,

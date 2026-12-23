@@ -7059,7 +7059,7 @@ mod tests {
                     let vas = lo + first * 0x1000..lo + (first + n) * 0x1000;
                     // A leaf that begins before the change and reaches into it goes too.
                     let gone: Vec<u64> = guest[i].range(vas.start & !0xffff..vas.end).map(|(v, _)| *v).collect();
-                    gone.iter().for_each(|v| drop(guest[i].remove(v)));
+                    gone.iter().for_each(|v| _ = guest[i].remove(v));
                     for k in 0..n {
                         let va = vas.start + k * 0x1000;
                         match what {
