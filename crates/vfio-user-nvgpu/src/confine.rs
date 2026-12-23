@@ -266,6 +266,10 @@ const CHECKED: &[(libc::c_long, u32, u32, u32)] = &[
     // The name of a thread and of a mapping.
     (libc::SYS_prctl, 0, !0, libc::PR_SET_NAME as u32),
     (libc::SYS_prctl, 0, !0, libc::PR_SET_VMA as u32),
+    // The calling thread's own timer slack and time slice (poll.rs `wake_promptly`).
+    (libc::SYS_prctl, 0, !0, libc::PR_SET_TIMERSLACK as u32),
+    (libc::SYS_sched_getattr, 0, !0, 0),
+    (libc::SYS_sched_setattr, 0, !0, 0),
 ];
 
 /// The filter: [`CHECKED`], then [`CALLS`]; everything else is `other`.
@@ -383,6 +387,9 @@ mod tests {
             .spawn(|| vec![1u8; 8 << 20].iter().map(|&b| b as usize).sum::<usize>())
             .unwrap();
         assert_eq!(n.join().unwrap(), 8 << 20);
+        if let Err(e) = crate::poll::wake_promptly(std::time::Duration::from_micros(100)) {
+            assert_ne!(e.raw_os_error(), Some(libc::EPERM));
+        }
         // SAFETY: plain calls whose results are checked and owned.
         unsafe {
             for fd in [

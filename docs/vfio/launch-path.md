@@ -328,29 +328,41 @@ slot, and the reactor writes the slot's next doorbells to the card before it tak
 ## 8. PPO taken apart (2026-12-23)
 
 PPO starts many short kernels and copies a few bytes in between. A quiet host, RTX 2070, a Linux guest,
-native and guest in alternating order, two runs each. Medians in us:
+native and guest in turn, two or three runs each:
+
+| | native | small pages | huge pages |
+|---|---|---|---|
+| PPO, steps/s, trapped doorbell | 105,800 | 68,800 (65 %) | 78,900 (75 %, one run) |
+| PPO, steps/s, doorbell page | 105,800 | 83,000 (78 %) | 98,500 (93 %) |
+| RL, transfers/s, doorbell page | 2,417 | 1,940 (80 %) | 2,117 (88 %) |
+
+Medians in us; the guest has huge pages, one run of each:
 
 | | native | trapped doorbell | doorbell page |
 |---|---|---|---|
-| PPO, steps/s | 108,200 | 68,500 (63 %) | 80,500 (74 %) |
-| simulation in Python, no GPU | 62 | 62 | 61 |
-| one kernel started and waited for | 11.7 | 17.0 | 13.0 |
-| 100 kernels started and waited for | 575 | 944 | 604 |
-| 512 bytes to the GPU | 12.2 | 17.8 | 13.4 |
-| 512 bytes back | 10.6 | 15.2 | 11.5 |
-| the same kernel after 3 ms of rest | 113 to 157 | 190 | 364 to 416 |
+| one kernel started | 6.9 | 10.6 | 6.5 |
+| one kernel started and waited for | 12.4 | 16.3 | 11.8 |
+| 100 kernels started and waited for | 583 | 893 | 567 |
+| 512 bytes to the GPU | 12.3 | 16.3 | 12.8 |
+| 512 bytes back | 10.8 | 14.6 | 10.9 |
+| a kernel after 3 ms of rest | 57 to 154 | 191 | 186 |
+| policy forward | 527 | 729 | 569 |
 
-- **The exit is the loss.** A start costs the guest about 3.7 us more than natively. The exit alone is 1.4 us
-  on an idle host and 2.0 to 2.3 on a busy one; the device rings the card 0.5 us later. A reader that polls
-  the eventfd without a pause adds at most 0.4 us. The rest was not measured apart.
-- **The doorbell page** (`CARAXES_USERMODE_PAGE=1`, [intr-page.md](intr-page.md) §12.2) has no exit: the
-  guest stores the doorbell to memory and the reactor rings the card. Not the default, because of its two
-  weak points:
-  - The reactor has to run. On a host with more work than cores it loses its core for milliseconds, and the
-    guest waits. With a load of 15 to 20 PPO was between 20 % slower and 10 % faster than with the trap.
-  - After 200 us of rest the reactor sleeps and looks once per millisecond.
-- Some waits after a burst are about 600 us longer than natively (one in ten). A lost doorbell is not the
-  cause: a diagnosis found one in a whole run. Open.
+Three causes, in the order of their size:
+
+- **The exit.** A trapped start costs about 4 us more than a native one. The exit alone is 1.4 us on an idle
+  host and 2.0 to 2.3 on a busy one; the device rings the card 0.5 us later. The doorbell page
+  (`CARAXES_USERMODE_PAGE=1`, [intr-page.md](intr-page.md) §12.2) has none: the guest stores the doorbell to
+  memory and the reactor rings the card.
+- **Small pages under the guest's RAM.** The device pins the RAM before the guest touches it, and without
+  `MADV_HUGEPAGE` its faults left 60 % in 4 KiB pages. The CPU ran 10 % slower in PPO (0.80 instead of 0.87
+  instructions per cycle, half again as many page walks), also in code that never touches the card. Now
+  90 % is huge. Needs `shmem_enabled` at `advise` or more on the host, which is the kernel's default on Arch.
+- **A reactor asleep.** After 200 us of rest it looked once per millisecond, so a kernel after 3 ms of rest
+  took about 390 us, and one burst in ten 600 us longer. For 10 ms after the last work it now looks each 30 us.
+
+What is left of the page's weak points: the reactor has to run. On a host with more work than cores it lost
+its core for milliseconds. It has a short time slice now; not measured again under load.
 
 ## 9. Late work at a doorbell
 
