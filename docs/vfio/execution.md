@@ -733,6 +733,9 @@ clock's per-tick work takes the display engine's lock and never D.
   not ready is skipped.
 - Counted: the exit summary's `shadow USERD poller` line, the D holder "shadow USERD rings",
   the work key "rings of the poller".
+- The poller also times how long a channel's published entries wait until the host has fetched
+  them all (`FetchWait`): the wait for the engine and for a semaphore in front. The state dump
+  has the number, the mean, the longest and the ones of 10, 50 and 100 ms or more per channel.
 - Test: `the_userd_poller_harvests_and_finds_unforwarded_entries_off_the_lock`.
 
 ### 9.12 The deferred context's preparation off the lock (2026-09-29, Windows line)

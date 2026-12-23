@@ -277,9 +277,13 @@ values come from 24 Windows runs with 3D load and 83 Linux runs with CUDA and Vu
   hang resets it. A guest reboot does not.
 - **Switches** (settings.rs): `CARAXES_TSG_SLICE_MAX_US`, `CARAXES_PREEMPT_STEP_MS`,
   `CARAXES_HOST_TIME_SHARE` and `CARAXES_GR_STRIKES`; 0 turns each off.
-- **Off by default, not yet run on a card:** `CARAXES_GR_CILP=1` (compute preemption at
-  instruction level on every graphics context), `CARAXES_GR_HANG_MS=N` (a group that has not
+- **Off by default, not yet run on a card:** `CARAXES_GR_HANG_MS=N` (a group that has not
   left the engine for N ms is ended, a legal long computation too) and
   `CARAXES_GR_INTERLEAVE_LOW=1` (the guest's groups below the desktop's interleave level).
+- **Off by default, faults on Turing:** `CARAXES_GR_CILP=1` (compute preemption at
+  instruction level on every graphics context). Run once, on an RTX 2070 with a Windows guest
+  under Steel Nomad (2026-12-23): the context switch unit read virtual address 0 (host
+  Xid 44, `HUBCLIENT_FECS`) and the VM was ended. The cause is not examined; a context that
+  is bound without the buffers this mode saves into would look like this.
 - **Exit summary.** `host share:` has the refusals, hangs and pauses, `host calls:` the time in
   the host driver and the most of the 10 s that was used.

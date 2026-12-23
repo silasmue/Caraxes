@@ -1410,12 +1410,55 @@ pub struct UserdSlot {
 struct UserdCell {
     userd: Option<ShadowUserd>,
     ready: bool,
+    fetch: FetchWait,
+}
+
+/// How long a channel's published entries waited until the host fetched them all, as the
+/// 1 ms poll sees it: the time its group waits for the engine while others run on it, and
+/// the time in front of a semaphore that is not released yet.
+#[derive(Default)]
+struct FetchWait {
+    since: Option<Instant>,
+    waits: u64,
+    total: std::time::Duration,
+    max: std::time::Duration,
+    /// Waits of 10, 50 and 100 ms or more.
+    long: [u64; 3],
+}
+
+impl FetchWait {
+    fn note(&mut self, pending: bool, now: Instant) {
+        if pending {
+            self.since.get_or_insert(now);
+        } else if let Some(t) = self.since.take() {
+            let d = now - t;
+            self.waits += 1;
+            self.total += d;
+            self.max = self.max.max(d);
+            for (n, ms) in self.long.iter_mut().zip([10, 50, 100]) {
+                *n += u64::from(d.as_millis() >= ms);
+            }
+        }
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "unfetched entries {} time(s), mean {} us, max {} us, {}/{}/{} of 10/50/100 ms or more{}",
+            self.waits,
+            self.total.as_micros() / u128::from(self.waits.max(1)),
+            self.max.as_micros(),
+            self.long[0],
+            self.long[1],
+            self.long[2],
+            self.since.map_or(String::new(), |t| format!(", now for {} us", t.elapsed().as_micros()))
+        )
+    }
 }
 
 impl UserdSlot {
     fn new(u: ShadowUserd, ready: bool) -> Arc<Self> {
         Arc::new(UserdSlot {
-            cell: Mutex::new(UserdCell { userd: Some(u), ready }),
+            cell: Mutex::new(UserdCell { userd: Some(u), ready, fetch: FetchWait::default() }),
         })
     }
 
@@ -1449,7 +1492,14 @@ impl UserdSlot {
             return false;
         };
         u.harvest_sys(mem);
-        u.pending(mem)
+        let pending = u.pending(mem);
+        let unfetched = u.published_put.is_some_and(|p| p != u.storage.read_u32(0x88));
+        c.fetch.note(unfetched, Instant::now());
+        pending
+    }
+
+    fn fetch_line(&self) -> String {
+        self.cell().fetch.line()
     }
 }
 
@@ -3077,7 +3127,7 @@ impl Mirror {
                 })
                 .unwrap_or_else(|| "guest USERD".into());
             format!(
-                "host chid {chid}: channel {:#x} tsg {:?} token {:#x}{}{}; {} doorbell(s), forwarded put {:?} ({} unwaited), age {} ms; {userd}",
+                "host chid {chid}: channel {:#x} tsg {:?} token {:#x}{}{}; {} doorbell(s), forwarded put {:?} ({} unwaited), age {} ms; {}; {userd}",
                 hc.handle,
                 hc.tsg,
                 hc.token,
@@ -3086,7 +3136,8 @@ impl Mirror {
                 hc.doorbells,
                 hc.fwd_put,
                 hc.fwd_unwaited,
-                hc.created.elapsed().as_millis()
+                hc.created.elapsed().as_millis(),
+                hc.userd.as_ref().map_or(String::new(), |u| u.fetch_line())
             )
         }));
         out
@@ -8085,10 +8136,11 @@ impl Mirror {
             }
             notes.push(match r {
                 Ok(()) => format!(
-                    "chid {chid}: host channel {:#x} freed after {} doorbell(s), {} ms of life [host]",
+                    "chid {chid}: host channel {:#x} freed after {} doorbell(s), {} ms of life{} [host]",
                     hc.handle,
                     hc.doorbells,
-                    hc.created.elapsed().as_millis()
+                    hc.created.elapsed().as_millis(),
+                    hc.userd.as_ref().map_or(String::new(), |u| format!("; {}", u.fetch_line()))
                 ),
                 Err(st) => format!("chid {chid}: ERROR freeing host channel {:#x}: {}", hc.handle, status_name(st)),
             });
@@ -9298,6 +9350,19 @@ mod tests {
         std::mem::forget(old);
         std::mem::forget(u);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A wait runs from the first poll that finds unfetched entries to the first that finds
+    /// none, however often it is seen between.
+    #[test]
+    fn a_fetch_wait_is_counted_once_with_its_length() {
+        let (mut w, t0) = (FetchWait::default(), Instant::now());
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        for (pending, ms) in [(false, 0), (true, 1), (true, 5), (false, 61), (false, 70), (true, 80), (false, 82)] {
+            w.note(pending, at(ms));
+        }
+        assert_eq!((w.waits, w.max.as_millis(), w.total.as_millis(), w.long), (2, 60, 62, [1, 1, 0]));
+        assert!(w.line().starts_with("unfetched entries 2 time(s), mean 31000 us, max 60000 us, 1/1/0 of"));
     }
 
     /// The USERD poller's view of one channel without the device lock (execution.md §9.11):
@@ -11557,7 +11622,7 @@ mod tests {
     #[test]
     fn gfxp_channel_quarantine_survives_successful_buffer_cleanup_and_promotion() {
         let slot = Arc::new(UserdSlot {
-            cell: Mutex::new(UserdCell { userd: None, ready: true }),
+            cell: Mutex::new(UserdCell { userd: None, ready: true, fetch: FetchWait::default() }),
         });
         let mut channel = HostChannel {
             generation: 1,
