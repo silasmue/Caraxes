@@ -404,9 +404,9 @@ impl UmPage {
         None
     }
 
-    /// Let the core rest until the guest writes a doorbell, about a microsecond at most.
-    pub fn nap(&self) {
-        crate::nap::while_idle(self.word(self.layout.doorbell), SENTINEL);
+    /// The doorbell word and what it holds while no ring is in it.
+    pub fn watched(&self) -> (&AtomicU32, u32) {
+        (self.word(self.layout.doorbell), SENTINEL)
     }
 
     /// Whether the watchdog's period ran out (and restart it).

@@ -1929,10 +1929,8 @@ impl crate::poll::Hook for PageHook {
         shared.then_some(crate::um_page::NEAR)
     }
 
-    fn nap(&self) {
-        if let Some((p, _)) = &self.um {
-            p.nap();
-        }
+    fn watched(&self) -> Option<(&AtomicU32, u32)> {
+        self.um.as_ref().map(|(p, _)| p.watched())
     }
 
     fn wake_fd(&self) -> Option<RawFd> {

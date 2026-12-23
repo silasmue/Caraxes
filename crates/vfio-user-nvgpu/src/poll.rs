@@ -21,7 +21,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -737,8 +737,11 @@ pub trait Hook: Send {
     fn short_block(&self, _rest: Duration) -> Option<Duration> {
         None
     }
-    /// Rest a moment after an iteration of a spinning reactor that found nothing.
-    fn nap(&self) {}
+    /// The word a guest's store changes, and its idle value: a spinning reactor that found
+    /// nothing rests on it ([`crate::nap`]).
+    fn watched(&self) -> Option<(&AtomicU32, u32)> {
+        None
+    }
     /// An eventfd other threads write to wake a blocked reactor for the hook.
     fn wake_fd(&self) -> Option<std::os::fd::RawFd>;
     /// Read the wake eventfd after it fired.
@@ -766,6 +769,7 @@ where
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; readers.len() + 1];
     let mut rings: Vec<(usize, u64)> = Vec::with_capacity(readers.len().max(1));
     let mut iterations = 0u64;
+    let quiet = AtomicU32::new(0);
     loop {
         if st.stop.load(Relaxed) {
             return Ok(());
@@ -799,12 +803,12 @@ where
             return Err(e);
         }
         if n == 0 {
-            if let Some(h) = hook.as_mut() {
-                if h.poll(timeout != 0) {
-                    wait.saw_events(Instant::now());
-                } else if timeout == 0 {
-                    h.nap();
-                }
+            if hook.as_mut().is_some_and(|h| h.poll(timeout != 0)) {
+                wait.saw_events(Instant::now());
+            } else if timeout == 0 {
+                // An eventfd does not end the rest, so a trapped ring waits up to a microsecond.
+                let (word, idle) = hook.as_ref().and_then(|h| h.watched()).unwrap_or((&quiet, 0));
+                crate::nap::while_idle(word, idle);
             }
             continue;
         }
