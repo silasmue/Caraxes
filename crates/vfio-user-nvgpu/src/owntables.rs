@@ -700,7 +700,9 @@ fn bytes_of(e: &[u64]) -> &[u8] {
 
 const GPFIFO_CLASS: u32 = 0xC46F;
 const COPY_CLASS: u32 = 0xC5B5;
-const ENGINE_COPY2: u32 = 0x0B;
+/// Not COPY2: the device's own copy engine (devce.rs) fills freed memory there, 0.9 ms for 64 MiB,
+/// and an invalidate would wait for it.
+const ENGINE_COPY3: u32 = 0x0C;
 const CMD_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
 const CMD_GPFIFO_SCHEDULE: u32 = 0xA06F_0103;
 const CMD_GET_WORK_SUBMIT_TOKEN: u32 = 0xC36F_0108;
@@ -769,7 +771,7 @@ impl Helper {
         w.flush();
         let vas = hm.table_vas("tables-vaspace", VAS_EXTERNALLY_OWNED, 0, 1 << 40).map_err(st("helper VA space"))?;
         hm.set_root(vas, pa, 1)?;
-        let mut tp = crate::hostabi::current().tsg_params(vas, ENGINE_COPY2);
+        let mut tp = crate::hostabi::current().tsg_params(vas, ENGINE_COPY3);
         let device = hm.device();
         let tsg = hm.alloc_object(device, sys::KEPLER_CHANNEL_GROUP_A, &mut tp, "tables-tsg").map_err(st("TSG"))?;
         let mut cp = crate::hostabi::ChannelAllocParams::default();
@@ -782,7 +784,7 @@ impl Helper {
             .map_err(st("channel"))?;
         let mut ce = [0u8; 8];
         ce[0] = 1;
-        ce[4] = ENGINE_COPY2 as u8;
+        ce[4] = ENGINE_COPY3 as u8;
         hm.alloc_object(channel, COPY_CLASS, &mut ce, "tables-ce").map_err(st("copy object"))?;
         match hm.control(channel, CMD_GPFIFO_SCHEDULE, &mut [1, 0, 0]) {
             sys::NV_OK => {}
