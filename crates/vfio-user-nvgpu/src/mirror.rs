@@ -5256,13 +5256,10 @@ impl Mirror {
         }
         // The ring: after the root's jobs up to its newest doorbell (plans submitted during
         // the build) and while no hold names the root, as for a built channel.
-        // With `CARAXES_ZCULL_BIND` also after the jobs this commit submitted for the root: a
-        // binding recorded before the build is on the host context before its first work
-        // (zcull.rs).
-        let ring_seq = match self.zcull_on {
-            true => pb.ring_seq.max(self.worker.seqs.last_of(pb.root)),
-            false => pb.ring_seq,
-        };
+        // Also after every job submitted for the root since that doorbell: another channel's
+        // plan, or what this commit submitted (a zcull binding recorded before the build is on
+        // the host context before its first work, zcull.rs).
+        let ring_seq = pb.ring_seq.max(self.worker.seqs.last_of(pb.root));
         let ring = crate::ringgate::HeldRing {
             root: Some(pb.root),
             target: crate::invgate::Target::Roots(vec![(pb.root, ring_seq)]),
