@@ -910,6 +910,8 @@ pub struct Registry {
     /// The doorbell token pool (`CARAXES_DOORBELL_TOKENS`, tokens.rs): which channel
     /// holds which pool token.
     pub tokens: Option<crate::tokens::TokenPool>,
+    /// Scans look for channels whose doorbell was lost (um_page.rs), so each ring notes GPPut.
+    pub scanned: bool,
     /// Host-backed execution confines software CE accesses to this VM's reservation.
     pub software_fb_range: Option<(u64, u64)>,
     /// The software CE's slice ([`CE_SLICE`]; shorter in tests).
@@ -1021,6 +1023,7 @@ impl Registry {
             held_at_invalidate: Vec::new(),
             pdb_watch: crate::pdbwatch::PdbWatch::default(),
             tokens: None,
+            scanned: false,
             software_fb_range: None,
             ce_slice: CE_SLICE,
             // Unit tests run whole doorbells unless they test the budget.
@@ -1680,6 +1683,14 @@ impl Registry {
         }
     }
 
+    /// `chid` was rung without a look at its GPPut (early.rs): the next scan rings it once more,
+    /// whatever GPPut says, for it may have come around to the last value noted.
+    pub fn forget_rung(&mut self, chid: u32) {
+        if let Some(ch) = self.channels.get_mut(&chid).filter(|c| c.mirrored) {
+            ch.gp_put_seen = u32::MAX;
+        }
+    }
+
     /// Record the guest's GPPut at a doorbell of `chid`: every doorbell path calls this
     /// before it rings, and [`Self::pending`] compares against it.
     pub fn note_rung(&mut self, mem: &GpuMem, chid: u32) {
@@ -1687,6 +1698,7 @@ impl Registry {
         // and it excludes the token pool (main.rs): with the pool on, the fast ring path
         // (launch.rs `FAST_ENV`) spares the read, an uncached one for a USERD in the pool.
         if crate::launch::fast()
+            && !self.scanned
             && self.tokens.is_some()
             && self.channels.get(&chid).is_some_and(|ch| ch.mirrored)
         {
@@ -7418,6 +7430,16 @@ mod tests {
         crate::launch::set_fast_here(false);
         reg.note_rung(&mem, 9);
         assert!(!reg.pending(&mem, 9), "switch off: recorded again");
+        // With the usermode page as memory the scans need it in the fast path too; and a
+        // channel rung early is rung once more although GPPut came around to the noted value.
+        crate::launch::set_fast_here(true);
+        reg.scanned = true;
+        mem.fb.write(0x20_0000 + USERD_GP_PUT, &5u32.to_le_bytes());
+        reg.note_rung(&mem, 9);
+        assert!(!reg.pending(&mem, 9), "scanned: recorded with the pool on");
+        reg.forget_rung(9);
+        assert!(reg.pending(&mem, 9));
+        crate::launch::set_fast_here(false);
         let _ = std::fs::remove_file(&path);
     }
 

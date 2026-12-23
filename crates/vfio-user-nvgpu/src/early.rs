@@ -181,6 +181,60 @@ impl Slots {
     }
 }
 
+/// The early ring of the usermode page's reactor (um_page.rs), which takes pool tokens from
+/// memory instead of eventfds.
+#[derive(Default)]
+pub struct ByToken {
+    slots: Slots,
+    page: Option<Page>,
+}
+
+impl ByToken {
+    /// `tokens`: the pool's size, 0 to ring under the device lock only.
+    pub fn new(tokens: usize) -> Self {
+        ByToken { slots: Slots::new(tokens), page: None }
+    }
+
+    fn slot(&self, token: u32) -> Option<usize> {
+        crate::tokens::is_pool_token(token, self.slots.armed.len()).then(|| (token - crate::tokens::TOKEN_BASE) as usize)
+    }
+
+    /// Ring the channel of pool token `token` before the device lock, if it is armed.
+    #[inline]
+    pub fn ring(&mut self, token: u32) -> bool {
+        let (Some(slot), Some(page)) = (self.slot(token), &self.page) else {
+            return false;
+        };
+        self.slots.ring(&GATE, slot, Instant::now(), || page.clear(), |t| page.write(t))
+    }
+
+    /// Before a full ring of `token` or a scan (`None`), under the device lock: count the early
+    /// rings since the last one.
+    pub fn settle(&mut self, d: &mut crate::device::Device) {
+        for slot in 0..self.slots.owed.len() {
+            let n = self.slots.take_owed(slot);
+            if n > 0 {
+                d.note_early(slot, n);
+            }
+        }
+    }
+
+    /// After it, in the same hold; `before` is [`Gate::count`] before this thread took the lock.
+    pub fn renew(&mut self, d: &mut crate::device::Device, before: u64, token: Option<u32>) {
+        let quiet = d.early_quiet();
+        self.slots.renew(&GATE, before, quiet);
+        if !quiet {
+            return;
+        }
+        if let Some(slot) = token.and_then(|t| self.slot(t)) {
+            self.slots.arm(slot, d.early_token(slot));
+        }
+        if self.page.as_ref().is_none_or(|p| !p.alive()) {
+            self.page = d.early_page();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

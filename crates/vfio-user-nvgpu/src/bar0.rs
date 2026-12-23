@@ -303,6 +303,9 @@ impl Bar0 {
     /// Serve the usermode page from its memory (um_page.rs).
     pub fn with_um_page(mut self, page: std::sync::Arc<crate::um_page::UmPage>) -> Self {
         self.um_page = Some(page);
+        if let Some(b) = self.boot.as_mut() {
+            b.ctrl.channels.scanned = true;
+        }
         self
     }
 

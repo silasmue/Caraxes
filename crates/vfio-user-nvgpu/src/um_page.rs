@@ -61,8 +61,16 @@ pub const USERMODE_PAGE_ENV: &str = "CARAXES_USERMODE_PAGE";
 pub const SENTINEL: u32 = u32::MAX;
 /// The watchdog scan's period.
 pub const WATCHDOG: Duration = Duration::from_millis(10);
-/// The scan after a doorbell, for the writes its hint did not name (coalesced).
-pub const FOLLOW_UP: Duration = Duration::from_micros(100);
+/// A doorbell written over another before the reactor took it is lost. The scan that finds its
+/// channel runs this long after the first doorbell since the last scan when the reactor looked
+/// at the word all the time,
+pub const FOLLOW_UP: Duration = Duration::from_millis(1);
+/// and this long after a doorbell taken when it had not looked for [`LOOKED_AWAY`].
+pub const FOLLOW_UP_SOON: Duration = Duration::from_micros(50);
+pub const LOOKED_AWAY: Duration = Duration::from_micros(3);
+/// The card's timer is read this often; between two reads the host's clock carries it on. A read
+/// is several uncached loads, which a doorbell would wait for.
+pub const CARD_READ_EVERY: Duration = Duration::from_millis(1);
 /// Minimum spacing between publications; this does not bound clock freshness.
 pub const TIME_EVERY: Duration = Duration::from_micros(1);
 
@@ -219,8 +227,10 @@ pub struct UmPage {
     clock: Option<crate::gpuclock::GpuClock>,
     pub stats: Stats,
     last_watchdog: std::sync::Mutex<Instant>,
-    /// When the follow-up scan of the last doorbell is due (`None`: none owed).
-    follow_up: std::sync::Mutex<Option<Instant>>,
+    /// When the follow-up scan is due (`None`: none owed), and the reactor's last look.
+    follow_up: std::sync::Mutex<(Option<Instant>, Instant)>,
+    /// The last read of the card's timer (nanoseconds) and when it was over.
+    card: std::sync::Mutex<Option<(u64, Instant)>>,
     /// Nanoseconds since `start` of the last clock publish (the bound's reference).
     last_publish_ns: AtomicU64,
 }
@@ -242,7 +252,8 @@ impl UmPage {
             clock: None,
             stats: Stats::default(),
             last_watchdog: std::sync::Mutex::new(Instant::now()),
-            follow_up: std::sync::Mutex::new(None),
+            follow_up: std::sync::Mutex::new((None, Instant::now())),
+            card: std::sync::Mutex::new(None),
             last_publish_ns: AtomicU64::new(0),
         };
         p.reset();
@@ -289,7 +300,7 @@ impl UmPage {
     /// (the page held something other than the last publish) and counted.
     pub fn publish_time(&self, now: Instant) {
         let ns = self.clock.as_ref().map_or_else(
-            || now.saturating_duration_since(self.start).as_nanos() as u64, |clock| clock.now_ns());
+            || now.saturating_duration_since(self.start).as_nanos() as u64, |clock| self.card_ns(clock, now));
         let v = time_qword(ns);
         let t = self.time();
         let last = self.stats.publishes.load(Ordering::Relaxed);
@@ -300,6 +311,24 @@ impl UmPage {
             self.stats.time_stores.fetch_add(1, Ordering::Relaxed);
         }
         self.stats.publishes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The card's time at `now`: its last read carried on by the host's clock, at most
+    /// [`CARD_READ_EVERY`] long. Never ahead of the card but for the two clocks' drift in that
+    /// time (parts per million), and never back by it.
+    fn card_ns(&self, clock: &crate::gpuclock::GpuClock, now: Instant) -> u64 {
+        let mut card = self.card.lock().unwrap_or_else(|p| p.into_inner());
+        let carried = card.map(|(ns, at)| (ns + now.saturating_duration_since(at).as_nanos() as u64, at));
+        if let Some((ns, _)) = carried.filter(|(_, at)| now.saturating_duration_since(*at) < CARD_READ_EVERY) {
+            return ns;
+        }
+        let read = clock.now_ns();
+        let ns = match carried {
+            Some((ns, _)) if ns > read && ns - read < CARD_READ_EVERY.as_nanos() as u64 => ns,
+            _ => read,
+        };
+        *card = Some((ns, Instant::now()));
+        ns
     }
 
     /// [`Self::publish_time`] unless the last publish is younger than [`TIME_EVERY`].
@@ -429,29 +458,27 @@ pub type Driver = dyn Fn(Option<u32>) -> usize + Send + Sync;
 /// doorbell was served (work).
 pub fn poll(page: &UmPage, driver: &dyn Fn(Option<u32>) -> usize) -> bool {
     let now = Instant::now();
-    page.publish_bounded(now);
     if let Some(v) = page.take_doorbell() {
         let rung = driver(Some(v)) as u64;
-        let us = now.elapsed().as_micros() as u64;
+        let done = Instant::now();
+        let us = done.saturating_duration_since(now).as_micros() as u64;
         let s = &page.stats;
         s.scans.fetch_add(1, Ordering::Relaxed);
         s.rung.fetch_add(rung, Ordering::Relaxed);
         s.scan_us_sum.fetch_add(us, Ordering::Relaxed);
         s.scan_us_max.fetch_max(us, Ordering::Relaxed);
         // The writes this hint did not name are found by the follow-up scan.
-        *page.follow_up.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(Instant::now() + FOLLOW_UP);
+        let mut f = page.follow_up.lock().unwrap_or_else(|p| p.into_inner());
+        let away = now.saturating_duration_since(f.1) >= LOOKED_AWAY;
+        let due = now + if away { FOLLOW_UP_SOON } else { FOLLOW_UP };
+        *f = (Some(f.0.map_or(due, |d| d.min(due))), now);
         return true;
     }
+    page.publish_bounded(now);
     let follow = {
         let mut f = page.follow_up.lock().unwrap_or_else(|p| p.into_inner());
-        match *f {
-            Some(at) if now >= at => {
-                *f = None;
-                true
-            }
-            _ => false,
-        }
+        f.1 = now;
+        f.0.take_if(|at| now >= *at).is_some()
     };
     if follow {
         let rung = driver(None) as u64;
@@ -602,21 +629,31 @@ mod tests {
             calls.lock().unwrap().push(v);
             2usize
         };
+        // The reactor looks all the time, whatever the test's thread does.
+        let watching = || p.follow_up.lock().unwrap().1 = Instant::now() + Duration::from_secs(1);
         assert!(!poll(&p, &driver));
+        watching();
         p.write(0xBB_0090, &5u32.to_le_bytes());
         p.write(0xBB_0090, &7u32.to_le_bytes());
         assert!(poll(&p, &driver));
         assert_eq!(calls.lock().unwrap().as_slice(), &[Some(7)]);
         assert_eq!(p.read32(0xBB_0090), SENTINEL);
+        let due = p.follow_up.lock().unwrap().0;
+        watching();
         // The same value again is seen: the take left the sentinel.
         p.write(0xBB_0090, &7u32.to_le_bytes());
         assert!(poll(&p, &driver));
         assert_eq!(calls.lock().unwrap().len(), 2);
         assert_eq!(p.stats.doorbells.load(Ordering::Relaxed), 2);
         assert_eq!(p.stats.rung.load(Ordering::Relaxed), 4);
-        // The follow-up scan: not before FOLLOW_UP, once after it.
-        poll(&p, &driver);
-        assert_eq!(calls.lock().unwrap().len(), 2);
+        // The follow-up scan: FOLLOW_UP after the first doorbell, however many follow; soon
+        // after one that waited while the reactor looked away.
+        assert_eq!(p.follow_up.lock().unwrap().0, due);
+        p.follow_up.lock().unwrap().1 = Instant::now() - LOOKED_AWAY;
+        p.write(0xBB_0090, &7u32.to_le_bytes());
+        assert!(poll(&p, &driver));
+        assert!(p.follow_up.lock().unwrap().0 < due);
+        calls.lock().unwrap().pop();
         std::thread::sleep(FOLLOW_UP + Duration::from_micros(50));
         assert!(poll(&p, &driver));
         assert_eq!(calls.lock().unwrap().as_slice(), &[Some(7), Some(7), None]);
@@ -653,9 +690,19 @@ mod tests {
         assert!(p.publish_bounded(now));
         value.store(0x20, Ordering::Relaxed); // native timer wraps/resets, interval does not
         assert!(!p.publish_bounded(now + TIME_EVERY / 2));
+        // Carried on by the host's clock until the card is read again, then the card's word.
         assert!(p.publish_bounded(now + TIME_EVERY));
+        assert!(p.time().load(Ordering::Acquire) >= time_qword(1_791_558_986_000_000_000));
+        assert!(p.publish_bounded(now + CARD_READ_EVERY * 2));
         assert_eq!(p.time().load(Ordering::Acquire), 0x20);
-        assert_eq!(p.read32(layout().time_0), 0x20);
+        // A card behind the carried time by less than a read's period holds the clock.
+        let held = Instant::now() + CARD_READ_EVERY * 4;
+        value.store(1_791_558_986_000_000_000, Ordering::Relaxed);
+        p.publish_time(held);
+        *p.card.lock().unwrap() = Some((1_791_558_986_000_900_000, held));
+        value.store(1_791_558_986_001_800_000, Ordering::Relaxed);
+        p.publish_time(held + CARD_READ_EVERY);
+        assert_eq!(p.time().load(Ordering::Acquire), time_qword(1_791_558_986_001_900_000));
     }
 
 }

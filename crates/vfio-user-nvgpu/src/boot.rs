@@ -1719,6 +1719,7 @@ impl BootModel {
         });
         if let (Some(chid), Some(m)) = (chid, self.ctrl.mirror.as_mut()) {
             m.note_early(chid, n);
+            self.ctrl.channels.forget_rung(chid);
         }
     }
 
@@ -1809,6 +1810,7 @@ impl BootModel {
         fresh.host_control = host_control;
         fresh.set_rpc_diagnostics(self.ctrl.rpc_diagnostics);
         fresh.ctrl.channels.tokens = tokens;
+        fresh.ctrl.channels.scanned = self.ctrl.channels.scanned;
         // The persistent settings (ECC and MIG mode) survive, and what was pending applies.
         fresh.ctrl.families.after_reset(&self.ctrl.families);
         fresh.transport = self.transport;
@@ -5334,8 +5336,10 @@ pub(crate) mod tests {
         assert_eq!(b.cmd_head_from_ring(&mem).0, None);
         let st = b.rpc_eventfd_stats;
         assert_eq!((st.writes, st.elements, st.before_link, st.recreated), (5, 2, 2, 1));
-        // The reset keeps the eventfd and the counters.
+        // The reset keeps the eventfd and the counters, and that scans look for lost doorbells.
+        b.ctrl.channels.scanned = true;
         b.reset();
+        assert!(b.ctrl.channels.scanned);
         guest_write(3);
         assert_eq!(b.take_rpc_writes(), 3);
         assert_eq!(b.rpc_eventfd_stats.writes, 5);

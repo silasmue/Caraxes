@@ -2148,6 +2148,8 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     let kvm_flush = flush_window.as_ref().and_then(|_| {
         device.lock().unwrap_or_else(PoisonError::into_inner).bar2_flush_clock()
     });
+    let early_on = vfio_user_nvgpu::early::requested().map_err(anyhow::Error::msg)?;
+    let early_slots = doorbell_tokens.filter(|_| early_on).unwrap_or(0);
     let mut page_hook: Option<Box<dyn vfio_user_nvgpu::poll::Hook>> = page_hook.map(|h| {
         let h = match &kvm_flush {
             Some(f) => h.with_flush(f.clone()),
@@ -2186,17 +2188,26 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         let h = match &um {
             Some(u) => {
                 let d = device.clone();
+                let early = Mutex::new(vfio_user_nvgpu::early::ByToken::new(early_slots));
                 h.with_usermode(
                     u.clone(),
                     Arc::new(move |hint| {
+                        let mut early = early.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if hint.is_some_and(|t| early.ring(t)) {
+                            vfio_user_nvgpu::hostboost::activity();
+                            return 1;
+                        }
                         // A doorbell the page's reactor took is a ring of the launch chain
                         // (launch.rs), from the take to the host doorbell.
                         if hint.is_some() {
                             vfio_user_nvgpu::launch::begin(std::time::Instant::now(), false);
                         }
+                        let before = vfio_user_nvgpu::early::GATE.count();
                         let mut dev = vfio_user_nvgpu::dlock::lock(&d, "usermode page reactor");
                         vfio_user_nvgpu::launch::mark(vfio_user_nvgpu::launch::Step::Lock);
+                        early.settle(&mut dev);
                         let rung = dev.doorbell_from_page(hint);
+                        early.renew(&mut dev, before, hint);
                         drop(dev);
                         vfio_user_nvgpu::launch::end();
                         rung
