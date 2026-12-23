@@ -13,6 +13,7 @@
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/delay.h>
 #include <linux/eventfd.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -35,15 +36,18 @@ struct bus_calls {
 struct window {
 	struct kvm_io_device dev;
 	struct lkvm_shared *sh;
-	struct mutex lock;		/* bind and unbind */
+	struct mutex lock;		/* set up, bind and unbind */
+
+	/* Set once. */
+	struct eventfd_ctx *wake;
+	u32 size;
+	u32 wait_us;
 
 	/* Fixed while the device is on the bus. */
 	struct file *vm;		/* pins the VM and kvm.ko */
 	struct bus_calls bus;
-	struct eventfd_ctx *wake;
 	gpa_t gpa;
-	u32 size;
-	u32 wait_us;
+	bool posted;
 
 	spinlock_t ring;		/* head, against other vCPUs */
 	u32 head;
@@ -56,44 +60,54 @@ static struct kvm *vm_of(struct window *w)
 	return w->vm->private_data;
 }
 
-/* The register at `addr`, or -1 for an access that is not ours. */
-static int reg_of(struct window *w, gpa_t addr, int len, u8 *policy)
+/* The offset of an access that may be ours, or -1. */
+static s64 offset_of(struct window *w, gpa_t addr, int len, u8 *policy)
 {
 	u64 off = addr - w->gpa;
 
-	if (len != 4 || off % 4 || off >= w->size)
+	if (off >= w->size || len > w->size - off)
 		return -1;
+	if (w->size > LKVM_REGS_MAX) {
+		*policy = READ_ONCE(w->sh->policy[0]) & ~(LKVM_READ | LKVM_STORE);
+		return len == 1 || len == 2 || len == 4 || len == 8 ? off : -1;
+	}
 	*policy = READ_ONCE(w->sh->policy[off / 4]);
-	return *policy == LKVM_PASS || *policy > LKVM_WAIT ? -1 : off / 4;
+	return len == 4 && off % 4 == 0 ? off : -1;
 }
 
 static int window_read(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t addr, int len, void *val)
 {
 	struct window *w = container_of(dev, struct window, dev);
 	u8 policy;
-	int reg = reg_of(w, addr, len, &policy);
+	s64 off = offset_of(w, addr, len, &policy);
 	u32 v;
 
-	if (reg < 0)
+	if (off < 0 || !(policy & LKVM_READ))
 		return -EOPNOTSUPP;
-	v = smp_load_acquire(&w->sh->regs[reg]);
+	v = smp_load_acquire(&w->sh->regs[off / 4]);
 	memcpy(val, &v, 4);
 	WRITE_ONCE(w->sh->reads, w->sh->reads + 1);
 	return 0;
 }
 
-/* Wait until the device is done with entry `seq`. A device that never is costs wait_us per store. */
+/*
+ * Wait until the device is done with entry `seq`. A device that never is costs wait_us per store.
+ * After a while the vCPU sleeps between two looks: the device's thread may need this very CPU.
+ */
 static void wait_done(struct window *w, u32 seq)
 {
-	u64 end = ktime_get_ns() + (u64)w->wait_us * NSEC_PER_USEC;
+	u64 start = ktime_get_ns(), waited;
 
 	while ((s32)(smp_load_acquire(&w->sh->tail) - seq) <= 0) {
-		if (signal_pending(current) || ktime_get_ns() > end) {
+		waited = ktime_get_ns() - start;
+		if (signal_pending(current) || waited > (u64)w->wait_us * NSEC_PER_USEC) {
 			WRITE_ONCE(w->sh->timeouts, w->sh->timeouts + 1);
 			return;
 		}
-		cpu_relax();
-		cond_resched();
+		if (waited > 50 * NSEC_PER_USEC)
+			usleep_range(10, 30);
+		else
+			cpu_relax();
 	}
 }
 
@@ -103,14 +117,15 @@ static int window_write(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t 
 	struct lkvm_shared *sh = w->sh;
 	struct lkvm_entry *e;
 	u8 policy;
-	int reg = reg_of(w, addr, len, &policy);
-	u32 v, seq;
+	s64 off = offset_of(w, addr, len, &policy);
+	u64 v = 0;
+	u32 seq;
 
-	if (reg < 0)
+	if (off < 0 || !(policy & (LKVM_STORE | LKVM_POST)))
 		return -EOPNOTSUPP;
-	memcpy(&v, val, 4);
-	if (policy == LKVM_MEM) {
-		smp_store_release(&sh->regs[reg], v);
+	memcpy(&v, val, len);
+	if (!(policy & LKVM_POST)) {
+		smp_store_release(&sh->regs[off / 4], (u32)v);
 		return 0;
 	}
 
@@ -123,9 +138,11 @@ static int window_write(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t 
 		return -EOPNOTSUPP;
 	}
 	e = &sh->ring[seq % LKVM_RING];
-	WRITE_ONCE(e->offset, reg * 4);
+	WRITE_ONCE(e->offset, (u32)off);
+	WRITE_ONCE(e->len, len);
 	WRITE_ONCE(e->value, v);
-	smp_store_release(&sh->regs[reg], v);
+	if (policy & LKVM_STORE)
+		smp_store_release(&sh->regs[off / 4], (u32)v);
 	w->head = seq + 1;
 	smp_store_release(&sh->head, seq + 1);
 	sh->writes++;
@@ -137,7 +154,7 @@ static int window_write(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t 
 		WRITE_ONCE(sh->wakes, sh->wakes + 1);
 		eventfd_signal(w->wake);
 	}
-	if (policy == LKVM_WAIT) {
+	if (policy & LKVM_WAIT || !w->posted) {
 		WRITE_ONCE(sh->waits, sh->waits + 1);
 		wait_done(w, seq);
 	}
@@ -161,25 +178,42 @@ static void unbind(struct window *w)
 	/* Returns after every vCPU has left the handlers. */
 	w->bus.del(kvm, KVM_MMIO_BUS, &w->dev);
 	mutex_unlock(&kvm->slots_lock);
-	eventfd_ctx_put(w->wake);
 	fput(w->vm);
 	w->vm = NULL;
+}
+
+static int setup(struct window *w, const struct lkvm_setup *s)
+{
+	struct eventfd_ctx *wake;
+
+	lockdep_assert_held(&w->lock);
+	if (w->wake)
+		return -EBUSY;
+	if (!s->size || s->size > LKVM_WINDOW_MAX || !PAGE_ALIGNED(s->size) || s->wait_us > LKVM_WAIT_MAX_US ||
+	    s->reserved)
+		return -EINVAL;
+	wake = eventfd_ctx_fdget(s->wake_fd);
+	if (IS_ERR(wake))
+		return PTR_ERR(wake);
+	w->size = s->size;
+	w->wait_us = s->wait_us;
+	w->wake = wake;
+	return 0;
 }
 
 static int bind(struct window *w, const struct lkvm_bind *b)
 {
 	const struct file_operations *vm_fops;
 	struct bus_calls bus;
-	struct eventfd_ctx *wake;
 	struct file *vm;
 	struct kvm *kvm;
 	int r;
 
 	lockdep_assert_held(&w->lock);
-	if (w->vm)
-		return -EBUSY;
-	if (!b->size || b->size > LKVM_WINDOW_MAX || !PAGE_ALIGNED(b->size) || !PAGE_ALIGNED(b->gpa) ||
-	    b->gpa + b->size < b->gpa || b->wait_us > LKVM_WAIT_MAX_US)
+	if (!w->wake)
+		return -ENXIO;
+	if (b->size != w->size || !PAGE_ALIGNED(b->gpa) || b->gpa + b->size < b->gpa ||
+	    b->flags & ~LKVM_POSTED_WRITES)
 		return -EINVAL;
 
 	vm = fget(b->kvm_fd);
@@ -197,28 +231,21 @@ static int bind(struct window *w, const struct lkvm_bind *b)
 	r = -ENOENT;
 	if (!bus.add || !bus.del)
 		goto put_vm;
-	wake = eventfd_ctx_fdget(b->wake_fd);
-	if (IS_ERR(wake)) {
-		r = PTR_ERR(wake);
-		goto put_vm;
-	}
 
+	/* From here on the window is where the caller says, or nowhere. */
+	unbind(w);
 	w->bus = bus;
-	w->wake = wake;
 	w->gpa = b->gpa;
-	w->size = b->size;
-	w->wait_us = b->wait_us;
+	w->posted = b->flags & LKVM_POSTED_WRITES;
 	kvm = vm->private_data;
 	mutex_lock(&kvm->slots_lock);
-	r = bus.add(kvm, KVM_MMIO_BUS, b->gpa, b->size, &w->dev);
+	r = bus.add(kvm, KVM_MMIO_BUS, b->gpa, w->size, &w->dev);
 	mutex_unlock(&kvm->slots_lock);
 	if (r)
-		goto put_wake;
+		goto put_vm;
 	w->vm = vm;
 	return 0;
 
-put_wake:
-	eventfd_ctx_put(wake);
 put_vm:
 	fput(vm);
 	return r;
@@ -227,13 +254,19 @@ put_vm:
 static long lkvm_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	struct window *w = f->private_data;
+	struct lkvm_setup s;
 	struct lkvm_bind b;
 	long r = 0;
 
+	if (cmd == LKVM_SETUP && copy_from_user(&s, (void __user *)arg, sizeof(s)))
+		return -EFAULT;
 	if (cmd == LKVM_BIND && copy_from_user(&b, (void __user *)arg, sizeof(b)))
 		return -EFAULT;
 	mutex_lock(&w->lock);
 	switch (cmd) {
+	case LKVM_SETUP:
+		r = setup(w, &s);
+		break;
 	case LKVM_BIND:
 		r = bind(w, &b);
 		break;
@@ -281,6 +314,8 @@ static int lkvm_release(struct inode *inode, struct file *f)
 	mutex_lock(&w->lock);
 	unbind(w);
 	mutex_unlock(&w->lock);
+	if (w->wake)
+		eventfd_ctx_put(w->wake);
 	vfree(w->sh);
 	kfree(w);
 	return 0;
@@ -307,7 +342,8 @@ static int __init lkvm_init(void)
 	int r;
 
 	BUILD_BUG_ON(offsetof(struct lkvm_shared, policy) != PAGE_SIZE);
-	BUILD_BUG_ON(sizeof(struct lkvm_shared) != PAGE_SIZE + LKVM_WINDOW_MAX / 4 + LKVM_WINDOW_MAX);
+	BUILD_BUG_ON(offsetof(struct lkvm_shared, ring) != PAGE_SIZE + LKVM_REGS_MAX / 4 + LKVM_REGS_MAX);
+	BUILD_BUG_ON(sizeof(struct lkvm_entry) != 16);
 	/* The probe's address can lie behind the function's ENDBR. */
 	if (cpu_feature_enabled(X86_FEATURE_IBT))
 		return -EOPNOTSUPP;

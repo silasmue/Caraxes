@@ -2,8 +2,8 @@
 <!-- SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de> -->
 # leandro_kvm: device registers answered inside KVM
 
-An optional host module and an experiment. Leandro VFIO works without it, and the device does not
-use it yet: today only `lkvm-test` does.
+An optional host module and an experiment. Leandro VFIO works without it and uses it
+only with `LEA_KVM=1` and a VMM that binds the windows.
 
 A guest's access to an emulated register normally leaves KVM, wakes the VMM's thread, crosses a
 socket to the device process and comes back. With the module, a device on KVM's MMIO bus answers
@@ -30,19 +30,27 @@ what must not be lost.
 
 ## Interface
 
-`leandro_kvm.h` describes it. One open file is one window of up to 16 KiB of guest physical address
-space:
+`leandro_kvm.h` describes it. One open file is one window of guest physical address space, with two
+sides:
 
-1. Open `/dev/leandro_kvm` and map `struct lkvm_shared`.
-2. Set `policy[]` for each 32-bit register: pass it to the VMM (the default), plain memory, a store
-   into the ring, or a store that waits until the device is done with it.
-3. `LKVM_BIND` with the VM's file, an eventfd and the address.
+- **The device** opens `/dev/leandro_kvm`, maps `struct lkvm_shared`, calls `LKVM_SETUP` and sets
+  `policy[]`: pass an access to the VMM (the default), plain memory, a store into the ring, or a
+  store that waits until the device is done with it. A window of up to 16 KiB has a policy for each
+  32-bit register. A larger one has a single policy, and only stores can be taken.
+- **The VMM** has the VM and knows where the guest put the BAR. It gets the file from the device and
+  calls `LKVM_BIND`, again after the BAR moved, and `LKVM_UNBIND`.
+
+The device offers the file as an ioregionfd sub-region of the vfio-user protocol
+(`VFIO_USER_DEVICE_GET_REGION_IO_FDS`), with the meaning the specification gives it: with
+`KVM_IOREGION_POSTED_WRITES` a store is done once it is in the ring, without it the vCPU waits for
+the device. The kernel's ioregionfd was an RFC in 2021 and never merged. With it, a VMM would make
+one KVM call instead of `LKVM_BIND`.
 
 The device takes ring entries from `tail` up to `head`. It must empty the ring before it answers an
 access that came through the VMM, because a full ring sends stores that way. Before it sleeps it
 sets `sleeping` and looks at `head` once more; the module then signals the eventfd.
 
-A wait ends after `wait_us` at the latest (at most 1 ms), so a dead device slows a guest down but
+A wait ends after `wait_us` at the latest (at most 10 ms), so a dead device slows a guest down but
 does not hang it. The module believes nothing in the shared area; it only bounds what it reads.
 
 ## Limits

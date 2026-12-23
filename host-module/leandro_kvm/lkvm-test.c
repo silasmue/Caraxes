@@ -134,10 +134,21 @@ static struct win win_new(void)
 	return w;
 }
 static void win_free(struct win *w) { munmap(w->sh, sizeof(*w->sh)); close(w->fd); close(w->wake); }
+static uint32_t bind_flags = LKVM_POSTED_WRITES;
+static int win_place(struct win *w, int vm, uint64_t gpa, uint32_t size)
+{
+	struct lkvm_bind b = { .kvm_fd = vm, .flags = bind_flags, .gpa = gpa, .size = size };
+	return ioctl(w->fd, LKVM_BIND, &b) ? -errno : 0;
+}
+static int win_setup(struct win *w, uint32_t size, uint32_t wait_us)
+{
+	struct lkvm_setup s = { .wake_fd = w->wake, .size = size, .wait_us = wait_us };
+	return ioctl(w->fd, LKVM_SETUP, &s) ? -errno : 0;
+}
 static int win_bind(struct win *w, int vm, uint32_t wait_us)
 {
-	struct lkvm_bind b = { vm, w->wake, MMIO, 0x4000, wait_us };
-	return ioctl(w->fd, LKVM_BIND, &b) ? -errno : 0;
+	int r = win_setup(w, 0x4000, wait_us);
+	return r ? r : win_place(w, vm, MMIO, 0x4000);
 }
 
 /* ---- the device ---- */
@@ -181,28 +192,36 @@ static void bad_binds(void)
 {
 	struct vm v = vm_new(1);
 	struct win w = win_new();
-	struct lkvm_bind ok = { v.fd, w.wake, MMIO, 0x1000, 10 }, b;
-#define REFUSED(e, change) do { b = ok; change; CHECK(ioctl(w.fd, LKVM_BIND, &b) == -1 && errno == (e)); } while (0)
+	struct lkvm_setup sok = { .wake_fd = w.wake, .size = 0x1000, .wait_us = 10 }, t;
+	struct lkvm_bind ok = { .kvm_fd = v.fd, .gpa = MMIO, .size = 0x1000 }, b;
+#define REFUSED(cmd, x, good, e, change) do { x = good; change; CHECK(ioctl(w.fd, cmd, &x) == -1 && errno == (e)); } while (0)
 	CHECK(w.sh->version == LKVM_VERSION && w.sh->ring_entries == LKVM_RING);
-	REFUSED(EBADF, b.kvm_fd = 999);
-	REFUSED(EINVAL, b.kvm_fd = w.wake);
-	REFUSED(EINVAL, b.kvm_fd = v.vcpu[0]);
-	REFUSED(EINVAL, b.kvm_fd = kvm_fd);
-	REFUSED(EBADF, b.wake_fd = 999);
-	REFUSED(EINVAL, b.wake_fd = v.fd);
-	REFUSED(EINVAL, b.gpa += 4);
-	REFUSED(EINVAL, b.gpa = ~0xFFFull);
-	REFUSED(EINVAL, b.size = 0);
-	REFUSED(EINVAL, b.size = 0x800);
-	REFUSED(EINVAL, b.size = LKVM_WINDOW_MAX + 0x1000);
-	REFUSED(EINVAL, b.wait_us = LKVM_WAIT_MAX_US + 1);
+	REFUSED(LKVM_BIND, b, ok, ENXIO, (void)0);	/* nothing set up yet */
+	REFUSED(LKVM_SETUP, t, sok, EBADF, t.wake_fd = 999);
+	REFUSED(LKVM_SETUP, t, sok, EINVAL, t.wake_fd = v.fd);
+	REFUSED(LKVM_SETUP, t, sok, EINVAL, t.size = 0);
+	REFUSED(LKVM_SETUP, t, sok, EINVAL, t.size = 0x800);
+	REFUSED(LKVM_SETUP, t, sok, EINVAL, t.size = LKVM_WINDOW_MAX + 0x1000);
+	REFUSED(LKVM_SETUP, t, sok, EINVAL, t.wait_us = LKVM_WAIT_MAX_US + 1);
+	REFUSED(LKVM_SETUP, t, sok, EINVAL, t.reserved = 1);
+	CHECK(ioctl(w.fd, LKVM_SETUP, NULL) == -1 && errno == EFAULT);
+	CHECK(!ioctl(w.fd, LKVM_SETUP, &sok));
+	REFUSED(LKVM_SETUP, t, sok, EBUSY, (void)0);
+	REFUSED(LKVM_BIND, b, ok, EBADF, b.kvm_fd = 999);
+	REFUSED(LKVM_BIND, b, ok, EINVAL, b.kvm_fd = w.wake);
+	REFUSED(LKVM_BIND, b, ok, EINVAL, b.kvm_fd = v.vcpu[0]);
+	REFUSED(LKVM_BIND, b, ok, EINVAL, b.kvm_fd = kvm_fd);
+	REFUSED(LKVM_BIND, b, ok, EINVAL, b.gpa += 4);
+	REFUSED(LKVM_BIND, b, ok, EINVAL, b.gpa = ~0xFFFull);
+	REFUSED(LKVM_BIND, b, ok, EINVAL, b.size = 0x2000);
+	REFUSED(LKVM_BIND, b, ok, EINVAL, b.flags = 1);
+	REFUSED(LKVM_BIND, b, ok, EINVAL, b.flags = LKVM_POSTED_WRITES | 4);
 	CHECK(ioctl(w.fd, LKVM_BIND, NULL) == -1 && errno == EFAULT);
 	CHECK(ioctl(w.fd, 0x1234, 0) == -1 && errno == ENOTTY);
 	CHECK(mmap(NULL, 1 << 20, PROT_READ, MAP_SHARED, w.fd, 0) == MAP_FAILED);
 	CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, w.fd, 64 << 12) == MAP_FAILED);
 	CHECK(!ioctl(w.fd, LKVM_UNBIND));
 	CHECK(!ioctl(w.fd, LKVM_BIND, &ok));
-	REFUSED(EBUSY, (void)0);
 	CHECK(!ioctl(w.fd, LKVM_UNBIND));
 	win_free(&w); vm_free(&v);
 }
@@ -219,20 +238,26 @@ static void memory_and_pass(void)
 	/* Everything passes until the device says otherwise. */
 	CHECK(go(&v, 0, 5000, 0, 0x90, 0, count, &seen, &last) == 5000 && seen == 5000 && last == 0x55);
 	times(&v, 5000, "read, VMM's own thread answers");
-	w.sh->policy[0x90 / 4] = LKVM_MEM;
+	w.sh->policy[0x90 / 4] = LKVM_READ | LKVM_STORE;
 	w.sh->regs[0x90 / 4] = 0xCAFE;
 	CHECK(go(&v, 0, 5000, 0, 0x90, 0, NULL, NULL, &last) == 0 && last == 0xCAFE);
 	times(&v, 5000, "read, from the module's memory");
 	CHECK(go(&v, 0, 10, 1, 0x90, 0x100, NULL, NULL, NULL) == 0 && w.sh->regs[0x90 / 4] == 0x10A);
 	CHECK(w.sh->head == 0);
-	/* Neighbours, the window's end, a policy that does not exist. */
+	/* The device may take the loads or the stores alone. */
+	seen = 0;
+	w.sh->policy[0x90 / 4] = LKVM_READ;
+	CHECK(go(&v, 0, 7, 1, 0x90, 0, count, &seen, NULL) == 7);
+	w.sh->policy[0x90 / 4] = LKVM_STORE;
+	CHECK(go(&v, 0, 7, 0, 0x90, 0, count, &seen, NULL) == 7);
+	/* Neighbours, the window's end, a wait without a ring. */
 	seen = 0;
 	CHECK(go(&v, 0, 7, 0, 0x94, 0, count, &seen, NULL) == 7);
-	w.sh->policy[0x3FFC / 4] = LKVM_MEM;
+	w.sh->policy[0x3FFC / 4] = LKVM_READ;
 	CHECK(go(&v, 0, 7, 0, 0x3FFC, 0, NULL, NULL, NULL) == 0);
 	CHECK(go(&v, 0, 7, 0, 0x4000, 0, count, &seen, NULL) == 7);
 	CHECK(go(&v, 0, 7, 0, 0x3FFE, 0, count, &seen, NULL) >= 7);
-	w.sh->policy[0x90 / 4] = 77;
+	w.sh->policy[0x90 / 4] = LKVM_WAIT | 0x40;
 	CHECK(go(&v, 0, 7, 1, 0x90, 0, count, &seen, NULL) == 7);
 	win_free(&w); vm_free(&v);
 }
@@ -253,10 +278,10 @@ static void ring_order_when_full(void)
 	struct dev d = { .w = &w };
 	w.sh->policy[4] = LKVM_POST;
 	CHECK(!win_bind(&w, v.fd, 10));
-	long exits = go(&v, 0, 5000, 1, 0x10, 0, drain_then, &d, NULL);
+	long exits = go(&v, 0, 20000, 1, 0x10, 0, drain_then, &d, NULL);
 	take(&d);
-	CHECK(exits == 5000 / (LKVM_RING + 1));
-	CHECK(d.bad == 0 && d.expect == 5000 && w.sh->full == (uint64_t)exits);
+	CHECK(exits == 20000 / (LKVM_RING + 1));
+	CHECK(d.bad == 0 && d.expect == 20000 && w.sh->full == (uint64_t)exits);
 	/* A tail that makes no sense only sends the stores the long way. */
 	STORE(w.sh->tail, w.sh->head + 5);
 	long seen = 0;
@@ -269,12 +294,12 @@ static void with_device(int policy, int sleeps, const char *what)
 	struct vm v = vm_new(1);
 	struct win w = win_new();
 	struct dev d = { .w = &w, .sleeps = sleeps };
-	int n = 5000;
+	int n = 5000, waits = policy & LKVM_WAIT || !(bind_flags & LKVM_POSTED_WRITES);
 	w.sh->policy[4] = policy;
-	CHECK(!win_bind(&w, v.fd, LKVM_WAIT_MAX_US));
+	CHECK(!win_bind(&w, v.fd, 1000));
 	dev_start(&d);
 	long exits = 0;
-	if (policy == LKVM_POST) {
+	if (!waits) {
 		/* Never more than one ring at a time, so nothing overtakes it. */
 		for (int done = 0; done < n; done += 200) {
 			exits += go(&v, 0, 200, 1, 0x10, done, NULL, NULL, NULL);
@@ -287,8 +312,67 @@ static void with_device(int policy, int sleeps, const char *what)
 	}
 	dev_stop(&d);
 	CHECK(exits == 0 && d.bad == 0 && d.taken == n);
-	if (policy == LKVM_WAIT) CHECK(w.sh->waits == (uint64_t)n);
+	CHECK(w.sh->waits == (waits ? (uint64_t)n : 0));
 	printf("     %-34s wakes %llu, timeouts %llu\n", "", (unsigned long long)w.sh->wakes, (unsigned long long)w.sh->timeouts);
+	win_free(&w); vm_free(&v);
+}
+
+/* A window larger than the registers: one policy, every store goes into the ring. */
+static void large_window(void)
+{
+	struct vm v = vm_new(1);
+	struct win w = win_new();
+	uint32_t size = 32u << 20;
+	long seen = 0;
+	w.sh->policy[0] = 0xFF & ~LKVM_WAIT;
+	CHECK(!win_setup(&w, size, 10) && win_place(&w, v.fd, MMIO, 0x4000) == -EINVAL && !win_place(&w, v.fd, MMIO, size));
+	CHECK(go(&v, 0, 100, 1, size - 4, 7, NULL, NULL, NULL) == 0 && w.sh->head == 100);
+	for (uint32_t i = 0; i < 100; i++) CHECK(w.sh->ring[i].offset == size - 4 && w.sh->ring[i].len == 4 && w.sh->ring[i].value == 8 + i);
+	CHECK(go(&v, 0, 3, 1, 0x12345, 0, NULL, NULL, NULL) == 0 && w.sh->ring[100].offset == 0x12345);
+	times(&v, 3, "write, posted, nobody looks");
+	/* Loads, and what lies past the end, are the VMM's. */
+	CHECK(go(&v, 0, 7, 0, 0x100, 0, count, &seen, NULL) == 7);
+	CHECK(go(&v, 0, 7, 1, size, 0, count, &seen, NULL) == 7);
+	/* KVM cuts a store at the end of a page. */
+	CHECK(go(&v, 0, 7, 1, size - 2, 0, count, &seen, NULL) == 7);
+	CHECK(w.sh->head == 110 && w.sh->ring[103].len == 2 && w.sh->ring[103].offset == size - 2);
+	win_free(&w); vm_free(&v);
+}
+
+/* The page is also a read-only slot: loads are memory, stores still reach the window. */
+static void under_a_read_only_slot(void)
+{
+	struct vm v = vm_new(1);
+	struct win w = win_new();
+	uint32_t *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0), last;
+	struct kvm_userspace_memory_region mr = { .slot = 1, .flags = KVM_MEM_READONLY, .guest_phys_addr = MMIO, .memory_size = 4096, .userspace_addr = (uintptr_t)page };
+	if (page == MAP_FAILED || ioctl(v.fd, KVM_SET_USER_MEMORY_REGION, &mr)) DIE("read-only slot");
+	struct dev d = { .w = &w };
+	page[4] = 0xABCD;
+	w.sh->policy[4] = LKVM_POST | LKVM_WAIT;
+	CHECK(!win_bind(&w, v.fd, 1000));
+	dev_start(&d);
+	CHECK(go(&v, 0, 5000, 1, 0x10, 0, NULL, NULL, NULL) == 0);
+	times(&v, 5000, "write to a read-only page, waits");
+	CHECK(go(&v, 0, 100, 0, 0x10, 0, NULL, NULL, &last) == 0 && last == 0xABCD);
+	dev_stop(&d);
+	CHECK(d.bad == 0 && d.taken == 5000 && w.sh->reads == 0 && page[4] == 0xABCD);
+	win_free(&w); vm_free(&v);
+	munmap(page, 4096);
+}
+
+/* Moving the window: the old address is the VMM's again. */
+static void moved(void)
+{
+	struct vm v = vm_new(1);
+	struct win w = win_new();
+	long seen = 0;
+	w.sh->policy[4] = LKVM_READ;
+	CHECK(!win_bind(&w, v.fd, 10) && !win_place(&w, v.fd, MMIO + 0x100000, 0x4000));
+	CHECK(go(&v, 0, 5, 0, 0x10, 0, count, &seen, NULL) == 5);
+	CHECK(go(&v, 0, 5, 0, 0x100010, 0, NULL, NULL, NULL) == 0);
+	/* A refused move leaves it where it was. */
+	CHECK(win_place(&w, v.fd, MMIO + 1, 0x4000) == -EINVAL && go(&v, 0, 5, 0, 0x100010, 0, NULL, NULL, NULL) == 0);
 	win_free(&w); vm_free(&v);
 }
 
@@ -298,7 +382,7 @@ static void a_dead_device_costs_the_limit(void)
 {
 	struct vm v = vm_new(1);
 	struct win w = win_new();
-	w.sh->policy[4] = LKVM_WAIT;
+	w.sh->policy[4] = LKVM_POST | LKVM_WAIT;
 	CHECK(!win_bind(&w, v.fd, 200));
 	double t = now();
 	CHECK(go(&v, 0, 100, 1, 0x10, 0, NULL, NULL, NULL) == 0);
@@ -321,7 +405,7 @@ static void two_vcpus(void)
 	struct win w = win_new();
 	uint32_t next[2] = { 0, 0 }, bad = 0, t = 0;
 	long taken = 0;
-	w.sh->policy[4] = LKVM_WAIT;
+	w.sh->policy[4] = LKVM_POST | LKVM_WAIT;
 	CHECK(!win_bind(&w, v.fd, LKVM_WAIT_MAX_US));
 	struct run r[2] = { { &v, 0, 5000, 1, 0, NULL, NULL, NULL }, { &v, 1, 5000, 1, 1u << 24, NULL, NULL, NULL } };
 	pthread_t p[2];
@@ -355,7 +439,7 @@ static void hostile_device(void)
 		x ^= x << 13; x ^= x >> 7; x ^= x << 17;
 		uint32_t at = x % (sizeof(*w.sh) / 4);
 		((volatile uint32_t *)w.sh)[at] = x >> 32;
-		w.sh->policy[4] = x >> 40 & 3;
+		w.sh->policy[4] = x >> 40 & 15;
 		if (i % 50 == 0) w.sh->tail = x & 1 ? w.sh->head : x >> 32;
 	}
 	atomic_store(&stop, 1);
@@ -375,11 +459,12 @@ static void churn(void)
 	long n = 0;
 	for (; now() < end; n++) {
 		struct win w = win_new();
-		w.sh->policy[4] = 1 + n % 3;
+		w.sh->policy[4] = 1 + n % 15;
 		CHECK(!win_bind(&w, v.fd, 20));
 		if (n % 2) usleep(200);
 		if (n % 3 == 0) CHECK(!ioctl(w.fd, LKVM_UNBIND));
-		if (n % 5 == 0) CHECK(!ioctl(w.fd, LKVM_UNBIND) && !win_bind(&w, v.fd, 20));
+		if (n % 5 == 0) CHECK(!ioctl(w.fd, LKVM_UNBIND) && !win_place(&w, v.fd, MMIO, 0x4000));
+		if (n % 7 == 0) CHECK(!win_place(&w, v.fd, MMIO + 0x10000, 0x4000) && !win_place(&w, v.fd, MMIO, 0x4000));
 		win_free(&w);
 	}
 	atomic_store(&stop, 1);
@@ -407,7 +492,7 @@ static void killed(void)
 			struct vm v = vm_new(1);
 			struct win w = win_new();
 			struct dev d = { .w = &w, .sleeps = i & 1 };
-			w.sh->policy[4] = LKVM_WAIT;
+			w.sh->policy[4] = LKVM_POST | LKVM_WAIT;
 			if (win_bind(&w, v.fd, 500)) _exit(3);
 			if (i % 4 < 3) dev_start(&d);
 			for (;;) go(&v, 0, 1000, 1, 0x10, 0, NULL, NULL, NULL);
@@ -431,8 +516,14 @@ int main(void)
 	RUN(ring_order_when_full());
 	RUN(with_device(LKVM_POST, 0, "write, posted, device polls"));
 	RUN(with_device(LKVM_POST, 1, "write, posted, device sleeps"));
-	RUN(with_device(LKVM_WAIT, 0, "write, waits, device polls"));
-	RUN(with_device(LKVM_WAIT, 1, "write, waits, device sleeps"));
+	RUN(with_device(LKVM_POST | LKVM_WAIT, 0, "write, waits, device polls"));
+	RUN(with_device(LKVM_POST | LKVM_WAIT, 1, "write, waits, device sleeps"));
+	bind_flags = 0;
+	RUN(with_device(LKVM_POST, 1, "write, window not posted"));
+	bind_flags = LKVM_POSTED_WRITES;
+	RUN(large_window());
+	RUN(under_a_read_only_slot());
+	RUN(moved());
 	RUN(a_dead_device_costs_the_limit());
 	RUN(two_vcpus());
 	RUN(hostile_device());
