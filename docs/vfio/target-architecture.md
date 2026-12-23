@@ -193,7 +193,7 @@ On a card with usable virtual functions the hardware can take over these four; t
   kind must be 0 on every guest, except `held`, which the table catches, and `unnamed` changes an
   invalidate followed. On Linux 98 % of the rings find nothing
   ([first numbers](launch-path.md#first-numbers)); the other guests are not measured.
-- **64 MiB allocated and freed:** under 0.5 ms (natively 0.16, on 2026-12-23 first 4.4, now 1.3).
+- **64 MiB allocated and freed:** under 0.5 ms (natively 0.16; 4.4 on the morning of 2026-12-23, 0.40 that night).
   - An estimated 1.1 ms does not depend on the size: waiting for the device and the host driver 570 us,
     comparing tables 260, trapped registers 240. Own page tables alone do not remove it.
   - The rest grew with the size: with colour compression the guest scrubs what it frees, and the device

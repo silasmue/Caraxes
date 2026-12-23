@@ -44,6 +44,30 @@ other work, so not comparable with the table above:
 
 About half of it comes without the module.
 
+## The night after
+
+Probes on the guest driver's own functions showed what was left: of 1.9 ms for a free of 64 MiB the guest
+waited 1.8 ms for two TLB invalidates, and its own work took 80 us, as natively. Two causes in the device:
+
+- **The wait for the scrub, under the device lock.** The fill of the freed memory ran on the device's
+  copy engine, and the thread that waited for it held the lock, 300 us at a time. An invalidate that came
+  meanwhile waited for the whole fill. The wait now needs no lock ([execution.md](../vfio/execution.md) §9.7).
+- **A line of text.** The worker put the summary of every plan together before the guest could go on, on
+  average 41 of 74 us, also when nobody read it.
+
+Medians of six, in the order old, new, new, old, on a busy host (load about 10), both modules, invalidate
+and doorbell page:
+
+| | before | after |
+|---|---|---|
+| 1 MiB allocated / freed | 87 / 154 us | 88 / 138 us |
+| 16 MiB allocated / freed | 229 / 643 us | 160 / 301 us |
+| 64 MiB allocated / freed | 240 / 1,498 us | 225 / 326 us |
+
+- With less load (about 5) the new device takes 74 / 99, 104 / 184 and 168 / 233 us.
+- An invalidate takes 54 us for one page of 2 MiB and 109 us for 32 of them: comparing the BAR2 table
+  pages 22 to 27, walking 6 to 27, planning 7 to 19, writing our tables 2 to 8, the card's TLB 7.
+
 ## The CUDA suite
 
 Old is the device before both changes with the default configuration; new has both and own page tables

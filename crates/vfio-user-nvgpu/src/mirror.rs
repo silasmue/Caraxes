@@ -9162,6 +9162,7 @@ impl ShadowWorker {
                             match spaces.get_mut(&plan.root) {
                                 Some(sv) => {
                                     let calls = sv.calls;
+                                    sv.quiet = intr.notes_off.load(Ordering::Relaxed);
                                     let (changed, n) = sv.apply(&hm, &plan, &descs);
                                     sv.settle_again(&hm, OWED_WAIT);
                                     if busy0.elapsed() >= crate::shadow::SLOW_PLAN {

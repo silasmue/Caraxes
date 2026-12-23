@@ -291,20 +291,35 @@ struct CeProgress {
 enum CeOutcome {
     Done(String),
     Sliced(String),
+    /// The transfer waits for the device CE (devce.rs), its own push or another channel's.
+    OnDevice(String),
+}
+
+/// A software CE transfer waits for the device CE: the `ce-slices` clock continues it once the
+/// push is done.
+static DEVICE_CE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the slice clock has to continue: `None` for nothing. A transfer on the device CE is
+/// waited for here, without the device lock, but not past other work of the clock.
+pub fn ce_work_pending() -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let sliced = CE_SLICES_PENDING.swap(false, AcqRel);
+    if !DEVICE_CE_WAITS.swap(false, AcqRel) {
+        return sliced;
+    }
+    if !sliced {
+        crate::devce::wait_done(|| CE_SLICES_PENDING.load(Acquire));
+    }
+    true
 }
 
 /// Sliced software CE transfers are pending: the device's `ce-slices` clock continues them
-/// ([`ce_slices_pending`]).
+/// ([`ce_work_pending`]).
 static CE_SLICES_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a software CE transfer waits for its next slice (cleared by the check).
 /// Ask the slice clock for a pass (a deferred method waiting for its context's build).
 pub fn request_ce_slice() {
     CE_SLICES_PENDING.store(true, std::sync::atomic::Ordering::Release);
-}
-
-pub fn ce_slices_pending() -> bool {
-    CE_SLICES_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// Diagnostic (the L2 cache lead): the guest's cache maintenance since the start. The
@@ -4158,9 +4173,13 @@ impl Registry {
                 let (fb_range, slice) = (ch.software_fb_range, ch.ce_slice);
                 let t0 = std::time::Instant::now();
                 let mut r = Self::launch_dma(&mut ch.ce, mem, root, data, now, fb_range, slice);
-                while matches!(r, Ok(CeOutcome::Sliced(_))) && ch.ce.device_wait.as_ref().is_some_and(|w| t0.elapsed() < w.inline) {
+                while matches!(r, Ok(CeOutcome::OnDevice(_))) && ch.ce.device_wait.as_ref().is_some_and(|w| t0.elapsed() < w.inline) {
                     std::hint::spin_loop();
                     r = Self::launch_dma(&mut ch.ce, mem, root, data, now, fb_range, slice);
+                }
+                // The device lock is held here: only a short push is worth it, and only once.
+                if let Some(w) = &mut ch.ce.device_wait {
+                    w.inline = std::time::Duration::ZERO;
                 }
                 return match r.map_err(MethodError::Failed)? {
                     CeOutcome::Done(note) => {
@@ -4169,7 +4188,11 @@ impl Registry {
                     }
                     CeOutcome::Sliced(note) => {
                         CE_SLICES_PENDING.store(true, std::sync::atomic::Ordering::Release);
-                        if let (Some(_), Some(clock)) = (&ch.ce.device_wait, SLICE_CLOCK.get()) {
+                        Err(MethodError::Blocked(note))
+                    }
+                    CeOutcome::OnDevice(note) => {
+                        DEVICE_CE_WAITS.store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(clock) = SLICE_CLOCK.get() {
                             clock.unpark();
                         }
                         Err(MethodError::Blocked(note))
@@ -4357,7 +4380,7 @@ impl Registry {
                     crate::devce::Poll::Pending => {
                         let seq = w.seq;
                         c.device_wait = Some(w);
-                        return Ok(CeOutcome::Sliced(format!(
+                        return Ok(CeOutcome::OnDevice(format!(
                             "ce {what} of {bytes} bytes waits for device CE push {seq} [host]"
                         )));
                     }
@@ -4471,7 +4494,7 @@ impl Registry {
                         {
                             match e.submit(mem.fb, &ops) {
                                 Ok(seq) => {
-                                    let inline = e.inline();
+                                    let inline = e.inline(bytes);
                                     drop(e);
                                     c.device_wait = Some(DeviceWait {
                                         key,
@@ -4481,13 +4504,13 @@ impl Registry {
                                         engine,
                                         check,
                                     });
-                                    return Ok(CeOutcome::Sliced(format!(
+                                    return Ok(CeOutcome::OnDevice(format!(
                                         "ce {what} of {bytes} bytes submitted to the device CE as push {seq} ({} op(s)) [host]",
                                         ops.len()
                                     )));
                                 }
                                 Err(why) if why.contains("busy") => {
-                                    return Ok(CeOutcome::Sliced(format!(
+                                    return Ok(CeOutcome::OnDevice(format!(
                                         "ce {what} of {bytes} bytes waits for the device CE (busy) [host]"
                                     )));
                                 }
@@ -5600,7 +5623,7 @@ mod tests {
         let mut slices = 0;
         loop {
             match Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, zero).unwrap() {
-                CeOutcome::Sliced(_) => slices += 1,
+                CeOutcome::Sliced(_) | CeOutcome::OnDevice(_) => slices += 1,
                 CeOutcome::Done(note) => {
                     assert!(note.contains(&format!("memcopy {n} bytes")), "{note}");
                     break;
@@ -5674,7 +5697,7 @@ mod tests {
         }
         assert!(runs > 1, "the fill was not sliced");
         assert_eq!(reg.software_channel_idle(9), Some(true));
-        assert!(ce_slices_pending());
+        assert!(ce_work_pending());
         assert_eq!(sys.read_u32(0x4000_1004), Some(1));
         assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 1);
         assert_eq!(
@@ -5699,6 +5722,7 @@ mod tests {
         off: Option<String>,
         /// Whether a done push writes its bytes (off for the timing test's 1 GiB).
         execute: bool,
+        inline: std::time::Duration,
     }
 
     impl TestEngine {
@@ -5722,6 +5746,7 @@ mod tests {
                 submitted: 0,
                 off: None,
                 execute: true,
+                inline: std::time::Duration::ZERO,
             }))
         }
     }
@@ -5729,6 +5754,9 @@ mod tests {
     impl crate::devce::Engine for TestEngine {
         fn window(&self) -> crate::devce::Window {
             self.window.clone()
+        }
+        fn inline(&self, _: u64) -> std::time::Duration {
+            self.inline
         }
         fn submit(&mut self, _fb: &mut FakeFb, ops: &[crate::devce::Op]) -> Result<u32, String> {
             if let Some(w) = &self.off {
@@ -5854,6 +5882,30 @@ mod tests {
             fb.read_u64(0x30_0000 + (1 << 20) - 8).unwrap() as u32,
             0xAABB_CCDD
         );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// Only the doorbell that submits a push waits for it at once. A later look at the same push
+    /// is one poll and leaves the wait to the slice clock, which holds no device lock.
+    #[test]
+    fn a_push_is_waited_for_under_the_lock_only_once() {
+        let mut pb = physical_fill(0x30_0000, 1 << 18);
+        pb.extend(inc(0, 0x20, &[0]));
+        let (mut fb, sys, path, mut reg) = software_fixture("devce-inline", &pb);
+        reg.software_fb_range = Some((0, 64 << 20));
+        let engine = TestEngine::shared(48 << 20, u32::MAX, false);
+        engine.lock().unwrap().inline = std::time::Duration::from_millis(2);
+        fb.set_device_ce(Some(engine.clone()));
+        let mut look = || {
+            let mut gm = GpuMem { fb: &mut fb, sys: &sys };
+            reg.doorbell(&mut gm, 9);
+            let e = engine.lock().unwrap();
+            (e.submitted, e.polls)
+        };
+        let (submitted, first) = look();
+        assert!(submitted == 1 && first > 1, "{first}");
+        assert_eq!(look(), (1, first + 1));
+        assert_eq!(look(), (1, first + 2));
         std::fs::remove_file(path).ok();
     }
 
@@ -8168,7 +8220,7 @@ mod tests {
         let mut slices = 0;
         let note = loop {
             match Registry::launch_dma(&mut ce, &mut gm, root, 0x2582, 1, None, zero).unwrap() {
-                CeOutcome::Sliced(_) => slices += 1,
+                CeOutcome::Sliced(_) | CeOutcome::OnDevice(_) => slices += 1,
                 CeOutcome::Done(note) => break note,
             }
         };
@@ -8220,7 +8272,7 @@ mod tests {
         let second = std::time::Duration::from_secs(1);
         let note = match Registry::launch_dma(&mut ce, &mut gm, root, v, 1, None, second).unwrap() {
             CeOutcome::Done(note) => note,
-            CeOutcome::Sliced(s) => panic!("sliced: {s}"),
+            CeOutcome::Sliced(s) | CeOutcome::OnDevice(s) => panic!("sliced: {s}"),
         };
         assert!(note.contains("ce remap 60 bytes"), "{note}");
         let mut got = vec![0u8; (pitch_out * h) as usize];

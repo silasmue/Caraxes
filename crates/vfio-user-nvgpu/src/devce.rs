@@ -14,10 +14,11 @@
 //! transfer can leave the VM by construction; no guest method reaches the host, and the
 //! channel is not privileged.
 //!
-//! One push is outstanding at a time. The software CE waits up to [`INLINE`] for it, which
-//! is less than the CPU would take for the same bytes, and after that through the held
-//! replay (the `ce-slices` clock of main.rs). A push not done in [`TIMEOUT`] disables the
-//! engine for good: the transfer is redone on the CPU.
+//! One push is outstanding at a time. The software CE waits for a short one at once, up to
+//! [`INLINE`]. For any other the `ce-slices` clock of main.rs watches the push's semaphore
+//! ([`wait_done`]) without the device lock and then continues the channel through the held
+//! replay, so the guest's invalidates and doorbells do not wait for a fill. A push not done in
+//! [`TIMEOUT`] disables the engine for good: the transfer is redone on the CPU.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,9 +36,12 @@ pub type SharedEngine = Arc<Mutex<dyn Engine + Send>>;
 /// Transfers of at least this many bytes go to the device CE; smaller ones (page tables,
 /// semaphores) stay on the CPU, where the FB store's watches see every byte.
 pub const MIN_BYTES: u64 = 8 << 10;
-/// So long the software CE waits for a push at once. 2 MiB between RAM and VRAM take about
-/// 200 us.
-pub const INLINE: Duration = Duration::from_micros(300);
+/// So long the software CE waits, under the device lock, for a push of at most
+/// [`INLINE_BYTES`]. 2 MiB between RAM and VRAM take about 200 us, a fill of 64 MiB 1.4 ms.
+pub const INLINE: Duration = Duration::from_micros(40);
+pub const INLINE_BYTES: u64 = 256 << 10;
+/// [`wait_done`] looks away from other work of its thread for at most this long.
+const LOOK: Duration = Duration::from_millis(1);
 /// A push not done in this time disables the engine (a fault or a hang of its channel).
 pub const TIMEOUT: Duration = Duration::from_secs(2);
 /// At most this many copy or fill operations in one push.
@@ -107,6 +111,44 @@ pub enum Op {
     },
 }
 
+/// The running push as [`wait_done`] sees it: the semaphore's page in the private pages, and
+/// the value that ends the wait. One device per process.
+static RUNNING: Mutex<Option<(Page, u32)>> = Mutex::new(None);
+type Page = crate::hostmem::Window;
+
+fn running() -> std::sync::MutexGuard<'static, Option<(Page, u32)>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wait, without the device lock, until no push runs, until `other` work came up, or for
+/// [`LOOK`]. The pauses grow with the wait, so the end is seen within a sixteenth of it.
+pub fn wait_done(other: impl Fn() -> bool) {
+    // The lock is held for one read only: `DeviceCe::free` unmaps the page under it.
+    wait_for(other, || {
+        running().as_ref().is_none_or(|(page, seq)| {
+            let mut now = [0u8; 4];
+            page.read(page.offset, &mut now);
+            u32::from_le_bytes(now) == *seq
+        })
+    })
+}
+
+fn wait_for(other: impl Fn() -> bool, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    loop {
+        let done = done();
+        let waited = start.elapsed();
+        if done || waited >= LOOK || other() {
+            return;
+        }
+        if waited < Duration::from_micros(64) {
+            crate::nap::while_idle(&std::sync::atomic::AtomicU32::new(0), 0);
+        } else {
+            std::thread::sleep(waited / 16);
+        }
+    }
+}
+
 /// The state of a submitted push.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Poll {
@@ -124,8 +166,8 @@ pub trait Engine {
     fn poll(&mut self, fb: &mut FakeFb, seq: u32) -> Poll;
     /// Why the engine is off for good (a failed push, freed), if it is.
     fn off(&self) -> Option<String>;
-    /// How long to wait for a push at once.
-    fn inline(&self) -> Duration {
+    /// How long to wait at once for a push of `bytes`.
+    fn inline(&self, _bytes: u64) -> Duration {
         Duration::ZERO
     }
 }
@@ -579,6 +621,8 @@ impl DeviceCe {
         fb.write(at + USERD + USERD_GP_PUT, &0u32.to_le_bytes());
         fb.write(at + SEMAPHORE, &0u32.to_le_bytes());
         fb.flush();
+        // Without the mapping `wait_done` returns at once, and the clock polls under the lock.
+        *running() = hm.map_reservation(at + SEMAPHORE - g0, 0x1000).ok().map(|w| (w, 0));
         let window = Window {
             guest_base: g0,
             len,
@@ -639,6 +683,7 @@ impl DeviceCe {
     /// Free the host objects; the engine refuses every push afterwards.
     pub fn free(&mut self, hm: &mut HostMemory) -> String {
         self.off = Some("freed".into());
+        drop(running().take());
         let Some((h, map)) = self.doorbell.take() else {
             return "device CE already freed".into();
         };
@@ -715,6 +760,9 @@ impl Engine for DeviceCe {
         let Some((_, map)) = self.doorbell.as_ref() else {
             return Err("device CE freed".into());
         };
+        if let Some((_, seq)) = running().as_mut() {
+            *seq = self.seq;
+        }
         map.write_u32(DOORBELL_OFFSET, self.token);
         self.running = Some((self.seq, Instant::now()));
         self.pushes += 1;
@@ -771,8 +819,8 @@ impl Engine for DeviceCe {
         self.off.clone()
     }
 
-    fn inline(&self) -> Duration {
-        INLINE
+    fn inline(&self, bytes: u64) -> Duration {
+        if bytes <= INLINE_BYTES { INLINE } else { Duration::ZERO }
     }
 }
 
@@ -804,6 +852,22 @@ fn ram_window(pieces: &[(u64, u64)], first: u64) -> (Vec<Ram>, Vec<(u64, u64)>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wait outside the device lock ends with the push, with other work, or after `LOOK`.
+    #[test]
+    fn the_wait_for_a_push_ends_three_ways() {
+        let calls = std::cell::Cell::new(0);
+        let third = || calls.replace(calls.get() + 1) == 2;
+        wait_for(|| false, third);
+        assert_eq!(calls.replace(0), 3);
+        wait_for(third, || false);
+        assert_eq!(calls.get(), 3);
+        let t = Instant::now();
+        wait_for(|| false, || false);
+        assert!(t.elapsed() >= LOOK);
+        // No device CE: nothing to wait for.
+        wait_done(|| panic!("asked although nothing runs"));
+    }
 
     fn window(ram: &[Ram]) -> Window {
         Window { guest_base: 0, len: 96 << 20, dva: WINDOW_VA, ram: ram.into() }

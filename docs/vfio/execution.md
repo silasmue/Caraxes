@@ -597,6 +597,10 @@ clock's per-tick work takes the display engine's lock and never D.
   a third of it; the accesses waiting for D take it in the pause. A CE copy of 1 KiB or more
   that reads VRAM goes to the device CE (the CPU reads VRAM through BAR1 at about 10 MB/s;
   C81: 63512 CPU copies, 19.9 s); memsets and copies from guest RAM stay on the CPU.
+- A transfer on the device CE is waited for without D since 2026-12-24 (`devce::wait_done`): the
+  doorbell that submits it waits at most 40 us, and only for 256 KiB or less, then the slice clock
+  watches the push's semaphore through a mapping of its own and takes D once it is done. Before, every
+  look at a push held D for up to 300 us, and an invalidate of the guest waited for a whole fill.
 - What a run touches is checked and reported as ranges, not page by page: one contiguous VRAM
   range is one piece of a CE transfer, and the walk cache, the BAR1 pool and the BAR2 area are
   asked once per range (`fb.rs` `pages_in`).

@@ -2461,6 +2461,8 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             .spawn(move || {
                 let mut pace = vfio_user_nvgpu::channel::SlicePace::from_env();
                 vfio_user_nvgpu::channel::set_slice_clock();
+                // Its short waits end on time; without the right to ask, 50 us late.
+                let _ = vfio_user_nvgpu::poll::wake_promptly(std::time::Duration::from_micros(100));
                 // How long the last pass continued a run.
                 let mut took = None;
                 while !stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -2468,7 +2470,8 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                     // `SlicePace`). The flag is read once per pass: reading it takes it.
                     // A channel that waits for the shadow worker ends the pause.
                     std::thread::park_timeout(pace.pause(took.take()));
-                    if vfio_user_nvgpu::channel::ce_slices_pending() {
+                    // One that waits for the device's copy engine is waited for in there.
+                    if vfio_user_nvgpu::channel::ce_work_pending() {
                         let mut d = vfio_user_nvgpu::dlock::lock(&d, "software run continuation");
                         let t0 = std::time::Instant::now();
                         d.continue_ce_slices();

@@ -1698,6 +1698,9 @@ pub struct ShadowVas {
     bulk_on: bool,
     /// A deferred map or unmap was made since the last invalidate of the VAS.
     tlb_owed: bool,
+    /// Nobody reads the notes of [`Self::apply`]: its summary line is left out. The guest waits
+    /// for the plan, and the line took more than half of a small one (memory-free note).
+    pub quiet: bool,
     /// Empty region objects kept for reuse, by region VA (`pool_on`, on). Every one of them had all its runs unmapped by the RM without a failure.
     pool: BTreeMap<u64, Region>,
     pool_on: bool,
@@ -2005,6 +2008,7 @@ impl ShadowVas {
             defer_tlb: false,
             bulk_on: true,
             tlb_owed: false,
+            quiet: false,
             pool: BTreeMap::new(),
             pool_on: true,
             calls: RmCalls::default(),
@@ -3084,7 +3088,8 @@ impl ShadowVas {
     /// Sparse ranges (the module docs): the sparse objects that hold more than they may go
     /// before the units, the ones still missing are made after them, when the leaves the
     /// guest turned sparse are unmapped.
-    /// Returns `(changed, notes)`, the first note the one-line summary of the sync.
+    /// Returns `(changed, notes)`, the first note the one-line summary of the sync unless
+    /// [`Self::quiet`].
     pub fn apply<H: ShadowHost>(
         &mut self,
         hm: &std::sync::Mutex<H>,
@@ -3827,39 +3832,42 @@ impl ShadowVas {
             || sparse_note.is_some()
             || !plan.notes.is_empty()
             || !settle_notes.is_empty();
-        let mut out = vec![format!(
-            "shadow: sync {} leaves walked{} in {} unit(s), {} table read(s){} ({} set-A, {} set-B excluded, {} refused now) -> {n_unmap} unmapped, {n_leaves} mapped in {n_map} call(s), {n_fail} failed, {n_budget} over budget; mirrored {} leaves in {} RM mapping(s) ({} before), {} region object(s) + {} leaf object(s) + {} pooled; device live maps {}/{}; totals: {} maps ({} leaves), {} unmaps ({} partial, {} failed), {} map-failed, {} over budget, {} refused, {} region(s) refused; walk {} us, apply {us_apply} us{}, sync {us} us; {}{}; {}",
-            plan.walked,
-            if plan.full { " [full walk]" } else { "" },
-            plan.units.len(),
-            plan.reads,
-            if plan.truncated { " [TRUNCATED at a walk cap]" } else { "" },
-            plan.want,
-            plan.excluded,
-            plan.refused_now,
-            self.mapped.len(),
-            self.runs.len(),
-            live0,
-            self.regions.values().filter(|r| r.handle.is_some()).count(),
-            self.runs.values().filter(|r| r.own_object).count(),
-            self.pool.len(),
-            self.budget.live(),
-            self.budget.limit,
-            self.stats.maps,
-            self.stats.leaves_mapped,
-            self.stats.unmaps,
-            self.stats.partial_unmaps,
-            self.stats.unmap_failed,
-            self.stats.map_failed,
-            self.stats.over_budget,
-            self.stats.refused,
-            self.stats.regions_refused,
-            plan.walk_us,
-            if plan.queued_us > 0 { format!(" after {} us in the worker's queue", plan.queued_us) } else { String::new() },
-            self.calls.since(&calls0).line(),
-            if self.defer_tlb { " [TLB deferred]" } else { "" },
-            self.stats.extents(),
-        )];
+        let line = (!self.quiet).then(|| {
+            format!(
+                "shadow: sync {} leaves walked{} in {} unit(s), {} table read(s){} ({} set-A, {} set-B excluded, {} refused now) -> {n_unmap} unmapped, {n_leaves} mapped in {n_map} call(s), {n_fail} failed, {n_budget} over budget; mirrored {} leaves in {} RM mapping(s) ({} before), {} region object(s) + {} leaf object(s) + {} pooled; device live maps {}/{}; totals: {} maps ({} leaves), {} unmaps ({} partial, {} failed), {} map-failed, {} over budget, {} refused, {} region(s) refused; walk {} us, apply {us_apply} us{}, sync {us} us; {}{}; {}",
+                plan.walked,
+                if plan.full { " [full walk]" } else { "" },
+                plan.units.len(),
+                plan.reads,
+                if plan.truncated { " [TRUNCATED at a walk cap]" } else { "" },
+                plan.want,
+                plan.excluded,
+                plan.refused_now,
+                self.mapped.len(),
+                self.runs.len(),
+                live0,
+                self.regions.values().filter(|r| r.handle.is_some()).count(),
+                self.runs.values().filter(|r| r.own_object).count(),
+                self.pool.len(),
+                self.budget.live(),
+                self.budget.limit,
+                self.stats.maps,
+                self.stats.leaves_mapped,
+                self.stats.unmaps,
+                self.stats.partial_unmaps,
+                self.stats.unmap_failed,
+                self.stats.map_failed,
+                self.stats.over_budget,
+                self.stats.refused,
+                self.stats.regions_refused,
+                plan.walk_us,
+                if plan.queued_us > 0 { format!(" after {} us in the worker's queue", plan.queued_us) } else { String::new() },
+                self.calls.since(&calls0).line(),
+                if self.defer_tlb { " [TLB deferred]" } else { "" },
+                self.stats.extents(),
+            )
+        });
+        let mut out: Vec<String> = line.into_iter().collect();
         out.extend(plan.notes.iter().cloned());
         out.extend(settle_notes);
         out.extend(notes);

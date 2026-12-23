@@ -59,8 +59,9 @@ Beside it, managed memory:
 - Step 3 so far (2026-12-23, Linux only): in one run of the short CUDA tests the guest waits 0.66 to
   0.73 s for its 2,131 invalidates by default and 0.36 to 0.39 s with own page tables. Writing the
   tables and dropping the TLB takes 7 us of an invalidate, but the median wait is still above 100 us.
-  The evening's changes brought 64 MiB to 0.27 ms allocated and 0.38 ms freed on a busy host, with
-  `leandro_kvm` ([memory-free](research/memory-free-2026-12-23.md#the-same-evening)).
+  The night's changes brought an invalidate to 54 us (one page) and 109 us (32 pages), and 64 MiB to
+  0.17 ms allocated and 0.23 ms freed, with `leandro_kvm`
+  ([memory-free](research/memory-free-2026-12-23.md#the-night-after)).
 - Steps 1 and 2 need the card. The code of steps 2 to 6 can be written and unit-tested without it.
 - The goal for memory, 64 MiB allocated and freed in under 0.5 ms, needs steps 3, 4 and 7. The scrubbing
   of freed memory is solved ([4.4 ms before, 1.3 now](research/memory-free-2026-12-23.md)).
