@@ -69,6 +69,12 @@
 //!   run in it unmapped by the RM, goes on a bounded per-VAS free list instead of being
 //!   freed, and the next need of the same region and page class takes it back: two RM
 //!   calls fewer per churned region.
+//! - *Blocks.* Consecutive 2 MiB regions that one plan fills with video memory, each wholly
+//!   and with pages of one size, get one virtual object together, up to [`BLOCK_UNITS_MAX`]
+//!   regions, and one map per piece that is contiguous in the backing; units the guest
+//!   empties together go in one unmap, a block that loses its last leaf in one free. A
+//!   64 MiB allocation was 32 objects and 32 maps, its free 32 unmaps ([`ShadowVas::fill_blocks`]
+//!   and [`ShadowVas::empty_blocks`]; `CARAXES_SHADOW_BLOCKS=0` turns them off).
 //! - *Counted.* Every RM call of the shadow is counted by kind with its time ([`RmCalls`]),
 //!   per sync line and in the summary.
 //!
@@ -153,6 +159,10 @@ pub const CACHED_MAP_BUDGET: usize = 4 * DEFAULT_MAP_BUDGET;
 /// Empty region objects a shadow VAS keeps for reuse at most (each is a 2 MiB VA reservation
 /// with no mapping and no backing, freed with the VAS).
 pub const REGION_POOL_MAX: usize = 64;
+
+/// The most regions one block spans (128 MiB): bounds what one host RM call maps, and what is
+/// mapped again when a block has to go ([`ShadowVas::fill_blocks`]).
+pub const BLOCK_UNITS_MAX: usize = 64;
 
 /// Refused per-leaf objects in one region and sync after which the rest of the region's
 /// leaves are left unmapped in that sync (no split storm: before, a refused region object
@@ -710,12 +720,20 @@ struct SparseObj {
 /// A plain virtual object over exactly one coalesced run of leaves `[start, end)`, keyed by
 /// its start ([`ShadowVas::run_objs`]): what a region that holds sparse VA has instead of a
 /// region object. `runs` counts the RM mappings in it (a partial unmap splits the run; the
-/// object goes with its last piece).
+/// object goes with its last piece). One that spans several whole regions is a block
+/// ([`ShadowVas::fill_blocks`]): its regions have no region object, and it may hold more
+/// than one run.
 #[derive(Clone, Copy, Debug)]
 struct RunObj {
     end: u64,
     handle: u32,
     runs: usize,
+}
+
+impl RunObj {
+    fn is_block(&self, start: u64) -> bool {
+        self.end - start > REGION
+    }
 }
 
 /// One unit for [`ShadowVas::apply`] to work on: a plan's unit with everything it should
@@ -792,6 +810,12 @@ struct ToMap {
 /// kind, same backing handle and snoop, adjacent offsets, and inside one region (a run
 /// never crosses its 2 MiB virtual object). Returns index ranges into `items`.
 fn coalesce(items: &[ToMap]) -> Vec<std::ops::Range<usize>> {
+    coalesce_in(items, REGION)
+}
+
+/// [`coalesce`] for a virtual object of another size: a run never crosses a multiple of
+/// `bound` (a power of two).
+fn coalesce_in(items: &[ToMap], bound: u64) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < items.len() {
@@ -806,7 +830,7 @@ fn coalesce(items: &[ToMap]) -> Vec<std::ops::Range<usize>> {
                 && n.h_mem == p.h_mem
                 && n.snoop == p.snoop
                 && n.off == p.off + p.leaf.size
-                && n.va & !(REGION - 1) == items[i].va & !(REGION - 1);
+                && n.va & !(bound - 1) == items[i].va & !(bound - 1);
             if !ok {
                 break;
             }
@@ -935,6 +959,12 @@ pub struct ShadowStats {
     pub regions_freed: u64,
     pub regions_refused: u64,
     pub leaf_objects: u64,
+    /// Blocks made ([`ShadowVas::fill_blocks`]), the regions they span, blocks freed whole when the
+    /// guest emptied them, and blocks taken apart (their other leaves mapped again).
+    pub blocks: u64,
+    pub block_units: u64,
+    pub blocks_emptied: u64,
+    pub blocks_broken: u64,
     /// Region objects freed whole with their mappings, and the runs they held.
     pub bulk_frees: u64,
     pub bulk_runs: u64,
@@ -1110,6 +1140,11 @@ pub fn sys_cache_enabled() -> bool {
 /// mapping per page.
 fn cached_gather_enabled() -> bool {
     std::env::var("CARAXES_CACHED_GATHER").as_deref() != Ok("0")
+}
+
+/// Whether consecutive regions share one virtual object ([`ShadowVas::fill_blocks`]).
+fn blocks_enabled() -> bool {
+    std::env::var("CARAXES_SHADOW_BLOCKS").as_deref() != Ok("0")
 }
 
 /// Device-wide, since the start: the RM map calls asked GPU cacheable that the host accepted,
@@ -1624,6 +1659,11 @@ pub struct ShadowVas {
     gather_holds: Vec<u32>,
     /// Live run objects by start VA ([`RunObj`]).
     run_objs: BTreeMap<u64, RunObj>,
+    /// Consecutive regions share one object ([`Self::fill_blocks`]).
+    blocks_on: bool,
+    /// Leaves of a block that went with a run the RM would not split, in regions the unmap was
+    /// not for: mapped again in the same sync ([`Self::unmap_piece`]).
+    lost: Vec<ToMap>,
     /// The 2 MiB regions that have held sparse VA since the VAS was made, at most
     /// [`SPARSE_UNITS_MAX`]: they never get a region object again, so a sparse entry that
     /// comes and goes (a Windows process writes one 64 KiB PTE three times in half a
@@ -1892,6 +1932,8 @@ impl ShadowVas {
             sparse_stats: SparseStats::default(),
             gather_holds: Vec::new(),
             run_objs: BTreeMap::new(),
+            blocks_on: blocks_enabled(),
+            lost: Vec::new(),
             sparse_units: BTreeSet::new(),
             zcull: crate::zcull::Leases::default(),
             zcull_notes: Vec::new(),
@@ -2495,7 +2537,16 @@ impl ShadowVas {
             self.stats.unmap_failed += 1;
             if !whole {
                 // The RM refused the split: take the whole run down; the caller maps its
-                // other leaves again.
+                // other leaves again. A block's run reaches into regions the caller does not
+                // work on: their leaves are kept in `lost` for it.
+                let (first, last) = (s & !(REGION - 1), (e - 1) & !(REGION - 1));
+                let others: Vec<ToMap> = self
+                    .mapped
+                    .range(run_va..run_end)
+                    .filter(|(va, _)| !(first..=last).contains(&(**va & !(REGION - 1))))
+                    .filter_map(|(va, m)| self.stored(*va, m))
+                    .collect();
+                self.lost.extend(others);
                 self.zcull_before_unmap(&*hm, run_va, run_end);
                 let st2 = self.rm_unmap(&*hm, &run, run_va, run.size);
                 if st2 != sys::NV_OK {
@@ -2658,6 +2709,141 @@ impl ShadowVas {
         made
     }
 
+    /// What the plan empties of the blocks, before the units one by one: a block whose last
+    /// leaves go is freed whole (one `RM_FREE`, as [`Self::free_region_whole`]), else each
+    /// contiguous piece that goes is one unmap. A block the plan's set B reaches into is taken
+    /// apart first: the host RM builds its own buffers there, and an object in the way would
+    /// refuse them. Returns the leaves unmapped, and the ones to map again.
+    fn empty_blocks<H: ShadowHost>(&mut self, h: &mut H, plan: &Plan) -> (usize, Vec<ToMap>) {
+        let (mut n, mut again) = (0, Vec::new());
+        let empty: BTreeSet<u64> = plan.units.iter().filter(|(_, w)| w.is_empty()).map(|(u, _)| *u).collect();
+        let blocks: Vec<(u64, u64)> =
+            self.run_objs.iter().filter(|(lo, o)| o.is_block(**lo)).map(|(lo, o)| (*lo, o.end)).collect();
+        for (lo, end) in blocks {
+            if plan.exclude.iter().any(|(a, b)| *a < end && *b > lo) {
+                let lost = self.free_run_obj_whole(h, lo, true);
+                n += lost.len();
+                self.stats.blocks_broken += 1;
+                again.extend(lost);
+                continue;
+            }
+            if empty.range(lo..end).next().is_none() {
+                continue;
+            }
+            let goes = |va: &u64| empty.contains(&(va & !(REGION - 1)));
+            let (gone, kept): (Vec<u64>, Vec<u64>) = self.mapped.range(lo..end).map(|(va, _)| *va).partition(goes);
+            n += gone.len();
+            if kept.is_empty() {
+                self.free_run_obj_whole(h, lo, false);
+                self.stats.blocks_emptied += 1;
+            } else {
+                self.unmap_leaves(h, &gone);
+                again.append(&mut self.lost);
+            }
+        }
+        (n, again)
+    }
+
+    /// Whether the plan fills the free region `u` wholly with uncached video memory in pages
+    /// of one size, and nothing else has a say in it: `Some(page size)`.
+    fn block_unit(&self, u: u64, want: &[ToMap], exclude: &[(u64, u64)]) -> Option<u64> {
+        let size = want.first()?.leaf.size;
+        let mut at = u;
+        for m in want {
+            if m.va != at || m.leaf.size != size || m.cached || m.snoop || !matches!(m.leaf.target, Target::Fb(_)) {
+                return None;
+            }
+            at += size;
+        }
+        let end = u + REGION;
+        (at == end
+            && !self.regions.contains_key(&u)
+            && self.mapped.range(u..end).next().is_none()
+            && self.failed.range(u..end).next().is_none()
+            && self.run_objs.range(..end).next_back().is_none_or(|(_, o)| o.end <= u)
+            && !self.touches_sparse(u)
+            && !exclude.iter().any(|(lo, hi)| u < *hi && end > *lo))
+        .then_some(size)
+    }
+
+    /// Consecutive regions the plan fills, two or more of them with pages of one size
+    /// ([`Self::block_unit`]): one virtual object over all of them (a [`RunObj`]) and one map
+    /// per piece that is contiguous in the backing. What the host refuses is left to the units
+    /// one by one. A leaf the guest later maps into a hole of a block goes into the block's
+    /// object ([`Self::by_container`]). Returns the maps made and their leaves.
+    fn fill_blocks<H: ShadowHost>(
+        &mut self,
+        h: &mut H,
+        plan: &Plan,
+        audit_left: &mut usize,
+        notes: &mut Vec<String>,
+        descs: &[(u32, u64, u64)],
+    ) -> (usize, usize) {
+        let (mut n_map, mut n_leaves) = (0, 0);
+        let mut i = 0;
+        while i < plan.units.len() {
+            let (u, want) = &plan.units[i];
+            let Some(size) = self.block_unit(*u, want, &plan.exclude) else {
+                i += 1;
+                continue;
+            };
+            let mut j = i + 1;
+            while j < plan.units.len()
+                && j - i < BLOCK_UNITS_MAX
+                && plan.units[j].0 == u + (j - i) as u64 * REGION
+                && self.block_unit(plan.units[j].0, &plan.units[j].1, &plan.exclude) == Some(size)
+            {
+                j += 1;
+            }
+            let units = &plan.units[i..j];
+            i = j;
+            let (lo, hi) = (*u, u + units.len() as u64 * REGION);
+            let items: Vec<ToMap> = units.iter().flat_map(|(_, w)| w.iter().copied()).collect();
+            let runs = coalesce_in(&items, 1 << 63);
+            if units.len() < 2 || self.budget.live() + runs.len() > self.budget.limit {
+                continue;
+            }
+            // Emptied region objects kept for reuse hold this VA.
+            let pooled: Vec<u64> = self.pool.range(lo..hi).map(|(rv, _)| *rv).collect();
+            for rv in pooled {
+                if let Some(hd) = self.pool.remove(&rv).and_then(|r| r.handle) {
+                    self.free_virtual(h, hd);
+                    self.stats.regions_freed += 1;
+                }
+            }
+            self.fence_carve(h, lo, hi);
+            let t = Instant::now();
+            let r = h.alloc_virtual_fixed(self.vas, lo, hi - lo, Some(size), false);
+            self.calls.add(Call::ObjectAlloc, t);
+            let Ok(hd) = r else {
+                self.fence_back_range(h, lo, hi);
+                continue;
+            };
+            let mut made = 0;
+            for r in runs {
+                let piece = &items[r];
+                let (p0, len) = (piece[0], piece.len() as u64 * size);
+                if self.rm_map(&*h, hd, &p0, len) != sys::NV_OK {
+                    break;
+                }
+                self.record_run(p0.va, len, hd, p0.h_mem, false, piece, descs);
+                self.audit(&*h, &p0, audit_left, notes);
+                made += 1;
+                n_leaves += piece.len();
+            }
+            n_map += made;
+            if made == 0 {
+                self.free_virtual(h, hd);
+                self.fence_back_range(h, lo, hi);
+                continue;
+            }
+            self.run_objs.insert(lo, RunObj { end: hi, handle: hd, runs: made });
+            self.stats.blocks += 1;
+            self.stats.block_units += units.len() as u64;
+        }
+        (n_map, n_leaves)
+    }
+
     /// Apply a [`Plan`]: per unit, unmap what the guest removed or changed, drop a region
     /// object of the wrong class, and map what is new, coalesced into runs. The host RM lock
     /// is taken per unit, so a long plan never holds it for more than one unit's RM calls.
@@ -2760,7 +2946,8 @@ impl ShadowVas {
                     // A run object the same way (part of its run turned sparse).
                     let before = self.run_objs.range(..a).next_back().filter(|(_, o)| o.end > a);
                     let objs = before.into_iter().chain(self.run_objs.range(a..b));
-                    let units: BTreeSet<u64> = regions.chain(objs.map(|(lo, _)| *lo & !(REGION - 1))).collect();
+                    let units: BTreeSet<u64> =
+                        regions.chain(objs.map(|(lo, _)| a.max(*lo) & !(REGION - 1))).collect();
                     for unit in units.into_iter().filter(|u| !pending.contains(u)) {
                         work.push_back(Work {
                             unit,
@@ -2770,6 +2957,18 @@ impl ShadowVas {
                     }
                 }
             }
+        }
+        if self.run_objs.iter().any(|(lo, o)| o.is_block(*lo)) {
+            let mut h = hm.lock().unwrap();
+            let (n, again) = self.empty_blocks(&mut *h, plan);
+            n_unmap += n;
+            Self::map_again(again, &pending, &mut work);
+        }
+        if self.blocks_on && self.coalesce && plan.units.len() > 1 {
+            let mut h = hm.lock().unwrap();
+            let (m, l) = self.fill_blocks(&mut *h, plan, &mut audit_left, &mut notes, descs);
+            n_map += m;
+            n_leaves += l;
         }
         while let Some(Work { unit: u, want: want_v, full }) = work.pop_front() {
             if full {
@@ -2829,6 +3028,7 @@ impl ShadowVas {
             let unmap_failed0 = self.stats.unmap_failed;
             n_unmap += unmap.len();
             self.unmap_leaves(&mut *h, &unmap);
+            Self::map_again(std::mem::take(&mut self.lost), &pending, &mut work);
             // A sparse range arrived in a region that has a region object: the object is
             // freed with the leaves still mapped in it, and they are mapped again below in
             // per-leaf objects. They are unmapped from here until then; the time is counted.
@@ -2853,9 +3053,15 @@ impl ShadowVas {
             // still mapped in it, and those leaves are mapped again below, around the VA.
             for lo in over_sparse {
                 let t = converting.map_or_else(Instant::now, |(t, _)| t);
-                let kept = self.free_run_obj_whole(&mut *h, lo, !full);
+                let block = self.run_objs.get(&lo).is_some_and(|o| o.is_block(lo));
+                let kept = self.free_run_obj_whole(&mut *h, lo, !full || block);
                 converting = Some((t, converting.map_or(0, |(_, n)| n) + kept.len() as u64));
-                for m in kept {
+                self.stats.blocks_broken += u64::from(block);
+                // A block's leaves in other units are mapped again there.
+                let (mine, others): (Vec<ToMap>, Vec<ToMap>) =
+                    kept.into_iter().partition(|m| m.va & !(REGION - 1) == u);
+                Self::map_again(others, &pending, &mut work);
+                for m in mine {
                     want.entry(m.va).or_insert(m);
                 }
             }
@@ -2923,6 +3129,7 @@ impl ShadowVas {
                     for piece in pieces {
                         let p0 = piece[0];
                         let len: u64 = piece.iter().map(|m| m.leaf.size).sum();
+                        let mut unfit = false;
                         let refused = if exhausted.is_some() {
                             Some("the host is out of memory".to_string())
                         } else if self.budget.live() >= self.budget.limit {
@@ -2932,6 +3139,11 @@ impl ShadowVas {
                             if crate::hostfloor::is_exhaustion(st) {
                                 exhausted = Some(st);
                             }
+                            // A block does not take the leaf (another page size): it is taken
+                            // apart, and the leaf gets an object of its own.
+                            unfit = st != sys::NV_OK
+                                && exhausted.is_none()
+                                && self.run_objs.get(&olo).is_some_and(|o| o.is_block(olo));
                             (st != sys::NV_OK).then(|| format!("the host refused the map {st:#x}"))
                         };
                         let Some(why) = refused else {
@@ -2948,7 +3160,7 @@ impl ShadowVas {
                             }
                             continue;
                         };
-                        if !in_sparse {
+                        if !in_sparse && !unfit {
                             // A plain object: the leaves fail as anywhere else.
                             self.stats.map_failed += piece.len() as u64;
                             n_fail += piece.len();
@@ -2968,19 +3180,27 @@ impl ShadowVas {
                         // Unmapped, the leaf's VA would read zero in its object: the object
                         // goes (its sparse VA is made again after the units), and its leaves
                         // and this one are mapped outside it.
-                        let lost = self.free_sparse_whole(&mut *h, olo, true);
+                        let lost = match in_sparse {
+                            true => self.free_sparse_whole(&mut *h, olo, true),
+                            false => self.free_run_obj_whole(&mut *h, olo, true),
+                        };
                         n_unmap += lost.len();
-                        sp.freed += 1;
-                        sp.cut += 1;
-                        sp.cut_leaves += lost.len() as u64;
-                        self.sparse_stats.cut += 1;
-                        self.sparse_stats.cut_leaves += lost.len() as u64;
-                        self.sparse_todo = true;
+                        if in_sparse {
+                            sp.freed += 1;
+                            sp.cut += 1;
+                            sp.cut_leaves += lost.len() as u64;
+                            self.sparse_stats.cut += 1;
+                            self.sparse_stats.cut_leaves += lost.len() as u64;
+                            self.sparse_todo = true;
+                        } else {
+                            self.stats.blocks_broken += 1;
+                        }
                         if logged < LOG_PER_SYNC {
                             logged += 1;
                             notes.push(format!(
-                                "shadow: sparse: leaf va {:#x} size {len:#x} not mapped into the sparse object at {olo:#x}: {why}; the object is freed and made again around it, {} leaf/leaves of it mapped again [host]",
+                                "shadow: leaf va {:#x} size {len:#x} not mapped into the {} at {olo:#x}: {why}; the object is freed, {} leaf/leaves of it mapped again [host]",
                                 p0.va,
+                                if in_sparse { "sparse object" } else { "block" },
                                 lost.len()
                             ));
                         }
@@ -3550,7 +3770,7 @@ impl ShadowVas {
     pub fn summary(&self) -> String {
         let s = &self.stats;
         format!(
-            "{} syncs ({} skipped clean, {} full walks, {} with tables in guest sysmem re-read ({} node(s)), {} table reads, {} units diffed; max {} us, total {} ms), {} maps ({} leaves), {} unmaps ({} partial, {} failed), {} map-failed, {} over budget, {} left unmapped on an exhausted host in {} sync(s), {} refused by the filter, {} region objects ({} freed, {} of them whole with {} mappings, {} refused, {} pooled), {} per-leaf objects, {} gather descriptor(s) for {} leaves ({} refused, {} live); {} leaves in {} RM mappings at the end; {}; TLB invalidation {}{}; {}",
+            "{} syncs ({} skipped clean, {} full walks, {} with tables in guest sysmem re-read ({} node(s)), {} table reads, {} units diffed; max {} us, total {} ms), {} maps ({} leaves), {} unmaps ({} partial, {} failed), {} map-failed, {} over budget, {} left unmapped on an exhausted host in {} sync(s), {} refused by the filter, {} region objects ({} freed, {} of them whole with {} mappings, {} refused, {} pooled), {} per-leaf objects, {} block(s) over {} regions ({} emptied whole, {} taken apart), {} gather descriptor(s) for {} leaves ({} refused, {} live); {} leaves in {} RM mappings at the end; {}; TLB invalidation {}{}; {}",
             s.syncs,
             s.skipped,
             s.full_walks,
@@ -3577,6 +3797,10 @@ impl ShadowVas {
             s.regions_refused,
             self.pool.len(),
             s.leaf_objects,
+            s.blocks,
+            s.block_units,
+            s.blocks_emptied,
+            s.blocks_broken,
             s.gathers,
             s.gathered_leaves,
             s.gathers_refused,
@@ -4547,6 +4771,8 @@ mod tests {
     fn a_pool_rediff_touches_only_the_region_of_the_moved_page() {
         let host = Mutex::new(FakeHost::default());
         let mut s = sv(false, true);
+        // A region of its own each (a block of both: see the tests of the blocks).
+        s.blocks_on = false;
         let (a, b) = (0x20_0000u64, 0x40_0000u64);
         let (pa, pb) = (BASE + 0x20_0000, BASE + 0x40_0000);
         s.apply(&host, &plan_of(&[(a, pa, REGION, 6), (b, pb, REGION, 6)], &[]), &[]);
@@ -6348,6 +6574,9 @@ mod tests {
         hot: BTreeSet<u32>,
         bound: std::cell::Cell<Option<(u64, u64)>>,
         refuse_splits: bool,
+        /// A map in pages of another size than the object was made for is refused.
+        one_size: bool,
+        sizes: BTreeMap<u32, u32>,
     }
 
     impl PageHost {
@@ -6395,15 +6624,22 @@ mod tests {
     }
 
     impl ShadowHost for PageHost {
-        fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, _p: Option<u64>, _f: bool) -> Result<u32, u32> {
-            self.object(va, va + size, false)
+        fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, p: Option<u64>, _f: bool) -> Result<u32, u32> {
+            let h = self.object(va, va + size, false)?;
+            if let Some(p) = p {
+                self.sizes.insert(h, page_size_flag(p));
+            }
+            Ok(h)
         }
         fn alloc_sparse_fixed(&mut self, _vas: u32, va: u64, size: u64) -> Result<u32, u32> {
             self.object(va, va + size, true)
         }
         #[allow(clippy::too_many_arguments)]
-        fn map_dma_fixed(&self, h_dma: u32, h_mem: u32, off: u64, len: u64, va: u64, _ps: u32, _s: bool, _k: Option<u8>, _d: bool, cache: bool) -> u32 {
+        fn map_dma_fixed(&self, h_dma: u32, h_mem: u32, off: u64, len: u64, va: u64, ps: u32, _s: bool, _k: Option<u8>, _d: bool, cache: bool) -> u32 {
             let (lo, hi, _) = self.objects[&h_dma];
+            if self.one_size && self.sizes.get(&h_dma).is_some_and(|p| *p != ps) {
+                return 0x1f;
+            }
             assert!(va >= lo && va + len <= hi, "map [{va:#x}, {:#x}) outside its object", va + len);
             let map = self.handle();
             for at in (0..len).step_by(0x1000) {
@@ -6569,6 +6805,226 @@ mod tests {
             assert!(h.objects.is_empty() && h.gathers.is_empty() && h.pages.borrow().is_empty() && h.bound.get().is_none());
         }
         assert!(binds > 0 && taken > 0, "{binds} binds, {taken} taken back before an unmap");
+    }
+
+    /// `n` units from `u` on, each filled with video memory from `pa` on in pages of `size`.
+    fn filled(u: u64, n: u64, pa: u64, size: u64) -> Vec<(u64, u64, u64, u8)> {
+        (0..n * REGION / size).map(|i| (u + i * size, pa + i * size, size, 6)).collect()
+    }
+
+    /// A 64 MiB allocation is one virtual object and one map, its free one call; with the
+    /// switch off 32 objects, 32 maps and 32 unmaps, as before.
+    #[test]
+    fn consecutive_regions_share_one_object_and_one_map() {
+        let (u, n) = (0x40_0000_0000u64, 32u64);
+        let units: Vec<u64> = (0..n).map(|i| u + i * REGION).collect();
+        for size in [REGION, 0x1_0000, 0x1000] {
+            for on in [true, false] {
+                let host = Mutex::new(FakeHost::default());
+                let mut s = sv(false, true);
+                s.blocks_on = on;
+                s.apply(&host, &plan_of(&filled(u, n, BASE, size), &[]), &[]);
+                let want = if on { 1 } else { n };
+                assert_eq!((s.calls.count(Call::ObjectAlloc), s.calls.count(Call::Map)), (want, want), "{size:#x} {on}");
+                assert!(s.covered(u, u + n * REGION).is_ok());
+                // The same plan again changes nothing.
+                assert!(!s.apply(&host, &plan_of(&filled(u, n, BASE, size), &[]), &[]).0);
+                s.apply(&host, &plan_of(&[], &units), &[]);
+                let (unmaps, frees) = (s.calls.count(Call::Unmap), s.calls.count(Call::ObjectFree));
+                assert_eq!((unmaps, frees), if on { (0, 1) } else { (n, 0) }, "{size:#x} {on}");
+                assert_eq!((s.mapped_leaves(), s.live_maps(), s.run_objs.len()), (0, 0, 0));
+                assert_eq!(s.stats.blocks_emptied, u64::from(on));
+            }
+        }
+    }
+
+    /// Backing in pieces: one object, a map per piece. Units of other page sizes, with a gap,
+    /// with guest RAM in them or under set B are no part of a block, a single one is none.
+    #[test]
+    fn a_block_needs_whole_units_of_one_kind_beside_each_other() {
+        let u = 0x40_0000_0000u64;
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        let mut l = filled(u, 3, BASE, REGION);
+        l.extend(filled(u + 3 * REGION, 5, BASE + (64 << 20), REGION));
+        s.apply(&host, &plan_of(&l, &[]), &[]);
+        assert_eq!((s.calls.count(Call::ObjectAlloc), s.calls.count(Call::Map)), (1, 2));
+        assert_eq!((s.stats.blocks, s.stats.block_units), (1, 8));
+
+        let blocks = |l: &[(u64, u64, u64, u8)], exclude: &[(u64, u64)], sys: Option<usize>| {
+            let mut s = sv(false, true);
+            let mut p = plan_of(l, &[]);
+            p.exclude = exclude.to_vec();
+            if let Some(i) = sys {
+                p.units[i].1[0].leaf.target = Target::Sys(0x20_0000);
+                p.units[i].1[0].snoop = true;
+            }
+            s.apply(&Mutex::new(FakeHost::default()), &p, &[]);
+            assert_eq!(s.mapped_leaves(), l.len());
+            (s.stats.blocks, s.stats.block_units)
+        };
+        assert_eq!(blocks(&filled(u, 1, BASE, REGION), &[], None), (0, 0));
+        let mut mixed = filled(u, 2, BASE, REGION);
+        mixed.extend(filled(u + 2 * REGION, 2, BASE + 2 * REGION, 0x1_0000));
+        assert_eq!(blocks(&mixed, &[], None), (2, 4));
+        let mut gap = filled(u, 4, BASE, 0x1_0000);
+        gap.remove(40);
+        assert_eq!(blocks(&gap, &[], None), (1, 2));
+        assert_eq!(blocks(&filled(u, 5, BASE, REGION), &[], Some(2)), (2, 4));
+        // Set B beside the leaves of a unit: they are the plan's, the unit gets no object.
+        let mut b = filled(u, 4, BASE, 0x1_0000);
+        b.remove(0);
+        assert_eq!(blocks(&b, &[(u, u + 0x1000)], None), (1, 3));
+        let long = BLOCK_UNITS_MAX as u64;
+        assert_eq!(blocks(&filled(u, 2 * long + 1, BASE, REGION), &[], None), (2, 2 * long));
+    }
+
+    /// Part of a block goes: one unmap, and the rest is never unmapped. New leaves in the hole
+    /// go into the block's object, in pages of any size the host takes there.
+    #[test]
+    fn a_hole_in_a_block_is_filled_without_touching_the_rest() {
+        let u = 0x40_0000_0000u64;
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        s.apply(&host, &plan_of(&filled(u, 8, BASE, REGION), &[]), &[]);
+        s.apply(&host, &plan_of(&[], &[u + 2 * REGION, u + 3 * REGION, u + 4 * REGION]), &[]);
+        assert_eq!(host.lock().unwrap().calls(Call::Unmap), vec![Seen { call: Call::Unmap, va: u + 2 * REGION, len: 3 * REGION, defer: false }]);
+        assert_eq!(s.live_maps(), 2);
+        s.apply(&host, &plan_of(&filled(u + 3 * REGION, 1, BASE + (64 << 20), 0x1_0000), &[]), &[]);
+        s.apply(&host, &plan_of(&filled(u + 4 * REGION, 1, BASE + (80 << 20), REGION), &[]), &[]);
+        assert_eq!((s.calls.count(Call::ObjectAlloc), s.calls.count(Call::Unmap), s.calls.count(Call::ObjectFree)), (1, 1, 0));
+        assert_eq!(s.run_objs[&u].runs, 4);
+        assert_eq!(s.covered(u + 2 * REGION, u + 3 * REGION), Err(u + 2 * REGION));
+        assert!(s.covered(u + 3 * REGION, u + 8 * REGION).is_ok());
+        while !s.teardown_step(&host) {}
+        let h = host.lock().unwrap();
+        assert!(h.objects.is_empty() && h.live.borrow().is_empty());
+    }
+
+    /// A leaf the block's object does not take, and a set-B range that reaches into a block,
+    /// take the block apart: its other leaves are mapped again in the same sync.
+    #[test]
+    fn a_block_in_the_way_is_taken_apart() {
+        let u = 0x40_0000_0000u64;
+        let hole = u + 2 * REGION;
+        for set_b in [false, true] {
+            let host = Mutex::new(PageHost { one_size: true, ..Default::default() });
+            let mut s = sv(false, true);
+            s.apply(&host, &plan_of(&filled(u, 5, BASE, REGION), &[]), &[]);
+            let mut p = plan_of(&filled(hole, 1, BASE + (64 << 20), 0x1000), &[]);
+            if set_b {
+                p.units[0].1.remove(7);
+                p.exclude = vec![(hole + 0x7000, hole + 0x8000)];
+            }
+            s.apply(&host, &p, &[]);
+            assert_eq!((s.stats.blocks_broken, s.run_objs.len()), (1, 0));
+            assert_eq!(s.mapped_leaves(), 4 + 512 - usize::from(set_b));
+            let h = host.lock().unwrap();
+            assert_eq!(h.pages.borrow().len(), 5 * 512 - usize::from(set_b));
+            if set_b {
+                assert!(h.objects.values().all(|(lo, hi, _)| *hi <= hole + 0x7000 || *lo >= hole + 0x8000));
+            }
+        }
+    }
+
+    /// Filled, emptied and replaced units, holes in small pages, sparse VA and set-B ranges at
+    /// random: after every sync the host maps each page as the guest has it, whether it takes
+    /// any page size in a block or only one, and whether it splits a map or not.
+    #[test]
+    fn random_changes_keep_blocks_consistent() {
+        const N: u64 = 12;
+        let (mut blocks, mut broken, mut emptied) = (0, 0, 0);
+        for seed in 1..=16u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            let one_size = seed % 2 == 0;
+            let host = Mutex::new(PageHost { refuse_splits: seed % 3 == 0, one_size, ..Default::default() });
+            let mut s = sv(seed % 5 == 0, seed % 4 != 0);
+            s.bulk_on = seed % 3 != 1;
+            // Leaves by VA: (offset, size). Sparse units. Set-B ranges.
+            let mut guest: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+            let (mut sparse, mut sent): (BTreeSet<u64>, Vec<(u64, u64)>) = Default::default();
+            let mut set_b: Vec<(u64, u64)> = Vec::new();
+            for step in 0..80 {
+                let before = guest.clone();
+                let mut units: BTreeSet<u64> = BTreeSet::new();
+                for _ in 0..=rnd(2) {
+                    let first = rnd(N);
+                    let n = (1 + rnd(8)).min(N - first);
+                    let pa = rnd(1 << 10) * REGION;
+                    let size = [REGION, REGION, 0x1_0000, 0x1000][rnd(4) as usize];
+                    let what = rnd(8);
+                    for i in 0..n {
+                        let u = (first + i) * REGION;
+                        guest.retain(|va, _| va & !(REGION - 1) != u);
+                        sparse.remove(&u);
+                        match what {
+                            0..=1 => {}
+                            2 if !one_size => drop(sparse.insert(u)),
+                            _ => {
+                                // Half of the time the backing breaks in the middle.
+                                let at = pa + i * REGION + if what > 5 && i > n / 2 { 64 << 20 } else { 0 };
+                                for k in (0..REGION / size).filter(|k| what != 4 || k % 9 != 5) {
+                                    guest.insert(u + k * size, (at + k * size, size));
+                                }
+                            }
+                        }
+                    }
+                }
+                if rnd(6) == 0 {
+                    // The leaves under the old and the new range change hands.
+                    units.extend(set_b.iter().map(|(a, _)| a & !(REGION - 1)));
+                    let a = rnd(N * 32) * 0x1_0000;
+                    set_b = if rnd(2) == 0 { vec![(a, a + 0x1_0000)] } else { Vec::new() };
+                    units.extend(set_b.iter().map(|(a, _)| a & !(REGION - 1)));
+                }
+                let free = |va: u64, size: u64| !set_b.iter().any(|(a, b)| va < *b && va + size > *a);
+                units.extend((0..N).map(|i| i * REGION).filter(|u| {
+                    let of = |g: &BTreeMap<u64, (u64, u64)>| g.range(*u..*u + REGION).map(|(v, l)| (*v, *l)).collect::<Vec<_>>();
+                    of(&before) != of(&guest)
+                }));
+                let leaves: Vec<(u64, u64, u64, u8)> = guest
+                    .iter()
+                    .filter(|(va, (_, size))| units.contains(&(**va & !(REGION - 1))) && free(**va, *size))
+                    .map(|(va, (off, size))| (*va, BASE + off, *size, 6))
+                    .collect();
+                let mut plan = plan_of(&leaves, &units.into_iter().collect::<Vec<_>>());
+                plan.exclude = set_b.clone();
+                let now = subtract(
+                    &crate::ptcache::merge_ranges(sparse.iter().map(|u| (*u, u + REGION)).collect()),
+                    &set_b,
+                );
+                plan.sparse = (now != sent).then(|| now.clone());
+                sent = now;
+                s.apply(&host, &plan, &[]);
+                if s.sparse_todo {
+                    s.apply(&host, &Plan { exclude: set_b.clone(), ..Default::default() }, &[]);
+                }
+                let h = host.lock().unwrap();
+                let pages = h.pages.borrow();
+                let mut want: BTreeMap<u64, u64> = BTreeMap::new();
+                for (va, (off, size)) in guest.iter().filter(|(va, (_, size))| free(**va, *size)) {
+                    want.extend((0..*size).step_by(0x1000).map(|k| (va + k, off + k)));
+                }
+                let have: BTreeMap<u64, u64> = pages.iter().map(|(va, m)| (*va, m.2)).collect();
+                if let Some(va) = (0..N * 512).map(|p| p << 12).find(|va| want.get(va) != have.get(va)) {
+                    panic!("seed {seed} step {step} va {va:#x}: guest {:x?}, host {:x?}", want.get(&va), have.get(&va));
+                }
+                assert_eq!(s.budget.live(), s.live_maps(), "seed {seed} step {step}");
+            }
+            blocks += s.stats.blocks;
+            broken += s.stats.blocks_broken;
+            emptied += s.stats.blocks_emptied;
+            while !s.teardown_step(&host) {}
+            let h = host.lock().unwrap();
+            assert!(h.objects.is_empty() && h.pages.borrow().is_empty());
+        }
+        assert!(blocks > 100 && broken > 10 && emptied > 10, "{blocks} blocks, {broken} taken apart, {emptied} emptied");
     }
 
     /// Three VA spaces over the same 1024 guest pages, all cacheable, in 4 KiB leaves and
