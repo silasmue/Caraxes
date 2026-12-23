@@ -1538,6 +1538,9 @@ impl IntrPage {
                     if newly != 0 {
                         raise_msi = true;
                     } else {
+                        // The guest re-armed without servicing the vector, so no MSI is on its
+                        // way ([`Self::rearm_tagged`]): this raise brings one.
+                        raise_msi |= st.retry.is_some() && st.unmasked();
                         bump(&self.stats.coalesced);
                     }
                 }
@@ -3107,6 +3110,32 @@ mod tests {
         assert_eq!(count(&mut msi), 0);
         assert_eq!(p.stats.msi_rearm.load(Ordering::Relaxed), 1);
         assert_eq!(p.stats.msi_edge_top_masked.load(Ordering::Relaxed), 0);
+    }
+
+    /// nvidia-uvm's fault vector (64) comes once with nothing left to serve: the handler only
+    /// re-arms, and the vector stays pending. The next raise is a new fault, and the guest hears
+    /// of it at once; while an MSI is on its way a raise brings no second one.
+    #[test]
+    fn a_raise_after_an_unserviced_rearm_brings_its_own_msi() {
+        let (p, shared, mut msi, _) = page(tagged_rearm());
+        store(&p, LEAF_EN_SET + 8, 1);
+        store(&p, TOP_EN_SET, 2);
+        p.scan();
+        assert!(shared.raise(64));
+        assert!(p.scan().msi);
+        assert!(shared.raise(64));
+        assert!(!p.scan().msi, "the first MSI is on its way");
+        assert!(p.rearm() && !p.rearm(), "one at once, then the retry");
+        count(&mut msi);
+        assert!(shared.raise(64));
+        assert!(p.scan().msi);
+        assert_eq!(count(&mut msi), 1);
+        // Masked at its leaf, it waits for the enable.
+        assert!(p.rearm() && !p.rearm());
+        store(&p, LEAF_EN_CLEAR + 8, 1);
+        p.scan();
+        assert!(shared.raise(64));
+        assert!(!p.scan().msi);
     }
 
     /// Windows' lock (LEAF_EN_CLEAR(2) = 3, LEAF_EN_CLEAR(4) = 0xffffffff, TOP_EN_CLEAR = 8)

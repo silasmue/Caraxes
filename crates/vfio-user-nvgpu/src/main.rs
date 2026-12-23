@@ -1099,7 +1099,10 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     )
     .map_err(anyhow::Error::msg)?;
     if let Some(c) = intr_page_config.as_mut() {
-        c.tagged_rearm = tagged_rearm;
+        // nvidia-uvm masks the fault vector while it serves a batch: without the re-arm one fault
+        // round in six waited for the watchdog.
+        c.tagged_rearm = tagged_rearm
+            || std::env::var_os(intr_page::TAGGED_REARM_ENV).is_none() && std::env::var(vfio_user_nvgpu::uvmhost::ENV).as_deref() == Ok("1");
     }
     let intr_direct = intr_page::direct_requested(
         std::env::var(intr_page::DIRECT_ENV).ok().as_deref(),
