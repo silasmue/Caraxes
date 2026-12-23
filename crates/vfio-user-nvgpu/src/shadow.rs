@@ -157,6 +157,13 @@ pub const DEFAULT_MAP_BUDGET: usize = 32768;
 /// same batches (measured: 26421 mappings in 1.3 s).
 pub const CACHED_MAP_BUDGET: usize = 4 * DEFAULT_MAP_BUDGET;
 
+/// The budget on page tables of our own (owntables.rs), where a mapping is a record of the
+/// device and one PTE, and every scattered page of guest RAM is one: Steel Nomad had 113324 in
+/// one VA space when it ran past [`CACHED_MAP_BUDGET`] and faulted. 4 GiB of single 4 KiB
+/// pages, less than 100 MiB of records. No RM call depends on it, so neither does the host's
+/// lock; the tables' VRAM and BAR1 window have the host's floors (`table_chunk`).
+pub const OWN_MAP_BUDGET: usize = 1 << 20;
+
 /// Empty region objects a shadow VAS keeps for reuse at most (each is a 2 MiB VA reservation
 /// with no mapping and no backing, freed with the VAS).
 pub const REGION_POOL_MAX: usize = 64;
@@ -1066,6 +1073,9 @@ pub struct MapBudget {
     /// The most live mappings the device had at once.
     pub peak: Arc<AtomicUsize>,
     pub limit: usize,
+    /// The live mappings on page tables of our own and the most there were: a count of their
+    /// own, so that they leave the RM's budget to the VA spaces that need it.
+    own: (Arc<AtomicUsize>, Arc<AtomicUsize>),
     /// Where the device's GPU cacheable guest pages are mapped from.
     homes: crate::cachehome::CacheHomes,
 }
@@ -1076,6 +1086,7 @@ impl MapBudget {
             live: Arc::new(AtomicUsize::new(0)),
             peak: Arc::new(AtomicUsize::new(0)),
             limit,
+            own: Default::default(),
             homes: Default::default(),
         }
     }
@@ -1086,14 +1097,28 @@ impl MapBudget {
         MapBudget::new(if sys_cache { CACHED_MAP_BUDGET } else { DEFAULT_MAP_BUDGET })
     }
 
+    /// The same device's budget for a VA space on page tables of our own.
+    pub fn on_own_tables(&self) -> Self {
+        let (live, peak) = self.own.clone();
+        MapBudget { live, peak, limit: OWN_MAP_BUDGET, ..self.clone() }
+    }
+
     /// For the exit log.
     pub fn line(&self) -> String {
-        format!(
+        let mut line = format!(
             "RM mappings: {} live now, at most {} at once, budget {}",
             self.live(),
             self.peak.load(Ordering::Relaxed),
             self.limit
-        )
+        );
+        let own_peak = self.own.1.load(Ordering::Relaxed);
+        if own_peak > 0 {
+            line += &format!(
+                "; on our own tables: {} live now, at most {own_peak} at once, budget {OWN_MAP_BUDGET}",
+                self.own.0.load(Ordering::Relaxed)
+            );
+        }
+        line
     }
 
     /// The same for the GPU cacheable pages (cachehome.rs).
@@ -1737,7 +1762,7 @@ impl ShadowVas {
                 crate::guest_log!("ERROR shadow: no VA space on our own page tables: {e} [host]");
                 st
             })?;
-            return Ok(Self::with_own_tables(vas, budget, tables));
+            return Ok(Self::with_own_tables(vas, budget.on_own_tables(), tables));
         }
         let device = hm.device();
         let mut vp = sys::NV_VASPACE_ALLOCATION_PARAMETERS::default();
@@ -3458,7 +3483,7 @@ impl ShadowVas {
                         if !self.budget_logged {
                             self.budget_logged = true;
                             let line = format!(
-                                "ERROR shadow: the device's mapping budget of {} live RM mappings is reached; set-A leaves from va {:#x} on are refused and never mapped (the guest's access faults on its own channel) [host protection]",
+                                "ERROR shadow: the device's mapping budget of {} live mappings is reached; set-A leaves from va {:#x} on are refused and never mapped (the guest's access faults on its own channel) [host protection]",
                                 self.budget.limit, piece[0].va
                             );
                             crate::guest_log!("{line}");
@@ -4409,6 +4434,16 @@ mod tests {
         b.add(-2);
         assert_eq!(b.live(), 1);
         assert_eq!(b.line(), "RM mappings: 1 live now, at most 3 at once, budget 3");
+        // Our own tables have a count and a limit of their own, one for the whole device.
+        let (o, o2) = (b.on_own_tables(), b.clone().on_own_tables());
+        o.add(5);
+        o2.add(2);
+        o.add(-1);
+        assert_eq!((o.live(), o2.live(), b.live(), o.limit), (6, 6, 1, OWN_MAP_BUDGET));
+        assert_eq!(
+            b.line(),
+            "RM mappings: 1 live now, at most 3 at once, budget 3; on our own tables: 6 live now, at most 7 at once, budget 1048576"
+        );
     }
 
     /// Cacheable guest RAM is never gathered, so its device has the larger budget.
