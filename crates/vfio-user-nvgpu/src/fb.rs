@@ -477,6 +477,12 @@ pub trait WindowBacking: Send {
     fn flush(&self) {}
     fn read(&self, off: u64, buf: &mut [u8]);
     fn write(&self, off: u64, data: &[u8]);
+    /// Store the bytes of `data` that `mask` marks.
+    fn write_masked(&self, off: u64, data: &[u8], mask: &[bool]) {
+        for (at, end) in marked_runs(mask) {
+            self.write(off + at as u64, &data[at..end]);
+        }
+    }
 }
 
 impl WindowBacking for crate::hostmem::Window {
@@ -491,6 +497,9 @@ impl WindowBacking for crate::hostmem::Window {
     }
     fn write(&self, off: u64, data: &[u8]) {
         crate::hostmem::Window::write(self, off, data)
+    }
+    fn write_masked(&self, off: u64, data: &[u8], mask: &[bool]) {
+        crate::hostmem::Window::write_masked(self, off, data, mask)
     }
     fn flush(&self) {
         crate::hostmem::Window::flush(self)
@@ -1197,7 +1206,7 @@ impl FbStore for VramStore {
         });
     }
 
-    /// The window is looked up once per piece, not once per run.
+    /// The window is looked up and read back once per piece, not once per run.
     fn write_masked(&mut self, pa: u64, data: &[u8], mask: &[bool]) {
         {
             let mut st = self.stats.borrow_mut();
@@ -1206,22 +1215,16 @@ impl FbStore for VramStore {
         }
         self.dirty.set(true);
         self.pieces(pa, data.len(), |w, a, n, done| {
-            let runs = marked_runs(&mask[done..done + n]).map(|(at, end)| (a + at as u64, &data[done + at..done + end]));
+            let (data, mask) = (&data[done..done + n], &mask[done..done + n]);
             match w {
                 Piece::Window(i) => {
                     let ws = self.windows.borrow();
                     ws[i].dirty.set(true);
-                    runs.for_each(|(a, d)| ws[i].win.write(a - self.base, d));
+                    ws[i].win.write_masked(a - self.base, data, mask);
                 }
-                Piece::Pinned(i) => runs.for_each(|(a, d)| self.pinned[i].write(a - self.base, d)),
-                Piece::Bar2(i) => {
-                    let ws = self.bar2.borrow();
-                    runs.for_each(|(a, d)| ws[i].win.write(a - self.base, d));
-                }
-                Piece::Outside => {
-                    let mut out = self.outside.borrow_mut();
-                    runs.for_each(|(a, d)| out.write(a, d));
-                }
+                Piece::Pinned(i) => self.pinned[i].write_masked(a - self.base, data, mask),
+                Piece::Bar2(i) => self.bar2.borrow()[i].win.write_masked(a - self.base, data, mask),
+                Piece::Outside => self.outside.borrow_mut().write_masked(a, data, mask),
                 Piece::Unmapped => {}
             }
         });

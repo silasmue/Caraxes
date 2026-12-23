@@ -239,19 +239,9 @@ impl Window {
         }
     }
 
-    /// Store `data`. The BAR1 mapping is write-combined, so the store only reaches VRAM
-    /// when the WC buffer drains; [`Window::flush`] forces that before the GPU is told to
-    /// read (the host doorbell, a TLB invalidate). A per-write read-back keeps the common
-    /// read-after-write of the software executor coherent.
-    pub fn write(&self, off: u64, data: &[u8]) {
-        assert!(
-            self.covers(off, data.len()),
-            "BAR1 write at reservation offset {off:#x} (+{:#x}) is outside window {:#x} (+{:#x})",
-            data.len(),
-            self.offset,
-            self.len
-        );
-        let at = (off - self.offset) as usize;
+    /// The stores of [`Self::write`] at `at` bytes into the window, without its read-back.
+    fn store(&self, at: usize, data: &[u8]) {
+        assert!(at <= self.len && data.len() <= self.len - at);
         // SAFETY: as in read; dword stores where aligned keep register-sized writes
         // (USERD GPPut, page-table entries) atomic on the bus.
         unsafe {
@@ -266,6 +256,53 @@ impl Window {
                     i += 1;
                 }
             }
+        }
+    }
+
+    /// [`Self::write`] of the bytes of `data` that `mask` marks, with one read-back behind the
+    /// last of them: the read is a bus round trip of about a microsecond, and a page-table
+    /// update has hundreds of runs. The fence drains the write-combining buffers of every
+    /// line stored to, the read then follows them on the bus.
+    pub fn write_masked(&self, off: u64, data: &[u8], mask: &[bool]) {
+        assert!(
+            self.covers(off, data.len()) && mask.len() == data.len(),
+            "BAR1 write at reservation offset {off:#x} (+{:#x}, mask {:#x}) is outside window {:#x} (+{:#x})",
+            data.len(),
+            mask.len(),
+            self.offset,
+            self.len
+        );
+        let at = (off - self.offset) as usize;
+        let mut last = None;
+        for (a, b) in crate::fb::marked_runs(mask) {
+            self.store(at + a, &data[a..b]);
+            last = Some(at + b - 1);
+        }
+        if let Some(last) = last {
+            // SAFETY: SSE is part of x86-64; `last` lies in the window, as in read.
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+                std::ptr::read_volatile(self.ptr.add(last));
+            }
+        }
+    }
+
+    /// Store `data`. The BAR1 mapping is write-combined, so the store only reaches VRAM
+    /// when the WC buffer drains; [`Window::flush`] forces that before the GPU is told to
+    /// read (the host doorbell, a TLB invalidate). A per-write read-back keeps the common
+    /// read-after-write of the software executor coherent.
+    pub fn write(&self, off: u64, data: &[u8]) {
+        assert!(
+            self.covers(off, data.len()),
+            "BAR1 write at reservation offset {off:#x} (+{:#x}) is outside window {:#x} (+{:#x})",
+            data.len(),
+            self.offset,
+            self.len
+        );
+        let at = (off - self.offset) as usize;
+        self.store(at, data);
+        // SAFETY: as in read.
+        unsafe {
             if !data.is_empty() {
                 std::ptr::read_volatile(self.ptr.add(at + data.len() - 1));
             }
@@ -370,6 +407,40 @@ mod window_bounds_tests {
             offset: 0x1000,
             len: 16,
         })
+    }
+
+    /// The marked bytes and nothing else, at every alignment, up to the window's last byte.
+    #[test]
+    fn a_masked_store_writes_the_marked_bytes_only() {
+        let mut mem = vec![0u8; 256];
+        let w = std::mem::ManuallyDrop::new(Window {
+            _fd: Box::new(()),
+            unmap: None,
+            ptr: mem.as_mut_ptr(),
+            offset: 0x1000,
+            len: mem.len(),
+        });
+        let data: Vec<u8> = (0..=255).map(|i: u8| i ^ 0x5A).collect();
+        for (at, n, every) in [(0usize, 256usize, 1usize), (0, 256, 3), (5, 251, 2), (17, 100, 7), (255, 1, 1), (8, 0, 1)] {
+            w.write(0x1000, &[0xEE; 256]);
+            let mask: Vec<bool> = (0..n).map(|i| i % 8 < 4 || i % every == 0).collect();
+            w.write_masked(0x1000 + at as u64, &data[..n], &mask);
+            let mut got = [0u8; 256];
+            w.read(0x1000, &mut got);
+            for (i, g) in got.iter().enumerate() {
+                let marked = i >= at && i < at + n && mask[i - at];
+                assert_eq!(*g, if marked { data[i - at] } else { 0xEE }, "byte {i} of {at}+{n}");
+            }
+        }
+        w.write(0x1000, &[0xEE; 256]);
+        w.write_masked(0x1000, &data, &[false; 256]);
+        assert!(mem.iter().all(|b| *b == 0xEE));
+    }
+
+    #[test]
+    #[should_panic(expected = "is outside window")]
+    fn a_masked_store_outside_the_window_is_refused() {
+        window().write_masked(0x1008, &[0; 16], &[false; 16]);
     }
 
     #[test]

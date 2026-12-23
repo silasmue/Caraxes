@@ -571,6 +571,23 @@ impl RemapTable {
         only: Option<&[u64]>,
         write_back: &mut dyn FnMut(u64, usize, &[u8]),
     ) -> Scan {
+        self.scan_pages(mem, only, &mut |key, off, bytes, mask| {
+            for (a, b) in crate::fb::marked_runs(mask) {
+                write_back(key, off + a, &bytes[a..b]);
+            }
+        })
+    }
+
+    /// [`Self::scan_keys`] with one write-back per changed page: `write_back(key, offset, bytes,
+    /// mask)` gets the page from its first to its last changed byte, and `mask` marks the bytes
+    /// the guest changed. A page-table update changes one to three bytes in every entry; one
+    /// store per such run cost a page about 70 us of an MMU invalidate.
+    pub fn scan_pages(
+        &mut self,
+        mem: &SharedView,
+        only: Option<&[u64]>,
+        write_back: &mut dyn FnMut(u64, usize, &[u8], &[bool]),
+    ) -> Scan {
         let mut out = Scan::default();
         // Allocated at the first page that differs: a scan of clean pages is one memcmp
         // per BAR2 page and nothing else.
@@ -639,21 +656,13 @@ impl RemapTable {
                 }
             }
             l.snap = m;
-            let bytes: Vec<u8> = l.snap.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let set = |b: usize| (cmask[b / 8] >> (8 * (b % 8))) & 0xFF != 0;
-            let mut b = 0;
-            while b < PAGE as usize {
-                if !set(b) {
-                    b += 1;
-                    continue;
-                }
-                let a = b;
-                while b < PAGE as usize && set(b) {
-                    b += 1;
-                }
-                out.bytes += b - a;
-                write_back(key, a, &bytes[a..b]);
-            }
+            let first = cmask.iter().position(|m| *m != 0).expect("a word differed");
+            let last = cmask.iter().rposition(|m| *m != 0).expect("a word differed");
+            let bytes: Vec<u8> = l.snap[first..=last].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mask: Vec<bool> =
+                cmask[first..=last].iter().flat_map(|w| w.to_le_bytes()).map(|b| b != 0).collect();
+            out.bytes += mask.iter().filter(|m| **m).count();
+            write_back(key, 8 * first, &bytes, &mask);
             out.dirty.push(key);
         }
         out
@@ -1767,17 +1776,19 @@ impl Bar2Area {
         rep: &mut SyncReport,
     ) -> Scan {
         let mut sys_skipped = 0u64;
-        let scan = self.remap.scan_keys(
+        let scan = self.remap.scan_pages(
             &self.mem.view,
             only,
-            &mut |key, off, bytes| match target_of(key) {
+            &mut |key, off, bytes, mask| match target_of(key) {
                 Target::Fb(pa) => {
                     let _why = crate::fb::ReadWhy::Bar2WriteBack.scope();
-                    store.write(tr(pa) + off as u64, bytes)
+                    store.write_masked(tr(pa) + off as u64, bytes, mask)
                 }
                 Target::Sys(pa) => match sys {
                     Some(m) => {
-                        m.write(pa + off as u64, bytes);
+                        for (a, b) in crate::fb::marked_runs(mask) {
+                            m.write(pa + (off + a) as u64, &bytes[a..b]);
+                        }
                     }
                     None => sys_skipped += 1,
                 },
@@ -2429,6 +2440,36 @@ mod tests {
         assert!(t.device_write(mem, 0x40 * PAGE + 32, &[0xE5]));
         assert_eq!(t.scan(mem, &mut |_, _, _| panic!()), Scan { compared: 2, ..Scan::default() });
         assert_eq!(t.full_scan_keys.as_ptr(), cached, "membership cache survived byte/alias changes");
+    }
+
+    /// A page-table update changes a few bytes in every entry: one write-back for the page, from
+    /// its first to its last changed word, that marks exactly the bytes the guest changed.
+    #[test]
+    fn a_changed_page_is_written_back_once_with_its_changed_bytes() {
+        let area = MemfdArea::create(16 * PAGE).unwrap();
+        let guest = area.map_again().unwrap();
+        let mem = area.view();
+        let mut t = RemapTable::default();
+        t.set(1, Some(0x40), mem, &mut |_| filled(0));
+        t.set(2, Some(0x41), mem, &mut |_| filled(0));
+        for i in 0..128u64 {
+            guest.write(PAGE + 0x100 + 16 * i, &(0x0600_0000_0012_3401u64 + (i << 13)).to_le_bytes());
+        }
+        let mut wb = Vec::new();
+        let s = t.scan_pages(mem, None, &mut |k, off, b, m| wb.push((k, off, b.to_vec(), m.to_vec())));
+        assert_eq!(wb.len(), 1);
+        let (key, off, bytes, mask) = &wb[0];
+        assert_eq!((*key, *off, bytes.len(), mask.len()), (0x40, 0x100, 127 * 16 + 8, 127 * 16 + 8));
+        assert_eq!(s.bytes, mask.iter().filter(|m| **m).count());
+        let mut store = vec![0u8; PAGE as usize];
+        for (a, b) in crate::fb::marked_runs(mask) {
+            store[off + a..off + b].copy_from_slice(&bytes[a..b]);
+        }
+        let mut want = vec![0u8; PAGE as usize];
+        guest.read(PAGE, &mut want);
+        assert_eq!(store, want);
+        assert!((0..mask.len()).all(|i| !mask[i] || i % 16 < 8), "the upper halves are the GPU's");
+        assert!(t.scan_pages(mem, None, &mut |_, _, _, _| panic!()).dirty.is_empty());
     }
 
     #[test]
