@@ -240,7 +240,10 @@ second at idle, and 9.6 per Mutter frame (optimization-backlog.md item 4).
   pool's (patch 0005). The token pool's reactor reads its eventfd beside the tokens' eventfds
   (`spawn_token_reader_hooked`; a wakeup never goes to a token). `Device::msi_rearm_ioeventfd`
   then does what the trapped write does: the same config mirror write, the same steps after it,
-  and one trace event with the number of writes the eventfd counted. Several writes between two
+  and one trace event with the number of writes the eventfd counted. Since 2026-12-23 the page
+  takes the eventfd's re-arm whenever there is a page, without the device lock: the model has
+  nothing to do at it, and each hold of the lock ended the early ring of every channel
+  ([launch-path.md](launch-path.md) §7). Several writes between two
   wakeups count as one re-arm, because each would repeat the same idempotent steps.
 - **Fail closed.** The switch needs `CARAXES_DOORBELL_TOKENS=N`, or the device does not start. A
   client that does not register the sub-region (no patch 0005, or a refusal) keeps trapping the

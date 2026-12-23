@@ -316,7 +316,8 @@ slot, and the reactor writes the slot's next doorbells to the card before it tak
   memory exists, and its BAR2 pages were compared less than 10 ms ago by a guest whose flush the
   device sees ([bar2-memfd.md](bar2-memfd.md) §3 rule 4).
 - **Disarmed by** anybody who takes the device lock: every trapped access, every RPC, every
-  invalidate, the display clock. Asked again at each ring: a flush owed and posted doorbells,
+  invalidate, the display clock. So nothing takes it without need: the MSI re-arm after each
+  interrupt did, and cost PPO 60 % of its full rings (17,026 of them in one run, 6,635 without). Asked again at each ring: a flush owed and posted doorbells,
   which arrive without the lock.
 - **Excluded from holds.** A holder first announces itself, then waits for a ring under way; a
   ring first announces itself, then looks for a holder. So a ring is either complete before the

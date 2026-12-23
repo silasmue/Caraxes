@@ -1721,13 +1721,19 @@ impl Registry {
 
     /// Whether the card's GPGet of mirrored channel `chid` is behind the guest's GPPut.
     pub fn unfetched(&self, mem: &GpuMem, chid: u32) -> Option<bool> {
-        let (ch, put) = self.gp_put_of(mem, chid)?;
+        let ch = self.channels.get(&chid)?;
+        // GPGet and GPPut are one aligned qword: one read, which costs a microsecond in VRAM.
+        const _: () = assert!(USERD_GP_GET % 8 == 0 && USERD_GP_PUT == USERD_GP_GET + 4);
         let at = match ch.userd? {
             Target::Fb(pa) => Target::Fb(pa + USERD_GP_GET),
             Target::Sys(pa) => Target::Sys(pa + USERD_GP_GET),
-            t => t,
+            _ => return None,
         };
-        Some(ch.mirrored && mem.read_u32(at)? != put)
+        let mut b = [0u8; 8];
+        if !mem.read(at, &mut b) {
+            return None;
+        }
+        Some(ch.mirrored && b[..4] != b[4..])
     }
 
     /// `(hVASpace, engineType)` of a guest TSG.

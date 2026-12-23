@@ -317,10 +317,11 @@ pub fn spawn_token_reader_hooked(
             } else {
                 rings
             };
-            // The MSI re-arm with the interrupt page: taken by the page, never waiting for
-            // the device mutex (`Routes`).
+            // The MSI re-arm with the interrupt page: taken by the page, never by the device.
+            // The model has nothing to do at it (intr-page.md §4), and the device lock taken
+            // for nothing would end every early ring's arm (early.rs), 200 times a second.
             let routed_rearm = match (rearm_at, routes.intr_page.as_ref()) {
-                (Some((i, _)), Some(p)) if p.takes_rearm() => {
+                (Some((i, _)), Some(p)) => {
                     rings.iter().find(|r| r.0 == i).map(|r| {
                         routes.catch_up();
                         p.note_routed();
