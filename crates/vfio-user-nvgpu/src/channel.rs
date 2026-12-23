@@ -654,6 +654,9 @@ pub struct Channel {
     /// `MEM_OP` TLB invalidates of this channel's pushes since the registry drained them:
     /// the page directory each names (`None`: all, pdbwatch.rs `memop_pdb`).
     tlb_invalidates: Vec<Option<Target>>,
+    /// Likewise its fault operations, and `FAULT_CANCEL_A`, `_B` of GP100_UVM_SW.
+    fault_ops: Vec<crate::uvm::FaultOp>,
+    fault_cancel: [u32; 2],
     /// A failed software method is terminal until this channel is reallocated.
     software_failed: bool,
     software_failure: Option<String>,
@@ -885,6 +888,9 @@ pub struct Registry {
     /// the page directory (`None`: all), for the host mirrors of the same page
     /// directories (part 2); drained by the dispatcher after each doorbell.
     pub tlb_invalidates: Vec<Option<Target>>,
+    /// What nvidia-uvm's pushes asked of the page faults since the device last looked (uvm.rs
+    /// `FaultOp`), in their order.
+    pub fault_ops: Vec<crate::uvm::FaultOp>,
     /// The shadow roots whose `MEM_OP` TLB invalidate stops the software executor right
     /// after the method, for one doorbell ([`Self::doorbell_holding`]); `None`: never stop.
     memop_hold: Option<std::collections::BTreeSet<u64>>,
@@ -999,6 +1005,7 @@ impl Registry {
             gpu_clock: None,
             doorbells: 0,
             tlb_invalidates: Vec::new(),
+            fault_ops: Vec::new(),
             memop_hold: None,
             held_at_invalidate: Vec::new(),
             pdb_watch: crate::pdbwatch::PdbWatch::default(),
@@ -1566,6 +1573,16 @@ impl Registry {
             .filter(|ch| !ch.mirrored && !ch.software_failed && (ch.resume.is_some() || ch.budget_stop))
             .map(|ch| ch.chid)
             .collect()
+    }
+
+    /// Whether the client allocated VA space `key` with replayable faults
+    /// (`NV_VASPACE_ALLOCATION_FLAGS_ENABLE_PAGE_FAULTING`, nvos.h) and gave it a root of its own:
+    /// one of nvidia-uvm's.
+    pub fn vas_faults(&self, key: (u32, u32)) -> bool {
+        const ENABLE_PAGE_FAULTING: u32 = 1 << 6;
+        let k = self.resolve(key);
+        self.root_entries.contains_key(&k)
+            && self.vas_params.get(&k).is_some_and(|p| rd32(p, 4) & ENABLE_PAGE_FAULTING != 0)
     }
 
     pub fn vas_root(&self, key: (u32, u32)) -> Option<Target> {
@@ -2195,6 +2212,8 @@ impl Registry {
                     methods_done: 0,
                     launches_refused: 0,
                     tlb_invalidates: Vec::new(),
+                    fault_ops: Vec::new(),
+                    fault_cancel: [0; 2],
                     software_failed: false,
                     software_failure: None,
                     software_nonstall: false,
@@ -3106,6 +3125,7 @@ impl Registry {
             self.pdb_watch.note_invalidate(*pdb);
         }
         self.tlb_invalidates.extend(inv);
+        self.fault_ops.append(&mut ch.fault_ops);
         if held {
             self.held_at_invalidate.push(chid);
         }
@@ -3253,6 +3273,8 @@ impl Registry {
                         "strict management chid {} rejects UVM method {a:#x}",
                         ch.chid
                     )))
+                } else if class == classes.uvm_sw && (0x104..=0x10C).contains(&a) {
+                    Ok(Some(Self::fault_cancel_method(ch, a, data)))
                 } else if class == classes.uvm_sw {
                     Ok(Some(format!(
                         "sw method subch {subch} {a:#x} = {data:#x} ignored (GP100_UVM_SW)"
@@ -3358,6 +3380,20 @@ impl Registry {
             }
         }
         Ok((notes, Stop::End))
+    }
+
+    /// `GP100_UVM_SW` FAULT_CANCEL_A..C (clc076.h): the instance block, then the trigger. The
+    /// targeted form names a GPC client too; every access of the channel is meant here.
+    fn fault_cancel_method(ch: &mut Channel, a: u32, data: u32) -> String {
+        if a < 0x10C {
+            ch.fault_cancel[(a as usize - 0x104) / 4] = data;
+            return format!("fault cancel {a:#x} = {data:#x}");
+        }
+        let [lo, hi] = ch.fault_cancel;
+        let pa = u64::from(hi) << 32 | u64::from(lo & 0xFFFF_F000);
+        let instance = if lo & 3 == 0 { Target::Fb(pa) } else { Target::Sys(pa) };
+        ch.fault_ops.push(crate::uvm::FaultOp::Cancel(Some(instance)));
+        format!("fault cancel of instance block {instance:x?}, {data:#x}")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3494,7 +3530,12 @@ impl Registry {
                 };
                 let mut forwarded = "";
                 let mut pdb_note = String::new();
-                if op == 9 || op == 0xA {
+                let faults = (op == 9 || op == 0xA).then(|| crate::uvm::fault_op(h.mem_op[0], h.mem_op[1], h.mem_op[2], data)).flatten();
+                ch.fault_ops.extend(faults);
+                if faults == Some(crate::uvm::FaultOp::Replay) {
+                    // It names a page directory that is none, so that no translation goes.
+                    forwarded = "; a fault replay";
+                } else if op == 9 || op == 0xA {
                     let pdb = crate::pdbwatch::memop_pdb(h.mem_op[2], data);
                     ch.tlb_invalidates.push(pdb);
                     // The executor's own cached translations end here too (fb.rs `ExecTlb`).

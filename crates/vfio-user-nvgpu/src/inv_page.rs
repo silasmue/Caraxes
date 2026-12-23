@@ -93,8 +93,10 @@ pub enum Word {
     Invalidate,
     /// A GET pointer: the guest's, masked to 20 bits.
     Get,
-    /// A read-only word with its constant (PUT, INFO, the buffer size).
+    /// A read-only word with its constant (INFO, the buffer size).
     Const(u32),
+    /// A PUT pointer of the fault buffers: read-only, the device's ([`InvPage::set_put`]).
+    Put(usize),
 }
 
 /// The registers of the VF window that live in one page, from the chip's table.
@@ -124,8 +126,8 @@ impl Layout {
         let others = [
             (r.fault_buffer_get[0], Word::Get),
             (r.fault_buffer_get[1], Word::Get),
-            (r.fault_buffer_put[0], Word::Const(0)),
-            (r.fault_buffer_put[1], Word::Const(0)),
+            (r.fault_buffer_put[0], Word::Put(0)),
+            (r.fault_buffer_put[1], Word::Put(1)),
             (
                 r.access_counter_notify_buffer_size,
                 Word::Const(fault_buffer_entries),
@@ -184,6 +186,7 @@ pub struct InvPage {
     /// A held trigger waits for the worker: no new trigger is taken meanwhile
     /// (the guest stores none while `TRIGGER` shows).
     in_flight: AtomicBool,
+    puts: [AtomicU32; 2],
 }
 
 impl InvPage {
@@ -195,6 +198,7 @@ impl InvPage {
             map,
             stats: Stats::default(),
             in_flight: AtomicBool::new(false),
+            puts: Default::default(),
         });
         p.reset();
         Ok(p)
@@ -266,6 +270,9 @@ impl InvPage {
     /// Device reset: zero, the constants in place.
     pub fn reset(&self) {
         self.in_flight.store(false, Ordering::Release);
+        for p in &self.puts {
+            p.store(0, Ordering::Relaxed);
+        }
         for off in (0..PAGE).step_by(4) {
             self.map.word(off).store(0, Ordering::Relaxed);
         }
@@ -275,6 +282,14 @@ impl InvPage {
             }
         }
         std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// Show `v` in the PUT pointer `i` of the fault buffers.
+    pub fn set_put(&self, i: usize, v: u32) {
+        self.puts[i].store(v, Ordering::Release);
+        if let Some(&(off, _)) = self.layout.words.iter().find(|w| w.1 == Word::Put(i)) {
+            self.word(off).store(v, Ordering::Release);
+        }
     }
 
     /// A trapped read (a client that did not map the page): the memory.
@@ -309,7 +324,12 @@ impl InvPage {
         for &(off, w) in &self.layout.words {
             let word = self.word(off);
             match w {
-                Word::Const(c) => {
+                Word::Const(_) | Word::Put(_) => {
+                    let c = match w {
+                        Word::Const(c) => c,
+                        Word::Put(i) => self.puts[i].load(Ordering::Acquire),
+                        _ => unreachable!("matched above"),
+                    };
                     if word.load(Ordering::Acquire) != c {
                         word.store(c, Ordering::Release);
                         self.stats.restored.fetch_add(1, Ordering::Relaxed);
@@ -479,7 +499,7 @@ mod tests {
             1
         );
         assert!(l.words.iter().any(|w| w.0 == 0xB8_30A0 && w.1 == Word::Pdb));
-        assert!(l.words.iter().any(|w| w.0 == 0xB8_300C && w.1 == Word::Const(0)));
+        assert!(l.words.iter().any(|w| w.0 == 0xB8_300C && w.1 == Word::Put(0)));
         let p = InvPage::create(&intr(), l.clone()).unwrap();
         // The boot model of the fixture owns exactly these words of the page.
         let f = crate::fixture::rtx2070();

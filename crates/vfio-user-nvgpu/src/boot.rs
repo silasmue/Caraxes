@@ -27,6 +27,8 @@ use crate::rpc::{self, StaticIdentity, WprLayout};
 use crate::ver::common as v;
 use crate::ver::GspTransport;
 
+mod faults;
+
 /// A register of the kernel-RM surface this model owns (offsets from the chip).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reg {
@@ -195,6 +197,8 @@ pub struct BootModel {
     /// reservation backs the FB, and the vectors the event thread raises. Kept across
     /// a reset, which rebuilds the store and the mirror.
     exec: Option<(Arc<Mutex<HostMemory>>, Arc<IntrShared>)>,
+    /// The page faults of the guest's CUDA channels (boot/faults.rs).
+    uvm: Option<faults::Port>,
     /// GSP IRQSTAT.SWGEN0 raised for an event the device posted unasked (display hotplug).
     gsp_swgen0: bool,
     /// The device posted an unsolicited message at least once: SWGEN0 reads routed to the
@@ -348,6 +352,7 @@ impl BootModel {
             },
             vf: crate::uvm::VfRegs::new(d),
             exec: None,
+            uvm: None,
             gsp_swgen0: false,
             events_posted: false,
             watch: BTreeMap::new(),
@@ -472,7 +477,9 @@ impl BootModel {
             fb: &mut self.fb,
             sys: mem,
         };
-        self.ctrl.replay_held(&mut gm)
+        let mut notes = self.ctrl.replay_held(&mut gm);
+        notes.extend(self.uvm_answers(mem));
+        notes
     }
 
     /// The live state dump (ctrl.rs `state_lines`).
@@ -491,7 +498,9 @@ impl BootModel {
             fb: &mut self.fb,
             sys: mem,
         };
-        self.ctrl.recheck_acquires(&mut gm)
+        let mut notes = self.ctrl.recheck_acquires(&mut gm);
+        notes.extend(self.uvm_answers(mem));
+        notes
     }
 
     /// The USERD poller's rings under the device lock (ctrl.rs `ring_userd_pending`).
@@ -1214,6 +1223,7 @@ impl BootModel {
         }
         if let Some(m) = &self.ctrl.mirror {
             s.push(m.summary());
+            s.extend(m.uvm_line());
             s.extend(self.ctrl.late_work_line());
             s.push(m.preemption_summary());
             s.push(m.zcull_summary());
@@ -1609,7 +1619,9 @@ impl BootModel {
             fb: &mut self.fb,
             sys: mem,
         };
-        self.ctrl.complete_held_rings(&mut gm)
+        let mut notes = self.ctrl.complete_held_rings(&mut gm);
+        notes.extend(self.uvm_answers(mem));
+        notes
     }
 
     /// The mirror's ring gate, when there is a mirror.
@@ -1625,6 +1637,7 @@ impl BootModel {
             sys: mem,
         };
         let mut notes = self.ctrl.doorbell_pool(&mut gm, token, false);
+        notes.extend(self.uvm_answers(mem));
         notes.extend(self.scan_channel_errors(mem, false));
         notes
     }
@@ -1640,6 +1653,7 @@ impl BootModel {
             sys: mem,
         };
         let mut notes = self.ctrl.doorbell(&mut gm, value);
+        notes.extend(self.uvm_answers(mem));
         notes.extend(self.scan_channel_errors(mem, false));
         notes
     }
@@ -1781,6 +1795,9 @@ impl BootModel {
                     failed
                 }
             };
+        }
+        if let Some(p) = self.uvm.take() {
+            fresh.set_uvm_port(p.after_reset());
         }
         self.fb.carry_bar1_pool(&fresh.fb);
         self.fb.carry_bar2_area(&mut fresh.fb);
@@ -2339,6 +2356,7 @@ impl BootModel {
         }
         if self.vf.handles(off) {
             notes.extend(self.vf.write32(off, v));
+            self.fault_get_written();
             return Some(notes);
         }
         match self.reg(off) {
@@ -2384,6 +2402,7 @@ impl BootModel {
                     sys: mem,
                 };
                 notes.extend(self.ctrl.doorbell(&mut gm, v));
+                notes.extend(self.uvm_answers(mem));
             }
             Some(Reg::MmuInvalidate) => {
                 notes.extend(self.mmu_invalidate_write(v, mem));
@@ -2882,6 +2901,7 @@ impl BootModel {
                 sys: mem,
             };
             let mut notes = self.ctrl.doorbell(&mut gm, v);
+            notes.extend(self.uvm_answers(mem));
             notes.extend(self.scan_channel_errors(mem, false));
             return (1, notes);
         }
@@ -2916,6 +2936,7 @@ impl BootModel {
             sys: mem,
         };
         let mut notes = self.ctrl.doorbell_pending(&mut gm);
+        notes.extend(self.uvm_answers(mem));
         notes.extend(self.scan_channel_errors(mem, false));
         notes
     }

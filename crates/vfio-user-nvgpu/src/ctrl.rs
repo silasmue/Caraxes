@@ -3396,9 +3396,11 @@ impl Dispatcher {
                 // them): libcuda would map through UVM and the first GPU touch of a managed page
                 // kills the context with a host Xid 31 (docs/research/uvm-faults-2026-09-28.md).
                 // So a Unix guest is told the GPU has no UVM (cudaMallocManaged returns 801, as on
-                // NVIDIA vGPU without enable_uvm). A Windows guest keeps 1 as the card answers
+                // NVIDIA vGPU without enable_uvm), unless the device takes its channels' faults
+                // from the card (`LEA_UVM=1`, mirror/faults.rs). A Windows guest keeps 1 as the card answers
                 // (kmd-controls-2026-09-26); WDDM managed memory needs no replayable faults.
-                let uvm = self.guest_os_type == Some(crate::gmcapi::HOST_OS_TYPE_WINDOWS);
+                let uvm = self.guest_os_type == Some(crate::gmcapi::HOST_OS_TYPE_WINDOWS)
+                    || self.mirror.as_ref().is_some_and(|m| m.has_uvm());
                 if n >= v::GSP_FEATURES_SIZE {
                     put32(&mut b, 0, u32::from(uvm));
                     b[v::GSP_FEATURES_VALID] = 1;

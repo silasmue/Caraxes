@@ -92,19 +92,35 @@ pub struct Backing {
     pub pa: u64,
 }
 
+/// How a page is mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attr {
+    pub kind: u8,
+    /// System memory the card's L2 may keep.
+    pub cached: bool,
+    /// The access that faults (ptcache.rs `PROT_*`).
+    pub prot: u8,
+}
+
+impl Attr {
+    pub const fn of(kind: u8) -> Self {
+        Attr { kind, cached: false, prot: 0 }
+    }
+}
+
 /// The PTE of the page of `size` bytes at `b`. System memory is volatile unless `cached`, as the
 /// RM maps it. A compressible kind in VRAM carries the comptag line of its own page
 /// (compslice.rs, 1:1 mode).
-fn pte(b: Backing, size: u64, kind: u8, cached: bool) -> u64 {
+fn pte(b: Backing, size: u64, a: Attr) -> u64 {
     let aperture = match b.aperture {
         Aperture::Video => 0,
         Aperture::SysCoherent => 2,
         Aperture::SysNonCoherent => 3,
     };
-    let mut e = VALID | aperture << 1 | (b.pa >> 12) << 8 | u64::from(kind) << 56;
+    let mut e = VALID | aperture << 1 | u64::from(a.prot & 3) << 6 | (b.pa >> 12) << 8 | u64::from(a.kind) << 56;
     if aperture != 0 {
-        e |= if cached { 0 } else { VOLATILE };
-    } else if compslice::compressible(kind) {
+        e |= if a.cached { 0 } else { VOLATILE };
+    } else if compslice::compressible(a.kind) {
         e |= u64::from(compslice::comptag_line(b.pa & !(size.max(BIG) - 1))) << 36;
     }
     e
@@ -185,6 +201,8 @@ struct Table {
     used: u32,
     /// The qwords `[lo, hi)` not in VRAM yet.
     dirty: Option<(usize, usize)>,
+    /// Below the context buffers' range: the card saves channels there whatever becomes of them.
+    context: bool,
 }
 
 /// Counters for the summary.
@@ -207,8 +225,9 @@ const RM_PD1: usize = usize::MAX;
 pub struct Tables {
     root: u64,
     /// The RM's PD1 under entry [`RM_SLOT`]. The RM writes the entries of its own part one by one
-    /// and knows of no VA behind it, so the others are ours.
-    rm_pd1: Box<dyn Store>,
+    /// and knows of no VA behind it, so the others are ours. `None`: a VA space without the RM's
+    /// part ([`Tables::external`]).
+    rm_pd1: Option<Box<dyn Store>>,
     /// The RM's own root entry 0, given back before the VA space goes.
     theirs: u64,
     chunks: Vec<Chunk>,
@@ -223,6 +242,10 @@ pub struct Tables {
     dirty: Vec<u32>,
     /// The shadow's virtual objects by start: `(end, handle, sparse)`.
     objects: BTreeMap<u64, (u64, u32, bool)>,
+    /// The context buffers in [`RM_RANGE`] of a VA space without the RM's part, start to end.
+    contexts: BTreeMap<u64, u64>,
+    /// [`Tables::flood`].
+    flooded: bool,
     starts: std::collections::HashMap<u32, u64>,
     next: u32,
     pub stats: Stats,
@@ -240,6 +263,32 @@ impl Tables {
     /// Nothing walks the tables yet; the caller commits before a channel exists.
     pub fn new(first: Chunk, theirs: u64, rm_pd2: &[u64], rm_pd1: Box<dyn Store>) -> Result<Self, String> {
         let pa = rm_pd1_of(rm_pd2)?;
+        let (mut t, pd2) = Self::rooted(first, theirs, Some(rm_pd1));
+        t.set(pd2, RM_SLOT, rm_pd2[RM_SLOT]);
+        t.tables.push(Table {
+            level: Level::Pd1,
+            chunk: RM_PD1,
+            off: 0,
+            pa,
+            e: vec![0; 512],
+            kids: vec![0; 512],
+            // The RM's entries: the table is never empty, so it is never taken out.
+            used: 1,
+            dirty: None,
+            context: false,
+        });
+        t.tables[pd2 as usize].kids[RM_SLOT] = t.tables.len() as u32 - 1;
+        Ok(t)
+    }
+
+    /// The tables of a VA space the RM has no part in (`IS_EXTERNALLY_OWNED`). [`RM_RANGE`] stays
+    /// closed to the guest: the context buffers go there ([`Tables::place_context`]).
+    pub fn external(first: Chunk) -> Self {
+        Self::rooted(first, 0, None).0
+    }
+
+    /// Tables with the root in the first page of `first`, and its PD2.
+    fn rooted(first: Chunk, theirs: u64, rm_pd1: Option<Box<dyn Store>>) -> (Self, u32) {
         let mut t = Tables {
             root: first.pa,
             rm_pd1,
@@ -253,25 +302,14 @@ impl Tables {
             limbo: Vec::new(),
             dirty: Vec::new(),
             objects: BTreeMap::new(),
+            contexts: BTreeMap::new(),
+            flooded: false,
             starts: Default::default(),
             next: OBJECT_BASE,
             stats: Stats::default(),
         };
         let pd2 = t.carve(Level::Pd2);
-        t.set(pd2, RM_SLOT, rm_pd2[RM_SLOT]);
-        t.tables.push(Table {
-            level: Level::Pd1,
-            chunk: RM_PD1,
-            off: 0,
-            pa,
-            e: vec![0; 512],
-            kids: vec![0; 512],
-            // The RM's entries: the table is never empty, so it is never taken out.
-            used: 1,
-            dirty: None,
-        });
-        t.tables[pd2 as usize].kids[RM_SLOT] = t.tables.len() as u32 - 1;
-        Ok(t)
+        (t, pd2)
     }
 
     pub fn root(&self) -> u64 {
@@ -313,6 +351,7 @@ impl Tables {
             kids: Vec::new(),
             used: 0,
             dirty: None,
+            context: false,
         });
         self.tables.len() as u32 - 1
     }
@@ -334,6 +373,7 @@ impl Tables {
     fn revive(&mut self, t: u32, level: Level) {
         let t = &mut self.tables[t as usize];
         t.level = level;
+        t.context = false;
         t.kids = if level >= Level::Pd0 { vec![0; 512] } else { Vec::new() };
     }
 
@@ -563,7 +603,7 @@ impl Tables {
 
     /// Map `[va, va + len)` in pages of `size` bytes to consecutive bytes from `b`.
     #[allow(clippy::too_many_arguments)]
-    pub fn map<H: Host>(&mut self, h: &mut H, va: u64, len: u64, size: u64, b: Backing, kind: u8, cached: bool) -> Result<(), u32> {
+    pub fn map<H: Host>(&mut self, h: &mut H, va: u64, len: u64, size: u64, b: Backing, a: Attr) -> Result<(), u32> {
         let end = va.checked_add(len).ok_or(INVALID_ADDRESS)?;
         let sized = [PAGE, BIG, UNIT].contains(&size);
         // The address fields hold 37 bits of VRAM and 47 bits of system memory at least.
@@ -574,7 +614,7 @@ impl Tables {
         let mut at = va;
         while at < end {
             let stop = end.min((at & !(UNIT - 1)) + UNIT);
-            if let Err(st) = self.map_unit(h, at, stop, size, Backing { pa: b.pa + (at - va), ..b }, kind, cached) {
+            if let Err(st) = self.map_unit(h, at, stop, size, Backing { pa: b.pa + (at - va), ..b }, a) {
                 if at > va {
                     let _ = self.unmap(h, va, at - va);
                 }
@@ -587,14 +627,14 @@ impl Tables {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn map_unit<H: Host>(&mut self, h: &mut H, lo: u64, hi: u64, size: u64, b: Backing, kind: u8, cached: bool) -> Result<(), u32> {
+    fn map_unit<H: Host>(&mut self, h: &mut H, lo: u64, hi: u64, size: u64, b: Backing, a: Attr) -> Result<(), u32> {
         let pd1 = self.below(h, 0, (lo >> PD2_SHIFT & 0x1FF) as usize)?;
         let pd0 = self.below(h, pd1, (lo >> PD1_SHIFT & 0x1FF) as usize)?;
         let s = (lo >> 21 & 0xFF) as usize;
         if size == UNIT {
             self.stats.replaced += u64::from(self.get(pd0, 2 * s) & VALID != 0);
             self.cut(pd0, 2 * s + 1, 0);
-            self.cut(pd0, 2 * s, pte(b, size, kind, cached));
+            self.cut(pd0, 2 * s, pte(b, size, a));
             return Ok(());
         }
         let t = self.below_unit(h, pd0, s, size == BIG)?;
@@ -602,7 +642,7 @@ impl Tables {
         for k in 0..(hi - lo) / size {
             let i = first + k as usize;
             self.stats.replaced += u64::from(self.get(t, i) & VALID != 0);
-            self.set(t, i, pte(Backing { pa: b.pa + k * size, ..b }, size, kind, cached));
+            self.set(t, i, pte(Backing { pa: b.pa + k * size, ..b }, size, a));
         }
         Ok(())
     }
@@ -611,6 +651,124 @@ impl Tables {
     pub fn unmap<H: Host>(&mut self, h: &mut H, va: u64, len: u64) -> Result<(), u32> {
         let sparse = self.in_sparse(va, va + len);
         self.fill(h, va, va + len, sparse)
+    }
+
+    // ---- context buffers and scratch -------------------------------------------------
+
+    /// Room for a context buffer of `size` bytes in [`RM_RANGE`], in whole 2 MiB units.
+    pub fn place_context(&mut self, size: u64, align: u64) -> Option<u64> {
+        let (size, align) = (size.max(1).next_multiple_of(UNIT), align.max(UNIT));
+        if self.rm_pd1.is_some() || !align.is_power_of_two() {
+            return None;
+        }
+        let mut at = RM_RANGE.0;
+        for (lo, hi) in &self.contexts {
+            if at + size <= *lo {
+                break;
+            }
+            at = (*hi).next_multiple_of(align);
+        }
+        if at + size > RM_RANGE.1 {
+            return None;
+        }
+        self.contexts.insert(at, at + size);
+        Some(at)
+    }
+
+    /// Write the RM's own PTEs of a context buffer placed at `va`: those of its pages of `size`
+    /// bytes from the page `first` on. A 2 MiB PTE is two qwords.
+    pub fn map_context<H: Host>(&mut self, h: &mut H, va: u64, size: u64, first: u64, ptes: &[u64]) -> Result<u64, u32> {
+        let end = *self.contexts.get(&va).ok_or(INVALID_ADDRESS)?;
+        let words = if size == UNIT { 2 } else { 1 };
+        let n = (ptes.len() / words) as u64;
+        if ![PAGE, BIG, UNIT].contains(&size) || va + (first + n) * size > end {
+            return Err(INVALID_ADDRESS);
+        }
+        for (k, e) in ptes.chunks_exact(words).enumerate() {
+            let at = va + (first + k as u64) * size;
+            let pd1 = self.below(h, 0, (at >> PD2_SHIFT & 0x1FF) as usize)?;
+            let pd0 = self.below(h, pd1, (at >> PD1_SHIFT & 0x1FF) as usize)?;
+            self.tables[pd0 as usize].context = true;
+            let s = (at >> 21 & 0xFF) as usize;
+            if size == UNIT {
+                self.cut(pd0, 2 * s + 1, e[1]);
+                self.cut(pd0, 2 * s, e[0]);
+            } else {
+                let t = self.below_unit(h, pd0, s, size == BIG)?;
+                self.tables[t as usize].context = true;
+                self.set(t, ((at & (UNIT - 1)) / size) as usize, e[0]);
+            }
+        }
+        Ok(n)
+    }
+
+    /// Unmap the context buffer at `va`.
+    pub fn free_context<H: Host>(&mut self, h: &mut H, va: u64) -> Result<(), u32> {
+        let end = self.contexts.remove(&va).ok_or(INVALID_ADDRESS)?;
+        self.fill_dir(h, 0, PD2_SHIFT, va, end, false)
+    }
+
+    /// The PTE the card uses for `va`, 0 without one.
+    pub fn entry(&self, va: u64) -> u64 {
+        if va >= VA_END {
+            return 0;
+        }
+        let Some(pd1) = self.kid(0, (va >> PD2_SHIFT & 0x1FF) as usize) else { return 0 };
+        let Some(pd0) = self.kid(pd1, (va >> PD1_SHIFT & 0x1FF) as usize) else { return 0 };
+        let s = (va >> 21 & 0xFF) as usize;
+        let low = self.get(pd0, 2 * s);
+        if low & VALID != 0 {
+            return low;
+        }
+        let big = self.kid(pd0, 2 * s).map_or(0, |t| self.get(t, ((va & (UNIT - 1)) / BIG) as usize));
+        if big & VALID != 0 {
+            return big;
+        }
+        self.kid(pd0, 2 * s + 1).map_or(0, |t| self.get(t, ((va & (UNIT - 1)) / PAGE) as usize))
+    }
+
+    /// Whether an access can still fault: with `on`, every VA without a page reads zero and drops
+    /// writes, and so does a page the guest restricts, and maybe a 4 KiB page between 64 KiB ones.
+    /// The context buffers stay. For channels that end while an access of
+    /// theirs waits: the card cannot switch away from it, and takes seconds to give up. The
+    /// tables here stay as they are, so without `on` all is as before.
+    pub fn flood<H: Host>(&mut self, h: &H, on: bool) -> Result<(), String> {
+        if self.flooded != on {
+            self.flooded = on;
+            for t in 0..self.tables.len() {
+                let n = self.tables[t].e.len();
+                if self.tables[t].chunk != RM_PD1 && (self.tables[t].used > 0 || t == 0) {
+                    if self.tables[t].dirty.is_none() {
+                        self.dirty.push(t as u32);
+                    }
+                    self.tables[t].dirty = Some((0, n));
+                }
+            }
+            let rest = if on { SPARSE } else { 0 };
+            for i in 1..4 {
+                self.chunks[0].mem.post(8 * i, &rest.to_le_bytes())?;
+            }
+        }
+        self.commit(h)
+    }
+
+    pub fn is_flooded(&self) -> bool {
+        self.flooded
+    }
+
+    /// What the card gets for the qwords `[lo, hi)` of table `t` while it is flooded.
+    fn flooded_image(&self, t: &Table, lo: usize, hi: usize) -> Vec<u64> {
+        let open = |e: u64| e == 0 || e & VALID != 0 && t.level <= Level::Pd0 && e >> 6 & 3 != 0;
+        (lo..hi)
+            .map(|i| match t.level {
+                // Of a dual PDE the low half says it, and only where there is no table below.
+                Level::Pd0 if i % 2 == 1 => t.e[i],
+                Level::Pd0 if t.e[i] == 0 && t.e[i + 1] != 0 => 0,
+                Level::Pd0 if t.e[i] & VALID == 0 && t.e[i] != 0 => t.e[i],
+                _ if open(t.e[i]) => SPARSE,
+                _ => t.e[i],
+            })
+            .collect()
     }
 
     /// Write what changed to VRAM, every table before the entry that points at it, and drop the
@@ -622,15 +780,26 @@ impl Tables {
         let mut level = Level::Big;
         let mut failed = None;
         for i in dirty {
-            let t = &mut self.tables[i as usize];
-            if t.level != level {
+            let at = i as usize;
+            if self.tables[at].level != level {
                 fence();
-                level = t.level;
+                level = self.tables[at].level;
             }
-            if let Some((lo, hi)) = t.dirty.take() {
-                let mem = if t.chunk == RM_PD1 { &self.rm_pd1 } else { &self.chunks[t.chunk].mem };
-                if let Err(e) = mem.post(t.off + 8 * lo as u64, bytes_of(&t.e[lo..hi])) {
-                    t.dirty = Some((lo, hi));
+            if let Some((lo, hi)) = self.tables[at].dirty.take() {
+                let t = &self.tables[at];
+                let mem = match &self.rm_pd1 {
+                    Some(theirs) if t.chunk == RM_PD1 => theirs,
+                    _ => &self.chunks[t.chunk].mem,
+                };
+                let r = if self.flooded && t.chunk != RM_PD1 && !t.context {
+                    // Both halves of a dual PDE belong together.
+                    let (lo, hi) = (lo & !1, hi.next_multiple_of(2));
+                    mem.post(t.off + 8 * lo as u64, bytes_of(&self.flooded_image(t, lo, hi)))
+                } else {
+                    mem.post(t.off + 8 * lo as u64, bytes_of(&t.e[lo..hi]))
+                };
+                if let Err(e) = r {
+                    self.tables[at].dirty = Some((lo, hi));
                     failed = Some(e);
                     self.dirty.push(i);
                 }
@@ -709,6 +878,7 @@ const CMD_GET_WORK_SUBMIT_TOKEN: u32 = 0xC36F_0108;
 const SETPD_ALL_CHANNELS: u32 = 1 << 3;
 const VAS_SHARED_MANAGEMENT: u32 = 1 << 2;
 const VAS_EXTERNALLY_OWNED: u32 = 1 << 3;
+const VAS_ENABLE_PAGE_FAULTING: u32 = 1 << 6;
 const DOORBELL: usize = 0x90;
 const TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -902,7 +1072,7 @@ impl Store for Foreign {
 }
 
 fn vram_pte(pa: u64) -> u64 {
-    pte(Backing { aperture: Aperture::Video, pa }, PAGE, 0x06, false)
+    pte(Backing { aperture: Aperture::Video, pa }, PAGE, Attr::of(6))
 }
 
 fn param_bytes<T>(p: &mut T) -> &mut [u8] {
@@ -1022,6 +1192,33 @@ impl HostMemory {
         }
     }
 
+    /// A VA space for the guest's nvidia-uvm: replayable faults, every table ours.
+    pub fn open_uvm_vas(&mut self) -> Result<(u32, Tables), (u32, String)> {
+        let st = |what: &'static str| move |st: u32| (st, format!("{what}: status {st:#x}"));
+        let vas = self
+            .table_vas("shadow-vaspace", VAS_EXTERNALLY_OWNED | VAS_ENABLE_PAGE_FAULTING, 0, 1 << 47)
+            .map_err(st("VA space with replayable faults"))?;
+        let first = match self.table_chunk(CHUNK) {
+            Ok(c) => c,
+            Err(s) => {
+                let _ = self.free_object(vas);
+                return Err(st("VRAM for the tables")(s));
+            }
+        };
+        let handle = first.handle;
+        let mut t = Tables::external(first);
+        let r = t.commit(self).and_then(|()| self.set_root(vas, t.root(), 4));
+        match r {
+            Ok(()) => Ok((vas, t)),
+            Err(e) => {
+                let _ = self.free_object(vas);
+                drop(t);
+                let _ = self.free_object(handle);
+                Err((INVALID_STATE, e))
+            }
+        }
+    }
+
     /// Move the root of `vas` into `first` and put a PD2 of ours under it.
     fn take_root(&mut self, vas: u32, first: Chunk) -> Result<Tables, String> {
         self.set_root(vas, first.pa, 4)?;
@@ -1133,11 +1330,16 @@ pub(crate) mod tests {
 
         /// The walk of a VER2 GMMU from `root`.
         pub(crate) fn walk(&self, root: u64, va: u64) -> Hit {
+            self.walk_from(root, va, true)
+        }
+
+        /// `rm`: the RM has its own part in these tables.
+        fn walk_from(&self, root: u64, va: u64, rm: bool) -> Hit {
             let mut t = root;
             for (shift, mask) in [(47, 3), (38, 0x1FF), (29, 0x1FF)] {
                 let i = va >> shift & mask;
                 let e = self.at(t + 8 * i);
-                if (RM_RANGE.0..RM_RANGE.1).contains(&va) && shift == 29 {
+                if rm && (RM_RANGE.0..RM_RANGE.1).contains(&va) && shift == 29 {
                     assert_eq!(e, RM_ENTRY | i << 8, "the RM's own entry");
                     return Hit::Rm;
                 }
@@ -1157,6 +1359,9 @@ pub(crate) mod tests {
                 let big = self.at((low >> 4 & 0x1FFF_FFFF) * 256 + 8 * (va >> 16 & 0x1F));
                 if big & VALID != 0 {
                     return Hit::Page(big, BIG);
+                }
+                if big == SPARSE {
+                    return Hit::Sparse;
                 }
                 assert_eq!(big, 0, "a big entry that is neither valid nor empty");
             } else if low == SPARSE {
@@ -1246,7 +1451,7 @@ pub(crate) mod tests {
     }
 
     fn page(pa: u64, size: u64) -> Hit {
-        Hit::Page(pte(video(pa), size, 6, false), size)
+        Hit::Page(pte(video(pa), size, Attr::of(6)), size)
     }
 
     #[test]
@@ -1256,15 +1461,15 @@ pub(crate) mod tests {
         assert_eq!(pde(0x1100) >> 4, 0x11);
         assert_eq!(pde_target(pde(0x1_E8FC_1000)), Some(0x1_E8FC_1000));
         assert_eq!(pde_target(SPARSE), None);
-        assert_eq!(pte(video(0x1_E8FC_5000), PAGE, 6, false), 6 << 56 | 0x1E8FC5 << 8 | 1);
+        assert_eq!(pte(video(0x1_E8FC_5000), PAGE, Attr::of(6)), 6 << 56 | 0x1E8FC5 << 8 | 1);
         let sys = Backing { aperture: Aperture::SysCoherent, pa: 0xFFF0_1234_5000 };
-        assert_eq!(pte(sys, PAGE, 6, false), 6 << 56 | 0xF_FF01_2345 << 8 | 1 << 3 | 2 << 1 | 1);
-        assert_eq!(pte(sys, PAGE, 6, true) & VOLATILE, 0);
+        assert_eq!(pte(sys, PAGE, Attr::of(6)), 6 << 56 | 0xF_FF01_2345 << 8 | 1 << 3 | 2 << 1 | 1);
+        assert_eq!(pte(sys, PAGE, Attr { cached: true, ..Attr::of(6) }) & VOLATILE, 0);
         // A compressible kind: the line of the 64 KiB (or 2 MiB) page, never in system memory.
         let line = |e: u64| e >> 36 & 0xF_FFFF;
-        assert_eq!(line(pte(video(0x12_3000), PAGE, 8, false)), 1 + 0x12);
-        assert_eq!(line(pte(video(0x120_0000), UNIT, 8, false)), 1 + 0x120);
-        assert_eq!(line(pte(video(0x12_3000), PAGE, 6, false)), 0);
+        assert_eq!(line(pte(video(0x12_3000), PAGE, Attr::of(8))), 1 + 0x12);
+        assert_eq!(line(pte(video(0x120_0000), UNIT, Attr::of(8))), 1 + 0x120);
+        assert_eq!(line(pte(video(0x12_3000), PAGE, Attr::of(6))), 0);
         assert_eq!(RM_RANGE, (0xC0_0000_0000, 0xC2_0000_0000));
     }
 
@@ -1276,15 +1481,15 @@ pub(crate) mod tests {
         assert_eq!(pde_target(c.vram.at(pd2 + 8 * RM_SLOT as u64)), Some(t.tables[1].pa));
         for va in [RM_VA, RM_VA + RM_SIZE / 2, RM_RANGE.1 - UNIT] {
             assert_eq!(c.vram.walk(t.root(), va), Hit::Rm);
-            assert_eq!(t.map(&mut c, va, UNIT, UNIT, video(0), 6, false), Err(INVALID_ADDRESS));
+            assert_eq!(t.map(&mut c, va, UNIT, UNIT, video(0), Attr::of(6)), Err(INVALID_ADDRESS));
             assert_eq!(t.alloc_object(&mut c, va, UNIT, true), Err(INVALID_ADDRESS));
         }
         // A range over it, one past the end, and an unaligned one.
         assert!(t.alloc_object(&mut c, 0, 1 << 46, true).is_err());
-        assert!(t.map(&mut c, VA_END, PAGE, PAGE, video(0), 6, false).is_err());
-        assert!(t.map(&mut c, 0x1000, BIG, BIG, video(0), 6, false).is_err());
-        assert!(t.map(&mut c, 0, BIG, BIG, video(0x1000), 6, false).is_err());
-        assert!(t.map(&mut c, 0, PAGE, 0x2000, video(0), 6, false).is_err());
+        assert!(t.map(&mut c, VA_END, PAGE, PAGE, video(0), Attr::of(6)).is_err());
+        assert!(t.map(&mut c, 0x1000, BIG, BIG, video(0), Attr::of(6)).is_err());
+        assert!(t.map(&mut c, 0, BIG, BIG, video(0x1000), Attr::of(6)).is_err());
+        assert!(t.map(&mut c, 0, PAGE, 0x2000, video(0), Attr::of(6)).is_err());
         t.restore_root();
         assert_eq!(c.vram.at(t.root()), pde(0x9_9000));
         // A host that uses another entry is refused.
@@ -1304,7 +1509,7 @@ pub(crate) mod tests {
         let vas = [RM_RANGE.1, 0xDF_FDFE_0000, 0x100_0000_0000 - BIG];
         let o = t.alloc_object(&mut c, RM_RANGE.1 + (4 << 30), 6 << 30, true).unwrap();
         for (i, va) in vas.into_iter().enumerate() {
-            t.map(&mut c, va, BIG, BIG, video((i as u64) << 20), 6, false).unwrap();
+            t.map(&mut c, va, BIG, BIG, video((i as u64) << 20), Attr::of(6)).unwrap();
         }
         // A copy that fails: the change stays owed and reaches the card with the next commit.
         c.no_copy.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1333,9 +1538,9 @@ pub(crate) mod tests {
         let mut c = Card::default();
         let mut t = tables(&mut c);
         let base = 0x7F00_0000_0000;
-        t.map(&mut c, base, 3 * UNIT, UNIT, video(0x4000_0000), 6, false).unwrap();
-        t.map(&mut c, base + 3 * UNIT, 4 * BIG, BIG, video(0x5000_0000), 6, false).unwrap();
-        t.map(&mut c, base + 3 * UNIT + 4 * BIG, 0x3000, PAGE, video(0x6000_0000), 6, false).unwrap();
+        t.map(&mut c, base, 3 * UNIT, UNIT, video(0x4000_0000), Attr::of(6)).unwrap();
+        t.map(&mut c, base + 3 * UNIT, 4 * BIG, BIG, video(0x5000_0000), Attr::of(6)).unwrap();
+        t.map(&mut c, base + 3 * UNIT + 4 * BIG, 0x3000, PAGE, video(0x6000_0000), Attr::of(6)).unwrap();
         // Nothing reaches the card before the commit.
         assert_eq!(c.vram.walk(t.root(), base), Hit::Fault);
         t.commit(&c).unwrap();
@@ -1359,7 +1564,7 @@ pub(crate) mod tests {
     fn a_table_taken_out_is_used_again_only_after_the_invalidate() {
         let mut c = Card::default();
         let mut t = tables(&mut c);
-        t.map(&mut c, 0, PAGE, PAGE, video(0), 6, false).unwrap();
+        t.map(&mut c, 0, PAGE, PAGE, video(0), Attr::of(6)).unwrap();
         t.commit(&c).unwrap();
         t.unmap(&mut c, 0, PAGE).unwrap();
         assert_eq!((t.limbo.len(), t.free.len()), (3, 0));
@@ -1377,7 +1582,7 @@ pub(crate) mod tests {
             assert!((0..512).all(|q| c.vram.at(tb.pa + 8 * q) == 0));
         }
         let before = t.tables.len();
-        t.map(&mut c, UNIT, PAGE, PAGE, video(0), 6, false).unwrap();
+        t.map(&mut c, UNIT, PAGE, PAGE, video(0), Attr::of(6)).unwrap();
         assert_eq!(t.tables.len(), before);
     }
 
@@ -1395,9 +1600,9 @@ pub(crate) mod tests {
         assert_eq!(c.vram.walk(t.root(), lo - 1), Hit::Fault);
         assert_eq!(c.vram.walk(t.root(), hi), Hit::Fault);
         // One page of each size in it, one of them in the slot that is sparse as a whole.
-        t.map(&mut c, 0x2000_0000 + BIG, BIG, BIG, video(0x100_0000), 6, false).unwrap();
-        t.map(&mut c, 0x2000_0000 + 5 * BIG, PAGE, PAGE, video(0x200_0000), 6, false).unwrap();
-        t.map(&mut c, lo, UNIT, UNIT, video(0x300_0000 & !(UNIT - 1)), 6, false).unwrap();
+        t.map(&mut c, 0x2000_0000 + BIG, BIG, BIG, video(0x100_0000), Attr::of(6)).unwrap();
+        t.map(&mut c, 0x2000_0000 + 5 * BIG, PAGE, PAGE, video(0x200_0000), Attr::of(6)).unwrap();
+        t.map(&mut c, lo, UNIT, UNIT, video(0x300_0000 & !(UNIT - 1)), Attr::of(6)).unwrap();
         t.commit(&c).unwrap();
         assert_eq!(c.vram.walk(t.root(), 0x2000_0000 + BIG), page(0x100_0000, BIG));
         assert_eq!(c.vram.walk(t.root(), 0x2000_0000 + 5 * BIG), page(0x200_0000, PAGE));
@@ -1419,17 +1624,96 @@ pub(crate) mod tests {
         assert_eq!(t.free_object(&mut c, o), Err(INVALID_STATE));
     }
 
+    /// The tables of a VA space with page faults have no part of the RM; the context buffers get
+    /// the RM's own PTEs in the range that is the RM's elsewhere.
+    #[test]
+    fn context_buffers_in_tables_that_are_all_ours() {
+        let mut c = Card::default();
+        let first = c.table_chunk(CHUNK).unwrap();
+        let mut t = Tables::external(first);
+        let walk = |c: &Card, t: &Tables, va| c.vram.walk_from(t.root(), va, false);
+        let a = t.place_context(0x5000, BIG).unwrap();
+        let b = t.place_context(3 * UNIT + 1, UNIT).unwrap();
+        assert_eq!((a, b), (RM_RANGE.0, RM_RANGE.0 + UNIT));
+        assert_eq!(t.place_context(RM_RANGE.1 - RM_RANGE.0, PAGE), None);
+        let small: Vec<u64> = (0..5).map(|i| pte(video(0x7000 + i * PAGE), PAGE, Attr::of(0))).collect();
+        assert_eq!(t.map_context(&mut c, a, PAGE, 0, &small[..3]), Ok(3));
+        assert_eq!(t.map_context(&mut c, a, PAGE, 3, &small[3..]), Ok(2));
+        // A PTE of 2 MiB is two qwords, and the pages end with the buffer.
+        let big = pte(video(0x40_0000), UNIT, Attr::of(0));
+        assert_eq!(t.map_context(&mut c, b, UNIT, 2, &[big, 0]), Ok(1));
+        assert_eq!(t.map_context(&mut c, b, UNIT, 4, &[big, 0]), Err(INVALID_ADDRESS));
+        t.map(&mut c, 0x20_0000, PAGE, PAGE, video(0x9000), Attr::of(6)).unwrap();
+        t.commit(&c).unwrap();
+        for i in 0..5 {
+            assert_eq!(walk(&c, &t, a + i * PAGE), Hit::Page(small[i as usize], PAGE));
+            assert_eq!(t.entry(a + i * PAGE), small[i as usize]);
+        }
+        assert_eq!(walk(&c, &t, a + 5 * PAGE), Hit::Fault);
+        assert_eq!(walk(&c, &t, b + 2 * UNIT), Hit::Page(big, UNIT));
+        assert_eq!(walk(&c, &t, 0x20_0000), page(0x9000, PAGE));
+        t.free_context(&mut c, a).unwrap();
+        t.commit(&c).unwrap();
+        assert_eq!(walk(&c, &t, a), Hit::Fault);
+        assert_eq!(walk(&c, &t, b + 2 * UNIT), Hit::Page(big, UNIT));
+        assert_eq!(t.place_context(PAGE, PAGE), Some(a));
+    }
+
+    /// While flooded no access faults, but for one below the context buffers; then all is as before.
+    #[test]
+    fn a_flood_leaves_no_fault_and_goes_without_a_trace() {
+        let mut c = Card::default();
+        let first = c.table_chunk(CHUNK).unwrap();
+        let mut t = Tables::external(first);
+        let (base, ro) = (0x7F00_0000_0000, Attr { prot: 1, ..Attr::of(6) });
+        let ctx = t.place_context(UNIT, UNIT).unwrap();
+        let saved = pte(video(0x7000), PAGE, Attr { prot: 1, ..Attr::of(0) });
+        t.map_context(&mut c, ctx, PAGE, 0, &[saved]).unwrap();
+        t.map(&mut c, base, UNIT, UNIT, video(0x4000_0000), Attr::of(6)).unwrap();
+        t.map(&mut c, base + UNIT, UNIT, UNIT, video(0x4020_0000), ro).unwrap();
+        t.map(&mut c, base + 2 * UNIT + BIG, BIG, BIG, video(0x5000_0000), Attr::of(6)).unwrap();
+        t.map(&mut c, base + 3 * UNIT + PAGE, PAGE, PAGE, video(0x6000_0000), Attr::of(6)).unwrap();
+        t.map(&mut c, base + 3 * UNIT + 2 * PAGE, PAGE, PAGE, video(0x6000_1000), ro).unwrap();
+        t.commit(&c).unwrap();
+        let before = c.vram.0.lock().unwrap().clone();
+        let walk = |c: &Card, va| c.vram.walk_from(t.root(), va, false);
+        let holes = [0, PAGE, base - 1, base + 2 * UNIT, base + 3 * UNIT, base + 4 * UNIT, base + (1 << 40), VA_END - 1, (1 << 48) + 1];
+        assert!(holes.iter().all(|va| walk(&c, *va) == Hit::Fault));
+        assert_eq!(walk(&c, base + UNIT), Hit::Page(pte(video(0x4020_0000), UNIT, ro), UNIT));
+
+        t.flood(&c, true).unwrap();
+        let walk = |c: &Card, t: &Tables, va| c.vram.walk_from(t.root(), va, false);
+        for va in holes.into_iter().chain([base + UNIT, base + 3 * UNIT + 2 * PAGE]) {
+            assert_eq!(walk(&c, &t, va), Hit::Sparse, "{va:#x}");
+        }
+        assert_eq!(walk(&c, &t, base), page(0x4000_0000, UNIT));
+        assert_eq!(walk(&c, &t, base + 2 * UNIT + BIG), page(0x5000_0000, BIG));
+        assert_eq!(walk(&c, &t, base + 3 * UNIT + PAGE), page(0x6000_0000, PAGE));
+        assert_eq!(walk(&c, &t, ctx), Hit::Page(saved, PAGE));
+        // What the guest changes meanwhile leaves no hole either.
+        t.unmap(&mut c, base, UNIT).unwrap();
+        t.commit(&c).unwrap();
+        assert_eq!(walk(&c, &t, base), Hit::Sparse);
+        t.map(&mut c, base, UNIT, UNIT, video(0x4000_0000), Attr::of(6)).unwrap();
+
+        t.flood(&c, false).unwrap();
+        assert!(!t.is_flooded());
+        let after = c.vram.0.lock().unwrap().clone();
+        assert!(before.iter().all(|(pa, e)| after[pa] == *e));
+        assert!(after.iter().all(|(pa, e)| *e == before.get(pa).copied().unwrap_or(0)));
+    }
+
     #[test]
     fn a_map_without_room_for_its_tables_leaves_nothing() {
         let mut c = Card { limit: Some(1), ..Default::default() };
         let mut t = tables(&mut c);
         // 63 tables fit in the first chunk, 100 are needed.
-        assert_eq!(t.map(&mut c, 0x4000_0000, 100 * UNIT, PAGE, video(0), 6, false), Err(NO_MEMORY));
+        assert_eq!(t.map(&mut c, 0x4000_0000, 100 * UNIT, PAGE, video(0), Attr::of(6)), Err(NO_MEMORY));
         t.commit(&c).unwrap();
         for i in 0..100 {
             assert_eq!(c.vram.walk(t.root(), 0x4000_0000 + i * UNIT), Hit::Fault);
         }
-        assert!(t.map(&mut c, 0x4000_0000, 10 * UNIT, PAGE, video(0), 6, false).is_ok());
+        assert!(t.map(&mut c, 0x4000_0000, 10 * UNIT, PAGE, video(0), Attr::of(6)).is_ok());
     }
 
     /// Random maps, unmaps and objects against a model of what every page must be.
@@ -1504,7 +1788,7 @@ pub(crate) mod tests {
                         continue;
                     }
                     let pa = (step + 1) * (16 << 20);
-                    t.map(&mut c, a, len, size, video(pa), 6, false).unwrap();
+                    t.map(&mut c, a, len, size, video(pa), Attr::of(6)).unwrap();
                     for i in 0..len / PAGE {
                         want[at(a) + i as usize] = Want::At(pa + i * PAGE, size);
                     }

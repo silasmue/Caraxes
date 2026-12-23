@@ -270,6 +270,9 @@ pub struct Layout {
     /// The RM's part of a VA space on page tables of ours (owntables.rs `RM_RANGE`): the host's
     /// own buffers land there, and no guest leaf can. `None`: the RM's tables.
     pub rm_range: Option<(u64, u64)>,
+    /// A VA space of the guest's nvidia-uvm with replayable faults (uvmhost.rs): on page tables of
+    /// ours, and without the RM's part, so the context buffers are ours to map.
+    pub faults: bool,
     /// The owned-GFXP slots' private VA window (gfxpslot.rs `SLOT_VA_BASE`): above every VA a
     /// guest allocator gives out, never mirrored, so no guest leaf can land on a slot VA.
     pub slot_window: Option<(u64, u64)>,
@@ -315,6 +318,11 @@ impl Layout {
             rm_range: Some(owntables::RM_RANGE),
             ..Layout::default()
         }
+    }
+
+    /// [`Layout::own_tables`] with replayable faults.
+    pub fn uvm() -> Self {
+        Layout { faults: true, ..Layout::own_tables() }
     }
 
     /// Whether the host's own buffers have an area no guest leaf can touch.
@@ -662,6 +670,9 @@ pub struct Leaf {
     /// `CARAXES_SYSMEM_GPU_CACHE=1` ([`ShadowFront::sys_cache`]). Otherwise the mapping
     /// keeps the host allocation's attribute, which is volatile for guest RAM.
     pub cached: bool,
+    /// The access the guest takes away (ptcache.rs `PROT_*`), on a VA space with replayable
+    /// faults ([`Layout::faults`]): the guest's nvidia-uvm waits for the fault. 0 elsewhere.
+    pub prot: u8,
 }
 
 /// The kind a shadow mapping overrides to: the guest's, for every uncompressed Turing kind
@@ -857,6 +868,7 @@ fn coalesce_in(items: &[ToMap], bound: u64) -> Vec<std::ops::Range<usize>> {
             let ok = n.va == p.va + p.leaf.size
                 && n.leaf.size == p.leaf.size
                 && n.leaf.kind == p.leaf.kind
+                && n.leaf.prot == p.leaf.prot
                 && n.cached == p.cached
                 && n.map_kind == p.map_kind
                 && n.h_mem == p.h_mem
@@ -1275,6 +1287,11 @@ pub struct ShadowFront {
 }
 
 impl ShadowFront {
+    /// Whether the guest's leaf at `va` was refused at the last plan ([`resolve_leaf`]).
+    pub fn refuses(&self, va: u64) -> bool {
+        self.refused.contains_key(&va)
+    }
+
     /// The last changes of `va`'s 2 MiB unit, newest first, for the report of a fault: how
     /// long ago each was planned and with how many leaves.
     pub fn unit_history(&self, va: u64) -> String {
@@ -1525,6 +1542,11 @@ impl ShadowFront {
             } else {
                 Vec::new()
             };
+            let protected = if self.layout.faults {
+                fb.with_walk(root, |c| c.unit_protected(u).to_vec()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             for (va, t, size, kind) in &leaves {
                 if exclude.iter().any(|(lo, hi)| va < hi && va + size > *lo) {
                     plan.excluded += 1;
@@ -1535,6 +1557,7 @@ impl ShadowFront {
                     size: *size,
                     kind: *kind,
                     cached: matches!(t, Target::Sys(_)) && cached_sys.binary_search(va).is_ok(),
+                    prot: protected.binary_search_by_key(va, |p| p.0).map_or(0, |i| protected[i].1),
                 };
                 let resolved = match self.layout.unmirrorable(*va, va + size) {
                     _ if wrong_root => Resolved::Refused("the root holds malformed entries (wrong root?)"),
@@ -1731,6 +1754,8 @@ pub struct ShadowVas {
     /// Page tables of ours instead of the RM's (owntables.rs), and their line once they are gone.
     own: Option<owntables::Tables>,
     own_line: Option<String>,
+    /// The faults of this VA space and its context buffers ([`Layout::faults`]).
+    uvm: Option<crate::uvmhost::Space>,
 }
 
 /// Whether the mirrored leaves `mapped` cover every byte of `[lo, hi)`: `Ok` describes them
@@ -1763,7 +1788,8 @@ impl ShadowVas {
     /// A fresh normal (host-managed) `FERMI_VASPACE_A`.
     pub fn new(hm: &mut HostMemory, budget: MapBudget, layout: &Layout) -> Result<Self, u32> {
         if layout.rm_range.is_some() {
-            let (vas, tables) = hm.open_own_vas().map_err(|(st, e)| {
+            let opened = if layout.faults { hm.open_uvm_vas() } else { hm.open_own_vas() };
+            let (vas, tables) = opened.map_err(|(st, e)| {
                 crate::guest_log!("ERROR shadow: no VA space on our own page tables: {e} [host]");
                 st
             })?;
@@ -2004,6 +2030,7 @@ impl ShadowVas {
             zcull_notes: Vec::new(),
             own: None,
             own_line: None,
+            uvm: None,
         }
     }
 
@@ -2016,6 +2043,73 @@ impl ShadowVas {
             gather_on: false,
             ..Self::with_vas(vas, budget)
         }
+    }
+
+    /// Report the faults of this VA space to `session`, and have the channels' context buffers
+    /// mapped here ([`Layout::faults`]).
+    pub fn attach_uvm(&mut self, session: Arc<crate::uvmhost::Session>) {
+        self.uvm = Some(crate::uvmhost::Space::new(session));
+    }
+
+    pub fn has_uvm(&self) -> bool {
+        self.uvm.is_some()
+    }
+
+    /// Make host channel `channel` ready to run here (uvmhost.rs `Space::bind`).
+    pub fn uvm_bind(&mut self, hm: &mut HostMemory, channel: u32) -> Result<(crate::uvmhost::Bound, String), String> {
+        match (&mut self.uvm, &mut self.own) {
+            (Some(u), Some(own)) => u.bind(hm, own, channel),
+            _ => Err("this shadow VA space has no replayable faults".into()),
+        }
+    }
+
+    /// Stop channel `id` for good and let go of it, so that the RM can free it. While an access of
+    /// the VA space waits for a page, nothing may fault until the channel is off the card.
+    pub fn uvm_end(&mut self, hm: &std::sync::Mutex<HostMemory>, id: u32) -> Vec<String> {
+        let (Some(u), Some(own)) = (&mut self.uvm, &mut self.own) else { return Vec::new() };
+        let mut notes = Vec::new();
+        let t0 = Instant::now();
+        let open = u.session.stats().open;
+        let flood = open > 0 && !own.is_flooded();
+        let lock = || hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if flood {
+            if let Err(e) = own.flood(&*lock(), true) {
+                notes.push(format!("ERROR uvm: channel {id}: {e}; it stops with {open} access(es) waiting [host]"));
+            }
+        }
+        if let Err(e) = u.session.stop(id).and_then(|()| u.session.release(id)) {
+            notes.push(format!("ERROR uvm: channel {id}: {e} [host]"));
+        }
+        if flood {
+            if let Err(e) = own.flood(&*lock(), false) {
+                notes.push(format!("ERROR uvm: {e} [host]"));
+            }
+            notes.push(format!(
+                "uvm: channel {id} stopped with {open} access(es) waiting for a page, in {} us [host]",
+                t0.elapsed().as_micros()
+            ));
+        }
+        notes
+    }
+
+    /// Unmap the context buffers of channel `id`, which the RM has freed.
+    pub fn uvm_forget(&mut self, hm: &std::sync::Mutex<HostMemory>, id: u32) -> Vec<String> {
+        let (Some(u), Some(own)) = (&mut self.uvm, &mut self.own) else { return Vec::new() };
+        let mut h = hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        u.unmap(&mut h, own, id);
+        own.commit(&*h).err().map(|e| format!("ERROR uvm: context buffers of channel {id}: {e} [host]")).into_iter().collect()
+    }
+
+    /// Let every waiting access of the VA space end, without its page: its programs are dead.
+    pub fn uvm_flood(&mut self, hm: &std::sync::Mutex<HostMemory>) -> Vec<String> {
+        let Some(own) = &mut self.own else { return Vec::new() };
+        let h = hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        own.flood(&*h, true).err().map(|e| format!("ERROR uvm: {e} [host]")).into_iter().collect()
+    }
+
+    /// The PTE the card has for `va`, 0 without one.
+    pub fn uvm_entry(&self, va: u64) -> u64 {
+        self.own.as_ref().map_or(0, |own| own.entry(va))
     }
 
     /// A virtual object at `[va, va + size)`.
@@ -3772,7 +3866,7 @@ impl ShadowVas {
             Some(own) => match h.backing(m.h_mem, m.off, len, m.snoop) {
                 Some(b) => {
                     let kind = m.map_kind.unwrap_or(KIND_GENERIC);
-                    own.map(h, m.va, len, m.leaf.size, b, kind, m.cached).err().unwrap_or(sys::NV_OK)
+                    own.map(h, m.va, len, m.leaf.size, b, owntables::Attr { kind, cached: m.cached, prot: m.leaf.prot }).err().unwrap_or(sys::NV_OK)
                 }
                 None => sys::NV_ERR_INVALID_ADDRESS as u32,
             },
@@ -4098,6 +4192,8 @@ impl ShadowVas {
         self.free_idle_gathers(&mut *h);
         if self.vas != 0 {
             self.settle(&*h);
+            // The session holds on to the VA space.
+            self.uvm = None;
             if let Some(own) = &self.own {
                 own.restore_root();
             }
@@ -4198,6 +4294,7 @@ mod tests {
                 size,
                 kind,
                 cached: false,
+                prot: 0,
             },
             h_mem: h,
             off: pa - BASE,
@@ -4710,7 +4807,7 @@ mod tests {
         let k = 0x06;
         let sys = |va: u64, iova: u64, snoop: bool| ToMap {
             va,
-            leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: k, cached: false },
+            leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: k, cached: false, prot: 0 },
             h_mem: 7,
             off: iova,
             snoop,
@@ -5648,7 +5745,7 @@ mod tests {
         for &(va, iova) in leaves {
             by.entry(va & !(REGION - 1)).or_default().push(ToMap {
                 va,
-                leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: 6, cached: false },
+                leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: 6, cached: false, prot: 0 },
                 h_mem: 7,
                 off: iova - SYS,
                 snoop: true,
@@ -7140,7 +7237,7 @@ mod tests {
                         let cached = ram && !volatile;
                         want.push(ToMap {
                             va: va(i),
-                            leaf: Leaf { target: if ram { Target::Sys(pa) } else { Target::Fb(pa) }, size, kind: 6, cached },
+                            leaf: Leaf { target: if ram { Target::Sys(pa) } else { Target::Fb(pa) }, size, kind: 6, cached, prot: 0 },
                             h_mem: if ram { 7 } else { 9 },
                             off: pa - if ram { RAM_PA } else { SLICE_PA },
                             snoop: ram,

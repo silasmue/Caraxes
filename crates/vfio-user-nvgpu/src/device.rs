@@ -2331,6 +2331,16 @@ impl Device {
         }
     }
 
+    /// The page faults the card reports for the guest (boot/faults.rs), on the thread that waits
+    /// for them (main.rs). When to come again without a new one.
+    pub fn uvm_service(&mut self) -> Option<std::time::Duration> {
+        let (notes, again) = self.bar0.boot_mut()?.uvm_service(&self.mem, true);
+        for n in notes {
+            self.trace.event(&format!("boot: {n}"));
+        }
+        again
+    }
+
     /// The BAR2 memfd's owed flush (bar2area.rs `DeferredFlush`), for the flush clock.
     pub fn bar2_flush_clock(&self) -> Option<std::sync::Arc<crate::bar2area::DeferredFlush>> {
         self.bar0.boot()?.fb.bar2_area()?.deferred_flush()

@@ -183,6 +183,12 @@ fn landlock(dirs: &[PathBuf]) -> std::io::Result<String> {
     for dev in ["/dev/nvidiactl", "/dev/nvidia0"] {
         let _ = allow(Path::new(dev), READ_FILE | WRITE_FILE | IOCTL_DEV);
     }
+    // One more descriptor of leandro_uvm for each VA space with page faults (uvmhost.rs).
+    if std::env::var(crate::uvmhost::ENV).as_deref() == Ok("1") {
+        for dev in [crate::uvmhost::DEVICE, crate::uvmhost::HOST_UVM] {
+            let _ = allow(Path::new(dev), READ_FILE | WRITE_FILE | IOCTL_DEV);
+        }
+    }
     let mut open = Vec::new();
     for d in dirs {
         let d = if d.as_os_str().is_empty() { Path::new(".") } else { d.as_path() };
@@ -247,6 +253,11 @@ const CHECKED: &[(libc::c_long, u32, u32, u32)] = &[
     (libc::SYS_ioctl, 1, !0, libc::FIOCLEX as u32),
     // A window of leandro_kvm taken off its VM (lkvm.rs).
     (libc::SYS_ioctl, 1, !0, crate::lkvm::UNBIND as u32),
+    // leandro_uvm, and the host's nvidia-uvm up to the registration of the GPU (uvmhost.rs); the
+    // files open only with `LEA_UVM=1` (Landlock).
+    (libc::SYS_ioctl, 1, crate::uvmhost::IOCTL_MASK, crate::uvmhost::IOCTL_VALUE),
+    (libc::SYS_ioctl, 1, !0, crate::uvmhost::UVM_INITIALIZE as u32),
+    (libc::SYS_ioctl, 1, !0, crate::uvmhost::UVM_REGISTER_GPU as u32),
     // No new code.
     (libc::SYS_mmap, 2, libc::PROT_EXEC as u32, 0),
     (libc::SYS_mprotect, 2, libc::PROT_EXEC as u32, 0),

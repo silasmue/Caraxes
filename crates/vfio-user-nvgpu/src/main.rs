@@ -1425,6 +1425,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         eprintln!("vfio-user-nvgpu: display engine present (fuse 0; board connectors from the board data)");
     }
     let mut host_control_worker = None;
+    let mut uvm = None;
     if a.boot_model {
         let fb_bytes = a.fb_mib << 20;
         let static_identity = StaticIdentity::from_spec(
@@ -1463,8 +1464,18 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         if a.host_exec {
             let hm = host_mem.as_ref().expect("checked in parse_args").clone();
             model = model
-                .with_exec(hm, intr_shared.clone())
+                .with_exec(hm.clone(), intr_shared.clone())
                 .map_err(anyhow::Error::msg)?;
+            if std::env::var(vfio_user_nvgpu::uvmhost::ENV).as_deref() == Ok("1") {
+                if std::env::var(vfio_user_nvgpu::owntables::ENV).as_deref() != Ok("1") {
+                    bail!("{}=1 needs {}=1", vfio_user_nvgpu::uvmhost::ENV, vfio_user_nvgpu::owntables::ENV);
+                }
+                let m = vfio_user_nvgpu::uvmhost::Machine::open(&hm.lock().unwrap_or_else(PoisonError::into_inner))
+                    .map_err(|e| anyhow::anyhow!("{}=1: {e}", vfio_user_nvgpu::uvmhost::ENV))?;
+                model.set_uvm(m.clone());
+                uvm = Some(m);
+                eprintln!("vfio-user-nvgpu: managed memory on: the guest's nvidia-uvm serves the page faults of its channels (leandro_uvm)");
+            }
             let (wlen, wn) = vfio_user_nvgpu::fb::bar1_budget();
             eprintln!(
                 "vfio-user-nvgpu: host execution on: FB backed by the reserved VRAM through BAR1 windows (budget {wn} x {} MiB = {} MiB of the host's shared BAR1); guest channels mirrored on the host at their first doorbell; GR0/CE2-CE4 non-stall events forwarded as guest vectors (docs/caraxes/execution.md)",
@@ -1695,6 +1706,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         inv.check(&|off| bar0.boot().is_some_and(|b| b.owns_register(off)))
             .map_err(|e| anyhow::anyhow!("{}=1: {e}", vfio_user_nvgpu::inv_page::INVALIDATE_PAGE_ENV))?;
         bar0 = bar0.with_inv_page(inv.clone());
+        if let Some(b) = bar0.boot_mut() {
+            b.attach_fault_page(inv.clone());
+        }
         let (base, len) = inv.area();
         eprintln!(
             "vfio-user-nvgpu: invalidate page: BAR0 [{base:#x}, {:#x}) (the VF MMU invalidate and fault-buffer pointers) offered as a sparse mmap area; the reactor runs each TRIGGER and clears it when done ({}=1, docs/caraxes/intr-page.md §11.3)",
@@ -2339,6 +2353,17 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     } else {
         None
     };
+    // The page faults of the guest's CUDA channels (boot/faults.rs).
+    let uvm_faults = uvm.clone().map(|m| {
+        let (d, stop) = (device.clone(), soak_stop.clone());
+        std::thread::Builder::new().name("uvm-faults".into()).spawn(move || {
+            let mut again = None;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                m.wait(again.unwrap_or(std::time::Duration::from_secs(1)));
+                again = vfio_user_nvgpu::dlock::lock(&d, "page faults").uvm_service();
+            }
+        })
+    }).transpose().context("spawn the page fault thread")?;
     let tree_writes = tree_window.clone().zip(intr_page.clone()).map(|(w, p)| {
         let stop = soak_stop.clone();
         std::thread::Builder::new().name("lkvm-tree".into()).spawn(move || {
@@ -2559,6 +2584,10 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         }
     }
     if let Some(t) = userd_poll {
+        let _ = t.join();
+    }
+    if let (Some(m), Some(t)) = (&uvm, uvm_faults) {
+        m.wake();
         let _ = t.join();
     }
     if let Some(t) = graphics_guard {

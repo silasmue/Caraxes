@@ -41,6 +41,9 @@
 //! address handed to the host is the guest's, unchanged (`guest`), after the check that
 //! it lies inside the reservation.
 
+#[path = "mirror/faults.rs"]
+pub mod faults;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1916,6 +1919,8 @@ struct HostBuilt {
     owned: Vec<u32>,
     shadow_userd: Option<ShadowUserd>,
     rc_page: Option<crate::hostmem::DevicePage>,
+    /// The fault module's name for the channel (uvmhost.rs).
+    uvm: Option<u32>,
 }
 
 /// The host context share of a build's channel in subcontext `sub` of host TSG `tsg` (made, or
@@ -1980,7 +1985,7 @@ fn host_share<'a>(
 /// before the commit. The host lock is taken per RM call, so the device's own host calls
 /// interleave. On a refusal what the build made is freed again, except a TSG, which stands
 /// for the guest TSG as at the synchronous build.
-fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
+fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>, sv: Option<&mut crate::shadow::ShadowVas>) -> BuildOut {
     let t0 = Instant::now();
     let lock = || hm.lock().unwrap_or_else(PoisonError::into_inner);
     let chid = b.chid;
@@ -2034,6 +2039,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
     let mut rc_page: Option<crate::hostmem::DevicePage> = None;
     let mut gfxp = None;
     let mut preempt = None;
+    let mut uvm = None;
     let built = (|| -> HostSteps {
         let userd = match b.userd {
             UserdPlan::Fb(handle, offset) => (handle, offset),
@@ -2220,6 +2226,16 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                 preempt = Some(crate::preempt::apply_compute(&*lock(), tsg, channel, requested));
             }
         }
+        // On a VA space with replayable faults the context buffers are ours to map. nvidia-uvm
+        // knows no video engines, and their channels have none.
+        let video = b.bind_engine.and_then(video_engine).is_some();
+        if let Some(sv) = sv.filter(|sv| sv.has_uvm() && !video) {
+            let (bound, line) = sv
+                .uvm_bind(&mut lock(), channel)
+                .map_err(|e| (format!("shadow: chid {chid}: no context buffers: {e}; not scheduling"), None))?;
+            notes.push(format!("uvm: chid {chid}: {line} [host]"));
+            uvm = Some(bound.id);
+        }
         Ok((channel, objects, engine_map))
     })();
     let result = match built {
@@ -2231,6 +2247,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
             owned,
             shadow_userd,
             rc_page,
+            uvm,
         }),
         Err(e) => {
             // Newest first: the channel (with its engine objects), then the guest pages.
@@ -2302,6 +2319,9 @@ pub struct HostChannel {
     /// default: parsing the guest's submitted pushbuffers is investigation overhead.
     gr_capture: Option<crate::grcapture::Capture>,
     gr_capture_incomplete: Option<String>,
+    /// The fault module's name for the channel (uvmhost.rs): it lets go of it before the RM frees
+    /// it.
+    uvm: Option<u32>,
 }
 
 impl HostChannel {
@@ -2755,6 +2775,10 @@ pub struct Mirror {
     /// `LEA_OWN_TABLES=1`: shadow VA spaces on page tables of ours (owntables.rs); off again
     /// when the host refuses the first one.
     own_tables: bool,
+    /// Replayable faults of the guest's CUDA channels (mirror/faults.rs).
+    uvm: Option<Arc<crate::uvmhost::Machine>>,
+    uvm_roots: BTreeMap<u64, faults::Root>,
+    uvm_stats: faults::Stats,
     next_event_id: u32,
     pub stats: MirrorStats,
     /// The owned-GFXP slots in the VM's slice (gfxpslot.rs); `None`: every host GR context
@@ -2939,6 +2963,9 @@ impl Mirror {
             video_pending: BTreeMap::new(),
             shadow_fence: std::env::var(crate::shadow::FENCE_ENV).as_deref() == Ok("1"),
             own_tables: std::env::var(crate::owntables::ENV).as_deref() == Ok("1"),
+            uvm: None,
+            uvm_roots: BTreeMap::new(),
+            uvm_stats: faults::Stats::default(),
             next_event_id: 0x1000,
             stats: MirrorStats::default(),
             slots,
@@ -3973,6 +4000,7 @@ impl Mirror {
             .collect();
         for r in empty {
             self.unnamed.forget(r);
+            self.uvm_roots.remove(&r);
             if let Some(sp) = self.shadows.remove(&r) {
                 // Freed by the worker in bounded batches, after everything queued before.
                 // Until then the host maps every leaf of the root (bar1-pool.md §14).
@@ -4539,7 +4567,10 @@ impl Mirror {
                 notes.push(line);
             }
         }
-        let layout = if self.own_tables {
+        let faults = self.uvm_wanted(reg, vas_key);
+        let layout = if faults && self.own_tables {
+            crate::shadow::Layout::uvm()
+        } else if self.own_tables {
             crate::shadow::Layout::own_tables()
         } else if video_bind(self.chip, &ch).is_some() {
             crate::shadow::Layout::video()
@@ -4555,10 +4586,29 @@ impl Mirror {
             let t0 = Instant::now();
             match crate::shadow::ShadowVas::new(&mut h, self.map_budget.clone(), &layout) {
                 Ok(mut sv) => {
+                    if layout.faults {
+                        let session = self.uvm.as_ref().ok_or_else(|| "no fault module".to_string());
+                        match session.and_then(|m| m.attach(&h, sv.vas)) {
+                            Ok(s) => {
+                                sv.attach_uvm(s.clone());
+                                self.uvm_roots.insert(root, faults::Root::new(s));
+                            }
+                            Err(e) => {
+                                let line = format!("ERROR uvm: guest root {root:#x}: {e}; its channels are refused [host]");
+                                crate::guest_log!("{line}");
+                                notes.push(line);
+                                self.exhausted.insert(chid);
+                                self.worker.submit(Job::Create(root, Box::new(sv)));
+                                self.worker.submit(Job::Free(root));
+                                return notes;
+                            }
+                        }
+                    }
                     sv.comp = self.comp.clone();
                     sv.zcull = crate::zcull::Leases::new(self.zcull_stats.clone());
                     notes.push(format!(
-                        "shadow: host-managed VAS {:#x} for guest root {root:#x}, VAS start {:#x}{}{}{} in {} us [host]",
+                        "shadow: {} VAS {:#x} for guest root {root:#x}, VAS start {:#x}{}{}{} in {} us [host]",
+                        if layout.faults { "fault-capable" } else { "host-managed" },
                         sv.vas,
                         sv.va_start,
                         if layout.va_base == 0 && sv.va_start != 0 {
@@ -4777,15 +4827,15 @@ impl Mirror {
             diag: diag_gpfifo,
         };
         let slot2 = out.clone();
-        let job: HostCall = Box::new(move |hm| {
-            let o = build_on_host(input, hm);
+        let job: SpaceCall = Box::new(move |hm, sv| {
+            let o = build_on_host(input, hm, sv);
             *slot2.lock().unwrap_or_else(PoisonError::into_inner) = Some(o);
             Vec::new()
         });
         if self.worker.thread.is_some() {
-            self.worker.submit(Job::Call(root, job, None));
+            self.worker.submit(Job::Space(root, job));
         } else {
-            job(&self.hm);
+            job(&self.hm, None);
         }
         let seq = self.worker.seqs.last_of(root);
         self.next_build += 1;
@@ -5082,6 +5132,7 @@ impl Mirror {
                 rc_page: built.rc_page,
                 gr_capture,
                 gr_capture_incomplete: None,
+                uvm: built.uvm,
             },
         );
         self.publish_userd_watch();
@@ -5378,6 +5429,12 @@ impl Mirror {
                     self.quarantine_gfxp_build(pb, chid, built);
                     return false;
                 }
+                if let Some(id) = built.uvm.take() {
+                    drop(h);
+                    self.uvm_end(pb.root, id);
+                    self.uvm_forget(pb.root, id);
+                    h = self.hm.lock().unwrap();
+                }
                 // Newest first: the channel (with its engine objects), then the guest pages.
                 let mut freed = true;
                 for d in built.owned.iter().rev() {
@@ -5434,6 +5491,7 @@ impl Mirror {
                 rc_page: built.rc_page,
                 gr_capture,
                 gr_capture_incomplete: None,
+                uvm: built.uvm,
             },
         );
         self.publish_userd_watch();
@@ -7030,6 +7088,7 @@ impl Mirror {
                         rc_page,
                         gr_capture: None,
                         gr_capture_incomplete: None,
+                        uvm: None,
                     },
                 );
                 Ok((token, notes))
@@ -8294,6 +8353,10 @@ impl Mirror {
         if let Some(mut hc) = self.channels.remove(&chid) {
             // Out of the poller's list before the USERD goes (the cell is emptied below).
             self.publish_userd_watch();
+            let faults = hc.shadow_root.zip(hc.uvm.take());
+            if let Some((root, id)) = faults {
+                self.uvm_end(root, id);
+            }
             let r = {
                 let mut h = self.hm.lock().unwrap();
                 let r = h.free_object(hc.handle);
@@ -8324,6 +8387,9 @@ impl Mirror {
                 r
             };
             if r.is_ok() {
+                if let Some((root, id)) = faults {
+                    self.uvm_forget(root, id);
+                }
                 self.stats.channels_freed += 1;
             }
             notes.push(match r {
@@ -8827,6 +8893,8 @@ enum Job {
     /// A host RM call in order with root's plans, then the release of a ring hold
     /// (ringgate.rs `RingGate::hold`).
     Call(u64, HostCall, Option<u64>),
+    /// Work on root's shadow VA space itself, in order with its plans; `None` if it is gone.
+    Space(u64, SpaceCall),
     /// A ZCULL lease request for a host GR context on root's shadow VAS (zcull.rs), in
     /// order with root's plans: the worker knows what the shadow maps.
     Zcull(u64, crate::zcull::Op),
@@ -8835,12 +8903,15 @@ enum Job {
 /// A host RM call the worker runs ([`Job::Call`]): its trace lines.
 pub type HostCall = Box<dyn FnOnce(&Mutex<HostMemory>) -> Vec<String> + Send>;
 
+/// The same for [`Job::Space`].
+type SpaceCall = Box<dyn FnOnce(&Mutex<HostMemory>, Option<&mut crate::shadow::ShadowVas>) -> Vec<String> + Send>;
+
 impl Job {
     /// The shadow root the job belongs to.
     fn root(&self) -> u64 {
         match self {
             Job::Create(r, _) | Job::Free(r) | Job::Coverage(r, _, _, _) | Job::Call(r, _, _)
-            | Job::Zcull(r, _) => *r,
+            | Job::Zcull(r, _) | Job::Space(r, _) => *r,
             Job::Apply(plan, _) => plan.root,
         }
     }
@@ -9097,6 +9168,7 @@ impl ShadowWorker {
                             }
                             lines
                         }
+                        Job::Space(root, call) => call(&hm, spaces.get_mut(&root)),
                         Job::Zcull(root, op) => match spaces.get_mut(&root) {
                             Some(sv) => sv.zcull_request(&hm, op),
                             None => vec![format!(
@@ -11857,6 +11929,7 @@ mod tests {
             rc_page: None,
             gr_capture: None,
             gr_capture_incomplete: None,
+            uvm: None,
         };
         // Ordinary successful cleanup preserves the existing publication state.
         let prior = channel.quarantine_cleanup();

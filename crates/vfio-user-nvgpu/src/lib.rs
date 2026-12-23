@@ -98,6 +98,7 @@ pub mod trace;
 pub mod untrapped;
 pub mod userd;
 pub mod uvm;
+pub mod uvmhost;
 pub mod vbios;
 pub mod zbc;
 pub mod zcull;
