@@ -327,7 +327,7 @@ slot, and the reactor writes the slot's next doorbells to the card before it tak
 
 ## 8. Late work at a doorbell
 
-Built on 2026-12-23 (`latework.rs`), always on, not measured yet. The
+Built on 2026-12-23 (`latework.rs`), always on; [first numbers](#first-numbers) below. The
 [target](target-architecture.md#the-rule-that-makes-the-data-lane-possible) is a doorbell at which
 nothing is left to do. This line shows how far a guest is from it. It is in the exit summary and in the
 live state dump (`echo state > <state dir>/device-ctl`), so a benchmark can take it before and after:
@@ -365,6 +365,26 @@ that followed need not be the change's own.
 
 Not counted: a held ring forwarded later (its first look counted), and the looks when a channel group is
 switched on again or the pool moves a page.
+
+### First numbers
+
+2026-12-23, RTX 2070, one Linux guest, the short CUDA tests of the suite (its group `c`), every ring
+looked at (`CARAXES_EARLY_RING=0`), one run each:
+
+| | Default | Own page tables, no `ALLOC_LAZY` |
+|---|---|---|
+| rings looked at | 31,096 | 31,541 |
+| of them with nothing late | 98.0 % | 98.2 % |
+| `build` | 400 | 400 |
+| `flush`, `bar2` | 166, 50 | 175, 71 |
+| `deferred` | 131 | 0 |
+| `unapplied` | 12 | 7 |
+| `unnamed`, all named by an invalidate afterwards | 10 | 8 |
+| `set_b`, `bar1`, `userd`, `held` | 0 | 0 |
+
+- With own page tables no ring plans anything any more. What is left on Linux is the channel built at its
+  first ring (step 5 of the [roadmap](../roadmap.md)) and the BAR2 memfd (step 4).
+- Not measured: Windows, nouveau and nova.
 
 ## Default since 2026-09-29
 

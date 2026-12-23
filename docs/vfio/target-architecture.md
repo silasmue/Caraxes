@@ -189,13 +189,15 @@ On a card with usable virtual functions the hardware can take over these four; t
   ([launch-path.md](launch-path.md#8-late-work-at-a-doorbell)): changes no invalidate had named, plans
   not yet applied, changed BAR1 or BAR2 bytes, builds, held rings. Before a route skips the look, every
   kind must be 0 on every guest, except `held`, which the table catches, and `unnamed` changes an
-  invalidate followed. Built on 2026-12-23, no numbers yet.
-- **64 MiB allocated and freed:** under 0.5 ms (4.3 ms in the CUDA suite of 2026-12-23, natively 0.16).
+  invalidate followed. On Linux 98 % of the rings find nothing
+  ([first numbers](launch-path.md#first-numbers)); the other guests are not measured.
+- **64 MiB allocated and freed:** under 0.5 ms (natively 0.16, on 2026-12-23 first 4.4, now 1.3).
   - An estimated 1.1 ms does not depend on the size: waiting for the device and the host driver 570 us,
     comparing tables 260, trapped registers 240. Own page tables alone do not remove it.
-  - The rest grows with the size. With colour compression the guest scrubs what it frees, about 5.5 ms
-    per 256 MiB, and the next allocation waits for it. No step answers this yet; natively the driver
-    scrubs in the background.
+  - The rest grew with the size: with colour compression the guest scrubs what it frees, and the device
+    did its own bookkeeping for that page by page under its lock, 3 ms per 64 MiB. Since 2026-12-23 it
+    works in ranges ([execution.md](execution.md) §9.7). The copy engine needs 0.9 ms per 64 MiB, and the
+    guest does not wait for it.
 - **PPO against native:** above 0.8 (0.62 on 2026-12-23).
 - Every step passes Linux, Windows, nouveau with NVK and nova with one binary. Leandro VirtIO stays the
   yardstick, and the better choice for many Linux VMs on one card.
