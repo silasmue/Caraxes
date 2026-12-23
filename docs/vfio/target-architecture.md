@@ -28,8 +28,8 @@ systemd units:
 | Leandro VirtIO (three processes) | 14.9 s | 496 s | 0.03 |
 | Leandro VFIO | 120.5 s | 407 s | 0.30 |
 
-- 85.5 s of the 120.5 s are the device's reactor thread. It took 2,525,541 doorbells, and 95.5 %
-  of them needed nothing but the ring.
+- 85.5 s of the 120.5 s are the device's reactor thread. It took 2,525,541 doorbells and rang
+  95.5 % of them early, without looking for other work: the full ring at most 1 ms before had found none.
 - The same thread applied about 163,000 guest stores to the interrupt page. **It goes away only
   when the doorbells and the interrupt page both leave it**, not with the doorbells alone.
 - VirtIO is cheap because its guest rings the card's own page. Its guest driver is ours, so it can
@@ -44,10 +44,10 @@ applies it to every channel. Four things must then be finished earlier, and a fi
 
 | # | Finished before the doorbell | Today | Target | Open |
 |---|---|---|---|---|
-| 1 | **Page tables** | the invalidate waits only for roots with an untrapped GPPut (`Mirror::shadow_invalidated`); the rest is caught up at the doorbell, with `ALLOC_LAZY=1` on purpose | every invalidate, by register or by `MEM_OP`, is applied before the guest is told it is done: for the root it names, or for all roots with a scheduled host channel | does Windows always send an invalidate? With the BAR2 memfd, 54 host Xid 31 came from entries no plan had seen ([windows-findings](../research/windows-findings.md)) |
+| 1 | **Page tables** | a `MEM_OP` in software waits for every root it names. A register invalidate waits only for roots with an untrapped GPPut (`Mirror::shadow_invalidated`); the others are planned there and waited for at the doorbell, with `ALLOC_LAZY=1` planned there too | every invalidate, by register or by `MEM_OP`, is applied before the guest is told it is done: for the root it names, or for all roots with a scheduled host channel | a `MEM_OP` that a channel runs on the card is invisible to the device, so such a channel must stay in software. That Windows never relies on the doorbell alone is not proven |
 | 2 | **Bytes in BAR1 and BAR2** | copies that are compared and merged before the ring | two guest mappings of one VRAM page reach the same page; BAR2 stores arrive by address or in VRAM | a vfio-user message that re-points an area at runtime; it does not exist |
-| 3 | **The host channel** | built at the first doorbell | built when the guest schedules the channel; the RPC is answered after the build, because the host RM clears a USERD in guest RAM and would wipe an early GPPut | are all inputs known at that RPC? `prepare_deferred_context` already builds one without a doorbell |
-| 4 | **The submission itself** | Windows: the host channel has a private USERD, a 1 ms thread copies GPPut (`SHADOW_USERD=1`) | the host channel uses the guest's USERD | ring migration on Windows needs the private one today |
+| 3 | **The host channel** | built at the first doorbell | built when the guest schedules the channel; the RPC is answered after the build, because the host RM clears a USERD in guest RAM and would wipe an early GPPut | are all inputs known at that RPC? `prepare_deferred_context` builds one without a doorbell, but only for Windows' compute channels with a private USERD |
+| 4 | **The submission itself** | Windows: the host channel has a private USERD; GPPut is copied into it at the ring, and a 1 ms thread looks for submissions that came without one (`SHADOW_USERD=1`) | the host channel uses the guest's USERD | ring migration on Windows needs the private one today |
 | 5 | **Withdrawing a channel** | rings are held at the doorbell: page moves in the BAR1 pool, a changed page-table root, a quarantined or stale channel | the channel's entry in the doorbell table is switched to "hold and tell" and rings under way are drained before the move, the change, the recovery or the free; the device replays what was held | none of it is built |
 
 Item 1 needs a fast apply. Page tables the device writes itself (`LEA_OWN_TABLES=1`, integ) take
@@ -70,15 +70,17 @@ channels the device runs in software. The table is the design; the route is exch
 
 | Route | Cost | Works for | Isolation |
 |---|---|---|---|
-| **Userspace** (built: ioeventfds and the early ring, integ) | a KVM exit of 1.2 to 2.7 us, then 0.5 to 0.8 us to the card while the thread polls; a sleeping thread costs little CPU but about 10 us per launch | Linux today; Windows once item 4 is done | a guest rings only its own channels |
+| **Userspace** (built: ioeventfds and the early ring, integ) | a KVM exit, 1.2 to 2.7 us with up to 64 registered tokens and 7.2 us at the last of 253, then 0.5 to 0.8 us to the card while the thread polls; a sleeping thread costs little CPU but about 10 us per launch | every guest; the early ring only Linux, because Windows rings its own tokens and needs the copy of item 4 | a guest rings only its own channels |
 | **In the kernel** | the same KVM exit, no thread | every guest | a guest rings only its own channels |
 | **The card's page, writable** | no exit | no stock guest completely, see below | a guest can ring any channel on the card |
 
 - **The kernel route is the target.** It needs no thread, keeps the isolation rule and still tells the
-  device about software channels. Two ways, neither built for the doorbell: hook the wait queue of the
-  ioeventfds that exist already, as `VFIO_DEVICE_IOEVENTFD` does for a register of its own, or a window
-  of `leandro_kvm`, whose posted store costs 1.75 us. **The hook comes first:** KVM and Cloud Hypervisor
-  stay unchanged, and without it the userspace route simply goes on.
+  device about software channels. Two ways, neither built for the doorbell:
+  - **A hook on the wait queue of today's ioeventfds**, as `VFIO_DEVICE_IOEVENTFD` does for a register of
+    its own. KVM and Cloud Hypervisor stay unchanged, and without it the userspace route simply goes on.
+    It comes first. It covers only the values registered at start, at most 253: enough for Linux, while
+    Windows rang about 500 times per second outside them (Heaven, 2026-09-30).
+  - **A window of `leandro_kvm`**, which sees every value; its posted store costs 1.75 us.
 - **The gain over the early ring is CPU, not latency:** short CUDA kernels start every 8.8 to
   9.8 us now, 7.1 us natively.
 - **The writable page is not planned.** `USERMODE_PAGE=gpu` maps the same page read-only today and
@@ -87,9 +89,10 @@ channels the device runs in software. The table is the design; the route is exch
 
 | Guest | Why not |
 |---|---|
-| Windows, nouveau | they compute the token from their own channel number |
+| Windows, nouveau | they ring the token of their own channel number |
 | Linux, nvidia-uvm and the kernel's copy channels | they run in software; the device must see their rings. 615's nvidia-uvm also keeps a copy of the token from channel creation |
-| Linux, libcuda, GL and Vulkan, nvidia-modeset | they read the token from the channel's notifier entry, where the host RM puts the host's. The guest RM writes its own there when the client asks for the token, and the device does not see that |
+| Linux, libcuda, GL and Vulkan, nvidia-modeset | they read the token from an entry of the channel's notifier, where the host RM or the device puts the host's. The entry differs per client, some channels have no notifier, and the guest RM writes its own token there when the client asks for it, which the device does not see |
+| Every guest, the video engines | the video libraries ring their own token |
 
   Host channel numbers can be requested (`NVOS04_FLAGS_CHANNEL_USERD_INDEX_PAGE_FIXED`, no privilege
   check found in 615 and 620, not tried), but not made equal to the guest's: both count from 1, and
@@ -113,11 +116,11 @@ and wake-ups. The target is one description per word and two back ends:
 
 - **Userspace back end, the default:** mapped pages, ioeventfds, the socket for the rest. No host module.
 - **`leandro_kvm`, optional:** the same table answered inside KVM. Built for BAR2 stores only (integ,
-  off by default, a long run under load still owed). The interrupt tree is not covered: Cloud Hypervisor refuses its window because the
-  page is already mapped.
+  off by default). The interrupt tree is not covered: Cloud Hypervisor refuses its window because the
+  page is already mapped. Its page: [leandro-kvm.md](leandro-kvm.md).
 - **What it must beat** is not the trapped state but the mapped pages: with a writable tree, the
   display status and the card's clock as pages, a Windows guest's vCPU 0 went from 13,000 to 15,000
-  exits per second down to about 1,000 to 2,300 (Superposition, 2026-12-22). No wrapper uses that set yet.
+  exits per second down to 1,300 to 2,300 (Superposition, 2026-12-22, two runs). No wrapper uses that set yet.
 
 ## The interrupt lane
 
@@ -126,7 +129,8 @@ raises the vector itself. An irqfd fed directly by the card's driver is not poss
 
 - the host RM offers no eventfd for its events;
 - the vector must be in the guest's interrupt tree before the MSI, and all vectors share one MSI;
-- events are per engine, not per VM: in one Windows run 128,200 of 129,504 had no work of the guest behind them.
+- events are per engine, not per VM: the desktop's reach every guest. In a Windows boot that hung on
+  2026-09-29, 128,200 of 129,504 came while the guest had no doorbell waiting.
 
 What can still go is the guest's acknowledgements out of the reactor, which needs the tree's owner
 to raise and acknowledge in one place. With `leandro_kvm` that is the kernel. One wake-up of the
@@ -138,7 +142,7 @@ device per host event stays.
 |---|---|---|
 | **Data** | | |
 | `DOORBELL_TOKENS`, guest-token ioeventfds, `EARLY_RING` (integ) | the doorbell table; its userspace route stays as the fallback | items 1 to 5 |
-| `USERMODE_PAGE=1` (our memory, polled) | nothing, delete | no wrapper uses it; 40 % slower on 2026-09-28 |
+| `USERMODE_PAGE=1` (our memory, polled) | nothing, delete | no wrapper uses it; 40 % slower on 2026-09-28, fixed since but not measured again |
 | `USERMODE_PAGE=gpu` (the card's page, read-only) | always on, for the clock | the four-guest gate |
 | `SHADOW_USERD` and its 1 ms thread | the guest's own USERD | item 4 |
 | BAR1 replicas (one VRAM page mapped twice) | both mappings reach one page | the re-point message and a Cloud Hypervisor change; no more host BAR1 |
@@ -150,7 +154,7 @@ device per host event stays.
 | host channel at the first doorbell, `DEFERRED_CONTEXT` hold | build at the schedule RPC, schedule after the context is promoted | item 3 |
 | `INVALIDATE_PAGE`, `RPC_IOEVENTFD` | words of the kinds "request" and "posted store" | the common description |
 | `DISPLAY_PAGE=1`, `ro`, `exact-ro`, `DISPLAY_WINDOW_RO`, `DISPLAY_SINGLE_ACK` | one display window: status readable, PUT posted, acks write-1-to-clear | `ro` lacks the posted PUT, which Linux needs (vkmark 6520 to 1651) |
-| `LOCAL_IRQ`, `BAR_SHMEM` | nothing, delete | both made single accesses cheaper and gave no frames |
+| `LOCAL_IRQ`, `BAR_SHMEM` | nothing, delete | the writable tree has no exit at all; `BAR_SHMEM` made single accesses cheaper and gave no frames in single runs, for `LOCAL_IRQ` no gain is shown |
 | **Interrupt** | | |
 | read-only and writable tree page | one tree with exact behaviour | a long Windows run |
 | `INTR_DIRECT`, `INTR_TAGGED_REARM`, `MSI_REARM_IOEVENTFD` | fixed behaviour, no switches | the four-guest gate |
@@ -176,9 +180,12 @@ On a card with usable virtual functions the hardware can take over these four; t
 - **Late work:** what a doorbell still finds, counted apart: changes no invalidate had named, plans not
   yet applied, changed BAR1 or BAR2 bytes, builds, held rings. All must be 0 before a route skips the
   work. Not built.
-- **64 MiB allocated, used and freed:** under 0.5 ms (3.0 to 3.8 ms on 2026-12-23, natively 0.2 to 0.3).
-  About 1.1 ms of it does not depend on the size: waiting for the device and the host driver 570 us,
-  comparing tables 260, trapped registers 240. Own page tables alone do not reach the goal.
+- **64 MiB allocated, used and freed:** under 0.5 ms (3.0 to 3.8 ms on 2026-12-23, natively 0.17).
+  - An estimated 1.1 ms does not depend on the size: waiting for the device and the host driver 570 us,
+    comparing tables 260, trapped registers 240. Own page tables alone do not remove it.
+  - The rest grows with the size. With colour compression the guest scrubs what it frees, about 5.5 ms
+    per 256 MiB, and the next allocation waits for it. No step answers this yet; natively the driver
+    scrubs in the background.
 - **PPO against native:** above 0.8 (0.62 on 2026-12-23).
 - Every step passes Linux, Windows, nouveau with NVK and nova with one binary. Leandro VirtIO stays the
   yardstick, and the better choice for many Linux VMs on one card.

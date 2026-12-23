@@ -40,12 +40,12 @@ a data, a control and an interrupt lane, as a real virtual function has them. Th
 | Step | What | Done when |
 |---|---|---|
 | 1 | **Make the measured pages the default.** Writable interrupt tree, display status and the card's clock as pages, for Windows too; little new code | the four-guest gate passes with one configuration and a short list of differences per guest |
-| 2 | **Measure.** Count what a doorbell still finds to do; find where PPO, reinforcement learning and Windows lose time | host CPU per VM and the late-work counters stand beside every benchmark |
+| 2 | **Measure.** Count what a doorbell still finds to do; find where PPO, reinforcement learning and Windows lose time, and why an allocation waits for the guest's scrubbing | host CPU per VM and the late-work counters stand beside every benchmark |
 | 3 | **Page tables finished at the invalidate.** Own page tables by default, `ALLOC_LAZY` gone where they work | the guest waits under 100 us per invalidate (median), no page-table work left at any doorbell |
 | 4 | **Memory without copies.** A message that re-points a mapped page at runtime, with the Cloud Hypervisor change: BAR1 pages mapped twice instead of copied, BAR2 in VRAM | no compare and no merge at a doorbell on Linux, nouveau and Windows |
 | 5 | **Channels ready before the first ring.** Built at the schedule RPC, the guest's own USERD on Windows, a channel can be withdrawn | the late-work counters are 0 on all guests |
-| 6 | **The doorbell without a thread.** One table per VM, rung in the kernel by a hook on today's ioeventfds | no doorbell CPU in the device during the CUDA suite; PPO above 0.8 of native |
-| 7 | **One control mechanism.** Interrupt tree, display and invalidate words in one description, answered in userspace or by `leandro_kvm` | 64 MiB allocated, used and freed in under 0.5 ms; the module beats step 1's pages, otherwise it stays off |
+| 6 | **The doorbell without a thread.** One table per VM, rung in the kernel: a hook on today's ioeventfds, for Windows also a window of `leandro_kvm` | no doorbell CPU in the device during the CUDA suite; PPO above 0.8 of native |
+| 7 | **One control mechanism.** Interrupt tree, display and invalidate words in one description, answered in userspace or by `leandro_kvm` | the size-independent part of an allocation falls from about 1.1 ms to under 0.3 ms; the module beats step 1's pages, otherwise it stays off |
 | 8 | **Slim and rename.** Every replaced switch is deleted with its step; then the pure rename below | at most five knobs |
 
 Beside it, managed memory:
@@ -57,6 +57,8 @@ Beside it, managed memory:
 | U3 | Check whether a waiting fault blocks the desktop or other VMs |
 
 - Steps 1 and 2 need the card. The code of steps 2 to 6 can be written and unit-tested without it.
+- The goal for memory, 64 MiB allocated, used and freed in under 0.5 ms, needs steps 3, 4 and 7 and an
+  answer to the scrubbing that step 2 looks at.
 - Leandro VirtIO stays the yardstick, and the better choice for many Linux VMs on one card.
 - The [known issues](vfio/known-issues.md#open) stay open beside the steps, in their order there.
 
