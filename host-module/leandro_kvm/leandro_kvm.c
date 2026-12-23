@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
+/*
+ * leandro_kvm: answer the registers of an emulated device inside KVM.
+ *
+ * An experiment, optional for Leandro VFIO. A register access normally leaves KVM, wakes the VMM's
+ * thread, crosses a socket to the device process and comes back. Here a device on KVM's MMIO bus
+ * reads the register from memory shared with the device process, and puts a store into a ring
+ * there. It touches no GPU and knows nothing about one.
+ *
+ * KVM exports kvm_io_bus_register_dev() to no module. It is looked up by name, which is fine for an
+ * experiment and nothing to send upstream.
+ */
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+#include <linux/eventfd.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/kprobes.h>
+#include <linux/kvm_host.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/sched/signal.h>
+#include <linux/uaccess.h>
+#include <linux/vmalloc.h>
+#include <kvm/iodev.h>
+
+#include "leandro_kvm.h"
+
+struct bus_calls {
+	int (*add)(struct kvm *kvm, enum kvm_bus bus, gpa_t addr, int len, struct kvm_io_device *dev);
+	int (*del)(struct kvm *kvm, enum kvm_bus bus, struct kvm_io_device *dev);
+};
+
+struct window {
+	struct kvm_io_device dev;
+	struct lkvm_shared *sh;
+	struct mutex lock;		/* bind and unbind */
+
+	/* Fixed while the device is on the bus. */
+	struct file *vm;		/* pins the VM and kvm.ko */
+	struct bus_calls bus;
+	struct eventfd_ctx *wake;
+	gpa_t gpa;
+	u32 size;
+	u32 wait_us;
+
+	spinlock_t ring;		/* head, against other vCPUs */
+	u32 head;
+};
+
+static unsigned long (*lookup)(const char *name);
+
+static struct kvm *vm_of(struct window *w)
+{
+	return w->vm->private_data;
+}
+
+/* The register at `addr`, or -1 for an access that is not ours. */
+static int reg_of(struct window *w, gpa_t addr, int len, u8 *policy)
+{
+	u64 off = addr - w->gpa;
+
+	if (len != 4 || off % 4 || off >= w->size)
+		return -1;
+	*policy = READ_ONCE(w->sh->policy[off / 4]);
+	return *policy == LKVM_PASS || *policy > LKVM_WAIT ? -1 : off / 4;
+}
+
+static int window_read(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t addr, int len, void *val)
+{
+	struct window *w = container_of(dev, struct window, dev);
+	u8 policy;
+	int reg = reg_of(w, addr, len, &policy);
+	u32 v;
+
+	if (reg < 0)
+		return -EOPNOTSUPP;
+	v = smp_load_acquire(&w->sh->regs[reg]);
+	memcpy(val, &v, 4);
+	WRITE_ONCE(w->sh->reads, w->sh->reads + 1);
+	return 0;
+}
+
+/* Wait until the device is done with entry `seq`. A device that never is costs wait_us per store. */
+static void wait_done(struct window *w, u32 seq)
+{
+	u64 end = ktime_get_ns() + (u64)w->wait_us * NSEC_PER_USEC;
+
+	while ((s32)(smp_load_acquire(&w->sh->tail) - seq) <= 0) {
+		if (signal_pending(current) || ktime_get_ns() > end) {
+			WRITE_ONCE(w->sh->timeouts, w->sh->timeouts + 1);
+			return;
+		}
+		cpu_relax();
+		cond_resched();
+	}
+}
+
+static int window_write(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t addr, int len, const void *val)
+{
+	struct window *w = container_of(dev, struct window, dev);
+	struct lkvm_shared *sh = w->sh;
+	struct lkvm_entry *e;
+	u8 policy;
+	int reg = reg_of(w, addr, len, &policy);
+	u32 v, seq;
+
+	if (reg < 0)
+		return -EOPNOTSUPP;
+	memcpy(&v, val, 4);
+	if (policy == LKVM_MEM) {
+		smp_store_release(&sh->regs[reg], v);
+		return 0;
+	}
+
+	spin_lock(&w->ring);
+	seq = w->head;
+	if (seq - READ_ONCE(sh->tail) >= LKVM_RING) {
+		/* Full, or a tail that makes no sense: the VMM's way. The device takes the ring first. */
+		sh->full++;
+		spin_unlock(&w->ring);
+		return -EOPNOTSUPP;
+	}
+	e = &sh->ring[seq % LKVM_RING];
+	WRITE_ONCE(e->offset, reg * 4);
+	WRITE_ONCE(e->value, v);
+	smp_store_release(&sh->regs[reg], v);
+	w->head = seq + 1;
+	smp_store_release(&sh->head, seq + 1);
+	sh->writes++;
+	spin_unlock(&w->ring);
+
+	/* Against the device: it sets sleeping, then looks at head once more. */
+	smp_mb();
+	if (READ_ONCE(sh->sleeping)) {
+		WRITE_ONCE(sh->wakes, sh->wakes + 1);
+		eventfd_signal(w->wake);
+	}
+	if (policy == LKVM_WAIT) {
+		WRITE_ONCE(sh->waits, sh->waits + 1);
+		wait_done(w, seq);
+	}
+	return 0;
+}
+
+static const struct kvm_io_device_ops window_ops = {
+	.read = window_read,
+	.write = window_write,
+};
+
+static void unbind(struct window *w)
+{
+	struct kvm *kvm;
+
+	lockdep_assert_held(&w->lock);
+	if (!w->vm)
+		return;
+	kvm = vm_of(w);
+	mutex_lock(&kvm->slots_lock);
+	/* Returns after every vCPU has left the handlers. */
+	w->bus.del(kvm, KVM_MMIO_BUS, &w->dev);
+	mutex_unlock(&kvm->slots_lock);
+	eventfd_ctx_put(w->wake);
+	fput(w->vm);
+	w->vm = NULL;
+}
+
+static int bind(struct window *w, const struct lkvm_bind *b)
+{
+	const struct file_operations *vm_fops;
+	struct bus_calls bus;
+	struct eventfd_ctx *wake;
+	struct file *vm;
+	struct kvm *kvm;
+	int r;
+
+	lockdep_assert_held(&w->lock);
+	if (w->vm)
+		return -EBUSY;
+	if (!b->size || b->size > LKVM_WINDOW_MAX || !PAGE_ALIGNED(b->size) || !PAGE_ALIGNED(b->gpa) ||
+	    b->gpa + b->size < b->gpa || b->wait_us > LKVM_WAIT_MAX_US)
+		return -EINVAL;
+
+	vm = fget(b->kvm_fd);
+	if (!vm)
+		return -EBADF;
+	/* With a VM's file in hand kvm.ko stays, so the names cannot go stale. */
+	vm_fops = (void *)lookup("kvm:kvm_vm_fops");
+	if (!vm_fops)
+		vm_fops = (void *)lookup("kvm_vm_fops");
+	r = -EINVAL;
+	if (!vm_fops || vm->f_op != vm_fops)
+		goto put_vm;
+	bus.add = (void *)lookup("kvm_io_bus_register_dev");
+	bus.del = (void *)lookup("kvm_io_bus_unregister_dev");
+	r = -ENOENT;
+	if (!bus.add || !bus.del)
+		goto put_vm;
+	wake = eventfd_ctx_fdget(b->wake_fd);
+	if (IS_ERR(wake)) {
+		r = PTR_ERR(wake);
+		goto put_vm;
+	}
+
+	w->bus = bus;
+	w->wake = wake;
+	w->gpa = b->gpa;
+	w->size = b->size;
+	w->wait_us = b->wait_us;
+	kvm = vm->private_data;
+	mutex_lock(&kvm->slots_lock);
+	r = bus.add(kvm, KVM_MMIO_BUS, b->gpa, b->size, &w->dev);
+	mutex_unlock(&kvm->slots_lock);
+	if (r)
+		goto put_wake;
+	w->vm = vm;
+	return 0;
+
+put_wake:
+	eventfd_ctx_put(wake);
+put_vm:
+	fput(vm);
+	return r;
+}
+
+static long lkvm_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	struct window *w = f->private_data;
+	struct lkvm_bind b;
+	long r = 0;
+
+	if (cmd == LKVM_BIND && copy_from_user(&b, (void __user *)arg, sizeof(b)))
+		return -EFAULT;
+	mutex_lock(&w->lock);
+	switch (cmd) {
+	case LKVM_BIND:
+		r = bind(w, &b);
+		break;
+	case LKVM_UNBIND:
+		unbind(w);
+		break;
+	default:
+		r = -ENOTTY;
+	}
+	mutex_unlock(&w->lock);
+	return r;
+}
+
+static int lkvm_mmap(struct file *f, struct vm_area_struct *vma)
+{
+	struct window *w = f->private_data;
+
+	return remap_vmalloc_range(vma, w->sh, vma->vm_pgoff);
+}
+
+static int lkvm_open(struct inode *inode, struct file *f)
+{
+	struct window *w = kzalloc(sizeof(*w), GFP_KERNEL_ACCOUNT);
+
+	if (!w)
+		return -ENOMEM;
+	w->sh = vmalloc_user(sizeof(*w->sh));
+	if (!w->sh) {
+		kfree(w);
+		return -ENOMEM;
+	}
+	w->sh->version = LKVM_VERSION;
+	w->sh->ring_entries = LKVM_RING;
+	mutex_init(&w->lock);
+	spin_lock_init(&w->ring);
+	kvm_iodevice_init(&w->dev, &window_ops);
+	f->private_data = w;
+	return nonseekable_open(inode, f);
+}
+
+static int lkvm_release(struct inode *inode, struct file *f)
+{
+	struct window *w = f->private_data;
+
+	mutex_lock(&w->lock);
+	unbind(w);
+	mutex_unlock(&w->lock);
+	vfree(w->sh);
+	kfree(w);
+	return 0;
+}
+
+static const struct file_operations lkvm_fops = {
+	.owner = THIS_MODULE,	/* rmmod is refused while a window is open */
+	.open = lkvm_open,
+	.release = lkvm_release,
+	.unlocked_ioctl = lkvm_ioctl,
+	.mmap = lkvm_mmap,
+};
+
+static struct miscdevice lkvm_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "leandro_kvm",
+	.fops = &lkvm_fops,
+	.mode = 0666,		/* as /dev/kvm: it only reaches a VM whose file the caller has */
+};
+
+static int __init lkvm_init(void)
+{
+	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+	int r;
+
+	BUILD_BUG_ON(offsetof(struct lkvm_shared, policy) != PAGE_SIZE);
+	BUILD_BUG_ON(sizeof(struct lkvm_shared) != PAGE_SIZE + LKVM_WINDOW_MAX / 4 + LKVM_WINDOW_MAX);
+	/* The probe's address can lie behind the function's ENDBR. */
+	if (cpu_feature_enabled(X86_FEATURE_IBT))
+		return -EOPNOTSUPP;
+	r = register_kprobe(&kp);
+	if (r)
+		return r;
+	lookup = (void *)kp.addr;
+	unregister_kprobe(&kp);
+	r = misc_register(&lkvm_dev);
+	if (!r)
+		pr_info("version %d, /dev/%s\n", LKVM_VERSION, lkvm_dev.name);
+	return r;
+}
+
+static void __exit lkvm_exit(void)
+{
+	misc_deregister(&lkvm_dev);
+}
+
+module_init(lkvm_init);
+module_exit(lkvm_exit);
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("Silas Müller");
+MODULE_DESCRIPTION("Registers of an emulated device answered inside KVM (experiment)");

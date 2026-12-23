@@ -4,6 +4,7 @@
 | Source | License |
 | --- | --- |
 | `guest-module/`, including the generated kernel wire header | GPL-2.0-only; [text](guest-module/LICENSE) |
+| `host-module/` | GPL-2.0-only; [text](host-module/LICENSE) |
 | Rust workspace, core tools and documentation | MIT; [text](LICENSE) |
 | Cloud Hypervisor patches | Upstream Apache-2.0/BSD-3-Clause terms |
 
