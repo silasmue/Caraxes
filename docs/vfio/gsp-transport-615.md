@@ -681,7 +681,7 @@ Two mechanisms of [gsp-transport-classes.md](gsp-transport-classes.md) ยง6 and ย
 ### 11.3 Ordered host controls outside Device (`CARAXES_HOST_CONTROL_OFFLOCK=1`)
 
 Experimental, off by default. Requires `--host-exec`, `--host-rm`, `--boot-model`,
-the 615 host ABI and a MsgqV2 guest. Keep `CARAXES_RPC_IOEVENTFD=0` and
+the 615 or 620 host ABI and a MsgqV2 guest. Keep `CARAXES_RPC_IOEVENTFD=0` and
 `CARAXES_LEGACY_CACHEABLE=0`. With `CARAXES_ACK_UNANSWERED=1`, include both
 `2080a612` and `2080a613` in `CARAXES_WIN_EXCEPT`; selected recorded or diagnostic
 overrides are rejected.
@@ -702,6 +702,9 @@ overrides are rejected.
 - Profiling separates queue wait, host execution, result-to-Device delay and reply
   serialization. The feature releases Device while waiting; it does not shorten
   the host ioctl, bypass its locking, cache answers or establish an FPS gain.
+- Measured on 620.85.02 with Windows 621.47 (3DMark, 2026-12-23): about 19 A613 per second, 2.7 ms
+  each on the host. Their time under the device lock fell from 35 s (one Time Spy run) to 0.9 s
+  (Steel Nomad and Time Spy); no reply was lost and the guest raised no error.
 
 Implementation: `host_control.rs`, `BootModel::complete_host_control` and
 `Device::complete_host_controls`. CPU tests exercise the real VFIO server and

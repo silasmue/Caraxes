@@ -85,7 +85,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_CLOCK_SLICE_US", Open, "off", "500: a scheduler time slice of 500 us and no timer slack for the display clock thread, so that it wakes on time on a busy host (100 to 100000; needs a GPU run)"),
     var("CARAXES_INTR_GATE_MS", Open, "off", "ms: foreign non-stall events held while idle (no measured change)"),
     var("CARAXES_RPC_IOEVENTFD", Open, "off", "1: the GSP queue head as an ioeventfd (no verdict)"),
-    var("CARAXES_HOST_CONTROL_OFFLOCK", Open, "0", "1: experimental ordered A612/A613 host controls outside Device; 615 MsgqV2 trapped head only"),
+    var("CARAXES_HOST_CONTROL_OFFLOCK", Open, "0", "1: experimental ordered A612/A613 host controls outside Device; 615 and 620, MsgqV2 trapped head only"),
     var("CARAXES_LEGACY_CACHEABLE", Open, "off", "1: experimental CACHEABLE on sampled GSS-legacy candidates"),
     var("CARAXES_SLOT_CLEAR", Open, "1", "0: the device does not clear an uncompressed VRAM slot at start, at exit and between two clients (about 0.2 s per GiB each)"),
     var("CARAXES_SLICE_REST", Open, "1", "0: endless software channel work may keep a whole host core busy (no longer pause after 1 s of it)"),

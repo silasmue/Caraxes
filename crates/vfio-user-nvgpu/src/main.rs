@@ -993,8 +993,8 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             rpc_ioeventfd,
         )
         .map_err(anyhow::Error::msg)?;
-        if vfio_user_nvgpu::ver::pinned().is_some_and(|g| g != vfio_user_nvgpu::ver::GuestAbi::V615)
-        {
+        use vfio_user_nvgpu::ver::GuestAbi;
+        if vfio_user_nvgpu::ver::pinned().is_some_and(|g| !matches!(g, GuestAbi::V615 | GuestAbi::V620)) {
             bail!("CARAXES_HOST_CONTROL_OFFLOCK=1 requires the MsgqV2 guest transport");
         }
     }
@@ -1248,8 +1248,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     // version; any version without measured layouts ends start-up here.
     if a.reserve_vram || a.register_guest_ram || a.host_rm {
         let sel = vfio_user_nvgpu::hostabi::select().map_err(anyhow::Error::msg)?;
-        if host_control_offlock && sel.layouts.version != nvrm_sys::DriverVersion::V615 {
-            bail!("CARAXES_HOST_CONTROL_OFFLOCK=1 requires the qualified 615 host ABI");
+        use nvrm_sys::DriverVersion;
+        if host_control_offlock && !matches!(sel.layouts.version, DriverVersion::V615 | DriverVersion::V620) {
+            bail!("CARAXES_HOST_CONTROL_OFFLOCK=1 requires the qualified 615 or 620 host ABI");
         }
         eprintln!(
             "vfio-user-nvgpu: {} (chosen by {}); guest ABI {}",
