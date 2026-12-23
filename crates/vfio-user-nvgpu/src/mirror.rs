@@ -2702,6 +2702,8 @@ pub struct Mirror {
     /// The device-owned host copy engine of the software CE's large transfers (devce.rs),
     /// shared with the FB store; built once at the first doorbell.
     device_ce: Option<Arc<Mutex<crate::devce::DeviceCe>>>,
+    /// The device CE has the guest's RAM ([`Self::descs`]) in its VA space.
+    device_ce_ram: bool,
     device_ce_tried: bool,
     /// The reader of whole VRAM pages (pageread.rs); the FB store holds the same one.
     page_reader: Option<Arc<Mutex<crate::pageread::CopyReader>>>,
@@ -2919,6 +2921,7 @@ impl Mirror {
             invalidator: None,
             device_ce: None,
             device_ce_tried: false,
+            device_ce_ram: false,
             page_reader: None,
             shadows: BTreeMap::new(),
             sys_cache: crate::shadow::sys_cache_enabled(),
@@ -7426,6 +7429,13 @@ impl Mirror {
     /// software CE on the CPU, with one line.
     pub fn ensure_device_ce(&mut self, fb: &mut FakeFb) {
         if self.device_ce_tried {
+            if let (false, Some(ce), Some(descs)) = (self.device_ce_ram, &self.device_ce, &self.descs) {
+                self.device_ce_ram = true;
+                let pieces: Vec<(u64, u64)> = descs.iter().map(|d| (d.1, d.2)).collect();
+                let line = ce.lock().unwrap_or_else(|e| e.into_inner()).map_ram(fb, &pieces);
+                crate::guest_log!("{line}");
+                self.intr.note(line);
+            }
             return;
         }
         self.device_ce_tried = true;

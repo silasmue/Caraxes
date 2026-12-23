@@ -238,6 +238,8 @@ struct CeState {
 struct DeviceWait {
     key: CeKey,
     seq: u32,
+    /// How long to wait for it at once.
+    inline: std::time::Duration,
     ranges: Vec<(u64, u64)>,
     engine: crate::devce::SharedEngine,
     /// A remap with NO_WRITE components: the FB address of its first element and the bytes
@@ -4116,15 +4118,22 @@ impl Registry {
             0x264 => c.dst_phys = data,
             0x300 => {
                 let (fb_range, slice) = (ch.software_fb_range, ch.ce_slice);
-                return match Self::launch_dma(&mut ch.ce, mem, root, data, now, fb_range, slice)
-                    .map_err(MethodError::Failed)?
-                {
+                let t0 = std::time::Instant::now();
+                let mut r = Self::launch_dma(&mut ch.ce, mem, root, data, now, fb_range, slice);
+                while matches!(r, Ok(CeOutcome::Sliced(_))) && ch.ce.device_wait.as_ref().is_some_and(|w| t0.elapsed() < w.inline) {
+                    std::hint::spin_loop();
+                    r = Self::launch_dma(&mut ch.ce, mem, root, data, now, fb_range, slice);
+                }
+                return match r.map_err(MethodError::Failed)? {
                     CeOutcome::Done(note) => {
                         ch.software_nonstall |= (data >> 5) & 3 != 0;
                         Ok(Some(note))
                     }
                     CeOutcome::Sliced(note) => {
                         CE_SLICES_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                        if let (Some(_), Some(clock)) = (&ch.ce.device_wait, SLICE_CLOCK.get()) {
+                            clock.unpark();
+                        }
                         Err(MethodError::Blocked(note))
                     }
                 };
@@ -4380,12 +4389,13 @@ impl Registry {
                                     crate::devce::plan_fill(
                                         &w,
                                         mem.fb,
+                                        &|a, n| mem.sys.host_iova(a, n),
                                         &to,
                                         shape.map_or(1, |s| s.dst_elem()) as u64,
                                         r,
                                     )?
                                 } else {
-                                    crate::devce::plan_copy(&w, mem.fb, &from, &to)?
+                                    crate::devce::plan_copy(&w, mem.fb, &|a, n| mem.sys.host_iova(a, n), &from, &to)?
                                 };
                                 // The written FB ranges, merged where contiguous.
                                 let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -4423,10 +4433,12 @@ impl Registry {
                         {
                             match e.submit(mem.fb, &ops) {
                                 Ok(seq) => {
+                                    let inline = e.inline();
                                     drop(e);
                                     c.device_wait = Some(DeviceWait {
                                         key,
                                         seq,
+                                        inline,
                                         ranges,
                                         engine,
                                         check,
@@ -5655,6 +5667,7 @@ mod tests {
                     guest_base: 0,
                     len,
                     dva: 1 << 32,
+                    ram: std::sync::Arc::new([]),
                 },
                 delay,
                 fail,
@@ -5670,7 +5683,7 @@ mod tests {
 
     impl crate::devce::Engine for TestEngine {
         fn window(&self) -> crate::devce::Window {
-            self.window
+            self.window.clone()
         }
         fn submit(&mut self, _fb: &mut FakeFb, ops: &[crate::devce::Op]) -> Result<u32, String> {
             if let Some(w) = &self.off {

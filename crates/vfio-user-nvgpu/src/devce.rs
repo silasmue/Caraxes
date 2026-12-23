@@ -10,12 +10,14 @@
 //! CPU). The engine's channel follows the invalidator's pattern (invalidate.rs): a COPY TSG on
 //! the device's own host client, an externally-owned VA space whose page tables the device
 //! writes into its private pages at the top of the reservation. That VA space maps the
-//! guest's FB below the carve-out and nothing else, so no transfer can leave the VM by
-//! construction; no guest method reaches the host, and the channel is not privileged.
+//! guest's FB below the carve-out and the guest's registered RAM and nothing else, so no
+//! transfer can leave the VM by construction; no guest method reaches the host, and the
+//! channel is not privileged.
 //!
-//! One push is outstanding at a time. The software CE waits for it through the held replay
-//! (the `ce-slices` clock of main.rs), never in the vfio-user loop. A push not done in
-//! [`TIMEOUT`] disables the engine for good: the transfer is redone on the CPU.
+//! One push is outstanding at a time. The software CE waits up to [`INLINE`] for it, which
+//! is less than the CPU would take for the same bytes, and after that through the held
+//! replay (the `ce-slices` clock of main.rs). A push not done in [`TIMEOUT`] disables the
+//! engine for good: the transfer is redone on the CPU.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,7 +34,10 @@ pub type SharedEngine = Arc<Mutex<dyn Engine + Send>>;
 
 /// Transfers of at least this many bytes go to the device CE; smaller ones (page tables,
 /// semaphores) stay on the CPU, where the FB store's watches see every byte.
-pub const MIN_BYTES: u64 = 64 << 10;
+pub const MIN_BYTES: u64 = 8 << 10;
+/// So long the software CE waits for a push at once. 2 MiB between RAM and VRAM take about
+/// 200 us.
+pub const INLINE: Duration = Duration::from_micros(300);
 /// A push not done in this time disables the engine (a fault or a hang of its channel).
 pub const TIMEOUT: Duration = Duration::from_secs(2);
 /// At most this many copy or fill operations in one push.
@@ -40,20 +45,42 @@ pub const MAX_OPS: usize = 256;
 /// The longest single operation (the CE's LINE_LENGTH_IN is 32 bits).
 const MAX_OP_BYTES: u64 = 1 << 30;
 
-/// Where the engine sees the guest's FB: guest FB `[guest_base, guest_base + len)` at device
-/// VA `dva`. Nothing else is mapped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where the engine sees the guest's memory: guest FB `[guest_base, guest_base + len)` at
+/// device VA `dva`, and the RAM. Nothing else is mapped.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Window {
     pub guest_base: u64,
     pub len: u64,
     pub dva: u64,
+    pub ram: Arc<[Ram]>,
 }
+
+/// A piece of the guest's registered RAM, `[iova, iova + len)` for the host's card, at device VA
+/// `dva`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ram {
+    pub iova: u64,
+    pub len: u64,
+    pub dva: u64,
+}
+
+/// The host IOVA of `len` bytes of guest RAM at the guest's DMA address (guestmem.rs
+/// `host_iova`).
+pub type Iova<'a> = &'a dyn Fn(u64, u64) -> Option<u64>;
 
 impl Window {
     /// The device VA of guest FB `[pa, pa + len)`, when all of it lies in the window.
     pub fn dva(&self, pa: u64, len: u64) -> Option<u64> {
         let off = pa.checked_sub(self.guest_base)?;
         (len > 0 && off.checked_add(len)? <= self.len).then(|| self.dva + off)
+    }
+
+    /// The device VA of guest RAM at host IOVA `[iova, iova + len)`, when it lies in one piece.
+    pub fn ram_dva(&self, iova: u64, len: u64) -> Option<u64> {
+        self.ram.iter().find_map(|r| {
+            let off = iova.checked_sub(r.iova)?;
+            (len > 0 && off.checked_add(len)? <= r.len).then(|| r.dva + off)
+        })
     }
 }
 
@@ -97,26 +124,35 @@ pub trait Engine {
     fn poll(&mut self, fb: &mut FakeFb, seq: u32) -> Poll;
     /// Why the engine is off for good (a failed push, freed), if it is.
     fn off(&self) -> Option<String>;
+    /// How long to wait for a push at once.
+    fn inline(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
-/// The FB runs of `pieces` merged where they are contiguous: `(pa, len)`. `None` when a
-/// piece is not FB (guest RAM stays on the CPU path for now).
-fn fb_runs(pieces: &[(Target, usize)]) -> Option<Vec<(u64, u64)>> {
-    let mut out: Vec<(u64, u64)> = Vec::new();
+/// `pieces` merged where they are contiguous.
+fn runs(pieces: &[(Target, usize)]) -> Vec<(Target, u64)> {
+    let mut out: Vec<(Target, u64)> = Vec::new();
     for &(t, n) in pieces {
-        let Target::Fb(pa) = t else {
-            return None;
-        };
-        match out.last_mut() {
-            Some((a, l)) if *a + *l == pa => *l += n as u64,
-            _ => out.push((pa, n as u64)),
+        match (out.last_mut(), t) {
+            (Some((Target::Fb(a), l)), Target::Fb(pa)) if *a + *l == pa => *l += n as u64,
+            (Some((Target::Sys(a), l)), Target::Sys(pa)) if *a + *l == pa => *l += n as u64,
+            _ => out.push((t, n as u64)),
         }
     }
-    Some(out)
+    out
 }
 
-/// Check a run against the window and the store: its device VA.
-fn run_dva(w: &Window, fb: &FakeFb, pa: u64, len: u64) -> Result<u64, String> {
+/// The device VA of `len` bytes at `off` of a run, checked against the window and the store.
+fn run_dva(w: &Window, fb: &FakeFb, iova: Iova, run: Target, off: u64, len: u64) -> Result<u64, String> {
+    let pa = match run {
+        Target::Fb(pa) => pa + off,
+        Target::Sys(a) => {
+            let at = iova(a + off, len).ok_or("guest RAM that is not registered")?;
+            return w.ram_dva(at, len).ok_or_else(|| "guest RAM outside the device CE window".into());
+        }
+        _ => return Err("no memory there".into()),
+    };
     let dva = w.dva(pa, len).ok_or_else(|| {
         format!(
             "FB [{pa:#x}, {:#x}) outside the device CE window [{:#x}, {:#x})",
@@ -139,17 +175,17 @@ fn run_dva(w: &Window, fb: &FakeFb, pa: u64, len: u64) -> Result<u64, String> {
 pub fn plan_copy(
     w: &Window,
     fb: &FakeFb,
+    iova: Iova,
     src: &[(Target, usize)],
     dst: &[(Target, usize)],
 ) -> Result<Vec<Op>, String> {
-    let s = fb_runs(src).ok_or("a source piece is guest RAM")?;
-    let d = fb_runs(dst).ok_or("a destination piece is guest RAM")?;
+    let (s, d) = (runs(src), runs(dst));
     let (mut si, mut so, mut di, mut doff) = (0usize, 0u64, 0usize, 0u64);
     let mut ops = Vec::new();
     while si < s.len() && di < d.len() {
         let n = (s[si].1 - so).min(d[di].1 - doff).min(MAX_OP_BYTES);
-        let src = run_dva(w, fb, s[si].0 + so, n)?;
-        let dst = run_dva(w, fb, d[di].0 + doff, n)?;
+        let src = run_dva(w, fb, iova, s[si].0, so, n)?;
+        let dst = run_dva(w, fb, iova, d[di].0, doff, n)?;
         ops.push(Op::Copy { src, dst, len: n });
         so += n;
         doff += n;
@@ -176,13 +212,13 @@ pub fn plan_copy(
 pub fn plan_fill(
     w: &Window,
     fb: &FakeFb,
+    iova: Iova,
     dst: &[(Target, usize)],
     elem_len: u64,
     remap: Remap,
 ) -> Result<Vec<Op>, String> {
-    let d = fb_runs(dst).ok_or("a destination piece is guest RAM")?;
     let mut ops = Vec::new();
-    for (pa, len) in d {
+    for (run, len) in runs(dst) {
         if elem_len == 0 || len % elem_len != 0 {
             return Err(format!(
                 "a run of {len} bytes splits a {elem_len}-byte element"
@@ -191,7 +227,7 @@ pub fn plan_fill(
         let mut done = 0;
         while done < len {
             let n = (len - done).min(MAX_OP_BYTES / elem_len * elem_len);
-            let dst = run_dva(w, fb, pa + done, n)?;
+            let dst = run_dva(w, fb, iova, run, done, n)?;
             ops.push(Op::Fill {
                 dst,
                 elements: n / elem_len,
@@ -282,15 +318,18 @@ const SEMAPHORE: u64 = 0x6000;
 const USERD: u64 = 0x7000;
 const PUSHBUF: u64 = 0x8000;
 const PUSHBUF_PAGES: u64 = 8;
-/// The PD0 pages of the FB window: 2 MiB PTEs, 512 MiB each, up to 16 GiB.
-const PD0_FB: u64 = 0x10000;
+/// The PD0 pages of the window: 2 MiB PTEs, 512 MiB each. The FB takes the first, up to 16 GiB,
+/// the RAM the rest.
+const PD0_WINDOW: u64 = 0x10000;
+const PD0_PAGES: u64 = 48;
 const PD0_FB_PAGES: u64 = 32;
-const _: () = assert!(PD0_FB + PD0_FB_PAGES * 0x1000 <= crate::invalidate::CARVE_OUT);
+const _: () = assert!(PD0_WINDOW + PD0_PAGES * 0x1000 <= crate::invalidate::CARVE_OUT);
 const GPFIFO_VA: u64 = 0x20_0000;
 const SEMAPHORE_VA: u64 = 0x20_1000;
 const PUSHBUF_VA: u64 = 0x20_2000;
 /// The FB window's device VA (PD1 entry 8 of PD2 entry 0).
 const WINDOW_VA: u64 = 1 << 32;
+const HUGE: u64 = 2 << 20;
 const GPFIFO_ENTRIES: u32 = 512;
 const KIND_GENERIC: u64 = 0x06;
 const VAS_IS_EXTERNALLY_OWNED: u32 = 1 << 3;
@@ -308,6 +347,11 @@ fn pde_vid(pa: u64) -> u64 {
 
 fn pte_vid(pa: u64) -> u64 {
     1 | ((pa >> 12) << 8) | (KIND_GENERIC << 56)
+}
+
+/// Coherent system memory, not kept in the card's L2.
+fn pte_sys(iova: u64) -> u64 {
+    pte_vid(iova) | 2 << 1 | 1 << 3
 }
 
 pub(crate) fn status_name(st: u32) -> String {
@@ -385,7 +429,7 @@ impl DeviceCe {
         let at = g1 - PRIVATE_AT;
         let at_host = h1 - PRIVATE_AT;
         let to_host = |g: u64| at_host + (g - at);
-        let pages = PD0_FB + PD0_FB_PAGES * 0x1000;
+        let pages = PD0_WINDOW + PD0_PAGES * 0x1000;
         for off in (0..pages).step_by(0x1000) {
             if !fb.write(at + off, &[0u8; 4096]) {
                 return Err(format!("private page {:#x} not writable", at + off));
@@ -413,13 +457,13 @@ impl DeviceCe {
                 w64(
                     fb,
                     at + PD1 + 8 * (first_pd1 + pd0),
-                    pde_vid(to_host(at + PD0_FB + 0x1000 * pd0)),
+                    pde_vid(to_host(at + PD0_WINDOW + 0x1000 * pd0)),
                 );
             }
             // The 2 MiB page: the dual PDE's low qword is a PTE.
             w64(
                 fb,
-                at + PD0_FB + 0x1000 * pd0 + 16 * slot,
+                at + PD0_WINDOW + 0x1000 * pd0 + 16 * slot,
                 pte_vid(h0 + off),
             );
         }
@@ -539,9 +583,10 @@ impl DeviceCe {
             guest_base: g0,
             len,
             dva: WINDOW_VA,
+            ram: Arc::new([]),
         };
         let notes = vec![format!(
-            "device CE: channel {channel:#x} (TSG {tsg:#x} on COPY2, user level; VA space {vas:#x} rooted in the private pages [{at:#x}, {:#x})): guest FB [{g0:#x}, {:#x}) at device VA {WINDOW_VA:#x} (host VRAM [{h0:#x}, {:#x}), 2 MiB PTEs, kind 0x06), nothing else mapped; token {token:#x} (host chid {}) [host]",
+            "device CE: channel {channel:#x} (TSG {tsg:#x} on COPY2, user level; VA space {vas:#x} rooted in the private pages [{at:#x}, {:#x})): guest FB [{g0:#x}, {:#x}) at device VA {WINDOW_VA:#x} (host VRAM [{h0:#x}, {:#x}), 2 MiB PTEs, kind 0x06); token {token:#x} (host chid {}) [host]",
             at + PRIVATE_AT / 2,
             g0 + len,
             h0 + len,
@@ -569,6 +614,26 @@ impl DeviceCe {
             },
             notes,
         ))
+    }
+
+    /// Map the guest's RAM, `(host IOVA, bytes)`, once: whole 2 MiB pages, as far as the tables
+    /// reach. The rest stays with the CPU.
+    pub fn map_ram(&mut self, fb: &mut FakeFb, pieces: &[(u64, u64)]) -> String {
+        let first = self.window.len.div_ceil(512 << 20);
+        let (ram, slots) = ram_window(pieces, first);
+        let to_host = |g: u64| self.at_host + (g - self.at);
+        for (slot, iova) in &slots {
+            let (pd0, i) = (slot >> 8, slot & 0xFF);
+            let table = self.at + PD0_WINDOW + 0x1000 * pd0;
+            if i == 0 {
+                let e = self.at + PD1 + 8 * ((WINDOW_VA >> 29) + pd0);
+                fb.write(e, &pde_vid(to_host(table)).to_le_bytes());
+            }
+            fb.write(table + 16 * i, &pte_sys(*iova).to_le_bytes());
+        }
+        fb.flush();
+        self.window.ram = ram.into();
+        format!("device CE: {} MiB of guest RAM mapped in {} piece(s) [host]", slots.len() * 2, self.window.ram.len())
     }
 
     /// Free the host objects; the engine refuses every push afterwards.
@@ -620,7 +685,7 @@ impl DeviceCe {
 
 impl Engine for DeviceCe {
     fn window(&self) -> Window {
-        self.window
+        self.window.clone()
     }
 
     fn submit(&mut self, fb: &mut FakeFb, ops: &[Op]) -> Result<u32, String> {
@@ -705,6 +770,10 @@ impl Engine for DeviceCe {
     fn off(&self) -> Option<String> {
         self.off.clone()
     }
+
+    fn inline(&self) -> Duration {
+        INLINE
+    }
 }
 
 impl DeviceCe {
@@ -714,15 +783,31 @@ impl DeviceCe {
     }
 }
 
+/// Where the RAM `pieces` go behind the FB's `first` PD0 pages: the window's pieces, and every
+/// 2 MiB page as `(slot from the window's start, IOVA)`.
+fn ram_window(pieces: &[(u64, u64)], first: u64) -> (Vec<Ram>, Vec<(u64, u64)>) {
+    let (mut ram, mut slots) = (Vec::new(), Vec::new());
+    let mut slot = first * 256;
+    for &(iova, len) in pieces {
+        let at = iova.next_multiple_of(HUGE);
+        let end = (iova + len) & !(HUGE - 1);
+        let n = (end.saturating_sub(at) / HUGE).min(PD0_PAGES * 256 - slot);
+        if n > 0 {
+            ram.push(Ram { iova: at, len: n * HUGE, dva: WINDOW_VA + slot * HUGE });
+            slots.extend((0..n).map(|i| (slot + i, at + i * HUGE)));
+            slot += n;
+        }
+    }
+    (ram, slots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const W: Window = Window {
-        guest_base: 0,
-        len: 96 << 20,
-        dva: WINDOW_VA,
-    };
+    fn window(ram: &[Ram]) -> Window {
+        Window { guest_base: 0, len: 96 << 20, dva: WINDOW_VA, ram: ram.into() }
+    }
 
     fn remap() -> Remap {
         // One 4-byte component, the constant A (the Windows scrubber's fill).
@@ -739,17 +824,54 @@ mod tests {
     #[test]
     fn a_piece_crossing_the_window_edge_is_refused() {
         let fb = FakeFb::new(128 << 20);
-        let edge = W.guest_base + W.len;
-        assert!(W.dva(edge - 0x1000, 0x1000).is_some());
-        assert_eq!(W.dva(edge - 0x1000, 0x2000), None, "crosses the edge");
-        assert_eq!(W.dva(edge, 0x1000), None, "beyond it");
+        let (w, iova) = (window(&[]), |a: u64, _: u64| Some(a));
+        let edge = w.guest_base + w.len;
+        assert!(w.dva(edge - 0x1000, 0x1000).is_some());
+        assert_eq!(w.dva(edge - 0x1000, 0x2000), None, "crosses the edge");
+        assert_eq!(w.dva(edge, 0x1000), None, "beyond it");
         let crossing = [(Target::Fb(edge - 0x10000), 0x20000usize)];
-        let e = plan_fill(&W, &fb, &crossing, 4, remap()).unwrap_err();
+        let e = plan_fill(&w, &fb, &iova, &crossing, 4, remap()).unwrap_err();
         assert!(e.contains("outside the device CE window"), "{e}");
         let inside = [(Target::Fb(0x10000), 0x10000usize)];
-        assert!(plan_copy(&W, &fb, &crossing, &[(Target::Fb(0x10000), 0x20000)]).is_err());
-        assert!(plan_copy(&W, &fb, &inside, &[(Target::Sys(0x4000_0000), 0x10000)]).is_err());
-        assert!(plan_fill(&W, &fb, &[(Target::Sys(0x4000_0000), 0x10000)], 4, remap()).is_err());
+        assert!(plan_copy(&w, &fb, &iova, &crossing, &[(Target::Fb(0x10000), 0x20000)]).is_err());
+        assert!(plan_copy(&w, &fb, &iova, &inside, &[(Target::Sys(0x4000_0000), 0x10000)]).is_err());
+        assert!(plan_fill(&w, &fb, &iova, &[(Target::Sys(0x4000_0000), 0x10000)], 4, remap()).is_err());
+    }
+
+    /// The RAM lies behind the FB: whole 2 MiB pages of each piece, a page table for each 512 MiB,
+    /// and no more than the tables hold.
+    #[test]
+    fn guest_ram_is_mapped_in_whole_large_pages() {
+        let gib = 1u64 << 30;
+        let (ram, slots) = ram_window(&[(0x7FFF_8000_0000, gib), (0x1000, 6 << 20), (0x5000, 0x1000)], 10);
+        assert_eq!(ram[0], Ram { iova: 0x7FFF_8000_0000, len: gib, dva: WINDOW_VA + 5 * gib });
+        assert_eq!(ram[1], Ram { iova: HUGE, len: 2 * HUGE, dva: WINDOW_VA + 6 * gib });
+        assert_eq!(ram.len(), 2);
+        assert_eq!((slots.len(), slots[0]), (512 + 2, (2560, 0x7FFF_8000_0000)));
+        let (ram, slots) = ram_window(&[(0, 64 * gib)], 16);
+        assert_eq!((ram[0].len, slots.last().unwrap().0), (16 * gib, PD0_PAGES * 256 - 1));
+        assert_eq!(pte_sys(0x7FFF_8000_0000), 6 << 56 | 0x7_FFF8_0000 << 8 | 1 << 3 | 2 << 1 | 1);
+    }
+
+    /// Guest RAM goes through the host's address for it, and only where the window has it.
+    #[test]
+    fn a_copy_between_ram_and_vram_uses_the_hosts_addresses() {
+        let fb = FakeFb::new(128 << 20);
+        let w = window(&[Ram { iova: 0x7000_0000_0000, len: 4 << 20, dva: 0x9_0000_0000 }]);
+        let iova = |a: u64, _: u64| Some(0x7000_0000_0000 + a);
+        let ram = [(Target::Sys(0x3000), 0x1000usize), (Target::Sys(0x4000), 0x1000), (Target::Sys(0x8000), 0x2000)];
+        let vram = [(Target::Fb(0x10_0000), 0x4000usize)];
+        let ops = plan_copy(&w, &fb, &iova, &vram, &ram).unwrap();
+        let at = WINDOW_VA + 0x10_0000;
+        assert_eq!(
+            ops,
+            [
+                Op::Copy { src: at, dst: 0x9_0000_3000, len: 0x2000 },
+                Op::Copy { src: at + 0x2000, dst: 0x9_0000_8000, len: 0x2000 },
+            ]
+        );
+        assert!(plan_copy(&w, &fb, &iova, &[(Target::Sys((4 << 20) - 0x1000), 0x4000)], &vram).is_err(), "over the end");
+        assert!(plan_copy(&w, &fb, &|_, _| None, &ram, &vram).is_err(), "not registered");
     }
 
     /// Pieces are merged where contiguous, a copy is split where either side breaks, a fill
@@ -757,10 +879,11 @@ mod tests {
     #[test]
     fn plans_merge_split_and_count() {
         let fb = FakeFb::new(128 << 20);
+        let (w, iova) = (window(&[]), |a: u64, _: u64| Some(a));
         let dst: Vec<(Target, usize)> = (0..16)
             .map(|k| (Target::Fb(0x100_0000 + 0x1000 * k), 0x1000))
             .collect();
-        let ops = plan_fill(&W, &fb, &dst, 4, remap()).unwrap();
+        let ops = plan_fill(&w, &fb, &iova, &dst, 4, remap()).unwrap();
         assert_eq!(
             ops,
             vec![Op::Fill {
@@ -778,7 +901,7 @@ mod tests {
             (Target::Fb(0x500_0000), 0x3000),
         ];
         assert_eq!(
-            plan_copy(&W, &fb, &src, &dst).unwrap(),
+            plan_copy(&w, &fb, &iova, &src, &dst).unwrap(),
             vec![
                 Op::Copy {
                     src: WINDOW_VA + 0x200_0000,
@@ -797,7 +920,7 @@ mod tests {
                 },
             ]
         );
-        assert!(plan_fill(&W, &fb, &[(Target::Fb(0), 0x1000)], 3, remap()).is_err());
+        assert!(plan_fill(&w, &fb, &iova, &[(Target::Fb(0), 0x1000)], 3, remap()).is_err());
     }
 
     /// The push: SET_OBJECT, per operation offsets, pitch/line and (fill) the remap, and
