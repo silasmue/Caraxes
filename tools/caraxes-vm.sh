@@ -281,8 +281,11 @@ up() {
     local cmdline='root=/dev/vda1 rw console=ttyS0 net.ifnames=0'
     (( $(mem_bytes "${CARAXES_MEM:-4G}") <= 3 << 30 )) && cmdline+=' iommu=soft'
     [[ -n ${CARAXES_CMDLINE_EXTRA:-} ]] && cmdline+=" $CARAXES_CMDLINE_EXTRA"
+    # hotplug_size only keeps address space free. Without it the PCI window takes everything above
+    # the RAM, and nvidia-uvm finds no room for its page structures of the VRAM: every CUDA program
+    # then registers the card twice (docs/vfio/managed-memory.md).
     "$LEA_CH" --api-socket "$W/ch.sock" \
-        --cpus boot="${CARAXES_CPUS:-8}" --memory size="${CARAXES_MEM:-4G}",shared=on \
+        --cpus boot="${CARAXES_CPUS:-8}" --memory size="${CARAXES_MEM:-4G}",shared=on,hotplug_size=64G \
         --kernel "$KERNEL" "${initrd[@]}" \
         --cmdline "$cmdline" \
         --disk path="$W/rootfs.qcow2",image_type=qcow2,backing_files=on \

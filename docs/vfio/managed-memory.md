@@ -46,9 +46,20 @@ out of memory at 6 GiB of RAM and passed at 9 GiB.
 
 The guest's values are from the second round on; the first round of a program takes 650 to 840 ms.
 
-**Start and end of a CUDA program:** 0.5 to 0.66 s against 0.26 s natively. Until 2026-12-24 the end alone took 760 to
-890 ms, because `leandro_uvm` let go of its 20 channels one by one, each after 20 ms of quiet. It now takes 134 to
-206 ms (natively 62).
+**Start and end of a CUDA program** (`bench-cu init`, four in a row, the first one cold; 2026-12-24, host load 3 to 6):
+
+| | guest | natively |
+|---|---|---|
+| `cuInit`, first / later | 127 / 29 to 33 ms | 117 / 29 to 30 ms |
+| context created | 158 to 194 ms | 124 to 130 ms (first 190) |
+| context destroyed | 132 to 172 ms | 67 to 78 ms |
+
+- Before, a context took 760 to 890 ms to end: `leandro_uvm` let go of its 20 channels one by one, each after
+  20 ms of quiet.
+- `cuInit` took 95 to 200 ms: nvidia-uvm looks for a free range of physical addresses as large as the VRAM, and
+  Cloud Hypervisor's PCI window left none. It then took everything down and registered the card once more. Give
+  the guest `--memory ...,hotplug_size=64G` (tools/caraxes-vm.sh does): that keeps the range free and costs no
+  memory. Without it the GPU still reaches memory from `malloc`, but nvidia-uvm cannot move it to the VRAM.
 
 ## Limits
 
