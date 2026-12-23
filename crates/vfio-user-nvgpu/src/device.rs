@@ -1446,8 +1446,9 @@ impl Device {
             let hm = hm.clone();
             let r = Registrar::new(self.guest_dma_gpa);
             let (h, gpa) = (hm.clone(), self.guest_dma_gpa);
+            let mut prefault = crate::registrar::Prefault::default();
             let register = move |p: &Piece| {
-                crate::registrar::prefault(p);
+                let small = prefault.run(p);
                 let mut h = h.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let va = p.va as *mut u8;
                 let out = if gpa {
@@ -1455,7 +1456,11 @@ impl Device {
                 } else {
                     h.register(p.gpa, p.size, va)
                 };
-                out.map_err(|e| format!("{e:#}"))
+                out.map(|(ranges, mut log)| {
+                    log.extend(small);
+                    (ranges, log)
+                })
+                .map_err(|e| format!("{e:#}"))
             };
             match Registrar::spawn(&r, Box::new(register)) {
                 Ok(t) => {

@@ -349,7 +349,7 @@ Medians in us; the guest has huge pages, one run of each:
 | a kernel after 3 ms of rest | 57 to 154 | 191 | 186 |
 | policy forward | 527 | 729 | 569 |
 
-Three causes, in the order of their size:
+Four causes, in the order of their size:
 
 - **The exit.** A trapped start costs about 4 us more than a native one. The exit alone is 1.4 us on an idle
   host and 2.0 to 2.3 on a busy one; the device rings the card 0.5 us later. The doorbell page
@@ -359,6 +359,22 @@ Three causes, in the order of their size:
   `MADV_HUGEPAGE` its faults left 60 % in 4 KiB pages. The CPU ran 10 % slower in PPO (0.80 instead of 0.87
   instructions per cycle, half again as many page walks), also in code that never touches the card. Now
   90 % is huge. Needs `shmem_enabled` at `advise` or more on the host, which is the kernel's default on Arch.
+  On a full host the kernel moves pages around for each huge one: 6 GiB took 10 s, and the guest's driver
+  gave up on its first invalidate. So the search may cost 0.5 s in all; the rest gets small pages, and the
+  log says so (`registrar.rs` `Prefault`).
+- **The reactor's core took the clock.** While the reactor polls, the other cores of its L3 stayed at 3.3 GHz.
+  Shared with the reactor, the guest's core ran at 3.13 GHz instead of 3.89, and PPO at 85,000 to 89,000
+  steps/s instead of 102,000 to 105,000. Which case a run got was the scheduler's choice, hence the scatter
+  between runs. The reactor now rests in `MWAITX` between two looks (`nap.rs`): a store to the doorbell wakes
+  it, about a microsecond is the longest rest. Then both placements give 3.88 GHz and 101,000 to 103,000. Only on
+  AMD so far; elsewhere it polls as before.
+
+| vCPUs and reactor | polling | resting |
+|---|---|---|
+| on different L3 caches | 104,900 / 102,400 | 101,000 |
+| on the same L3 cache | 87,500 / 85,200 | 103,300 |
+
+  (Steps/s within one run, the host moving the vCPUs every 3 s. Confirmed with the reactor on either half.)
 - **A reactor asleep.** After 200 us of rest it looked once per millisecond, so a kernel after 3 ms of rest
   took about 390 us, and one burst in ten 600 us longer. For 10 ms after the last work it now looks each 30 us.
 

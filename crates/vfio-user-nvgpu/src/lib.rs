@@ -73,6 +73,7 @@ pub mod lkvm;
 pub mod mbuild;
 pub mod mirror;
 pub mod msgq;
+pub mod nap;
 pub mod nvml;
 pub mod owntables;
 pub mod pageread;

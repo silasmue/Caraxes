@@ -404,6 +404,11 @@ impl UmPage {
         None
     }
 
+    /// Let the core rest until the guest writes a doorbell, about a microsecond at most.
+    pub fn nap(&self) {
+        crate::nap::while_idle(self.word(self.layout.doorbell), SENTINEL);
+    }
+
     /// Whether the watchdog's period ran out (and restart it).
     fn watchdog_due(&self, now: Instant) -> bool {
         let mut last = self.last_watchdog.lock().unwrap_or_else(|p| p.into_inner());

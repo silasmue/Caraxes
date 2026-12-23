@@ -737,6 +737,8 @@ pub trait Hook: Send {
     fn short_block(&self, _rest: Duration) -> Option<Duration> {
         None
     }
+    /// Rest a moment after an iteration of a spinning reactor that found nothing.
+    fn nap(&self) {}
     /// An eventfd other threads write to wake a blocked reactor for the hook.
     fn wake_fd(&self) -> Option<std::os::fd::RawFd>;
     /// Read the wake eventfd after it fired.
@@ -800,6 +802,8 @@ where
             if let Some(h) = hook.as_mut() {
                 if h.poll(timeout != 0) {
                     wait.saw_events(Instant::now());
+                } else if timeout == 0 {
+                    h.nap();
                 }
             }
             continue;
