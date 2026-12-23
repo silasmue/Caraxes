@@ -16,6 +16,7 @@ source surveys and measured studies, one document per topic, dated where their n
 | [showcase.md](showcase.md) | Screenshots and outputs: the stock driver on one synthetic TU106 under Windows 11 and Ubuntu 24.04 |
 | [quickstart.md](quickstart.md) | Build the device, prepare a guest, run a Linux, Windows, nova or nouveau VM, verify |
 | [architecture.md](architecture.md) | The device process, its data paths, the source map, what is chip-bound and what is version-bound |
+| [target-architecture.md](target-architecture.md) | Where the design is going: the data, control and interrupt lanes, what each of today's shortcuts becomes and what it needs first; figure `figures/three-lanes.svg` |
 | [known-issues.md](known-issues.md) | Open defects and limits with their evidence; the issues closed recently |
 | [decisions.md](decisions.md) | The design decisions D1 to D20 with their reasons |
 | [testing.md](testing.md) | The v1 gates against the device: what `sync-tests` copies, the gates of `tools/caraxes-gate.sh`, the verdict rules, the per-test results |

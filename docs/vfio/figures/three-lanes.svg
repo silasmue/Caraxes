@@ -1,0 +1,75 @@
+<!-- SPDX-License-Identifier: MIT -->
+<svg width="940" height="470" viewBox="0 0 940 470" xmlns="http://www.w3.org/2000/svg" role="img">
+<title>Leandro VFIO: the three lanes of the target architecture</title>
+<desc>The guest's data lane (doorbell, VRAM through BAR1, guest RAM, clock) reaches the card without the device process. The control lane (registers, page-table changes, GSP RPCs, channel set-up) goes to one register mechanism, in userspace by default or in leandro_kvm, and from there to the device process, which checks everything before the host driver sees it. The interrupt lane goes from the card through the host driver and one device thread to a KVM irqfd. The vfio-user socket is for set-up and fallback only.</desc>
+<rect x="0" y="0" width="940" height="470" fill="#FFFFFF"/>
+<defs>
+<marker id="g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#0F6E56" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#4A6FA5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#534AB7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="k" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#8A8880" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<g font-family="Helvetica, Arial, sans-serif">
+<rect x="20" y="20" width="190" height="430" rx="12" fill="#F4F3EF" stroke="#8A8880"/>
+<text x="115" y="46" text-anchor="middle" font-size="14" font-weight="500" fill="#2C2C2A">Guest</text>
+<text x="115" y="64" text-anchor="middle" font-size="11" fill="#5F5E5A">stock NVIDIA driver</text>
+<rect x="730" y="20" width="190" height="430" rx="12" fill="#F4F3EF" stroke="#8A8880"/>
+<text x="825" y="46" text-anchor="middle" font-size="14" font-weight="500" fill="#2C2C2A">Card</text>
+<text x="825" y="64" text-anchor="middle" font-size="11" fill="#5F5E5A">host channels of this VM</text>
+
+<rect x="36" y="82" width="158" height="82" rx="8" fill="#E4F3EC" stroke="#0F6E56"/>
+<text x="115" y="104" text-anchor="middle" font-size="12" font-weight="500" fill="#0B4F3E">Data</text>
+<text x="115" y="122" text-anchor="middle" font-size="11" fill="#2C2C2A">doorbell, clock</text>
+<text x="115" y="137" text-anchor="middle" font-size="11" fill="#2C2C2A">VRAM through BAR1</text>
+<text x="115" y="152" text-anchor="middle" font-size="11" fill="#2C2C2A">guest RAM</text>
+<rect x="746" y="82" width="158" height="82" rx="8" fill="#E4F3EC" stroke="#0F6E56"/>
+<text x="825" y="113" text-anchor="middle" font-size="11" fill="#2C2C2A">doorbell and clock page</text>
+<text x="825" y="129" text-anchor="middle" font-size="11" fill="#2C2C2A">VRAM of the VM</text>
+<text x="825" y="145" text-anchor="middle" font-size="11" fill="#2C2C2A">DMA to guest RAM</text>
+<line x1="198" y1="123" x2="740" y2="123" stroke="#0F6E56" stroke-width="3" marker-end="url(#g)" marker-start="url(#g)"/>
+<rect x="300" y="93" width="340" height="22" fill="#FFFFFF"/>
+<text x="470" y="109" text-anchor="middle" font-size="12" fill="#0B4F3E">no host process, nothing copied or compared</text>
+
+<rect x="36" y="196" width="158" height="112" rx="8" fill="#E6EDF7" stroke="#4A6FA5"/>
+<text x="115" y="220" text-anchor="middle" font-size="12" font-weight="500" fill="#2B4A78">Control</text>
+<text x="115" y="240" text-anchor="middle" font-size="11" fill="#2C2C2A">registers</text>
+<text x="115" y="255" text-anchor="middle" font-size="11" fill="#2C2C2A">page-table changes</text>
+<text x="115" y="270" text-anchor="middle" font-size="11" fill="#2C2C2A">GSP RPCs, channels</text>
+<text x="115" y="285" text-anchor="middle" font-size="11" fill="#2C2C2A">software channels</text>
+<rect x="262" y="196" width="176" height="112" rx="8" fill="#E6EDF7" stroke="#4A6FA5"/>
+<text x="350" y="220" text-anchor="middle" font-size="12" font-weight="500" fill="#2B4A78">One register mechanism</text>
+<text x="350" y="242" text-anchor="middle" font-size="11" fill="#2C2C2A">default: userspace,</text>
+<text x="350" y="257" text-anchor="middle" font-size="11" fill="#2C2C2A">pages and eventfds</text>
+<text x="350" y="278" text-anchor="middle" font-size="11" fill="#2C2C2A">optional: leandro_kvm,</text>
+<text x="350" y="293" text-anchor="middle" font-size="11" fill="#2C2C2A">answered inside KVM</text>
+<rect x="506" y="196" width="176" height="206" rx="8" fill="#FFFFFF" stroke="#8A8880"/>
+<text x="594" y="220" text-anchor="middle" font-size="12" font-weight="500" fill="#2C2C2A">Device process</text>
+<text x="594" y="242" text-anchor="middle" font-size="11" fill="#2C2C2A">checks every address</text>
+<text x="594" y="257" text-anchor="middle" font-size="11" fill="#2C2C2A">writes the page tables</text>
+<text x="594" y="272" text-anchor="middle" font-size="11" fill="#2C2C2A">plays the GSP</text>
+<text x="594" y="287" text-anchor="middle" font-size="11" fill="#2C2C2A">runs software channels</text>
+<text x="594" y="364" text-anchor="middle" font-size="11" fill="#2C2C2A">raises the vector</text>
+<rect x="746" y="196" width="158" height="112" rx="8" fill="#E6EDF7" stroke="#4A6FA5"/>
+<text x="825" y="240" text-anchor="middle" font-size="11" fill="#2C2C2A">host driver, page tables,</text>
+<text x="825" y="256" text-anchor="middle" font-size="11" fill="#2C2C2A">TLB invalidate,</text>
+<text x="825" y="272" text-anchor="middle" font-size="11" fill="#2C2C2A">channel objects</text>
+<line x1="198" y1="252" x2="256" y2="252" stroke="#4A6FA5" stroke-width="2" marker-end="url(#b)" marker-start="url(#b)"/>
+<line x1="442" y1="252" x2="500" y2="252" stroke="#4A6FA5" stroke-width="2" marker-end="url(#b)" marker-start="url(#b)"/>
+<line x1="686" y1="252" x2="740" y2="252" stroke="#4A6FA5" stroke-width="2" marker-end="url(#b)"/>
+
+<rect x="36" y="336" width="158" height="66" rx="8" fill="#EEEDFE" stroke="#534AB7"/>
+<text x="115" y="362" text-anchor="middle" font-size="12" font-weight="500" fill="#3C3489">Interrupt</text>
+<text x="115" y="381" text-anchor="middle" font-size="11" fill="#2C2C2A">one MSI, all vectors</text>
+<rect x="262" y="336" width="176" height="66" rx="8" fill="#EEEDFE" stroke="#534AB7"/>
+<text x="350" y="374" text-anchor="middle" font-size="12" fill="#3C3489">KVM irqfd</text>
+<rect x="746" y="336" width="158" height="66" rx="8" fill="#EEEDFE" stroke="#534AB7"/>
+<text x="825" y="374" text-anchor="middle" font-size="11" fill="#2C2C2A">host driver's event</text>
+<line x1="740" y1="370" x2="688" y2="370" stroke="#534AB7" stroke-width="2" marker-end="url(#p)"/>
+<line x1="500" y1="370" x2="444" y2="370" stroke="#534AB7" stroke-width="2" marker-end="url(#p)"/>
+<line x1="256" y1="370" x2="200" y2="370" stroke="#534AB7" stroke-width="2" marker-end="url(#p)"/>
+
+<path d="M210 428 H594 V408" fill="none" stroke="#8A8880" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#k)"/>
+<rect x="262" y="418" width="250" height="20" fill="#FFFFFF"/>
+<text x="387" y="432" text-anchor="middle" font-size="11" fill="#5F5E5A">vfio-user socket: set-up and fallback only</text>
+</g>
+</svg>
