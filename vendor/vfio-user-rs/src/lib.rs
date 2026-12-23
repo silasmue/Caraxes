@@ -279,6 +279,10 @@ pub const VFIO_USER_IO_FD_TYPE_IOEVENTFD: u32 = 0;
 /// (ioregionfd)"). The specification gives no number; 1 is libvfio-user's
 /// (include/vfio-user.h:175).
 pub const VFIO_USER_IO_FD_TYPE_IOREGIONFD: u32 = 1;
+/// `KVM_IOREGION_POSTED_WRITES`, a flag of an ioregionfd sub-region: a write is done once it
+/// is on its way, without waiting for the server. The value is the one of the KVM RFC the
+/// specification refers to; no released kernel defines it.
+pub const KVM_IOREGION_POSTED_WRITES: u32 = 1 << 1;
 
 /// ioeventfd `flags` bit `KVM_IOEVENTFD_FLAG_DATAMATCH` (vfio-user.rst,
 /// "Sub-Region IO FD info format (ioeventfd)", flags; value from `<linux/kvm.h>`,
@@ -393,6 +397,16 @@ pub struct IoEventFdSubRegion {
     /// is fd_index (offset 16). Sub-regions that share one eventfd share this
     /// `Arc`, and the reply then carries the descriptor once ("more than one
     /// sub-region may share the same file descriptor").
+    pub fd: Arc<OwnedFd>,
+}
+
+/// An ioregionfd sub-region a server offers ([`Server::add_ioregionfd`]).
+#[derive(Debug)]
+pub struct IoRegionFdSubRegion {
+    pub offset: u64,
+    pub size: u64,
+    /// Whether the guest goes on without waiting for the server ([`KVM_IOREGION_POSTED_WRITES`]).
+    pub posted_writes: bool,
     pub fd: Arc<OwnedFd>,
 }
 
@@ -520,13 +534,15 @@ pub fn parse_region_io_fds_reply(
 
 /// Build the payload of a `VFIO_USER_DEVICE_GET_REGION_IO_FDS` reply for region
 /// `index`: the fixed part (argsz the full size, flags 0, index, count) and, if
-/// `with_entries`, one ioeventfd entry per `(sub-region, fd_index)`.
+/// `with_entries`, one ioregionfd entry per `(sub-region, fd_index)` of `regions`
+/// and one ioeventfd entry per one of `entries`.
 fn encode_region_io_fds_reply(
     index: u32,
+    regions: &[(&IoRegionFdSubRegion, u32)],
     entries: &[(&IoEventFdSubRegion, u32)],
     with_entries: bool,
 ) -> Vec<u8> {
-    let count = entries.len() as u32;
+    let count = (regions.len() + entries.len()) as u32;
     let argsz = REGION_IO_FDS_INFO_SIZE + count * SUB_REGION_IO_FD_INFO_SIZE;
     let mut buf = Vec::with_capacity(argsz as usize);
     // vfio-user.rst, "VFIO_USER_DEVICE_GET_REGION_IO_FDS", "Reply": argsz 0,
@@ -536,6 +552,17 @@ fn encode_region_io_fds_reply(
     buf.extend_from_slice(&index.to_ne_bytes());
     buf.extend_from_slice(&count.to_ne_bytes());
     if with_entries {
+        for (sub_region, fd_index) in regions {
+            // "Sub-Region IO FD info format (ioregionfd)": offset 0, size 8,
+            // fd_index 16, type 20, flags 24, padding 28, user_data 32.
+            buf.extend_from_slice(&sub_region.offset.to_ne_bytes());
+            buf.extend_from_slice(&sub_region.size.to_ne_bytes());
+            buf.extend_from_slice(&fd_index.to_ne_bytes());
+            buf.extend_from_slice(&VFIO_USER_IO_FD_TYPE_IOREGIONFD.to_ne_bytes());
+            let posted = u32::from(sub_region.posted_writes) * KVM_IOREGION_POSTED_WRITES;
+            buf.extend_from_slice(&posted.to_ne_bytes());
+            buf.extend_from_slice(&[0; 12]);
+        }
         for (sub_region, fd_index) in entries {
             // "Sub-Region IO FD info format (ioeventfd)": offset 0, size 8,
             // fd_index 16, type 20, flags 24, padding 28, datamatch 32.
@@ -1904,6 +1931,7 @@ pub struct Server {
     regions: Vec<ServerRegion>,
     /// Sub-regions offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS, by region.
     io_fds: Vec<(u32, IoEventFdSubRegion)>,
+    io_regions: Vec<(u32, IoRegionFdSubRegion)>,
     /// The views of each region added by [`Server::add_views`].
     views: Vec<(u32, Vec<RegionView>)>,
     /// The client's max_msg_fds capability; 1 until it says otherwise
@@ -2034,6 +2062,7 @@ impl Server {
             irqs,
             regions,
             io_fds: Vec::new(),
+            io_regions: Vec::new(),
             views: Vec::new(),
             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
             client_sparse_mmap_fds: AtomicBool::new(false),
@@ -2056,6 +2085,7 @@ impl Server {
             irqs,
             regions,
             io_fds: Vec::new(),
+            io_regions: Vec::new(),
             views: Vec::new(),
             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
             client_sparse_mmap_fds: AtomicBool::new(false),
@@ -2120,10 +2150,45 @@ impl Server {
             .io_fds
             .iter()
             .any(|(i, s)| *i == index && ioeventfds_collide(s, &sub_region))
+            || self.io_regions.iter().any(|(i, s)| {
+                *i == index && sub_region.offset < s.offset + s.size && s.offset < end
+            })
         {
             return Err(Error::InvalidInput);
         }
         self.io_fds.push((index, sub_region));
+        Ok(())
+    }
+
+    /// Offer `sub_region` of region `index` as an ioregionfd (vfio-user.rst, "Sub-Region
+    /// IO FD info format (ioregionfd)"), without user data. A client may ignore
+    /// it, so `region_read` and `region_write` must still handle the range. It must lie in
+    /// the region, and no ioeventfd or other ioregionfd may lie in it.
+    pub fn add_ioregionfd(
+        &mut self,
+        index: u32,
+        sub_region: IoRegionFdSubRegion,
+    ) -> Result<(), Error> {
+        let region = self
+            .regions
+            .get(index as usize)
+            .ok_or(Error::InvalidInput)?;
+        let (start, size) = (sub_region.offset, sub_region.size);
+        let end = start.checked_add(size).ok_or(Error::InvalidInput)?;
+        let within = |offset: u64, len: u64| offset < end && start < offset + len;
+        let event = |(i, s): &(u32, IoEventFdSubRegion)| {
+            *i == index && within(s.offset, s.size.max(1))
+        };
+        let other =
+            |(i, s): &(u32, IoRegionFdSubRegion)| *i == index && within(s.offset, s.size);
+        if size == 0
+            || end > region.region_info.size
+            || self.io_fds.iter().any(event)
+            || self.io_regions.iter().any(other)
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.io_regions.push((index, sub_region));
         Ok(())
     }
 
@@ -2197,7 +2262,7 @@ impl Server {
     /// descriptors that can be received by the sender in one message",
     /// "VFIO_USER_VERSION") are left out. When the reply does not fit `argsz`,
     /// only the fixed part is sent, with the argsz needed ("Message sizes").
-    /// Only ioeventfd entries (type 0) are ever sent.
+    /// The ioregionfd entries come first.
     fn region_io_fds_reply(&self, index: u32, argsz: u32) -> (Vec<u8>, Vec<RawFd>) {
         // One message carries at most SCM_MAX_FD descriptors, whatever the
         // client announced.
@@ -2206,6 +2271,13 @@ impl Server {
             .load(Ordering::Relaxed)
             .min(SCM_MAX_FD) as usize;
         let mut fds: Vec<RawFd> = Vec::new();
+        let mut regions = Vec::new();
+        for (_, sub_region) in self.io_regions.iter().filter(|(i, _)| *i == index) {
+            if fds.len() < max_fds {
+                fds.push(sub_region.fd.as_raw_fd());
+                regions.push((sub_region, fds.len() as u32 - 1));
+            }
+        }
         let mut entries = Vec::new();
         for (_, sub_region) in self.io_fds.iter().filter(|(i, _)| *i == index) {
             let fd = sub_region.fd.as_raw_fd();
@@ -2225,10 +2297,10 @@ impl Server {
             };
             entries.push((sub_region, fd_index as u32));
         }
-        let argsz_needed =
-            REGION_IO_FDS_INFO_SIZE + entries.len() as u32 * SUB_REGION_IO_FD_INFO_SIZE;
+        let argsz_needed = REGION_IO_FDS_INFO_SIZE
+            + (regions.len() + entries.len()) as u32 * SUB_REGION_IO_FD_INFO_SIZE;
         let complete = argsz >= argsz_needed;
-        let payload = encode_region_io_fds_reply(index, &entries, complete);
+        let payload = encode_region_io_fds_reply(index, &regions, &entries, complete);
         (payload, if complete { fds } else { Vec::new() })
     }
 
@@ -3661,7 +3733,7 @@ mod tests {
             datamatch: 0,
             fd: Arc::new(eventfd()),
         };
-        let payload = encode_region_io_fds_reply(5, &[(&a, 0), (&b, 1)], true);
+        let payload = encode_region_io_fds_reply(5, &[], &[(&a, 0), (&b, 1)], true);
         assert_eq!(
             payload,
             spec_reply(
@@ -3677,7 +3749,7 @@ mod tests {
         );
         // Truncated: the fixed part with the argsz needed, and the count.
         assert_eq!(
-            encode_region_io_fds_reply(5, &[(&a, 0), (&b, 1)], false),
+            encode_region_io_fds_reply(5, &[], &[(&a, 0), (&b, 1)], false),
             spec_reply(96, 0, 5, 2, &[])
         );
     }
@@ -3986,6 +4058,69 @@ mod tests {
         ));
         assert_eq!(client.get_region_io_fds(0).unwrap().sub_regions.len(), 21);
 
+        client.shutdown().unwrap();
+        thread.join().unwrap().unwrap();
+    }
+
+    /// ioregionfds: in the specification's layout, first in the reply, and with nothing else
+    /// in their range.
+    #[test]
+    fn test_ioregionfds_are_offered_before_ioeventfds() {
+        let path =
+            std::env::temp_dir().join(format!("vfio-user-io-regions-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut server =
+            Server::new(&path, false, Vec::new(), vec![region(0, 0x4000), region(1, 0)]).unwrap();
+        let ioregion = |offset, size, posted_writes| IoRegionFdSubRegion {
+            offset,
+            size,
+            posted_writes,
+            fd: Arc::new(eventfd()),
+        };
+        server.add_ioeventfd(0, datamatch_sub_region(0x90, 4, 7)).unwrap();
+        for (index, offset, size) in [
+            (0, 0, 0x1000),           // the ioeventfd is in it
+            (0, 0x1000, 0),           // empty
+            (0, 0x3000, 0x2000),      // past the end
+            (0, u64::MAX, 2),         // wraps
+            (1, 0, 0x1000),           // a region without bytes
+            (9, 0, 0x1000),           // no region
+        ] {
+            let r = server.add_ioregionfd(index, ioregion(offset, size, false));
+            assert!(matches!(r, Err(Error::InvalidInput)), "{index} {offset:#x} {size:#x}");
+        }
+        server.add_ioregionfd(0, ioregion(0x1000, 0x1000, false)).unwrap();
+        server.add_ioregionfd(0, ioregion(0x2000, 0x2000, true)).unwrap();
+        let r = server.add_ioregionfd(0, ioregion(0x1000, 0x1000, true));
+        assert!(matches!(r, Err(Error::InvalidInput)), "twice");
+        let r = server.add_ioeventfd(0, datamatch_sub_region(0x1ffc, 4, 7));
+        assert!(matches!(r, Err(Error::InvalidInput)), "an ioeventfd in the range");
+
+        let thread = std::thread::spawn(move || server.run(&mut NullBackend));
+        let mut client = Client::new(&path).unwrap();
+        let r = client.get_region_io_fds(0).unwrap();
+        assert_eq!(r.fds.len(), 3);
+        let entry = |offset, size, fd_index, flags| SubRegionIoFd::IoRegionFd {
+            offset,
+            size,
+            fd_index,
+            flags,
+            user_data: 0,
+        };
+        assert_eq!(
+            r.sub_regions,
+            [
+                entry(0x1000, 0x1000, 0, 0),
+                entry(0x2000, 0x2000, 1, KVM_IOREGION_POSTED_WRITES),
+                SubRegionIoFd::IoEventFd {
+                    offset: 0x90,
+                    size: 4,
+                    fd_index: 2,
+                    flags: IOEVENTFD_FLAG_DATAMATCH,
+                    datamatch: 7,
+                },
+            ]
+        );
         client.shutdown().unwrap();
         thread.join().unwrap().unwrap();
     }
