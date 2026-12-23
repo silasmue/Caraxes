@@ -126,6 +126,18 @@ fn pte(b: Backing, size: u64, a: Attr) -> u64 {
     e
 }
 
+/// MEM_OP_A..D (clc46f.h) with TLB_INVALIDATE_REPLAY CANCEL_VA_GLOBAL for every access type.
+fn cancel_push(pdb: u64, va: u64, veid: u16) -> [u32; 5] {
+    let (page, pdb) = (va >> 12, pdb >> 12);
+    [
+        inc(0x28, 4),
+        (page as u32) << 12 | 1 << 11 | (64 + u32::from(veid)) & 0x7F, // no SYSMEMBAR, MMU engine
+        (page >> 20) as u32,
+        (pdb as u32) << 12 | 7 << 7 | 5 << 2,
+        0xA << 27 | (pdb >> 20) as u32 & 0x7FF_FFFF,
+    ]
+}
+
 /// VRAM as the CPU writes it.
 pub trait Store: Send {
     /// Posted stores; [`Store::flush`] orders them before what the GPU is told next.
@@ -166,6 +178,10 @@ pub trait Host {
     fn return_chunks(&mut self, _chunks: Vec<Chunk>) {}
     /// Drop every TLB entry of the VA space rooted at `root`, and wait for it.
     fn invalidate_root(&self, _root: u64) -> Result<(), String> {
+        Err("no page tables of our own on this host".into())
+    }
+    /// End the accesses that wait at `va` below the root as errors (uvmhost.rs).
+    fn cancel_fault(&self, _root: u64, _va: u64, _veid: u16) -> Result<(), String> {
         Err("no page tables of our own on this host".into())
     }
     /// The bytes `[off, off + len)` of host object `h_mem`: `None` unless they lie in the guest's
@@ -1009,6 +1025,13 @@ impl Helper {
             .map_err(|e| format!("TLB invalidate of root {:#x}: {e}", pdb << 12))
     }
 
+    /// End the replayable accesses of the graphics engine's VEID `veid` that wait at the page of
+    /// `va` below root `pdb` as errors (uvm_turing_host.c `uvm_hal_turing_cancel_faults_va`): the
+    /// host RM then ends their channel, as for a program of the host.
+    fn cancel(&mut self, pdb: u64, va: u64, veid: u16) -> Result<(), String> {
+        self.run(&cancel_push(pdb, va, veid)).map_err(|e| format!("cancel at {va:#x} of root {pdb:#x}: {e}"))
+    }
+
     /// Copy `len` bytes between the staging page and the table of the RM's at `pa`.
     fn copy(&mut self, pa: u64, off: u64, len: usize, write: bool) -> Result<(), String> {
         if self.foreign != pa {
@@ -1278,6 +1301,12 @@ impl Host for HostMemory {
         r
     }
 
+    fn cancel_fault(&self, root: u64, va: u64, veid: u16) -> Result<(), String> {
+        let m = self.own_tables().ok_or("own tables are not enabled")?;
+        let r = m.helper.lock().unwrap().cancel(root, va, veid);
+        r
+    }
+
     fn backing(&self, h_mem: u32, off: u64, len: u64, snoop: bool) -> Option<Backing> {
         let end = off.checked_add(len)?;
         if let Some(r) = self.reservation().filter(|r| r.handle == h_mem) {
@@ -1471,6 +1500,13 @@ pub(crate) mod tests {
         assert_eq!(line(pte(video(0x120_0000), UNIT, Attr::of(8))), 1 + 0x120);
         assert_eq!(line(pte(video(0x12_3000), PAGE, Attr::of(6))), 0);
         assert_eq!(RM_RANGE, (0xC0_0000_0000, 0xC2_0000_0000));
+        // The guest's decoder reads the cancel as nvidia-uvm's own.
+        let p = cancel_push(0x1_E8FC_1000, 0x7F12_3456_7ABC, 3);
+        assert_eq!(p[1] & 0xFFF, 1 << 11 | 67);
+        assert_eq!(
+            crate::uvm::fault_op(p[1], p[2], p[3], p[4]),
+            Some(crate::uvm::FaultOp::CancelVa { pdb: Some(crate::fb::Target::Fb(0x1_E8FC_1000)), va: 0x7F12_3456_7000, writes: false })
+        );
     }
 
     #[test]

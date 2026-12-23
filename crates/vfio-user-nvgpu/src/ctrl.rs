@@ -908,7 +908,7 @@ impl Dispatcher {
         // guest's invalidates name the walked root again.
         let (run, keep): (Vec<u32>, Vec<u32>) = held
             .into_iter()
-            .partition(|c| !off.contains(c) && self.channels.root_mismatch(*c).is_none());
+            .partition(|c| !off.contains(c) && self.root_held(*c).is_none());
         self.dstate.rc.held = keep.into_iter().collect();
         let mut notes = Vec::new();
         for chid in run {
@@ -918,6 +918,18 @@ impl Dispatcher {
             notes.push(format!(
                 "chid {chid}: enabled again, its held doorbell runs now [guest channel]"
             ));
+            crate::latework::begin();
+            crate::latework::source(crate::latework::Source::Again);
+            notes.extend(self.doorbell_chid(gm, chid, chid, false));
+        }
+        notes
+    }
+
+    /// The software channels that stopped after a fault operation go on (channel.rs
+    /// `take_fault_held`).
+    pub fn continue_after_faults(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
+        let mut notes = Vec::new();
+        for chid in self.channels.take_fault_held() {
             crate::latework::begin();
             crate::latework::source(crate::latework::Source::Again);
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
@@ -972,20 +984,23 @@ impl Dispatcher {
         (notes, refused)
     }
 
+    /// The mismatch that holds channel `chid`: none for a software channel, which fetches nothing
+    /// on the host. nvidia-uvm's own channels have one as soon as a CUDA VA space gets its root in
+    /// the page where theirs was at first.
+    fn root_held(&self, chid: u32) -> Option<((u32, u32), crate::pdbwatch::Mismatch)> {
+        let mismatch = self.channels.root_mismatch(chid)?;
+        let m = self.mirror.as_ref()?;
+        let to_host = m.is_mirrored(chid) || m.is_shadow(&self.channels, chid) || m.eligible(&self.channels, chid).is_ok();
+        to_host.then_some(mismatch)
+    }
+
     /// Fix 2 of run P17 (pdbwatch.rs): a channel bound for the host whose VAS is walked from
     /// a root the guest's own TLB invalidates no longer name runs nothing there (the host
     /// would fetch its GPFIFO through the wrong tables: Xid 31 `FAULT_PDE`). Its doorbell is
     /// held (`replay_held` runs it once the guest names the walked root); one ERROR per
     /// mismatch, a short note for every further held doorbell.
     fn root_hold(&mut self, chid: u32) -> Option<Vec<String>> {
-        let (vas, mm) = self.channels.root_mismatch(chid)?;
-        let m = self.mirror.as_ref()?;
-        let to_host = m.is_mirrored(chid)
-            || m.is_shadow(&self.channels, chid)
-            || m.eligible(&self.channels, chid).is_ok();
-        if !to_host {
-            return None;
-        }
+        let (vas, mm) = self.root_held(chid)?;
         self.dstate.rc.held.insert(chid);
         let watch = self.channels.pdb_watch_mut();
         watch.holds += 1;

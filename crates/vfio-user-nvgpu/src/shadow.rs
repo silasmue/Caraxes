@@ -2100,6 +2100,15 @@ impl ShadowVas {
         own.commit(&*h).err().map(|e| format!("ERROR uvm: context buffers of channel {id}: {e} [host]")).into_iter().collect()
     }
 
+    /// End the waiting accesses at `at`, `(VA, VEID)`, as errors.
+    pub fn uvm_cancel(&mut self, hm: &std::sync::Mutex<HostMemory>, at: &[(u64, u16)]) -> Vec<String> {
+        use crate::owntables::Host;
+        let Some(own) = &self.own else { return Vec::new() };
+        let h = hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cancel = |(va, veid): &(u64, u16)| h.cancel_fault(own.root(), *va, *veid).err();
+        at.iter().filter_map(cancel).map(|e| format!("ERROR uvm: {e} [host]")).collect()
+    }
+
     /// Let every waiting access of the VA space end, without its page: its programs are dead.
     pub fn uvm_flood(&mut self, hm: &std::sync::Mutex<HostMemory>) -> Vec<String> {
         let Some(own) = &mut self.own else { return Vec::new() };

@@ -670,6 +670,8 @@ pub struct Channel {
     /// Stopped after a TLB invalidate until the shadow worker applied the roots it named
     /// ([`Registry::doorbell_holding`]); `resume` is where the push goes on.
     shadow_wait: Option<ShadowWait>,
+    /// Stopped after a fault operation ([`Registry::fault_stops`]).
+    fault_wait: bool,
     /// Fail-closed software execution for management channels whose deferred APIs are
     /// completed by the dispatcher through a prepared host context.
     deferred_management: bool,
@@ -891,6 +893,11 @@ pub struct Registry {
     /// What nvidia-uvm's pushes asked of the page faults since the device last looked (uvm.rs
     /// `FaultOp`), in their order.
     pub fault_ops: Vec<crate::uvm::FaultOp>,
+    /// A push stops after such an operation until [`Self::take_fault_held`]: nvidia-uvm takes the
+    /// semaphore release after a replay for the word that every access still without its page is
+    /// in the fault buffer again.
+    pub fault_stops: bool,
+    fault_held: Vec<u32>,
     /// The shadow roots whose `MEM_OP` TLB invalidate stops the software executor right
     /// after the method, for one doorbell ([`Self::doorbell_holding`]); `None`: never stop.
     memop_hold: Option<std::collections::BTreeSet<u64>>,
@@ -1006,6 +1013,8 @@ impl Registry {
             doorbells: 0,
             tlb_invalidates: Vec::new(),
             fault_ops: Vec::new(),
+            fault_stops: false,
+            fault_held: Vec::new(),
             memop_hold: None,
             held_at_invalidate: Vec::new(),
             pdb_watch: crate::pdbwatch::PdbWatch::default(),
@@ -1452,7 +1461,9 @@ impl Registry {
                     ch.entries_done,
                     ch.resume,
                     if ch.budget_stop { " budget-stop" } else { "" },
-                ) + &self.stalled_line(mem, ch)
+                ) + &ch.shadow_wait.as_ref().map_or(String::new(), |w| format!(", waits for the shadow worker (done: {})", w.is_done()))
+                    + if ch.fault_wait { ", waits for a fault operation" } else { "" }
+                    + &self.stalled_line(mem, ch)
             })
             .collect()
     }
@@ -2221,6 +2232,7 @@ impl Registry {
                     ce_slice: CE_SLICE,
                     budget_stop: false,
                     shadow_wait: None,
+                    fault_wait: false,
                     deferred_management: false,
                     deferred: None,
                     sem_diag_seen: std::collections::BTreeSet::new(),
@@ -2923,6 +2935,18 @@ impl Registry {
         notes
     }
 
+    /// The channels stopped after a fault operation: the device has done what [`Self::fault_ops`]
+    /// asked for, and rings them again.
+    pub fn take_fault_held(&mut self) -> Vec<u32> {
+        let held = std::mem::take(&mut self.fault_held);
+        for c in &held {
+            if let Some(ch) = self.channels.get_mut(c) {
+                ch.fault_wait = false;
+            }
+        }
+        held
+    }
+
     fn semaphore_diag_peers(
         &self,
         mem: &GpuMem,
@@ -2968,6 +2992,9 @@ impl Registry {
         };
         let ch = self.channels.get_mut(&chid).expect("checked");
         if ch.mirrored || ch.software_failed {
+            return notes;
+        }
+        if ch.fault_wait {
             return notes;
         }
         if let Some(w) = &ch.shadow_wait {
@@ -3057,6 +3084,7 @@ impl Registry {
                     &classes,
                     diagnose,
                     self.memop_hold.as_ref(),
+                    self.fault_stops,
                 ) {
                     Ok((seg_notes, stop)) => {
                         notes.push(format!(
@@ -3066,6 +3094,7 @@ impl Registry {
                             match stop {
                                 Stop::End => "",
                                 Stop::Blocked => ", blocked on acquire",
+                                Stop::HeldAtInvalidate if ch.fault_wait => ", stopped after a fault operation",
                                 Stop::HeldAtInvalidate => {
                                     ", stopped after a TLB invalidate of a shadow root until the shadow is applied"
                                 }
@@ -3126,7 +3155,9 @@ impl Registry {
         }
         self.tlb_invalidates.extend(inv);
         self.fault_ops.append(&mut ch.fault_ops);
-        if held {
+        if ch.fault_wait {
+            self.fault_held.push(chid);
+        } else if held {
             self.held_at_invalidate.push(chid);
         }
         for s in switched {
@@ -3167,6 +3198,7 @@ impl Registry {
         classes: &ChannelClasses,
         diagnose: bool,
         hold: Option<&std::collections::BTreeSet<u64>>,
+        fault_stops: bool,
     ) -> Result<(Vec<String>, Stop), String> {
         let mut raw = vec![0u8; dwords * 4];
         {
@@ -3361,6 +3393,11 @@ impl Registry {
                         ch.software_nonstall = false;
                         return Err(n);
                     }
+                }
+                if fault_stops && !ch.fault_ops.is_empty() {
+                    ch.fault_wait = true;
+                    ch.resume = Some(pos + 1);
+                    return Ok((notes, Stop::HeldAtInvalidate));
                 }
                 // A TLB invalidate of a held shadow root (nvidia-uvm's page-table update
                 // of a CUDA VA space ends in one): the rest of the push, above all the
@@ -4760,7 +4797,7 @@ enum Stop {
     /// At a host semaphore acquire not yet satisfied (resumed at that method).
     Blocked,
     /// Right after a `MEM_OP` TLB invalidate of a held shadow root (resumed after it,
-    /// [`Registry::doorbell_holding`]).
+    /// [`Registry::doorbell_holding`]), or after a fault operation ([`Registry::fault_stops`]).
     HeldAtInvalidate,
 }
 
@@ -5314,6 +5351,14 @@ mod tests {
             assert!(d.dstate.rc.held.contains(&9), "after a doorbell");
             assert_eq!(sys.read_u32(0x4000_1000), Some(0));
         }
+        // Its first root page is another VA space's root by now, and the guest names that one.
+        // The watch holds host channels for it; this one runs in software.
+        let root = d.channels.vas_root((1, 0x20)).unwrap();
+        let first = Target::Fb(0x5_0000);
+        d.channels.pdb_watch_mut().set_root((1, 0x20), Some(first));
+        d.channels.pdb_watch_mut().set_root((1, 0x20), Some(root));
+        d.channels.note_guest_invalidate(Some(first));
+        assert!(d.channels.root_mismatch(9).is_some());
         progress.finish(7);
         d.replay_held(&mut mem);
         assert_eq!(sys.read_u32(0x4000_1000), Some(1));

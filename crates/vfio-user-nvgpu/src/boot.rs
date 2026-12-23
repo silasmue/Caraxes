@@ -488,7 +488,9 @@ impl BootModel {
             fb: &mut self.fb,
             sys: mem,
         };
-        self.ctrl.state_lines(&gm)
+        let mut out = self.ctrl.state_lines(&gm);
+        out.extend(self.uvm_state());
+        out
     }
 
     /// The software channels whose blocked acquire is satisfied now continue (ctrl.rs

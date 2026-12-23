@@ -196,6 +196,12 @@ impl Progress {
         }
     }
 
+    /// For the live state dump: the jobs in flight, by root, and the roots with a waiter.
+    pub fn state_line(&self) -> String {
+        let st = self.st.lock().unwrap();
+        format!("shadow worker: {} job(s) submitted, in flight {:x?}, urgent {:x?}", st.submitted, st.by_root, st.urgent)
+    }
+
     /// No job in flight.
     pub fn idle(&self) -> bool {
         self.st.lock().unwrap().jobs.is_empty()

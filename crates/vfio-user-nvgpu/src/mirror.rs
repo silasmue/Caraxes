@@ -2779,6 +2779,8 @@ pub struct Mirror {
     uvm: Option<Arc<crate::uvmhost::Machine>>,
     uvm_roots: BTreeMap<u64, faults::Root>,
     uvm_stats: faults::Stats,
+    /// The guest's cancels of the last second, with their times.
+    uvm_cancels: Vec<(u64, crate::uvm::FaultOp)>,
     next_event_id: u32,
     pub stats: MirrorStats,
     /// The owned-GFXP slots in the VM's slice (gfxpslot.rs); `None`: every host GR context
@@ -2966,6 +2968,7 @@ impl Mirror {
             uvm: None,
             uvm_roots: BTreeMap::new(),
             uvm_stats: faults::Stats::default(),
+            uvm_cancels: Vec::new(),
             next_event_id: 0x1000,
             stats: MirrorStats::default(),
             slots,
