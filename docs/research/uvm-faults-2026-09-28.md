@@ -2,6 +2,9 @@
 <!-- SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de> -->
 # UVM faults and managed memory (2026-09-28)
 
+**Overtaken on 2026-12-23:** an unprivileged process still cannot serve the faults, but with the host module
+`leandro_uvm` they are served ([managed memory](../vfio/managed-memory.md)). The facts below stand.
+
 Scope: why `cudaMallocManaged` in a 615 guest ends in a host Xid 31, how the guest's nvidia-uvm expects replayable faults on TU10x in GSP-client mode, what UVM does without them, how NVIDIA vGPU handles it, what an unprivileged host process can do, and the options. `U` = `615 tree: kernel-open/nvidia-uvm/`, `K` = `615 tree: src/nvidia/src/kernel/`, `SDK` = `615 tree: src/common/sdk/nvidia/inc/`, `REF` = `615 tree: src/common/inc/swref/published/turing/tu102/`, `D` = `crates/vfio-user-nvgpu/`. Run: `caraxes/runs/night-2026-09-28/llama/`.
 
 ## Facts

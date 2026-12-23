@@ -21,13 +21,13 @@
 //!   ([`UmPage::take_doorbell`]: compare-and-swap to [`SENTINEL`]) and rings the channel its
 //!   value names at once, as a trapped write of that value would (boot.rs
 //!   `doorbell_from_page`): O(1) on the critical path, not a read of every channel's GPPut.
-//!   The value is still only a hint: several writes before the reactor looks leave only the
-//!   last. So [`FOLLOW_UP`] later the reactor scans the GPPut of every channel the device
-//!   knows (ctrl.rs `doorbell_pending`) and rings each that advanced unrung; the guest writes
-//!   GPPut before the doorbell and the scan runs after the swap, so a channel is rung only
-//!   with a GPPut that is visible. A watchdog scan every [`WATCHDOG`] catches a doorbell
-//!   whose write the swap could not tell apart (the guest storing the sentinel itself). Both
-//!   scans count each channel they find pending.
+//!   The value is still only a hint: of several writes before the reactor looks only the last
+//!   is left. So at most [`FOLLOW_UP`] later the reactor compares GPGet with GPPut of the
+//!   channels in use (early.rs `ByToken::scan`) and rings each that is behind. No exit orders
+//!   the guest's GPPut and its doorbell, so the last doorbell is rung once more [`AGAIN`]
+//!   later. A watchdog reads GPPut of every channel the device knows each [`WATCHDOG`] (ctrl.rs
+//!   `doorbell_pending`): for the channels without a token, and for a doorbell the swap could
+//!   not tell apart (the guest storing the sentinel itself). Both count what they find.
 //!
 //! Fail closed: the three registers must share the page with TIME_0/TIME_1 as one aligned
 //! qword, no other register model may answer in the page ([`UmPage::check`]), and the

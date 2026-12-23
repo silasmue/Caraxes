@@ -1,0 +1,43 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de> -->
+# Managed memory on demand (`LEA_UVM=1`)
+
+`cudaMallocManaged`, `cudaMemPrefetch` and `cudaMemAdvise` in a Linux guest, with the guest's own unmodified
+nvidia-uvm. Off by default. It needs the host module
+[leandro_uvm](../../host-module/leandro_uvm/README.md), own page tables (`LEA_OWN_TABLES=1`) and a device
+binary with `CAP_SYS_ADMIN`. Tested on 2026-12-23: RTX 2070, driver 620, Linux guest.
+
+## How a fault runs
+
+1. A shader touches a page the tables do not map. The card reports a replayable fault, and
+   `leandro_uvm` hands it to the device.
+2. The device writes it into the guest's fault buffer and raises the guest's fault interrupt.
+3. The guest's nvidia-uvm copies the page, writes its page tables and asks for a replay.
+4. The device puts the change into its own tables on the card and closes the fault. The shader goes on.
+
+- An access the guest does not repair is given to it again. One it cancels ends the channel on the card,
+  with an Xid 31 on the host, as natively. A fault nobody answers ends its channel after 2 s.
+- The copies of nvidia-uvm's own channels run on the device's copy engine, also those to and from guest RAM.
+
+## What was tested
+
+The managed-memory tests, repeated illegal accesses, threads, a guest that uses more memory than the card
+has (2,560 MiB on 1,845 MiB) and the CUDA, PyTorch and `uvm_migration` tests pass, also with
+[`leandro_kvm`](leandro-kvm.md) loaded.
+
+| 256 MiB | guest | natively |
+|---|---|---|
+| first touch by the GPU | 230 to 290 ms | 72 ms |
+| changed again by the GPU | 305 to 330 ms | 94 to 97 ms |
+| read by the CPU | 200 to 265 ms | 155 to 207 ms |
+| prefetch | 30 ms | 21 ms |
+
+The guest's values are from the second round on; the first round of a program takes 650 to 840 ms.
+
+## Limits
+
+- **An open fault keeps every other context off the graphics engine**, the desktop and other VMs too. Page
+  faults of one guest are short, but a guest that never answers can stop the card for up to 2 s.
+- Killing a program with open faults leaves an Xid 31 on the host.
+- Faults of copy engines are not served.
+- Not tested on Windows, nouveau or nova guests, which do not use it.

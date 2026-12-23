@@ -325,7 +325,34 @@ slot, and the reactor writes the slot's next doorbells to the card before it tak
   (`doorbell(s) forwarded (N early)`).
 - Not for Windows: its guests ring their own tokens, not the pool's.
 
-## 8. Late work at a doorbell
+## 8. PPO taken apart (2026-12-23)
+
+PPO starts many short kernels and copies a few bytes in between. A quiet host, RTX 2070, a Linux guest,
+native and guest in alternating order, two runs each. Medians in us:
+
+| | native | trapped doorbell | doorbell page |
+|---|---|---|---|
+| PPO, steps/s | 108,200 | 68,500 (63 %) | 80,500 (74 %) |
+| simulation in Python, no GPU | 62 | 62 | 61 |
+| one kernel started and waited for | 11.7 | 17.0 | 13.0 |
+| 100 kernels started and waited for | 575 | 944 | 604 |
+| 512 bytes to the GPU | 12.2 | 17.8 | 13.4 |
+| 512 bytes back | 10.6 | 15.2 | 11.5 |
+| the same kernel after 3 ms of rest | 113 to 157 | 190 | 364 to 416 |
+
+- **The exit is the loss.** A start costs the guest about 3.7 us more than natively. The exit alone is 1.4 us
+  on an idle host and 2.0 to 2.3 on a busy one; the device rings the card 0.5 us later. A reader that polls
+  the eventfd without a pause adds at most 0.4 us. The rest was not measured apart.
+- **The doorbell page** (`CARAXES_USERMODE_PAGE=1`, [intr-page.md](intr-page.md) §12.2) has no exit: the
+  guest stores the doorbell to memory and the reactor rings the card. Not the default, because of its two
+  weak points:
+  - The reactor has to run. On a host with more work than cores it loses its core for milliseconds, and the
+    guest waits. With a load of 15 to 20 PPO was between 20 % slower and 10 % faster than with the trap.
+  - After 200 us of rest the reactor sleeps and looks once per millisecond.
+- Some waits after a burst are about 600 us longer than natively (one in ten). A lost doorbell is not the
+  cause: a diagnosis found one in a whole run. Open.
+
+## 9. Late work at a doorbell
 
 Built on 2026-12-23 (`latework.rs`), always on; [first numbers](#first-numbers) below. The
 [target](target-architecture.md#the-rule-that-makes-the-data-lane-possible) is a doorbell at which

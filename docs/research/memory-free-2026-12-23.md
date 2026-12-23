@@ -29,6 +29,21 @@ earlier. No other guest was tested.
 - With `leandro_kvm` (`LEA_KVM=1`, so without the BAR2 memfd) allocating 64 MiB takes 0.70 to 0.82 ms
   instead of about 0.5; freeing and launching are no faster.
 
+## The same evening
+
+Later that day the guest's invalidate got a page of its own (`CARAXES_INVALIDATE_PAGE=1`) and
+`leandro_kvm` learned to answer the flush reads. Medians, alternating, two runs each, on a host busy with
+other work, so not comparable with the table above:
+
+| | before | with both |
+|---|---|---|
+| 1 MiB allocated | 380 us | 103 us |
+| 1 MiB freed | 717 us | 177 us |
+| 64 MiB allocated | 919 us | 272 us |
+| 64 MiB freed | 1,553 us | 375 us |
+
+About half of it comes without the module.
+
 ## The CUDA suite
 
 Old is the device before both changes with the default configuration; new has both and own page tables

@@ -1253,6 +1253,11 @@ than at the poll (the J/K A/B, §12.6).
   and scans every channel's GPPut only 100 us later (`FOLLOW_UP`), for writes the value did
   not name. The clock is published at most once per microsecond (`TIME_EVERY`), so a spinning
   reactor does not store it every iteration.
+- 2026-12-23 ([launch-path.md](launch-path.md) §8): an armed pool token is rung before the device lock
+  (early.rs) and once more 1 us later, for a GPPut that was still on its way to the card. The look for
+  lost doorbells comes at most 1 ms after the first doorbell since the last look and costs a few reads; the
+  full scan is the watchdog's. The clock reads the card once per millisecond and is carried on by the host's
+  clock in between.
 - Fail closed: TIME_0/1 must be one aligned qword in the doorbell's page, no other register
   model may answer in the page (`UmPage::check`), and the interrupt page and the boot model
   are required; a guest store to TIME is an inconsistency.

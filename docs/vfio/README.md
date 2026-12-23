@@ -66,7 +66,8 @@ source surveys and measured studies, one document per topic, dated where their n
 | [doorbell-poll.md](doorbell-poll.md) | The doorbell reactor: blocking, spin and hybrid polling of the token eventfds, measured |
 | [zero-based-fb.md](zero-based-fb.md) | The zero-based framebuffer for Windows: the owned FB at guest address zero over the physical reservation |
 | [uvm.md](uvm.md) | nvidia-uvm on the synthetic device: GPU registration, the channel and copy-engine emulation, the HMM condition |
-| [leandro-kvm.md](leandro-kvm.md) | `LEA_KVM=1`: BAR2 stores taken in KVM through the optional host module; what it costs, what Windows and Linux gain |
+| [leandro-kvm.md](leandro-kvm.md) | `LEA_KVM=1`: register accesses answered in KVM through the optional host module; what it costs, what Windows and Linux gain |
+| [managed-memory.md](managed-memory.md) | `LEA_UVM=1`: managed memory on demand through the optional host module `leandro_uvm`; what works, how fast, the limits |
 | [alloc-path.md](alloc-path.md) | Where `cuMemAlloc` and `cuMemFree` spend their time: the guest RM's trapped traffic per mapping change and the four steps against it |
 | [ctx-create.md](ctx-create.md) | `cuCtxCreate`: the guest's setup, the host channel builds and the tail; the hold refinement and the shadow prefetch |
 | [launch-path.md](launch-path.md) | Where a short kernel's microseconds go from the guest's doorbell to the host's |

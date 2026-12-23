@@ -90,10 +90,12 @@ channels the device runs in software. The table is the design; the route is exch
   - **A window of `leandro_kvm`**, which sees every value; its posted store costs 1.75 us.
 - **The gain over the early ring is CPU, not latency:** short CUDA kernels start every 8.7 us now,
   5.6 natively ([CUDA suite](cuda-suite-2026-12-23.md)). The route saves at most the 0.5 to 0.8 us
-  after the exit.
-- **The writable page is not planned.** `USERMODE_PAGE=gpu` maps the same page read-only today and
-  writable would need little code, but one page serves all channels of a guest, and in no stock guest
-  can all of them use it:
+  after the exit. The exit itself, 1.4 to 2.3 us, stays, and it is most of what PPO loses
+  ([launch path](launch-path.md#8-ppo-taken-apart-2026-12-23), measured on 2026-12-23).
+- **The writable page has no exit.** It is the only way to a native start, and a candidate for the
+  compute and graphics channels of a Linux guest once a ring leaves the device nothing to do (steps 4
+  and 5). `USERMODE_PAGE=gpu` maps the same page read-only today. One page serves all channels of a
+  guest, and in no stock guest can all of them use it, so the others need another way to be seen:
 
 | Guest | Why not |
 |---|---|
@@ -186,7 +188,7 @@ On a card with usable virtual functions the hardware can take over these four; t
 
 - **Host CPU per VM**, in cores, beside every benchmark. Goal: the 0.03 of VirtIO in the CUDA suite.
 - **Late work:** what a doorbell still finds, counted by kind
-  ([launch-path.md](launch-path.md#8-late-work-at-a-doorbell)): changes no invalidate had named, plans
+  ([launch-path.md](launch-path.md#9-late-work-at-a-doorbell)): changes no invalidate had named, plans
   not yet applied, changed BAR1 or BAR2 bytes, builds, held rings. Before a route skips the look, every
   kind must be 0 on every guest, except `held`, which the table catches, and `unnamed` changes an
   invalidate followed. On Linux 98 % of the rings find nothing
