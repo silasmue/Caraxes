@@ -69,7 +69,7 @@ impl Pages {
         self.intr.rearm();
         self.fe.scan();
         inv_page::poll(&self.inv, &|t| d.borrow_mut().invalidate_from_page(t), false);
-        um_page::poll(&self.um, &|hint| d.borrow_mut().doorbell_from_page(hint));
+        um_page::poll(&self.um, &|ask| d.borrow_mut().doorbell_from_page(ask.token()));
         d.borrow_mut().poll_display_kicks();
         d.borrow_mut().display_tick();
         let now = Instant::now();

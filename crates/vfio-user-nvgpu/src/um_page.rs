@@ -68,6 +68,12 @@ pub const FOLLOW_UP: Duration = Duration::from_millis(1);
 /// and this long after a doorbell taken when it had not looked for [`LOOKED_AWAY`].
 pub const FOLLOW_UP_SOON: Duration = Duration::from_micros(50);
 pub const LOOKED_AWAY: Duration = Duration::from_micros(3);
+/// The guest stores GPPut through a write-combined mapping of the card and then the doorbell to
+/// memory. No exit orders the two, so the reactor can see the doorbell before GPPut is on the
+/// card, which then finds nothing to do. So the last doorbell is rung once more this much later.
+pub const AGAIN: Duration = Duration::from_micros(1);
+/// A channel not rung for this long is left to the watchdog.
+pub const IN_USE: Duration = Duration::from_millis(100);
 /// The card's timer is read this often; between two reads the host's clock carries it on. A read
 /// is several uncached loads, which a doorbell would wait for.
 pub const CARD_READ_EVERY: Duration = Duration::from_millis(1);
@@ -229,6 +235,8 @@ pub struct UmPage {
     last_watchdog: std::sync::Mutex<Instant>,
     /// When the follow-up scan is due (`None`: none owed), and the reactor's last look.
     follow_up: std::sync::Mutex<(Option<Instant>, Instant)>,
+    /// The last doorbell and when to ring it once more.
+    again: std::sync::Mutex<Option<(u32, Instant)>>,
     /// The last read of the card's timer (nanoseconds) and when it was over.
     card: std::sync::Mutex<Option<(u64, Instant)>>,
     /// Nanoseconds since `start` of the last clock publish (the bound's reference).
@@ -253,6 +261,7 @@ impl UmPage {
             stats: Stats::default(),
             last_watchdog: std::sync::Mutex::new(Instant::now()),
             follow_up: std::sync::Mutex::new((None, Instant::now())),
+            again: std::sync::Mutex::new(None),
             card: std::sync::Mutex::new(None),
             last_publish_ns: AtomicU64::new(0),
         };
@@ -448,18 +457,39 @@ pub fn pending_count(note: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// What the reactor runs (main.rs: lock the device, `Device::doorbell_from_page`):
-/// `Some(value)` rings the channel the doorbell value names, `None` scans every channel
-/// and rings those pending. Returns the number of channels it rang.
-pub type Driver = dyn Fn(Option<u32>) -> usize + Send + Sync;
+/// What the reactor asks of the device (main.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Ring the channel this doorbell value names.
+    Ring(u32),
+    /// Ring it once more ([`AGAIN`]).
+    Again(u32),
+    /// Look for lost doorbells of the channels in use (early.rs `ByToken::scan`).
+    Scan,
+    /// Scan every channel and ring those pending.
+    Watchdog,
+}
+
+impl Ask {
+    /// The doorbell value, of a doorbell the guest wrote.
+    pub fn token(self) -> Option<u32> {
+        match self {
+            Ask::Ring(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// Returns the number of channels rung.
+pub type Driver = dyn Fn(Ask) -> usize + Send + Sync;
 
 /// The reactor's side, every iteration: publish the clock (bounded), take a doorbell and
 /// ring its hint, the follow-up scan when due, and the watchdog's scan. Returns whether a
 /// doorbell was served (work).
-pub fn poll(page: &UmPage, driver: &dyn Fn(Option<u32>) -> usize) -> bool {
+pub fn poll(page: &UmPage, driver: &dyn Fn(Ask) -> usize) -> bool {
     let now = Instant::now();
     if let Some(v) = page.take_doorbell() {
-        let rung = driver(Some(v)) as u64;
+        let rung = driver(Ask::Ring(v)) as u64;
         let done = Instant::now();
         let us = done.saturating_duration_since(now).as_micros() as u64;
         let s = &page.stats;
@@ -472,7 +502,11 @@ pub fn poll(page: &UmPage, driver: &dyn Fn(Option<u32>) -> usize) -> bool {
         let away = now.saturating_duration_since(f.1) >= LOOKED_AWAY;
         let due = now + if away { FOLLOW_UP_SOON } else { FOLLOW_UP };
         *f = (Some(f.0.map_or(due, |d| d.min(due))), now);
+        *page.again.lock().unwrap_or_else(|p| p.into_inner()) = Some((v, done + AGAIN));
         return true;
+    }
+    if let Some((v, _)) = page.again.lock().unwrap_or_else(|p| p.into_inner()).take_if(|(_, at)| now >= *at) {
+        driver(Ask::Again(v));
     }
     page.publish_bounded(now);
     let follow = {
@@ -481,15 +515,16 @@ pub fn poll(page: &UmPage, driver: &dyn Fn(Option<u32>) -> usize) -> bool {
         f.0.take_if(|at| now >= *at).is_some()
     };
     if follow {
-        let rung = driver(None) as u64;
+        let rung = driver(Ask::Scan) as u64;
         page.stats.follow_ups.fetch_add(1, Ordering::Relaxed);
         page.stats.follow_up_rung.fetch_add(rung, Ordering::Relaxed);
-        // Restart the watchdog: a scan just ran.
-        *page.last_watchdog.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        // The scan itself is no time looked away: one that made a doorbell wait would call for
+        // the next one at once, and so on.
+        page.follow_up.lock().unwrap_or_else(|p| p.into_inner()).1 = Instant::now();
         return rung > 0;
     }
     if page.watchdog_due(now) {
-        let rung = driver(None) as u64;
+        let rung = driver(Ask::Watchdog) as u64;
         page.stats.watchdog_scans.fetch_add(1, Ordering::Relaxed);
         if rung > 0 {
             page.stats.watchdog_rung.fetch_add(rung, Ordering::Relaxed);
@@ -625,7 +660,7 @@ mod tests {
     fn a_doorbell_rings_its_hint_and_the_follow_up_scan_finds_the_rest() {
         let p = UmPage::create(&intr(), layout(), Instant::now()).unwrap();
         let calls = std::sync::Mutex::new(Vec::new());
-        let driver = |v: Option<u32>| {
+        let driver = |v: Ask| {
             calls.lock().unwrap().push(v);
             2usize
         };
@@ -636,7 +671,7 @@ mod tests {
         p.write(0xBB_0090, &5u32.to_le_bytes());
         p.write(0xBB_0090, &7u32.to_le_bytes());
         assert!(poll(&p, &driver));
-        assert_eq!(calls.lock().unwrap().as_slice(), &[Some(7)]);
+        assert_eq!(calls.lock().unwrap().as_slice(), &[Ask::Ring(7)]);
         assert_eq!(p.read32(0xBB_0090), SENTINEL);
         let due = p.follow_up.lock().unwrap().0;
         watching();
@@ -656,15 +691,22 @@ mod tests {
         calls.lock().unwrap().pop();
         std::thread::sleep(FOLLOW_UP + Duration::from_micros(50));
         assert!(poll(&p, &driver));
-        assert_eq!(calls.lock().unwrap().as_slice(), &[Some(7), Some(7), None]);
+        assert_eq!(calls.lock().unwrap().as_slice(), &[Ask::Ring(7), Ask::Ring(7), Ask::Again(7), Ask::Scan]);
         assert_eq!(p.stats.follow_up_rung.load(Ordering::Relaxed), 2);
         poll(&p, &driver);
-        assert_eq!(calls.lock().unwrap().len(), 3);
+        assert_eq!(calls.lock().unwrap().len(), 4);
+        // The last doorbell is rung once more AGAIN later, only once.
+        p.write(0xBB_0090, &9u32.to_le_bytes());
+        assert!(poll(&p, &driver));
+        std::thread::sleep(AGAIN);
+        poll(&p, &driver);
+        poll(&p, &driver);
+        assert_eq!(calls.lock().unwrap()[4..], [Ask::Ring(9), Ask::Again(9)]);
         // The watchdog: a scan after its period with nothing taken; a channel it finds
         // pending is a doorbell nobody saw.
         *p.last_watchdog.lock().unwrap() = Instant::now() - WATCHDOG;
         assert!(poll(&p, &driver));
-        assert_eq!(calls.lock().unwrap().last(), Some(&None));
+        assert_eq!(calls.lock().unwrap().last(), Some(&Ask::Watchdog));
         assert_eq!(p.stats.watchdog_rung.load(Ordering::Relaxed), 2);
         assert!(p
             .summary()

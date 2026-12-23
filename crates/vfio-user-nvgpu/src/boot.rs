@@ -1706,6 +1706,23 @@ impl BootModel {
         })
     }
 
+    /// Whether the card still has entries of slot `slot`'s channel to fetch; `None` without one.
+    pub fn early_unfetched(&mut self, mem: &GuestMemory, slot: usize) -> Option<bool> {
+        let chid = self.ctrl.channels.tokens.as_ref()?.chid(crate::tokens::TokenPool::token(slot))?;
+        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+        self.ctrl.channels.unfetched(&gm, chid)
+    }
+
+    /// Whether a channel rung lately, other than those of `slots`, has a doorbell unrung.
+    pub fn early_others_pending(&mut self, mem: &GuestMemory, slots: &[usize]) -> bool {
+        let reg = &self.ctrl.channels;
+        let skip: Vec<u32> = slots.iter()
+            .filter_map(|s| reg.tokens.as_ref()?.chid(crate::tokens::TokenPool::token(*s)))
+            .collect();
+        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+        reg.rung_within(crate::um_page::IN_USE).any(|c| !skip.contains(&c) && reg.pending(&gm, c))
+    }
+
     /// `n` early rings of slot `slot` since its last full ring.
     pub fn note_early(&mut self, slot: usize, n: u64) {
         if n == 0 {

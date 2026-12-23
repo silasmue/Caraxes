@@ -1365,6 +1365,16 @@ impl Device {
         Some(page)
     }
 
+    /// Whether the card still has entries of slot `slot`'s channel to fetch.
+    pub fn early_unfetched(&mut self, slot: usize) -> Option<bool> {
+        self.bar0.boot_mut()?.early_unfetched(&self.mem, slot)
+    }
+
+    /// Whether a channel in use, other than those of `slots`, has an unrung doorbell.
+    pub fn early_others_pending(&mut self, slots: &[usize]) -> bool {
+        self.bar0.boot_mut().is_some_and(|b| b.early_others_pending(&self.mem, slots))
+    }
+
     pub fn note_early(&mut self, slot: usize, n: u64) {
         if let Some(b) = self.bar0.boot_mut() {
             b.note_early(slot, n);

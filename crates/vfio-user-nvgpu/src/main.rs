@@ -2191,8 +2191,13 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 let early = Mutex::new(vfio_user_nvgpu::early::ByToken::new(early_slots));
                 h.with_usermode(
                     u.clone(),
-                    Arc::new(move |hint| {
+                    Arc::new(move |ask| {
+                        use vfio_user_nvgpu::um_page::Ask;
+                        let hint = ask.token();
                         let mut early = early.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Ask::Again(v) = ask {
+                            return usize::from(early.ring(v));
+                        }
                         if hint.is_some_and(|t| early.ring(t)) {
                             vfio_user_nvgpu::hostboost::activity();
                             return 1;
@@ -2205,6 +2210,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                         let before = vfio_user_nvgpu::early::GATE.count();
                         let mut dev = vfio_user_nvgpu::dlock::lock(&d, "usermode page reactor");
                         vfio_user_nvgpu::launch::mark(vfio_user_nvgpu::launch::Step::Lock);
+                        if let Some(rung) = (ask == Ask::Scan).then(|| early.scan(&mut dev, before)).flatten() {
+                            return rung;
+                        }
                         early.settle(&mut dev);
                         let rung = dev.doorbell_from_page(hint);
                         early.renew(&mut dev, before, hint);

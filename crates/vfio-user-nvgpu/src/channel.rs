@@ -640,6 +640,8 @@ pub struct Channel {
     /// mirror): the token-less ioeventfd doorbell path rings a channel only when the
     /// guest published GPFIFO entries since ([`Registry::pending`]).
     gp_put_seen: u32,
+    /// The last full ring, kept with [`Registry::scanned`].
+    rung_at: Option<std::time::Instant>,
     /// Resume point after a host semaphore acquire that was not yet satisfied:
     /// the pushbuffer dword index of the blocking method within entry `gp_get`.
     resume: Option<usize>,
@@ -1707,8 +1709,25 @@ impl Registry {
         if let Some((_, gp_put)) = self.gp_put_of(mem, chid) {
             if let Some(ch) = self.channels.get_mut(&chid) {
                 ch.gp_put_seen = gp_put;
+                ch.rung_at = self.scanned.then(std::time::Instant::now);
             }
         }
+    }
+
+    /// The channels whose last full ring is younger than `age`.
+    pub fn rung_within(&self, age: std::time::Duration) -> impl Iterator<Item = u32> + '_ {
+        self.channels.values().filter(move |c| c.rung_at.is_some_and(|t| t.elapsed() < age)).map(|c| c.chid)
+    }
+
+    /// Whether the card's GPGet of mirrored channel `chid` is behind the guest's GPPut.
+    pub fn unfetched(&self, mem: &GpuMem, chid: u32) -> Option<bool> {
+        let (ch, put) = self.gp_put_of(mem, chid)?;
+        let at = match ch.userd? {
+            Target::Fb(pa) => Target::Fb(pa + USERD_GP_GET),
+            Target::Sys(pa) => Target::Sys(pa + USERD_GP_GET),
+            t => t,
+        };
+        Some(ch.mirrored && mem.read_u32(at)? != put)
     }
 
     /// `(hVASpace, engineType)` of a guest TSG.
@@ -2227,6 +2246,7 @@ impl Registry {
                     ) & 3,
                     gp_get: 0,
                     gp_put_seen: 0,
+                    rung_at: None,
                     resume: None,
                     objects: [0; 8],
                     ce: CeState::default(),

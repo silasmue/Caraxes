@@ -208,6 +208,25 @@ impl ByToken {
         self.slots.ring(&GATE, slot, Instant::now(), || page.clear(), |t| page.write(t))
     }
 
+    /// Look for doorbells that were lost, under the device lock taken when [`Gate::count`] was
+    /// `before`: an armed channel with entries the card has not fetched is rung again, which
+    /// costs one store and does no harm to one that is merely busy. `None` when a channel
+    /// without an arm has something pending: that takes the full scan.
+    pub fn scan(&mut self, d: &mut crate::device::Device, before: u64) -> Option<usize> {
+        let quiet = d.early_quiet();
+        self.slots.renew(&GATE, before, quiet);
+        let page = self.page.as_ref().filter(|p| quiet && p.alive() && p.clear())?;
+        let (mut rung, mut armed) = (0, Vec::new());
+        for (slot, a) in self.slots.armed.iter().enumerate() {
+            let Some(a) = a else { continue };
+            armed.push(slot);
+            if d.early_unfetched(slot)? && page.write(a.token) {
+                rung += 1;
+            }
+        }
+        (!d.early_others_pending(&armed)).then_some(rung)
+    }
+
     /// Before a full ring of `token` or a scan (`None`), under the device lock: count the early
     /// rings since the last one.
     pub fn settle(&mut self, d: &mut crate::device::Device) {
