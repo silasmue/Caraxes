@@ -63,6 +63,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_EARLY_RING", Open, "1", "0: a pool token's doorbell waits for the device lock at every ring (early.rs)"),
     var("CARAXES_ALLOC_LAZY", Open, "off", "1: shadow plans deferred to the next doorbell (Linux B)"),
     var("CARAXES_SHADOW_BLOCKS", Open, "1", "0: every 2 MiB region of the shadow has its own virtual object and map (shadow.rs, Blocks)"),
+    var("LEA_OWN_TABLES", Open, "off", "1: shadow VA spaces on page tables the device writes itself (owntables.rs; needs CAP_SYS_ADMIN, Turing)"),
     var("CARAXES_ALLOC_LAZY_MS", Open, "20", "the lazy plans' deadline in ms"),
     var("CARAXES_HOST_BOOST_POLICY", Open, "vm", "vm: finite highest-P-state hints throughout host-exec backend lifetime; activity: prior activity policy; no MHz guarantee"),
     var("CARAXES_HOST_BAR1_FLOOR_MIB", Open, "96", "host BAR1 the pool must leave free (Linux wrappers 64, Windows 96)"),

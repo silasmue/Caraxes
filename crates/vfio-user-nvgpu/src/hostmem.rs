@@ -287,6 +287,19 @@ impl Window {
         }
     }
 
+    /// Store `data` at reservation offset `off`, without a read-back: [`Self::flush`] brings
+    /// the stores since the last one to the card.
+    pub fn post(&self, off: u64, data: &[u8]) {
+        assert!(
+            self.covers(off, data.len()),
+            "BAR1 write at reservation offset {off:#x} (+{:#x}) is outside window {:#x} (+{:#x})",
+            data.len(),
+            self.offset,
+            self.len
+        );
+        self.store((off - self.offset) as usize, data);
+    }
+
     /// Store `data`. The BAR1 mapping is write-combined, so the store only reaches VRAM
     /// when the WC buffer drains; [`Window::flush`] forces that before the GPU is told to
     /// read (the host doorbell, a TLB invalidate). A per-write read-back keeps the common
@@ -1257,6 +1270,8 @@ pub struct HostMemory {
     /// Guest RAM registration off the loop (registrar.rs): the shadow's descriptor snapshot
     /// waits for it (mirror.rs `descs`).
     registrar: Option<std::sync::Arc<crate::registrar::Registrar>>,
+    /// Page tables of our own for the shadow VA spaces (owntables.rs), once in use.
+    own_tables: Option<crate::owntables::Machine>,
     /// `nr_foll_pin_acquired`/`_released` when the client opened (host-wide counters).
     pins_at_open: (u64, u64),
     shut: bool,
@@ -1616,6 +1631,7 @@ impl HostMemory {
             live: Vec::new(),
             gpa_mappings_frozen: false,
             registrar: None,
+            own_tables: None,
             pins_at_open: foll_pins(),
             shut: false,
             closed: false,
@@ -2223,6 +2239,29 @@ impl HostMemory {
                 .push(format!("host {what} {handle:#x}: status {st:#x}"));
         }
         r
+    }
+
+    /// Have object `handle` outlive every other one in [`Self::free_live`], which frees the
+    /// newest first: the card walks the page tables in it as long as a channel lives.
+    pub(crate) fn free_last(&mut self, handle: u32) {
+        if let Some(i) = self.live.iter().rposition(|(_, h, _)| *h == handle) {
+            self.live[..=i].rotate_right(1);
+        }
+    }
+
+    pub(crate) fn own_tables(&self) -> Option<&crate::owntables::Machine> {
+        self.own_tables.as_ref()
+    }
+
+    pub(crate) fn own_tables_slot(&mut self) -> &mut Option<crate::owntables::Machine> {
+        &mut self.own_tables
+    }
+
+    /// Admit a BAR1 window of `len` bytes for page tables.
+    pub(crate) fn admit_table_window(&self, len: u64) -> Result<(), Status> {
+        self.userd_bar1.admit("page table BAR1 window", len, Instant::now(), || {
+            self.fb_info(&[FB_INFO_BAR1_AVAIL_SIZE]).ok().map(|v| v[0] * KIB)
+        })
     }
 
     /// Host frees that failed so far (each makes the teardown fail closed).

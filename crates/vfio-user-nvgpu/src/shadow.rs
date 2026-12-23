@@ -128,6 +128,7 @@ use crate::compslice::{self, KindUse, Policy, PteBlock};
 use crate::fb::{FakeFb, Target};
 use crate::guestmem::GuestMemory;
 use crate::hostmem::HostMemory;
+use crate::owntables;
 
 /// The granularity of the region virtual objects: one PD0 entry (2 MiB).
 pub const REGION: u64 = 2 << 20;
@@ -193,6 +194,9 @@ pub const SPARSE_REFUSALS_PER_SYNC: usize = 16;
 pub const SHADOW_VA_END: u64 = 1 << 47;
 /// A big page: the alignment of the sparse objects that take 64 KiB leaves.
 const BIG_PAGE: u64 = 0x1_0000;
+/// `NV_MMU_PTE_KIND_GENERIC_MEMORY`: what a leaf without a kind of its own gets on our own page
+/// tables.
+const KIND_GENERIC: u8 = 0x06;
 /// Regions remembered as having held sparse VA at most ([`ShadowVas::sparse_units`]).
 pub const SPARSE_UNITS_MAX: usize = 4096;
 
@@ -256,6 +260,9 @@ pub struct Layout {
     /// `[lo, hi)` held by host placeholder objects from the VAS's creation ([`Layout::fenced`]):
     /// the host's own buffers land above it; guest leaves inside take their region from it.
     pub fence: Option<(u64, u64)>,
+    /// The RM's part of a VA space on page tables of ours (owntables.rs `RM_RANGE`): the host's
+    /// own buffers land there, and no guest leaf can. `None`: the RM's tables.
+    pub rm_range: Option<(u64, u64)>,
     /// The owned-GFXP slots' private VA window (gfxpslot.rs `SLOT_VA_BASE`): above every VA a
     /// guest allocator gives out, never mirrored, so no guest leaf can land on a slot VA.
     pub slot_window: Option<(u64, u64)>,
@@ -289,9 +296,23 @@ impl Layout {
             va_base: base,
             host_area: (base, GUEST_RM_VA_BASE),
             host_server: (server, server + SERVER_RM_VA_SIZE),
-            fence: None,
-            slot_window: None,
+            ..Layout::default()
         }
+    }
+
+    /// The layout on page tables of ours, for every kind of channel: the RM has a range of its
+    /// own, so nothing of the host's can land on a guest VA and no fence is needed.
+    pub fn own_tables() -> Self {
+        Layout {
+            host_area: (owntables::RM_VA, owntables::RM_VA + owntables::RM_SIZE),
+            rm_range: Some(owntables::RM_RANGE),
+            ..Layout::default()
+        }
+    }
+
+    /// Whether the host's own buffers have an area no guest leaf can touch.
+    pub fn has_host_area(&self) -> bool {
+        self.host_area.0 < self.host_area.1
     }
 
     /// The same layout with the owned-GFXP slot VA window `window` held out of the mirror.
@@ -307,6 +328,9 @@ impl Layout {
         let hit = |(a, b): (u64, u64)| lo < b && hi > a;
         if self.slot_window.is_some_and(hit) {
             return Some("in the owned-GFXP slot VA window");
+        }
+        if self.rm_range.is_some_and(hit) {
+            return Some("in the host RM's part of a VA space on our own page tables");
         }
         if self.va_base == 0 {
             return None;
@@ -344,6 +368,7 @@ impl Layout {
         let mut v: Vec<(u64, u64)> = exclude.to_vec();
         v.push((SHADOW_VA_END, u64::MAX));
         v.extend(self.slot_window);
+        v.extend(self.rm_range);
         if self.va_base != 0 {
             v.extend([(0, self.va_base), self.host_area, self.host_server]);
         }
@@ -356,7 +381,7 @@ impl Layout {
 /// host in the unit tests. [`HostMemory`] implements it with the RM escapes. The ZCULL
 /// binding of a host GR context into this VA space is among them (zcull.rs): the shadow
 /// takes it back before it unmaps its range.
-pub trait ShadowHost: crate::zcull::Host {
+pub trait ShadowHost: crate::zcull::Host + owntables::Host {
     /// `NV50_MEMORY_VIRTUAL` fixed at `va` (hostmem.rs `alloc_virtual_fixed`).
     fn alloc_virtual_fixed(
         &mut self,
@@ -1673,6 +1698,9 @@ pub struct ShadowVas {
     pub zcull: crate::zcull::Leases,
     /// Lines of the leases for the next sync's notes.
     zcull_notes: Vec<String>,
+    /// Page tables of ours instead of the RM's (owntables.rs), and their line once they are gone.
+    own: Option<owntables::Tables>,
+    own_line: Option<String>,
 }
 
 /// Whether the mirrored leaves `mapped` cover every byte of `[lo, hi)`: `Ok` describes them
@@ -1704,6 +1732,13 @@ fn covered_in(mapped: &BTreeMap<u64, MappedLeaf>, lo: u64, hi: u64) -> Result<St
 impl ShadowVas {
     /// A fresh normal (host-managed) `FERMI_VASPACE_A`.
     pub fn new(hm: &mut HostMemory, budget: MapBudget, layout: &Layout) -> Result<Self, u32> {
+        if layout.rm_range.is_some() {
+            let (vas, tables) = hm.open_own_vas().map_err(|(st, e)| {
+                crate::guest_log!("ERROR shadow: no VA space on our own page tables: {e} [host]");
+                st
+            })?;
+            return Ok(Self::with_own_tables(vas, budget, tables));
+        }
         let device = hm.device();
         let mut vp = sys::NV_VASPACE_ALLOCATION_PARAMETERS::default();
         vp.flags = layout.alloc_flags();
@@ -1937,7 +1972,31 @@ impl ShadowVas {
             sparse_units: BTreeSet::new(),
             zcull: crate::zcull::Leases::default(),
             zcull_notes: Vec::new(),
+            own: None,
+            own_line: None,
         }
+    }
+
+    /// The shadow of VA space `vas` on page tables of ours: one TLB invalidate per plan, and no
+    /// gathers, because a scattered page costs one PTE like any other.
+    pub fn with_own_tables(vas: u32, budget: MapBudget, tables: owntables::Tables) -> Self {
+        ShadowVas {
+            own: Some(tables),
+            defer_tlb: true,
+            gather_on: false,
+            ..Self::with_vas(vas, budget)
+        }
+    }
+
+    /// A virtual object at `[va, va + size)`.
+    fn new_object<H: ShadowHost>(&mut self, h: &mut H, va: u64, size: u64, page: Option<u64>, force: bool) -> Result<u32, u32> {
+        let t0 = Instant::now();
+        let r = match &mut self.own {
+            Some(own) => own.alloc_object(h, va, size, false),
+            None => h.alloc_virtual_fixed(self.vas, va, size, page, force),
+        };
+        self.calls.add(Call::ObjectAlloc, t0);
+        r
     }
 
     /// Whether deferred TLB invalidation is on (the switch, and no invalidate failed yet).
@@ -1958,6 +2017,20 @@ impl ShadowVas {
         }
         self.tlb_owed = false;
         let t0 = Instant::now();
+        if let Some(own) = &mut self.own {
+            let r = own.commit(h);
+            self.calls.add(Call::Invalidate, t0);
+            if let Err(e) = r {
+                // The card may still use what was unmapped; nothing of it is used again before
+                // an invalidate that works.
+                self.stats.invalidate_failed += 1;
+                self.tlb_owed = true;
+                let line = format!("ERROR shadow: VA space {:#x} on our own page tables: {e} [host]", self.vas);
+                crate::guest_log!("{line}");
+                self.settle_notes.push(line);
+            }
+            return;
+        }
         let st = h.invalidate_vas(self.vas);
         self.calls.add(Call::Invalidate, t0);
         if st != sys::NV_OK {
@@ -1974,6 +2047,15 @@ impl ShadowVas {
 
     /// Free a virtual object: the owed invalidate first, then `RM_FREE`.
     fn free_virtual<H: ShadowHost>(&mut self, h: &mut H, handle: u32) {
+        if let Some(own) = &mut self.own {
+            let t0 = Instant::now();
+            if let Err(st) = own.free_object(h, handle) {
+                self.settle_notes.push(format!("ERROR shadow: object {handle:#x} of our own page tables not freed: {st:#x} [host]"));
+            }
+            self.tlb_owed |= own.owed();
+            self.calls.add(Call::ObjectFree, t0);
+            return;
+        }
         self.settle(&*h);
         let t0 = Instant::now();
         let _ = h.free_object(handle);
@@ -2307,7 +2389,13 @@ impl ShadowVas {
             }
             self.fence_carve(h, a, b);
             let t0 = Instant::now();
-            let r = h.alloc_sparse_fixed(self.vas, a, b - a);
+            let r = match &mut self.own {
+                Some(own) => {
+                    self.tlb_owed = true;
+                    own.alloc_object(h, a, b - a, true)
+                }
+                None => h.alloc_sparse_fixed(self.vas, a, b - a),
+            };
             self.calls.add(Call::ObjectAlloc, t0);
             let st = match r {
                 Ok(handle) => {
@@ -2471,9 +2559,12 @@ impl ShadowVas {
 
     /// One `RM_UNMAP_MEMORY_DMA`, deferred when the switch is on (the VAS then owes an
     /// invalidate).
-    fn rm_unmap<H: ShadowHost>(&mut self, hm: &H, run: &Run, va: u64, len: u64) -> u32 {
+    fn rm_unmap<H: ShadowHost>(&mut self, hm: &mut H, run: &Run, va: u64, len: u64) -> u32 {
         let t0 = Instant::now();
-        let st = hm.unmap_dma(run.h_dma, run.h_mem, va, len, self.defer_tlb);
+        let st = match &mut self.own {
+            Some(own) => own.unmap(hm, va, len).err().unwrap_or(sys::NV_OK),
+            None => hm.unmap_dma(run.h_dma, run.h_mem, va, len, self.defer_tlb),
+        };
         self.calls.add(Call::Unmap, t0);
         self.tlb_owed |= self.defer_tlb;
         self.stats.unmaps += 1;
@@ -2487,7 +2578,7 @@ impl ShadowVas {
         let run_end = run_va + run.size;
         let whole = s == run_va && e == run_end;
         self.zcull_before_unmap(&*hm, s, e);
-        let st = self.rm_unmap(&*hm, &run, s, e - s);
+        let st = self.rm_unmap(hm, &run, s, e - s);
         if st == sys::NV_OK && whole {
             self.drop_run(hm, run_va, run);
         } else if st == sys::NV_OK {
@@ -2548,7 +2639,7 @@ impl ShadowVas {
                     .collect();
                 self.lost.extend(others);
                 self.zcull_before_unmap(&*hm, run_va, run_end);
-                let st2 = self.rm_unmap(&*hm, &run, run_va, run.size);
+                let st2 = self.rm_unmap(hm, &run, run_va, run.size);
                 if st2 != sys::NV_OK {
                     self.stats.unmap_failed += 1;
                 }
@@ -2812,10 +2903,7 @@ impl ShadowVas {
                 }
             }
             self.fence_carve(h, lo, hi);
-            let t = Instant::now();
-            let r = h.alloc_virtual_fixed(self.vas, lo, hi - lo, Some(size), false);
-            self.calls.add(Call::ObjectAlloc, t);
-            let Ok(hd) = r else {
+            let Ok(hd) = self.new_object(h, lo, hi - lo, Some(size), false) else {
                 self.fence_back_range(h, lo, hi);
                 continue;
             };
@@ -2823,7 +2911,7 @@ impl ShadowVas {
             for r in runs {
                 let piece = &items[r];
                 let (p0, len) = (piece[0], piece.len() as u64 * size);
-                if self.rm_map(&*h, hd, &p0, len) != sys::NV_OK {
+                if self.rm_map(h, hd, &p0, len) != sys::NV_OK {
                     break;
                 }
                 self.record_run(p0.va, len, hd, p0.h_mem, false, piece, descs);
@@ -3135,7 +3223,7 @@ impl ShadowVas {
                         } else if self.budget.live() >= self.budget.limit {
                             Some(format!("the mapping budget of {} is reached", self.budget.limit))
                         } else {
-                            let st = self.rm_map(&*h, ohd, &p0, len);
+                            let st = self.rm_map(&mut *h, ohd, &p0, len);
                             if crate::hostfloor::is_exhaustion(st) {
                                 exhausted = Some(st);
                             }
@@ -3249,10 +3337,7 @@ impl ShadowVas {
                             Class::Small => None,
                         };
                         self.fence_carve(&mut *h, rv, rv + REGION);
-                        let ta = Instant::now();
-                        let r = h.alloc_virtual_fixed(self.vas, rv, REGION, page, false);
-                        self.calls.add(Call::ObjectAlloc, ta);
-                        match r {
+                        match self.new_object(&mut *h, rv, REGION, page, false) {
                             Ok(hd) => {
                                 self.stats.region_objects += 1;
                                 Some(hd)
@@ -3300,11 +3385,8 @@ impl ShadowVas {
                 {
                     let len: u64 = items.iter().map(|m| m.leaf.size).sum();
                     self.fence_carve(&mut *h, first.va, first.va + len);
-                    let ta = Instant::now();
-                    let r = h.alloc_virtual_fixed(self.vas, first.va, len, Some(first.leaf.size), true);
-                    self.calls.add(Call::ObjectAlloc, ta);
-                    let st = match r {
-                        Ok(hd) => match self.rm_map(&*h, hd, &first, len) {
+                    let st = match self.new_object(&mut *h, first.va, len, Some(first.leaf.size), true) {
+                        Ok(hd) => match self.rm_map(&mut *h, hd, &first, len) {
                             sys::NV_OK => {
                                 self.record_run(first.va, len, hd, first.h_mem, false, items, descs);
                                 self.run_objs.insert(first.va, RunObj { end: first.va + len, handle: hd, runs: 1 });
@@ -3390,10 +3472,7 @@ impl ShadowVas {
                         Some(hd) => (hd, false),
                         None => {
                             self.fence_carve(&mut *h, p0.va, p0.va + len);
-                            let ta = Instant::now();
-                            let r = h.alloc_virtual_fixed(self.vas, p0.va, len, Some(p0.leaf.size), true);
-                            self.calls.add(Call::ObjectAlloc, ta);
-                            match r {
+                            match self.new_object(&mut *h, p0.va, len, Some(p0.leaf.size), true) {
                                 Ok(hd) => {
                                     self.stats.leaf_objects += 1;
                                     (hd, true)
@@ -3418,7 +3497,7 @@ impl ShadowVas {
                             }
                         }
                     };
-                    let mut st = self.rm_map(&*h, h_dma, &p0, len);
+                    let mut st = self.rm_map(&mut *h, h_dma, &p0, len);
                     if st == sys::NV_OK {
                         self.record_run(p0.va, len, h_dma, p0.h_mem, own, piece, descs);
                         self.audit(&*h, &p0, &mut audit_left, &mut notes);
@@ -3463,7 +3542,7 @@ impl ShadowVas {
                     }
                     // A coalesced map the host refused: leaf by leaf, as before coalescing.
                     for m in piece {
-                        st = self.rm_map(&*h, h_dma, m, m.leaf.size);
+                        st = self.rm_map(&mut *h, h_dma, m, m.leaf.size);
                         if st == sys::NV_OK {
                             self.record_run(m.va, m.leaf.size, h_dma, m.h_mem, false, std::slice::from_ref(m), descs);
                             self.audit(&*h, m, &mut audit_left, &mut notes);
@@ -3644,20 +3723,29 @@ impl ShadowVas {
 
     /// One `RM_MAP_MEMORY_DMA` of `len` bytes from `m`'s backing at `m.va`, deferred when
     /// the switch is on (the VAS then owes an invalidate).
-    fn rm_map<H: ShadowHost>(&mut self, h: &H, h_dma: u32, m: &ToMap, len: u64) -> u32 {
+    fn rm_map<H: ShadowHost>(&mut self, h: &mut H, h_dma: u32, m: &ToMap, len: u64) -> u32 {
         let t0 = Instant::now();
-        let st = h.map_dma_fixed(
-            h_dma,
-            m.h_mem,
-            m.off,
-            len,
-            m.va,
-            page_size_flag(m.leaf.size),
-            m.snoop,
-            m.map_kind,
-            self.defer_tlb,
-            m.cached,
-        );
+        let st = match &mut self.own {
+            Some(own) => match h.backing(m.h_mem, m.off, len, m.snoop) {
+                Some(b) => {
+                    let kind = m.map_kind.unwrap_or(KIND_GENERIC);
+                    own.map(h, m.va, len, m.leaf.size, b, kind, m.cached).err().unwrap_or(sys::NV_OK)
+                }
+                None => sys::NV_ERR_INVALID_ADDRESS as u32,
+            },
+            None => h.map_dma_fixed(
+                h_dma,
+                m.h_mem,
+                m.off,
+                len,
+                m.va,
+                page_size_flag(m.leaf.size),
+                m.snoop,
+                m.map_kind,
+                self.defer_tlb,
+                m.cached,
+            ),
+        };
         if m.cached && st == sys::NV_OK {
             self.stats.cached_maps += 1;
             self.stats.cached_bytes += len;
@@ -3677,7 +3765,8 @@ impl ShadowVas {
     /// (it is test-only on the host RM). A violation stops compressible maps device-wide
     /// and is an ERROR.
     fn audit<H: ShadowHost>(&mut self, h: &H, m: &ToMap, left: &mut usize, notes: &mut Vec<String>) {
-        let Some(p) = self.comp.clone() else {
+        // Our own PTE carries the line of its page by construction (owntables.rs `pte`).
+        let Some(p) = self.comp.clone().filter(|_| self.own.is_none()) else {
             return;
         };
         let (Target::Fb(_), false, Some(kind)) = (m.leaf.target, m.snoop, m.map_kind) else {
@@ -3820,6 +3909,13 @@ impl ShadowVas {
             + &(self.sparse_stats != SparseStats::default())
                 .then(|| self.sparse_line())
                 .unwrap_or_default()
+            + &self
+                .own
+                .as_ref()
+                .map(owntables::Tables::line)
+                .or_else(|| self.own_line.clone())
+                .map(|l| format!("; {l}"))
+                .unwrap_or_default()
     }
 
     /// The fence's work for the summary: pieces freed for regions (of them in batched carves),
@@ -3908,7 +4004,7 @@ impl ShadowVas {
         if !self.runs.is_empty() {
             let batch: Vec<(u64, Run)> = self.runs.iter().take(TEARDOWN_BATCH).map(|(v, r)| (*v, *r)).collect();
             for (va, run) in batch {
-                if self.rm_unmap(&*h, &run, va, run.size) != sys::NV_OK {
+                if self.rm_unmap(&mut *h, &run, va, run.size) != sys::NV_OK {
                     self.stats.unmap_failed += 1;
                 }
                 if run.own_object {
@@ -3959,9 +4055,19 @@ impl ShadowVas {
         self.free_idle_gathers(&mut *h);
         if self.vas != 0 {
             self.settle(&*h);
+            if let Some(own) = &self.own {
+                own.restore_root();
+            }
             let t0 = Instant::now();
-            let _ = h.free_object(self.vas);
+            let freed = h.free_object(self.vas);
             self.calls.add(Call::ObjectFree, t0);
+            if let Some(own) = self.own.take() {
+                self.own_line = Some(own.line());
+                // A VA space the RM kept still walks them.
+                if freed.is_ok() {
+                    h.return_chunks(own.into_chunks());
+                }
+            }
             self.vas = 0;
         }
         true
@@ -4397,6 +4503,8 @@ mod tests {
             self.seen.borrow().iter().map(|s| s.call).collect()
         }
     }
+
+    impl owntables::Host for FakeHost {}
 
     impl ShadowHost for FakeHost {
         fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, _p: Option<u64>, _f: bool) -> Result<u32, u32> {
@@ -6623,6 +6731,8 @@ mod tests {
         }
     }
 
+    impl owntables::Host for PageHost {}
+
     impl ShadowHost for PageHost {
         fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, p: Option<u64>, _f: bool) -> Result<u32, u32> {
             let h = self.object(va, va + size, false)?;
@@ -6805,6 +6915,235 @@ mod tests {
             assert!(h.objects.is_empty() && h.gathers.is_empty() && h.pages.borrow().is_empty() && h.bound.get().is_none());
         }
         assert!(binds > 0 && taken > 0, "{binds} binds, {taken} taken back before an unmap");
+    }
+
+    /// A host whose GPU walks page tables of ours; the RM must see no map, no object and no
+    /// unmap of the shadow's.
+    #[derive(Default)]
+    struct TableHost {
+        card: owntables::tests::Card,
+        freed: Vec<u32>,
+        returned: usize,
+    }
+
+    impl crate::zcull::Host for TableHost {
+        fn zcull_bind(&self, _channel: u32, _va: u64, _mode: u32) -> u32 {
+            sys::NV_OK
+        }
+        fn zcull_mode(&self, _channel: u32) -> (u32, u32) {
+            (sys::NV_OK, MODE_NO_CTXSW)
+        }
+    }
+
+    /// Where the card finds guest RAM (descriptor 7) and the reservation (any other handle).
+    const RAM_PA: u64 = 0x7FE0_0000_0000;
+    const SLICE_PA: u64 = 0x1_0000_0000;
+
+    impl owntables::Host for TableHost {
+        fn table_chunk(&mut self, len: u64) -> Result<owntables::Chunk, u32> {
+            self.card.table_chunk(len)
+        }
+        fn return_chunks(&mut self, chunks: Vec<owntables::Chunk>) {
+            assert_eq!(self.freed, [0x77], "the VA space goes before its tables");
+            self.returned += chunks.len();
+        }
+        fn invalidate_root(&self, root: u64) -> Result<(), String> {
+            self.card.invalidate_root(root)
+        }
+        fn backing(&self, h_mem: u32, off: u64, _len: u64, snoop: bool) -> Option<owntables::Backing> {
+            use owntables::{Aperture, Backing};
+            assert_eq!(snoop, h_mem == 7);
+            Some(match snoop {
+                true => Backing { aperture: Aperture::SysCoherent, pa: RAM_PA + off },
+                false => Backing { aperture: Aperture::Video, pa: SLICE_PA + off },
+            })
+        }
+    }
+
+    impl ShadowHost for TableHost {
+        fn alloc_virtual_fixed(&mut self, _: u32, _: u64, _: u64, _: Option<u64>, _: bool) -> Result<u32, u32> {
+            unreachable!()
+        }
+        fn alloc_sparse_fixed(&mut self, _: u32, _: u64, _: u64) -> Result<u32, u32> {
+            unreachable!()
+        }
+        fn map_dma_fixed(&self, _: u32, _: u32, _: u64, _: u64, _: u64, _: u32, _: bool, _: Option<u8>, _: bool, _: bool) -> u32 {
+            unreachable!()
+        }
+        fn unmap_dma(&self, _: u32, _: u32, _: u64, _: u64, _: bool) -> u32 {
+            unreachable!()
+        }
+        fn free_object(&mut self, handle: u32) -> Result<(), u32> {
+            self.freed.push(handle);
+            Ok(())
+        }
+        fn invalidate_vas(&self, _: u32) -> u32 {
+            unreachable!()
+        }
+        fn gather(&mut self, _: &[(u32, u64)], _: bool) -> Result<u32, String> {
+            unreachable!()
+        }
+        fn free_gather(&mut self, _: u32) -> u32 {
+            unreachable!()
+        }
+        fn pte_info(&self, _: u32, _: u64) -> Result<[PteBlock; 5], u32> {
+            unreachable!()
+        }
+    }
+
+    fn own_shadow(h: &mut TableHost) -> (ShadowVas, u64) {
+        let t = owntables::tests::tables(&mut h.card);
+        let root = t.root();
+        (ShadowVas::with_own_tables(0x77, MapBudget::new(1 << 20), t), root)
+    }
+
+    /// Random guest changes on page tables of ours: after every sync the GPU's walk finds each
+    /// page as the guest has it, whatever its size, and one invalidate paid for all of it.
+    #[test]
+    fn own_page_tables_follow_random_guest_changes() {
+        use owntables::tests::Hit;
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum G {
+            None,
+            Sparse,
+            /// Physical address (host), page size, volatile.
+            Page(u64, u64, bool),
+        }
+        const UNITS: u64 = 5;
+        for seed in 1..=8u64 {
+            // The units lie on both sides of a 512 MiB boundary, for some seeds under the RM's PD1.
+            let base = if seed % 4 < 2 { 0x5FC0_0000u64 } else { 0xC2_1FC0_0000 };
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            let mut h = TableHost::default();
+            let (mut s, root) = own_shadow(&mut h);
+            s.blocks_on = seed % 2 == 0;
+            let host = Mutex::new(h);
+            // Per 4 KiB page; a unit is all 2 MiB pages, or 64 KiB groups of one page size.
+            let mut guest = vec![G::None; (UNITS * 512) as usize];
+            let mut sent: Vec<(u64, u64)> = Vec::new();
+            for step in 0..80 {
+                let before = guest.clone();
+                for _ in 0..=rnd(3) {
+                    let (what, u) = (rnd(6), rnd(UNITS));
+                    if what == 0 {
+                        // Whole units in 2 MiB pages, or emptied.
+                        for v in u..(u + 1 + rnd(3)).min(UNITS) {
+                            let pa = SLICE_PA + ((rnd(8) + v) << 21);
+                            for i in 0..512 {
+                                guest[(v * 512 + i) as usize] =
+                                    if step % 3 == 0 { G::None } else { G::Page(pa + (i << 12), REGION, false) };
+                            }
+                        }
+                        continue;
+                    }
+                    let huge = matches!(guest[(u * 512) as usize], G::Page(_, REGION, _));
+                    if huge {
+                        guest[(u * 512) as usize..((u + 1) * 512) as usize].fill(G::None);
+                    }
+                    let g = rnd(32);
+                    for g in g..(g + 1 + rnd(4)).min(32) {
+                        let at = (u * 512 + g * 16) as usize;
+                        let pa = rnd(1 << 10) << 16;
+                        match what {
+                            1 => guest[at..at + 16].fill(G::Sparse),
+                            2 => guest[at..at + 16].fill(G::None),
+                            3 => (0..16).for_each(|i| guest[at + i] = G::Page(SLICE_PA + pa + ((i as u64) << 12), 0x1_0000, false)),
+                            _ => {
+                                // Scattered guest RAM, some of it cacheable.
+                                if matches!(guest[at], G::Page(_, 0x1_0000, _)) {
+                                    guest[at..at + 16].fill(G::None);
+                                }
+                                for i in 0..16 {
+                                    if rnd(3) > 0 {
+                                        guest[at + i] = G::Page(RAM_PA + (rnd(1 << 16) << 12), 0x1000, rnd(2) == 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let va = |i: usize| base + ((i as u64) << 12);
+                let leaf = |g: G| if g == G::Sparse { G::None } else { g };
+                let units: BTreeSet<u64> = (0..guest.len())
+                    .filter(|i| leaf(before[*i]) != leaf(guest[*i]))
+                    .map(|i| va(i) & !(REGION - 1))
+                    .collect();
+                let mut plan = Plan::default();
+                for u in units {
+                    let first = ((u - base) >> 12) as usize;
+                    let mut want = Vec::new();
+                    for i in first..first + 512 {
+                        let G::Page(pa, size, volatile) = guest[i] else { continue };
+                        if va(i) % size != 0 {
+                            continue;
+                        }
+                        let ram = pa >= RAM_PA;
+                        let cached = ram && !volatile;
+                        want.push(ToMap {
+                            va: va(i),
+                            leaf: Leaf { target: if ram { Target::Sys(pa) } else { Target::Fb(pa) }, size, kind: 6, cached },
+                            h_mem: if ram { 7 } else { 9 },
+                            off: pa - if ram { RAM_PA } else { SLICE_PA },
+                            snoop: ram,
+                            map_kind: Some(6),
+                            cached,
+                        });
+                    }
+                    plan.units.push((u, want));
+                }
+                let sparse = crate::ptcache::merge_ranges(
+                    (0..guest.len()).filter(|i| guest[*i] == G::Sparse).map(|i| (va(i), va(i) + 0x1000)).collect(),
+                );
+                plan.sparse = (sparse != sent).then(|| sparse.clone());
+                sent = sparse;
+                let paid = host.lock().unwrap().card.invalidates.get();
+                let (_, notes) = s.apply(&host, &plan, &[]);
+                assert!(host.lock().unwrap().card.invalidates.get() <= paid + 1);
+                if s.sparse_todo {
+                    s.apply(&host, &Plan::default(), &[]);
+                }
+                let h = host.lock().unwrap();
+                for (i, g) in guest.iter().enumerate() {
+                    let got = match h.card.vram.walk(root, va(i)) {
+                        Hit::Fault => G::None,
+                        Hit::Sparse => G::Sparse,
+                        Hit::Page(e, size) => {
+                            let ram = e >> 1 & 3 == 2;
+                            let mask = if ram { (1 << 46) - 1 } else { (1 << 25) - 1 };
+                            G::Page(((e >> 8 & mask) << 12) + (va(i) & (size - 1)), size, ram && e & 8 != 0)
+                        }
+                        Hit::Rm => unreachable!(),
+                    };
+                    assert_eq!(got, *g, "seed {seed} step {step} va {:#x}, mirrored as {:x?}\n{notes:#?}", va(i), s.lookup(va(i)));
+                }
+            }
+            assert!(s.summary().contains("own tables: "));
+            while !s.teardown_step(&host) {}
+            let h = host.lock().unwrap();
+            assert_eq!((h.freed.as_slice(), h.returned), ([0x77].as_slice(), h.card.chunks));
+            assert!(s.summary().contains(" 0 valid PTE(s) replaced"), "{}", s.summary());
+        }
+    }
+
+    #[test]
+    fn the_layout_on_own_page_tables_keeps_the_rm_apart() {
+        let l = Layout::own_tables();
+        assert!(l.has_host_area() && Layout::video().has_host_area());
+        assert!(!Layout::default().has_host_area() && !Layout::fenced().has_host_area());
+        assert!(l.unmirrorable(0xC0_0000_0000, 0xC0_0000_1000).is_some());
+        assert!(l.unmirrorable(0xC1_FFFF_F000, 0xC2_0000_0000).is_some());
+        // The guest's server-RM range and 32-bit VAs are the guest's again.
+        for va in [0x1000, GUEST_RM_VA_BASE, SERVER_RM_VA_START, 0xDF_FDFE_0000, 0x100_0000_0000, 0x7F00_0000_0000] {
+            assert_eq!(l.unmirrorable(va, va + 0x1000), None, "{va:#x}");
+        }
+        assert!(l.in_host_area(owntables::RM_VA) && l.fence.is_none());
+        assert!(l.sparse_blocked(&[]).contains(&owntables::RM_RANGE));
     }
 
     /// `n` units from `u` on, each filled with video memory from `pa` on in pages of `size`.

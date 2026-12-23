@@ -98,6 +98,8 @@ impl crate::zcull::Host for Judge {
     }
 }
 
+impl owntables::Host for Judge {}
+
 impl ShadowHost for Judge {
     fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, _p: Option<u64>, _f: bool) -> Result<u32, u32> {
         self.object(va, size)

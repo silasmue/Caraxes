@@ -171,6 +171,9 @@ pub const GR_GROUP: &str = "shadow-gr-tsg";
 /// A channel in one.
 pub const GR_CHANNEL: &str = "shadow-gr-channel";
 
+/// VRAM for page tables of our own (owntables.rs).
+pub const TABLES: &str = "shadow-tables";
+
 /// Host VRAM an allocation `what` may take outside the VM's slice, for the floor
 /// (hostfloor.rs), so that a burst inside one reading of the free size counts. Estimates
 /// above the real sizes: a Windows desktop with 19 graphics contexts took less than 81 MiB for
@@ -179,6 +182,7 @@ pub fn vram_need(what: &str) -> u64 {
     match what {
         GR_GROUP => 16 << 20,
         "shadow map" => 16 << 10,
+        TABLES => crate::owntables::CHUNK_MAX,
         w => match Kind::of(w) {
             Some(Kind::Channel | Kind::VaSpace) => 1 << 20,
             _ => 0,
@@ -189,7 +193,7 @@ pub fn vram_need(what: &str) -> u64 {
 /// How far below the floor (hostfloor.rs) an allocation `what` may go: maps into a shadow VA
 /// space and the ranges they need ([`crate::hostfloor::MAP_RESERVE`]), nothing else.
 pub fn map_reserve(what: &str) -> u64 {
-    if what == "shadow map" || what.starts_with("shadow-virtual") {
+    if what == "shadow map" || what == TABLES || what.starts_with("shadow-virtual") {
         crate::hostfloor::MAP_RESERVE
     } else {
         0

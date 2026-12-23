@@ -2744,6 +2744,9 @@ pub struct Mirror {
     /// `CARAXES_SHADOW_FENCE=1` (shadow.rs [`crate::shadow::Layout::fenced`]): GR and CE shadow
     /// VA spaces fence the guest RM's kernel range, and set B moves above it.
     shadow_fence: bool,
+    /// `LEA_OWN_TABLES=1`: shadow VA spaces on page tables of ours (owntables.rs); off again
+    /// when the host refuses the first one.
+    own_tables: bool,
     next_event_id: u32,
     pub stats: MirrorStats,
     /// The owned-GFXP slots in the VM's slice (gfxpslot.rs); `None`: every host GR context
@@ -2923,6 +2926,7 @@ impl Mirror {
             descs: None,
             video_pending: BTreeMap::new(),
             shadow_fence: std::env::var(crate::shadow::FENCE_ENV).as_deref() == Ok("1"),
+            own_tables: std::env::var(crate::owntables::ENV).as_deref() == Ok("1"),
             next_event_id: 0x1000,
             stats: MirrorStats::default(),
             slots,
@@ -4415,7 +4419,17 @@ impl Mirror {
         // A root first built for a video channel gets the video layout (shadow.rs `Layout`):
         // a host-only area below the guest's RM base, where the host RM's own context lands.
         // GR and CE roots keep the default layout, as before.
-        let layout = if video_bind(self.chip, &ch).is_some() {
+        if self.own_tables {
+            if let Err(e) = h.enable_own_tables(crate::board::host_class_of(self.chip.channel.gpfifo)) {
+                self.own_tables = false;
+                let line = format!("ERROR own page tables: {e}; the host RM's are used [{}]", crate::owntables::ENV);
+                crate::guest_log!("{line}");
+                notes.push(line);
+            }
+        }
+        let layout = if self.own_tables {
+            crate::shadow::Layout::own_tables()
+        } else if video_bind(self.chip, &ch).is_some() {
             crate::shadow::Layout::video()
         } else if self.shadow_fence {
             crate::shadow::Layout::fenced()
@@ -6939,7 +6953,7 @@ impl Mirror {
     fn fence_of(&self, root: u64) -> Option<(u64, u64)> {
         self.shadows.get(&root).map_or_else(
             || {
-                self.shadow_fence
+                (self.shadow_fence && !self.own_tables)
                     .then(crate::shadow::Layout::fenced)
                     .and_then(|l| l.fence)
             },
@@ -6995,7 +7009,7 @@ impl Mirror {
             return None;
         }
         let root = self.channels.get(&chid)?.shadow_root?;
-        if self.shadows.get(&root).is_some_and(|sp| sp.front.layout.va_base != 0) {
+        if self.shadows.get(&root).is_some_and(|sp| sp.front.layout.has_host_area()) {
             return None;
         }
         let why = format!("the shadow VAS of guest root {root:#x} has the default layout (built for a GR or CE channel first): no host-only area for the host's context");
@@ -8566,6 +8580,7 @@ impl Mirror {
             let mut h = self.hm.lock().unwrap();
             notes.push(inv.free(&mut h));
         }
+        notes.extend(self.hm.lock().unwrap().close_own_tables());
         if let Some(ce) = self.device_ce.take() {
             let mut h = self.hm.lock().unwrap();
             notes.push(ce.lock().unwrap_or_else(|e| e.into_inner()).free(&mut h));
