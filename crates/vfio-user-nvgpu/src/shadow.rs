@@ -2075,6 +2075,19 @@ impl ShadowVas {
         }
     }
 
+    /// Try an invalidate that failed on page tables of ours again until it works or `within` is
+    /// over, with the host free for others between the tries: the guest's invalidate completes
+    /// with the plan, and what it unmapped may belong to another process from then on.
+    pub fn settle_again<H: ShadowHost>(&mut self, hm: &std::sync::Mutex<H>, within: Duration) {
+        let end = Instant::now() + within;
+        let mut pause = Duration::from_millis(1);
+        while self.tlb_owed && self.own.is_some() && Instant::now() < end {
+            std::thread::sleep(pause.min(end.saturating_duration_since(Instant::now())));
+            pause *= 2;
+            self.settle(&*hm.lock().unwrap());
+        }
+    }
+
     /// Free a virtual object: the owed invalidate first, then `RM_FREE`.
     fn free_virtual<H: ShadowHost>(&mut self, h: &mut H, handle: u32) {
         if let Some(own) = &mut self.own {
@@ -7169,6 +7182,26 @@ mod tests {
             assert_eq!((h.freed.as_slice(), h.returned), ([0x77].as_slice(), h.card.chunks));
             assert!(s.summary().contains(" 0 valid PTE(s) replaced"), "{}", s.summary());
         }
+    }
+
+    /// A failed invalidate on page tables of ours is tried again, and given up in time.
+    #[test]
+    fn own_page_tables_try_a_failed_invalidate_again() {
+        let mut h = TableHost::default();
+        let (mut s, _) = own_shadow(&mut h);
+        h.card.broken = true;
+        let host = Mutex::new(h);
+        s.apply(&host, &plan_of(&filled(0x40_0000_0000, 1, BASE, REGION), &[]), &[]);
+        assert!(s.tlb_owed);
+        let failed = s.stats.invalidate_failed;
+        s.settle_again(&host, Duration::from_millis(5));
+        assert!(s.tlb_owed && s.stats.invalidate_failed > failed);
+        host.lock().unwrap().card.broken = false;
+        s.settle_again(&host, Duration::from_secs(60));
+        assert!(!s.tlb_owed);
+        let done = host.lock().unwrap().card.invalidates.get();
+        s.settle_again(&host, Duration::from_secs(60));
+        assert_eq!(host.lock().unwrap().card.invalidates.get(), done, "nothing is owed");
     }
 
     #[test]

@@ -8809,6 +8809,10 @@ struct Resync {
     set_b: u64,
 }
 
+/// How long the worker tries a failed TLB invalidate again before it reports the plan applied
+/// ([`crate::shadow::ShadowVas::settle_again`]).
+const OWED_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Work for the shadow worker, applied in submission order.
 enum Job {
     /// A fresh shadow VAS of a guest root.
@@ -9057,6 +9061,7 @@ impl ShadowWorker {
                                 Some(sv) => {
                                     let calls = sv.calls;
                                     let (changed, n) = sv.apply(&hm, &plan, &descs);
+                                    sv.settle_again(&hm, OWED_WAIT);
                                     if busy0.elapsed() >= crate::shadow::SLOW_PLAN {
                                         crate::guest_log!(
                                             "shadow worker: a plan of root {:#x} took {} ms ({} before it): {}",
