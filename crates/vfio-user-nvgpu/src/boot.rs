@@ -1348,11 +1348,13 @@ impl BootModel {
             private_refused_line(refused + 1, pa);
             return format!("fb {pa:#x} REFUSED: the device's private pages");
         }
-        if bar == 3 && !write {
-            if let (Target::Fb(pa), Some(a)) = (t, self.fb.bar2_area_mut()) {
-                a.note_flush_read_of(pa);
+        if bar == 3 {
+            if let Some(a) = self.fb.bar2_area_mut() {
+                a.note_trapped_access(offset, data.len(), write);
             }
-            self.publish_flush_page(offset, t);
+            if !write {
+                self.publish_flush_page(offset, t);
+            }
         }
         match t {
             Target::Fb(pa) => format!("fb {pa:#x}{held}"),
@@ -6415,6 +6417,12 @@ pub(crate) mod tests {
             let mut d = [0u8; 4];
             self.b.bar_access(&self.mem, 3, 0x1f000, &mut d, false);
         }
+        /// The device has seen how this guest flushes.
+        fn see_flush(&mut self) {
+            for _ in 0..crate::bar2area::FLUSH_READS {
+                self.b.fb.bar2_area_mut().unwrap().note_trapped_access(0x1f000, 4, false);
+            }
+        }
         /// Channel 5's last compare is within the bound, however slow the test runs, or past it.
         fn compared(&mut self, within: bool) {
             let (now, hour) = (std::time::Instant::now(), std::time::Duration::from_secs(3600));
@@ -6537,11 +6545,11 @@ pub(crate) mod tests {
         assert!(w.b.fb.bar2_area().unwrap().summary().contains("1 partial sync(s) (1 page compare(s)"));
     }
 
-    /// The guest's flush read as NVIDIA's driver does it (`pReadToFlush`, FB address 0): from
-    /// then on the device sees every flush, so a doorbell within [`DOORBELL_RECHECK`] of the
-    /// last compare of its channel's pages compares nothing. A write the guest flushed is a
-    /// flush owed, settled at the next doorbell in full; one it did not flush is found by the
-    /// first compare after the bound.
+    /// The guest's flush read as NVIDIA's driver does it (`pReadToFlush`), a few times: from then
+    /// on the device sees every flush, so a doorbell within [`DOORBELL_RECHECK`] of the last
+    /// compare of its channel's pages compares nothing. A write the guest flushed is a flush
+    /// owed, settled at the next doorbell in full; one it did not flush is found by the first
+    /// compare after the bound.
     ///
     /// [`DOORBELL_RECHECK`]: crate::bar2area::DOORBELL_RECHECK
     #[test]
@@ -6549,11 +6557,10 @@ pub(crate) mod tests {
         let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
         let mut w = doorbell_world(true, false, y_userd, inst, true);
         let x = w.x;
-        // The flush page maps FB address 0.
-        w.b.fb.write_u64(DB_BASE + 0x9000 + 8 * 0x1f, 1);
-        let (bar2, _) = w.b.layout.bar_roots().unwrap();
-        assert!(w.b.fb.bar2_sync(Some(bar2), Some(&w.mem)));
-        w.flush_read();
+        for n in 0..crate::bar2area::FLUSH_READS {
+            assert!(!w.b.fb.bar2_area().unwrap().flush_is_seen(), "after {n} read(s)");
+            w.flush_read();
+        }
         assert!(w.b.fb.bar2_area().unwrap().flush_is_seen());
         // The owed flush is settled by the first doorbell, the second compares x.
         w.ring();
@@ -6580,14 +6587,15 @@ pub(crate) mod tests {
         assert!(!w.b.fb.bar2_area().unwrap().flush_is_seen());
     }
 
-    /// A guest whose flush read names another FB address (nouveau's does not trap at all) is
-    /// compared at every doorbell, and so is a channel whose USERD the guest writes through
+    /// A guest that does not read the trapped page (nouveau flushes elsewhere) or uses it for an
+    /// object of its own is compared at every doorbell, and so is a channel whose USERD the guest writes through
     /// BAR2, whatever the guest's flush: it need not flush that before it rings.
     #[test]
     fn every_doorbell_compares_without_a_seen_flush_or_with_the_ring_behind_bar2() {
         let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
         let mut w = doorbell_world(true, false, y_userd, inst, true);
-        w.flush_read();
+        w.b.bar_access(&w.mem, 3, 0x1f010, &mut [0u8; 4], true);
+        w.see_flush();
         assert!(!w.b.fb.bar2_area().unwrap().flush_is_seen());
         w.ring();
         for _ in 0..3 {
@@ -6596,7 +6604,7 @@ pub(crate) mod tests {
         assert_eq!((w.stats().doorbell_syncs, w.stats().doorbells_spared), (3, 0));
         let mut w = doorbell_world(false, false, DB_BASE + 0x11_0000, inst, true);
         let z = w.z;
-        w.b.fb.bar2_area_mut().unwrap().note_flush_read_of(0);
+        w.see_flush();
         for put in 1..4u64 {
             w.guest.store_word(3, 0x8C / 8, put << 32);
             w.ring();
@@ -6614,13 +6622,13 @@ pub(crate) mod tests {
         let mut w = doorbell_world(true, false, y_userd, inst, true);
         w.ring();
         assert_eq!(w.b.early_until(5), None, "the guest's flush is not seen");
-        w.b.fb.bar2_area_mut().unwrap().note_flush_read_of(0);
+        w.see_flush();
         let until = w.b.early_until(5).expect("compared at the ring");
         assert!(until <= w.b.bar2_observe[&5].compared.unwrap() + crate::bar2area::DOORBELL_RECHECK);
         w.b.bar2_observe.get_mut(&5).unwrap().compared = None;
         assert_eq!(w.b.early_until(5), None, "never compared");
         let mut w = doorbell_world(false, false, DB_BASE + 0x11_0000, inst, true);
-        w.b.fb.bar2_area_mut().unwrap().note_flush_read_of(0);
+        w.see_flush();
         w.ring();
         assert_eq!(w.b.early_until(5), None, "its USERD is behind BAR2");
         assert_eq!(w.b.early_until(6), None, "no such channel");

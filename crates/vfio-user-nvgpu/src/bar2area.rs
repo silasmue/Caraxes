@@ -1043,6 +1043,9 @@ impl DeferredFlush {
 /// How long a doorbell may rely on the last compare of its channels' pages when the guest's
 /// flush is seen ([`Bar2Area::flush_is_seen`]): the bound an owed flush has as well.
 pub const DOORBELL_RECHECK: Duration = DEFER_BOUND;
+/// Reads of a trapped page's first word, and nothing else there, that name it the guest's flush
+/// page ([`Bar2Area::note_trapped_access`]).
+pub const FLUSH_READS: u32 = 4;
 
 /// Counters for the exit summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1296,8 +1299,10 @@ pub struct Bar2Area {
     trapped: Cell<u64>,
     /// The owed flush when flush reads defer ([`Config::defer_flush`]).
     defer: Option<Arc<DeferredFlush>>,
-    /// The guest flushes through a trapped page ([`Self::note_flush_read_of`]).
-    flush_seen: bool,
+    /// Reads that look like the RM's flush, and whether the guest used a trapped page for
+    /// anything else ([`Self::note_trapped_access`]).
+    flush_reads: u32,
+    trap_misused: bool,
     /// The drift check's round robin: the last FB page key checked, and when.
     drift_cursor: u64,
     drift_at: Option<std::time::Instant>,
@@ -1341,7 +1346,8 @@ impl Bar2Area {
                     DeferredFlush::default()
                 })
             }),
-            flush_seen: false,
+            flush_reads: 0,
+            trap_misused: false,
             private: Vec::new(),
             drift_cursor: 0,
             drift_at: None,
@@ -1622,19 +1628,24 @@ impl Bar2Area {
         }
     }
 
-    /// A read of a trapped page the guest maps to FB address `pa`. Address 0 names the guest's
-    /// driver: it is NVIDIA's `pReadToFlush` (kern_bus_gv100.c:85-91, :246-248), which the RM
-    /// reads after its BAR2 writes and before it hands them to the GPU. So from here on every
-    /// such write of this guest leaves a flush owed. nouveau reads FB address 0 at another
-    /// BAR2 offset, which does not trap.
-    pub fn note_flush_read_of(&mut self, pa: u64) {
-        self.flush_seen |= pa / PAGE == 0;
+    /// A trapped access of BAR2 `offset`, `len` bytes. NVIDIA's RM flushes its BAR2 writes, before
+    /// it hands them to the GPU, by reading the first word of a page it maps for nothing else
+    /// (`pReadToFlush`, kern_bus_gv100.c:67-87, :246-248; with driver 620.85.02 a page of the
+    /// reserved heap). [`FLUSH_READS`] such reads and nothing else name that page: from
+    /// then on every BAR2 write of this guest leaves a flush owed. nouveau flushes at a BAR2
+    /// offset that does not trap; an object it maps at a trapped one is written first.
+    pub fn note_trapped_access(&mut self, offset: u64, len: usize, write: bool) {
+        if write || len != 4 || offset % PAGE != 0 {
+            (self.flush_reads, self.trap_misused) = (0, true);
+        } else if !self.trap_misused {
+            self.flush_reads = self.flush_reads.saturating_add(1);
+        }
     }
 
     /// Whether the guest's own flush tells the device of its BAR2 writes
-    /// ([`Self::note_flush_read_of`]); the doorbell rule is then a second line of defence.
+    /// ([`Self::note_trapped_access`]); the doorbell rule is then a second line of defence.
     pub fn flush_is_seen(&self) -> bool {
-        self.flush_seen
+        self.flush_reads >= FLUSH_READS
     }
 
     /// Count a doorbell the rule spared the compare ([`Bar2Stats::doorbells_spared`]).
@@ -2065,7 +2076,7 @@ impl Bar2Area {
     /// mapping and the BAR2 walk (the caller has synced).
     pub fn reset_mapping(&mut self) {
         *self.victims.get_mut() = Victims::default();
-        self.flush_seen = false;
+        (self.flush_reads, self.trap_misused) = (0, false);
         self.remap.clear();
         *self.cache.borrow_mut() = None;
         self.cache_root.set(u64::MAX);
