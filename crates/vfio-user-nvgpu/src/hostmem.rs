@@ -955,7 +955,17 @@ fn write_back_and_invalidate(flush: impl Fn(crate::hostabi::L2Flush) -> Status) 
 /// Evict the card's L2 (`evict`) before a descriptor is freed, tried twice; `evicts` counts the
 /// calls and the failed ones. An error means the lines may still be there: the descriptor
 /// must then stay, and with it the IOVAs and the pins those lines would be written to.
-fn evict_before_free(evicts: &mut (u64, u64), mut evict: impl FnMut() -> Status) -> Result<()> {
+fn evict_before_free(evicts: &mut (u64, u64), evict: impl FnMut() -> Status) -> Result<()> {
+    evict_twice(evicts, evict).map_err(|st| anyhow::anyhow!("L2 evict before the free: status {st:#x}, twice; the descriptor stays"))
+}
+
+/// The same before guest pages get a new address on the card: with the old lines left, they
+/// must keep the one they have.
+fn evict_before_reuse(evicts: &mut (u64, u64), evict: impl FnMut() -> Status) -> Result<()> {
+    evict_twice(evicts, evict).map_err(|st| anyhow::anyhow!("L2 evict before the gather: status {st:#x}, twice"))
+}
+
+fn evict_twice(evicts: &mut (u64, u64), mut evict: impl FnMut() -> Status) -> std::result::Result<(), Status> {
     let mut last = sys::NV_OK;
     for _ in 0..2 {
         last = evict();
@@ -965,7 +975,7 @@ fn evict_before_free(evicts: &mut (u64, u64), mut evict: impl FnMut() -> Status)
         }
         evicts.1 += 1;
     }
-    bail!("L2 evict before the free: status {last:#x}, twice; the descriptor stays")
+    Err(last)
 }
 
 #[cfg(test)]
@@ -1154,6 +1164,8 @@ pub struct HostMemory {
     /// to every other CUDA context. Freed for good when evicted, before a guest-RAM mapping
     /// change (`check_gpa_mapping_update`) and at the teardown (`free_mirrors`).
     gather_cache: GatherCache,
+    /// The gathers, live or in the cache, that were made for GPU cacheable maps.
+    gathers_cached: std::collections::HashSet<u32>,
     /// Gathers taken from the cache, made anew, and evicted from it.
     pub gather_cache_stats: [u64; 3],
     /// GPU cacheable maps of guest RAM made since the card's L2 was last known to hold
@@ -1525,6 +1537,7 @@ impl HostMemory {
             gathers: Vec::new(),
             gather_keys: std::collections::HashMap::new(),
             gather_cache: GatherCache::new(GATHER_CACHE_MAX),
+            gathers_cached: Default::default(),
             gather_cache_stats: [0; 3],
             cacheable_maps: std::sync::atomic::AtomicU64::new(0),
             l2_evicts: (0, 0),
@@ -2889,7 +2902,25 @@ impl HostMemory {
     /// pages are this VM's registered guest RAM, already pinned; the GPU reaches the same
     /// pages through the descriptor's own IOVAs. Freed with [`Self::free_gather`], after
     /// every mapping of it is gone.
-    pub fn gather(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
+    ///
+    /// `cached`: for GPU cacheable maps. The gather is then the pages' one address on the
+    /// card (cachehome.rs), so no L2 line may be left from before: neither under their
+    /// descriptor's IOVAs nor, for one from the cache, under its own.
+    pub fn gather(&mut self, pages: &[(u32, u64)], cached: bool) -> Result<u32, String> {
+        if cached && self.l2_may_hold_guest_ram() {
+            let mut evicts = self.l2_evicts;
+            let r = evict_before_reuse(&mut evicts, || write_back_and_invalidate(|op| self.flush_gpu_cache(op)));
+            self.l2_evicts = evicts;
+            r.map_err(|e| format!("{e:#}"))?;
+        }
+        let h = self.gather_pages(pages)?;
+        if cached {
+            self.gathers_cached.insert(h);
+        }
+        Ok(h)
+    }
+
+    fn gather_pages(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
         const PAGE: u64 = 4096;
         if pages.is_empty() {
             return Err("no page".into());
@@ -3031,9 +3062,15 @@ impl HostMemory {
         if !self.gathers.contains(&h) {
             return 0xFFFF_FFFE;
         }
-        let result = self.rm_free_descriptor(h);
+        let result = match self.gathers_cached.contains(&h) {
+            true => self.free_descriptor(h),
+            false => self.rm_free_descriptor(h),
+        };
         match apply_leaf_free(&mut self.gathers, &h, result) {
-            Ok(()) => sys::NV_OK,
+            Ok(()) => {
+                self.gathers_cached.remove(&h);
+                sys::NV_OK
+            }
             Err(e) => {
                 self.free_failures.push(format!("host gather descriptor {h:#x}: {e:#}"));
                 0xFFFF_FFFF
@@ -3062,8 +3099,8 @@ impl HostMemory {
         self.rm_free_descriptor(h)
     }
 
-    /// The free itself. Alone only for a gather descriptor: a cacheable leaf is never
-    /// gathered (shadow.rs), so no L2 line carries a gather's IOVA.
+    /// The free itself. Alone only for a gather descriptor that was never mapped cacheable:
+    /// no L2 line carries its IOVA.
     fn rm_free_descriptor(&mut self, h: u32) -> Result<()> {
         let mut p = sys::NVOS00_PARAMETERS::default();
         p.hRoot = self.rm.root();

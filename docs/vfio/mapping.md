@@ -128,11 +128,36 @@ and again after the budget has had room. 32768 fits the worst workload measured 
 18.9k live maps for async_streams, and bounds a teardown at the budget to a few seconds of
 batched calls.
 
-With `CARAXES_SYSMEM_GPU_CACHE=1` the budget is 131072. A GPU cacheable page is never gathered,
-because a gather gives it a second IOVA and the card's L2 would hold one page under two
-addresses, so scattered guest RAM costs one RM mapping per page. 3DMark Time Spy (2026-12-22,
-Windows, 6 GB RAM) passed 32768 while it loaded: 8309 leaves were refused and the first draw
-ended in a host Xid 31. The exit log names the most mappings the device had at once.
+With `CARAXES_SYSMEM_GPU_CACHE=1` the budget is 131072. Until 2026-12-23 a GPU cacheable page
+was never gathered, so scattered guest RAM cost one RM mapping per page. 3DMark Time Spy
+(2026-12-22, Windows, 6 GB RAM) passed 32768 while it loaded: 8309 leaves were refused and the
+first draw ended in a host Xid 31. The exit log names the most mappings the device had at once.
+
+**One address per cacheable page** (`cachehome.rs`). A gather gives its pages a second IOVA. The
+card's L2 tags its lines with the IOVA, so a page that is cacheable under two of them could be
+read from an old line under one after a write through the other. The device therefore gives each
+page one home while it is mapped cacheable anywhere, over all its shadow VA spaces: the page's
+registered descriptor or one gather.
+
+- A gather takes only pages without a home. It is then their home, and every later cacheable map
+  of such a page goes through it, in any VA space.
+- Before a gather becomes a home the device writes the L2's guest RAM lines back and invalidates
+  them (`HostMemory::gather`). No line is left from an earlier address of these pages, or from an
+  earlier use of a gather from the cache of freed ones. If the card refuses twice, the pages keep
+  their descriptor.
+- A page that leaves a gather comes back through its descriptor, not through the gather: nobody
+  invalidated the gather's line of it in between.
+- A cacheable gather is freed only after the same eviction, like a guest RAM descriptor. Its
+  IOVAs can belong to something else afterwards.
+- A 64 KiB leaf over a page whose home is a gather is mapped uncached; the exit log counts them.
+- `CARAXES_CACHED_GATHER=0` maps page by page as before.
+
+What it is for: a Windows guest maps 16 MiB of scattered pages when a program makes a D3D device
+or an encoder. That was 4096 RM calls and about 70 ms in which the guest's paging channel stood
+still (trace of 2026-12-23, Steel Nomad under a Sunshine stream). 55 such blocks made 217,000 of
+the run's 288,000 map calls. `random_changes_in_several_va_spaces_keep_one_address_per_page` and
+`random_changes_keep_sparse_cacheable_and_zcull_consistent` (shadow.rs) check the rule against a
+host that models the L2.
 
 **Copies behind the L2.** The software CE's copies into guest RAM run on the CPU of the device
 process, not on a copy engine. A copy engine writes through the card's L2, so on a card no old

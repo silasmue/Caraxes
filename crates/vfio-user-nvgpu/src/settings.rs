@@ -78,6 +78,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_USERMODE_PAGE", Open, "off", "1: the usermode page as memory (-40 % on 2026-09-28, reactor fixed since); gpu: the card's own page, read-only"),
     var("CARAXES_INVALIDATE_PAGE", Open, "off", "1: the MMU invalidate page as memory (fixed since, not GPU-validated)"),
     var("CARAXES_SYSMEM_GPU_CACHE", Open, "0", "1: guest RAM is mapped GPU cacheable where the guest PTE is not volatile, and the guest's L2 write-backs and invalidates on software channels reach the card (A/B open; each cacheable map evicts the card's whole L2)"),
+    var("CARAXES_CACHED_GATHER", Open, "1", "0: with CARAXES_SYSMEM_GPU_CACHE=1, scattered guest RAM is mapped page by page instead of through gather descriptors"),
     var("CARAXES_BAR2_FLUSH_PAGE", Open, "trap", "memory: the BAR2 flush page untrapped (needs a GPU run)"),
     var("CARAXES_INTR_DIRECT", Open, "on with the page", "0: the reactor completes every interrupt instead of the raising thread"),
     var("CARAXES_INTR_TAGGED_REARM", Open, "off", "1: the tagged interrupt page answers the guest's MSI re-arm at once instead of by the 10 ms watchdog (A/B open)"),

@@ -16,6 +16,7 @@ pub mod bar1pool;
 pub mod bar2area;
 pub mod board;
 pub mod boot;
+pub mod cachehome;
 pub mod channel;
 pub mod chip;
 pub mod chipctl;

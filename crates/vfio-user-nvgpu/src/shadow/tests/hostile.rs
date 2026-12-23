@@ -143,7 +143,7 @@ impl ShadowHost for Judge {
     fn invalidate_vas(&self, _vas: u32) -> u32 {
         sys::NV_OK
     }
-    fn gather(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
+    fn gather(&mut self, pages: &[(u32, u64)], _cached: bool) -> Result<u32, String> {
         for (h, o) in pages {
             assert!(*h != RESERVATION && !self.gathers.contains_key(h), "a gather over {h:#x}");
             self.backed(*h, *o, 0x1000);

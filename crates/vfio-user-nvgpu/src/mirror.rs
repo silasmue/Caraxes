@@ -7373,7 +7373,7 @@ impl Mirror {
         let s = &self.l2_stats;
         let copies = COPY_L2.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
         format!(
-            "CARAXES_SYSMEM_GPU_CACHE on: {mapped}; {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map; {} L2 invalidate(s) after software copies into guest RAM, {} us in all, longest {} us, {} failed; {}",
+            "CARAXES_SYSMEM_GPU_CACHE on: {mapped}; {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map; {} L2 invalidate(s) after software copies into guest RAM, {} us in all, longest {} us, {} failed; {}; {}",
             s.guest_ops,
             s.host_flushes,
             s.us,
@@ -7384,7 +7384,8 @@ impl Mirror {
             copies[1],
             copies[2],
             copies[3],
-            self.map_budget.line()
+            self.map_budget.line(),
+            self.map_budget.homes_line()
         )
     }
 
