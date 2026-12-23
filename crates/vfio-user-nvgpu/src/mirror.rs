@@ -3478,11 +3478,9 @@ impl Mirror {
     /// The untrapped-GPPut counters (untrapped.rs), for the pool's per-context line.
     pub fn hold_summary(&self) -> String {
         format!(
-            "{}; held invalidates complete through the trigger's busy bit (trigger read busy {} time(s), {} waited past {} ms), by scope: {} of one root, {} ALL_PDB holding {} untrapped root(s) in total; {}; {}",
+            "{}; {}, by scope: {} of one root, {} ALL_PDB holding {} root(s) in total; {}; {}",
             self.hold.summary(),
-            self.inv_gate.busy_reads,
-            self.inv_gate.fallbacks,
-            crate::invgate::FALLBACK.as_millis(),
+            self.worker.progress.held_line(),
             self.held_scope.0,
             self.held_scope.1,
             self.held_scope.2,
@@ -3505,7 +3503,7 @@ impl Mirror {
         match self.inv_gate.read(&self.worker.progress) {
             crate::invgate::Trigger::Busy => true,
             crate::invgate::Trigger::Done(Some(d)) => {
-                self.hold.note_held(d);
+                self.worker.progress.note_held(d);
                 crate::profile::record(
                     crate::profile::Key::Window("held invalidate: armed to TRIGGER read done"),
                     d,

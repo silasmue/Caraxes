@@ -39,9 +39,6 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// What a held invalidate may take at the median (docs/roadmap.md "Next", step 3).
-const HELD_GOAL: Duration = Duration::from_micros(100);
-
 /// Findings logged at most (the counters are complete).
 const LOG_FIRST: usize = 16;
 
@@ -122,12 +119,6 @@ pub fn ran_ahead(fwd: u32, get: u32, put: u32, entries: u32) -> bool {
 /// Counters for the exit summary.
 #[derive(Default, Debug, Clone)]
 pub struct HoldStats {
-    /// Invalidates held until the worker applied their plan, and the time.
-    pub held: u64,
-    /// Those that took at most [`HELD_GOAL`].
-    pub held_in_goal: u64,
-    pub held_total: Duration,
-    pub held_max: Duration,
     /// Software `MEM_OP` invalidates of a shadow root whose push waited until the worker
     /// applied the root's plan ([`memop_holds`]), and the time.
     pub memop_held: u64,
@@ -147,13 +138,6 @@ pub struct HoldStats {
 }
 
 impl HoldStats {
-    pub fn note_held(&mut self, d: Duration) {
-        self.held += 1;
-        self.held_in_goal += u64::from(d <= HELD_GOAL);
-        self.held_total += d;
-        self.held_max = self.held_max.max(d);
-    }
-
     /// A software TLB invalidate planned, and waited for under the device lock for `d` in
     /// all; `applied`: the shadow was applied in that time.
     pub fn note_memop_held(&mut self, d: Duration, applied: bool) {
@@ -188,12 +172,7 @@ impl HoldStats {
 
     pub fn summary(&self) -> String {
         format!(
-            "untrapped GPPut: {} invalidate(s) held until applied ({} ms in total, longest {} us, {} within {} us); {} software MEM_OP invalidate(s) of a shadow root planned and waited for under the device lock ({} ms in total, longest {} us), {} of them applied later without it; {} doorbell(s) found the host channel ahead of them, {} of them with plans pending, {} with plans of the channel's own root pending (docs/caraxes/bar1-pool.md §9)",
-            self.held,
-            self.held_total.as_millis(),
-            self.held_max.as_micros(),
-            self.held_in_goal,
-            HELD_GOAL.as_micros(),
+            "untrapped GPPut: {} software MEM_OP invalidate(s) of a shadow root planned and waited for under the device lock ({} ms in total, longest {} us), {} of them applied later without it; {} doorbell(s) found the host channel ahead of them, {} of them with plans pending, {} with plans of the channel's own root pending (docs/caraxes/bar1-pool.md §9)",
             self.memop_held,
             self.memop_total.as_millis(),
             self.memop_max.as_micros(),
@@ -309,10 +288,6 @@ mod tests {
         assert_eq!((s.ahead, s.ahead_pending), (LOG_FIRST as u64 + 2, LOG_FIRST as u64 + 1));
         assert_eq!(s.ahead_own_root, LOG_FIRST as u64 / 2 + 1, "own-root cases counted apart");
         assert!(s.summary().contains("with plans of the channel's own root pending"));
-        s.note_held(Duration::from_micros(300));
-        s.note_held(Duration::from_micros(100));
-        assert_eq!((s.held, s.held_max), (2, Duration::from_micros(300)));
-        assert!(s.summary().contains("2 invalidate(s) held until applied (0 ms in total, longest 300 us, 1 within 100 us)"));
         s.note_memop_held(Duration::from_micros(3123), true);
         assert_eq!((s.memop_held, s.memop_max), (1, Duration::from_micros(3123)));
         assert!(s

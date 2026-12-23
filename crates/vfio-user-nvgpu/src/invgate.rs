@@ -25,6 +25,7 @@
 //! `CARAXES_SHADOW_INVALIDATE_ASYNC=0` restores the hold under the lock (A/B only).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -84,9 +85,47 @@ impl Inflight {
 pub struct Progress {
     st: Mutex<Inflight>,
     cv: Condvar,
+    held: Held,
 }
 
+/// Held invalidates: how many, how many within [`HELD_GOAL`], and their time in ns, from the
+/// trigger write until TRIGGER completes (without the invalidate page: until the guest's next
+/// read of it after the worker is done).
+#[derive(Default, Debug)]
+struct Held {
+    count: AtomicU64,
+    in_goal: AtomicU64,
+    ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+/// The target for a held invalidate (docs/vfio/target-architecture.md). It is meant for a plan:
+/// one that comes while a channel of its root is built waits for the build, some 10 ms.
+const HELD_GOAL: Duration = Duration::from_micros(100);
+
 impl Progress {
+    /// A held invalidate completed `d` after its trigger.
+    pub fn note_held(&self, d: Duration) {
+        let ns = d.as_nanos() as u64;
+        self.held.count.fetch_add(1, Ordering::Relaxed);
+        self.held.in_goal.fetch_add(u64::from(d <= HELD_GOAL), Ordering::Relaxed);
+        self.held.ns.fetch_add(ns, Ordering::Relaxed);
+        self.held.max_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    /// The held invalidates, for the exit summary.
+    pub fn held_line(&self) -> String {
+        let v = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        format!(
+            "{} invalidate(s) held until applied ({} ms in total, longest {} us, {} within {} us)",
+            v(&self.held.count),
+            v(&self.held.ns) / 1_000_000,
+            v(&self.held.max_ns) / 1000,
+            v(&self.held.in_goal),
+            HELD_GOAL.as_micros(),
+        )
+    }
+
     /// Job `seq` of shadow root `root` was submitted.
     pub fn begin(&self, seq: u64, root: u64) {
         let mut st = self.st.lock().unwrap();
@@ -333,7 +372,9 @@ impl Hold {
         for (r, _) in &self.targets {
             self.progress.unmark_urgent(*r);
         }
-        self.since.elapsed()
+        let d = self.since.elapsed();
+        self.progress.note_held(d);
+        d
     }
 }
 
@@ -343,7 +384,7 @@ impl Hold {
 #[derive(Default, Debug)]
 pub struct InvalidateGate {
     pending: Option<(Vec<(u64, u64)>, Instant)>,
-    /// Trigger reads that reported busy.
+    /// Trigger reads through the device lock that reported busy.
     pub busy_reads: u64,
     /// Reads that fell back to waiting for the worker to the end ([`FALLBACK`]).
     pub fallbacks: u64,
@@ -600,6 +641,34 @@ mod tests {
         assert!(matches!(g.read(&progress), Trigger::Done(Some(_))));
         assert!(!g.armed());
         assert!(progress.urgent_roots().is_empty());
+    }
+
+    /// The jobs that change a root's mappings are known apart from its other jobs.
+    #[test]
+    fn a_roots_last_plan_is_not_its_last_job() {
+        let mut s = Seqs::default();
+        let plan = s.next(0xA000);
+        s.note_plan(0xA000, plan);
+        let call = s.next(0xA000);
+        assert_eq!((s.last_plan_of(0xA000), s.last_of(0xA000), s.last_plan_of(0xB000)), (plan, call, 0));
+        s.forget_done(plan);
+        assert_eq!((s.last_plan_of(0xA000), s.last_of(0xA000)), (0, call));
+    }
+
+    /// Every held invalidate is counted once, whoever completes TRIGGER.
+    #[test]
+    fn a_held_invalidate_counts_when_it_completes() {
+        let progress = Arc::new(Progress::default());
+        progress.begin(3, 0xA000);
+        let mut g = InvalidateGate::default();
+        g.arm(vec![(0xA000, 3)], Instant::now() - Duration::from_millis(2), &progress);
+        let h = g.hand_off(&progress).unwrap();
+        assert!(progress.held_line().starts_with("0 invalidate(s) "));
+        progress.finish(3);
+        h.wait();
+        assert!(progress.held_line().starts_with("1 invalidate(s) held until applied (2 ms in total, longest 2"), "{}", progress.held_line());
+        progress.note_held(HELD_GOAL);
+        assert!(progress.held_line().ends_with(", 1 within 100 us)"));
     }
 
     /// A gate whose invalidate submitted nothing (the shadow was already current) opens at
