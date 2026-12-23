@@ -469,6 +469,23 @@ scattered pages in VA order.
   objects cost 6-12 ms, and reusing whole shadow VA spaces would also have to keep the host
   RM's own set-B buffers off pooled VAs. That was not worth it.
 
+**Blocks** (`CARAXES_SHADOW_BLOCKS`, default on; 0 gives every region its own object).
+- Two or more consecutive regions that a plan fills wholly with uncached video memory, in pages of
+  one size, share one `NV50_MEMORY_VIRTUAL` of at most 128 MiB (`BLOCK_UNITS_MAX`) and one map per
+  contiguous piece of backing (`fill_blocks`). A 256 MiB allocation took 128 objects and 128 maps
+  before.
+- When the guest empties a block, one `RM_FREE` takes it back. When it empties a part, that part is
+  unmapped and the rest stays mapped (`empty_blocks`). A hole is filled again inside the object.
+- A block is taken apart, and its other leaves are mapped again in the same sync, when set B or a
+  sparse range reaches into it, or a leaf arrives that its object refuses. If the RM refuses to
+  split a map, the leaves of the other regions that went with it are mapped again too (`lost`).
+- Every leaf still passes `resolve_leaf` before it enters a block.
+- Measured on 2026-12-23 (RTX 2070, Linux guest, three rounds of 40, medians in us, blocks off and
+  on): `cuMemAlloc` of 64 MiB 1,685-1,901 and 1,106-1,298, of 256 MiB 7,847-8,158 and 1,309-1,550; a
+  cycle of allocation, first use and free of 64 MiB 3,888-4,673 and 3,011-3,302, of 256 MiB
+  15,942-16,751 and 7,868-9,770. 2 MiB did not change (892-1,037 and 986-1,154). Native takes 172
+  for a 64 MiB cycle.
+
 **Deferred TLB invalidation** (`CARAXES_SHADOW_DEFER_TLB=1`, off by default).
 - Every map and unmap carries `DEFER_TLB_INVALIDATION` (NVOS46 bit 31, nvos.h:2151; NVOS47 bit
   0, nvos.h:2192). The shadow then owes the VAS one `DMA_INVALIDATE_TLB`, which `settle`
