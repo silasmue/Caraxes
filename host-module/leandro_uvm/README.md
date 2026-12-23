@@ -52,7 +52,9 @@ A driver or kernel update needs a new build. nvidia.ko cannot be unloaded while 
 5. `LUVM_PTES` for each context buffer; write them into the tables, invalidate the TLB.
 6. `LUVM_BIND` with the VAs, below 2^40. Then `GPFIFO_SCHEDULE` and work.
 7. For each fault from `read()`: map the page, invalidate the TLB, `LUVM_ACK`.
-8. `LUVM_STOP`, `LUVM_RELEASE`, and only then free the channel and the tables.
+8. `LUVM_STOP`, `LUVM_RELEASE`, and only then free the channel and the tables. The release returns at
+   once: the module gives the RM the instance block back when no packet of the channel can be left (20 ms
+   without one), for all released channels together. Closing the file waits for that.
 
 Closing the file does step 8 for all channels, also when the process was killed. A fault that stays
 open for `timeout_ms` stops its channel.

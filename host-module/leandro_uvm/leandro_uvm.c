@@ -26,6 +26,7 @@
 #include <linux/hashtable.h>
 #include <linux/jiffies.h>
 #include <linux/kprobes.h>
+#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -70,6 +71,8 @@ struct channel {
 	bool bound;
 	bool stopped;			/* under the session's fault lock */
 	unsigned long last;		/* jiffies of its last packet, or of the stop */
+	struct list_head gone;		/* in `parting`, */
+	unsigned long parted;		/* since then */
 	void *rm;
 	UvmGpuChannelInstanceInfo info;
 };
@@ -96,6 +99,8 @@ struct session {
 	uvmGpuAddressSpaceHandle vas;
 	bool probed;
 	struct channel *channel[LUVM_CHANNELS_MAX];
+	struct list_head parting;	/* released by the caller, still ours: see QUIET_MS */
+	struct delayed_work reap;
 
 	struct delayed_work watch;
 	unsigned long period;		/* jiffies */
@@ -338,45 +343,64 @@ static void stop_channel(struct channel *c, bool immediate)
 	WRITE_ONCE(c->last, jiffies);
 }
 
-/* Wait until the fault buffer holds no packet of a stopped channel any more, see QUIET_MS. */
-static void wait_quiet(struct channel *c)
+/* The caller lets go of the channel in `slot`. It need not wait: the RM keeps the instance block and
+ * the channel's number until reap() gives them back, even when the channel itself is freed. */
+static void part(struct session *s, u32 slot)
 {
-	unsigned long end = jiffies + msecs_to_jiffies(QUIET_MAX_MS);
+	struct channel *c = s->channel[slot];
 
-	while (time_before(jiffies, READ_ONCE(c->last) + msecs_to_jiffies(QUIET_MS) + 1)) {
-		if (time_after(jiffies, end)) {
+	stop_channel(c, true);
+	c->parted = jiffies;
+	list_add_tail(&c->gone, &s->parting);
+	s->channel[slot] = NULL;
+}
+
+/* Move the channels to `gone` whose packets have all been read, see QUIET_MS. */
+static void collect(struct session *s, struct list_head *gone)
+{
+	struct channel *c, *next;
+
+	list_for_each_entry_safe(c, next, &s->parting, gone) {
+		if (time_before_eq(jiffies, READ_ONCE(c->last) + msecs_to_jiffies(QUIET_MS))) {
+			if (time_before(jiffies, c->parted + msecs_to_jiffies(QUIET_MAX_MS)))
+				continue;
 			pr_warn("faults of stopped channel %u:%u still arrive after %u ms\n",
 				c->info.runlistId, c->info.chId, QUIET_MAX_MS);
-			return;
 		}
-		msleep(QUIET_MS / 4);
+		list_move_tail(&c->gone, gone);
 	}
 }
 
-/* Stop and release the channels in `s->channel[first..last]`. */
-static void release_channels(struct session *s, u32 first, u32 last)
+static void put_channels(struct list_head *gone)
 {
-	u32 i;
+	struct channel *c, *next;
 
-	for (i = first; i <= last; i++)
-		if (s->channel[i])
-			stop_channel(s->channel[i], true);
-	for (i = first; i <= last; i++) {
-		if (!s->channel[i])
-			continue;
-		wait_quiet(s->channel[i]);
-		mutex_lock(&instances_lock);
-		hash_del_rcu(&s->channel[i]->node);
-		mutex_unlock(&instances_lock);
-	}
+	if (list_empty(gone))
+		return;
+	mutex_lock(&instances_lock);
+	list_for_each_entry(c, gone, gone)
+		hash_del_rcu(&c->node);
+	mutex_unlock(&instances_lock);
 	synchronize_rcu();
-	for (i = first; i <= last; i++) {
-		if (!s->channel[i])
-			continue;
-		nvUvmInterfaceReleaseChannel(s->channel[i]->rm);
-		kfree(s->channel[i]);
-		s->channel[i] = NULL;
+	list_for_each_entry_safe(c, next, gone, gone) {
+		nvUvmInterfaceReleaseChannel(c->rm);
+		kfree(c);
 	}
+}
+
+static void reap(struct work_struct *work)
+{
+	struct session *s = container_of(work, struct session, reap.work);
+	LIST_HEAD(gone);
+	bool more;
+
+	mutex_lock(&s->lock);
+	collect(s, &gone);
+	more = !list_empty(&s->parting);
+	mutex_unlock(&s->lock);
+	put_channels(&gone);
+	if (more)
+		schedule_delayed_work(&s->reap, msecs_to_jiffies(QUIET_MS / 4));
 }
 
 /* A caller that hangs must not keep nvidia-uvm replaying for ever. */
@@ -414,8 +438,17 @@ static void watchdog(struct work_struct *work)
 /* Undo attach(), complete or not. */
 static void detach(struct session *s)
 {
-	if (s->attached)
-		release_channels(s, 0, LUVM_CHANNELS_MAX - 1);
+	LIST_HEAD(gone);
+	u32 i;
+
+	for (i = 0; i < LUVM_CHANNELS_MAX; i++)
+		if (s->channel[i])
+			part(s, i);
+	while (!list_empty(&s->parting)) {
+		msleep(QUIET_MS / 4);
+		collect(s, &gone);
+	}
+	put_channels(&gone);
 	if (s->probed)
 		probes_put();
 	if (s->vas)
@@ -697,7 +730,8 @@ static int release(struct session *s, u32 id)
 {
 	if (!channel_of(s, id))
 		return -ENOENT;
-	release_channels(s, id - 1, id - 1);
+	part(s, id - 1);
+	schedule_delayed_work(&s->reap, msecs_to_jiffies(QUIET_MS) + 1);
 	return 0;
 }
 
@@ -877,6 +911,8 @@ static int luvm_open(struct inode *inode, struct file *file)
 	mutex_init(&s->lock);
 	raw_spin_lock_init(&s->flock);
 	init_waitqueue_head(&s->wait);
+	INIT_LIST_HEAD(&s->parting);
+	INIT_DELAYED_WORK(&s->reap, reap);
 	INIT_DELAYED_WORK(&s->watch, watchdog);
 	file->private_data = s;
 	return nonseekable_open(inode, file);
@@ -887,6 +923,7 @@ static int luvm_release(struct inode *inode, struct file *file)
 	struct session *s = file->private_data;
 
 	cancel_delayed_work_sync(&s->watch);
+	cancel_delayed_work_sync(&s->reap);
 	detach(s);
 	kvfree(s);
 	return 0;
