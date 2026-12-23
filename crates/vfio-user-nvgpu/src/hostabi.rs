@@ -15,8 +15,8 @@
 //!     because the host driver is replaced underneath an unchanged guest image
 //!     (2026-09-24: 610.57.04 to 615.71.09).
 //!
-//! R620 and R621 add a second reserved handle to the TSG allocation and
-//! expand the PES map to 32 entries. Their host sizes come from the selected
+//! R620 and R621 add a second reserved handle to the TSG and context share
+//! allocations ([`CtxShareParams`]) and expand the PES map to 32 entries. Their host sizes come from the selected
 //! bindings. The three opaque legacy controls stay unavailable until measured.
 //! Guest firmware and guest control layouts are selected independently.
 //!
@@ -139,6 +139,19 @@ same_on_all_hosts!(
 );
 const _: () =
     assert!(size_of::<ChannelAllocParams>() == <V615 as RmAbi>::ALLOC_CHANNEL_PARAMS_SIZE as usize);
+
+/// `NV_CTXSHARE_ALLOCATION_PARAMETERS` for every supported host: R620's, with its second,
+/// reserved handle at the end; the earlier drivers read the 12 bytes before it.
+pub type CtxShareParams = v621::NV_CTXSHARE_ALLOCATION_PARAMETERS;
+const _: () = {
+    use v610::NV_CTXSHARE_ALLOCATION_PARAMETERS as Old;
+    assert!(size_of::<CtxShareParams>() == size_of::<Old>() + 4);
+    assert!(offset_of!(CtxShareParams, hVASpace) == offset_of!(Old, hVASpace));
+    assert!(offset_of!(CtxShareParams, flags) == offset_of!(Old, flags));
+    assert!(offset_of!(CtxShareParams, subctxId) == offset_of!(Old, subctxId));
+    assert!(offset_of!(CtxShareParams, reserved) == size_of::<Old>());
+    assert!(size_of::<v620::NV_CTXSHARE_ALLOCATION_PARAMETERS>() == size_of::<CtxShareParams>());
+};
 
 /// The host layouts that differ between the supported host versions.
 #[derive(Debug)]

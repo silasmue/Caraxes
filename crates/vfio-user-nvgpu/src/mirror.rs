@@ -229,6 +229,19 @@ fn graphics_group(
 /// host memory. Not for the device's own invalidator, which needs ADMIN (invalidate.rs).
 const HOST_MIRROR_CHANNEL_FLAGS: u32 = 1 << 7;
 
+/// The guest's flags a host channel of a graphics TSG takes over: which of the graphics
+/// engine's two runqueues it is on (`NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE`, bit 4) and, for a
+/// channel without a context share, which of the TSG's own subcontexts it uses
+/// (`GROUP_CHANNEL_THREAD`, bits 29:28). Compute beside graphics (D3D12, Vulkan) asks for the
+/// second runqueue; on one, its work waits behind the graphics channel's.
+const GUEST_GR_CHANNEL_FLAGS: u32 = 1 << 4 | 3 << 28;
+
+/// The host channel's allocation flags for a guest channel's `alloc_flags`.
+fn host_channel_flags(alloc_flags: u32, graphics: bool) -> u32 {
+    let guest = if graphics { alloc_flags & GUEST_GR_CHANNEL_FLAGS } else { 0 };
+    HOST_MIRROR_CHANNEL_FLAGS | guest
+}
+
 /// A channel which must not inherit the unprivileged host mirror client's execution
 /// context: a privileged non-GR channel (`NVOS04_FLAGS_PRIVILEGED_CHANNEL`, bit 5) may
 /// rely on physical-mode work, which its host mirror would refuse, so it remains in the
@@ -1095,6 +1108,8 @@ struct HostTsg {
     gfxp: Option<OwnedGfxp>,
     /// Steps 0 and 1 of the GR preemption fix (preempt.rs) on a GR TSG.
     preempt: TsgPreempt,
+    /// Its context shares, one per subcontext in use (mbuild.rs).
+    shares: Arc<Mutex<crate::mbuild::Shares>>,
     /// The ZCULL lease the shadow worker holds for this TSG's GR context (zcull.rs); it
     /// names a live host channel of the TSG, so it goes or moves before that channel does.
     zcull: Option<crate::zcull::Sent>,
@@ -1794,6 +1809,8 @@ struct BuildInput {
     gpfifo_entries: u32,
     channel_engine: u32,
     alloc_flags: u32,
+    /// On a graphics TSG: the subcontext of the guest channel's context share.
+    subctx: Option<crate::channel::Subcontext>,
     /// `(guest handle, class, params)` of the guest's engine objects.
     objects: Vec<(u32, u32, Vec<u8>)>,
     /// The engine a channel without an object is bound to (a video or copy channel).
@@ -1822,6 +1839,8 @@ type HostSteps = Result<(u32, Vec<(u32, u32)>, BTreeMap<u32, u32>), (String, Opt
 struct BuildOut {
     /// The host TSG (made by this build, or joined), also when a later step failed.
     tsg: Option<(u32, bool)>,
+    /// That TSG's context shares.
+    shares: Arc<Mutex<crate::mbuild::Shares>>,
     result: Result<HostBuilt, (String, Option<u32>)>,
     gfxp: Option<Result<OwnedGfxp, (Option<OwnedGfxp>, String)>>,
     preempt: Option<crate::preempt::Applied>,
@@ -1844,6 +1863,61 @@ struct HostBuilt {
     rc_page: Option<crate::hostmem::DevicePage>,
 }
 
+/// The host context share of a build's channel in subcontext `sub` of host TSG `tsg` (made, or
+/// an earlier build's); 0: the TSG's channels go without ([`crate::mbuild::Shares`]). The
+/// graphics subcontext is asked for as such: for id 0 by number the host RM makes the channel
+/// and refuses its engine objects (examples/ctxshare-probe.rs).
+fn host_share<'a>(
+    b: &BuildInput,
+    shares: &Mutex<crate::mbuild::Shares>,
+    sub: crate::channel::Subcontext,
+    tsg: u32,
+    lock: &impl Fn() -> std::sync::MutexGuard<'a, HostMemory>,
+    notes: &mut Vec<String>,
+) -> Result<u32, (String, Option<u32>)> {
+    let id = sub.id;
+    let mut status = sys::NV_OK;
+    let share = crate::mbuild::share_for_build(shares, id, || {
+        let mut p = crate::hostabi::CtxShareParams {
+            // The shadow VAS by name: without it the share would take the device's default.
+            hVASpace: b.vas_handle,
+            flags: if sub.sync {
+                sys::NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SYNC
+            } else {
+                sys::NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SPECIFIED
+            },
+            subctxId: id,
+            ..Default::default()
+        };
+        lock()
+            .alloc_object(tsg, sys::FERMI_CONTEXT_SHARE_A, as_bytes(&mut p), "shadow-ctxshare")
+            .inspect_err(|st| status = *st)
+    });
+    let chid = b.chid;
+    match share {
+        Ok(Some((h, made))) => {
+            notes.push(format!(
+                "shadow: chid {chid} in subcontext {id} of host TSG {tsg:#x}: share {h:#x}{} [host]",
+                if made { "" } else { " of an earlier build" }
+            ));
+            Ok(h)
+        }
+        Ok(None) => {
+            if status != sys::NV_OK {
+                notes.push(format!(
+                    "shadow: chid {chid}: subcontext {id} refused: {}; host TSG {tsg:#x} goes without context shares [host]",
+                    status_name(status)
+                ));
+            }
+            Ok(0)
+        }
+        Err(st) => Err((
+            format!("shadow: chid {chid}: subcontext {id} refused: {}", status_name(st)),
+            Some(st),
+        )),
+    }
+}
+
 /// The host side of a mirror build (execution.md §9.2), on the shadow worker after the
 /// root's plans: the host TSG (made or joined), the USERD and error-notifier objects, the
 /// channel, the engine objects (the GR object makes the host RM build the context), the
@@ -1859,6 +1933,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
     // (limits.rs).
     let gr = b.preempt.is_some();
     let mut notes = Vec::new();
+    let shares = b.cell.lock().unwrap_or_else(PoisonError::into_inner).shares.clone();
     let tsg = crate::mbuild::tsg_for_build(&b.cell, || {
         // The host driver's layout (hostabi.rs).
         let mut tp = crate::hostabi::current().tsg_params(b.vas_handle, b.engine_type);
@@ -1889,12 +1964,13 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
         Err(st) => {
             return BuildOut {
                 tsg: None,
+                shares,
                 result: Err((format!("shadow: TSG refused: {}", status_name(st)), Some(st))),
                 gfxp: None,
                 preempt: None,
                 notes,
                 started: t0,
-        host: t0.elapsed(),
+                host: t0.elapsed(),
             }
         }
     };
@@ -1971,7 +2047,12 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
             },
         };
         let mut cp = crate::hostabi::ChannelAllocParams::default();
-        cp.flags = HOST_MIRROR_CHANNEL_FLAGS;
+        cp.hContextShare = match b.subctx {
+            Some(sub) => host_share(&b, &shares, sub, tsg, &lock, &mut notes)?,
+            None => 0,
+        };
+        // Without the share it asked for, the channel is in subcontext 0, on the first runqueue.
+        cp.flags = host_channel_flags(b.alloc_flags, gr && (b.subctx.is_none() || cp.hContextShare != 0));
         cp.hObjectError = h_error;
         cp.gpFifoOffset = b.gpfifo_va;
         cp.gpFifoEntries = b.gpfifo_entries;
@@ -2115,6 +2196,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
     };
     BuildOut {
         tsg: Some((tsg, made_tsg)),
+        shares,
         result,
         gfxp,
         preempt,
@@ -4461,6 +4543,7 @@ impl Mirror {
             gpfifo_entries: ch.gpfifo_entries,
             channel_engine: ch.engine_type,
             alloc_flags: ch.alloc_flags,
+            subctx: ch.subctx.filter(|_| graphics),
             objects,
             bind_engine,
             gpfifo_class: crate::board::host_class_of(self.chip.channel.gpfifo),
@@ -4601,7 +4684,7 @@ impl Mirror {
         let committed = self
             .tsgs
             .get(&key)
-            .map(|t| crate::mbuild::TsgCell::committed(t.handle, t.preempt.checked));
+            .map(|t| crate::mbuild::TsgCell::committed(t.handle, t.preempt.checked, t.shares.clone()));
         self.tsg_cells
             .entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(committed.unwrap_or_default())))
@@ -4837,6 +4920,7 @@ impl Mirror {
                 timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
+                shares: out.shares,
                 zcull: None,
                 struck: false,
             });
@@ -6462,6 +6546,7 @@ impl Mirror {
                 timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
+                shares: Default::default(),
                 zcull: None,
                 struck: false,
             },
@@ -9396,6 +9481,12 @@ mod tests {
         const DENY_PHYSICAL_CE: u32 = 1 << 7;
         assert_eq!(HOST_MIRROR_CHANNEL_FLAGS, DENY_PHYSICAL_CE);
         assert_eq!(HOST_MIRROR_CHANNEL_FLAGS & PRIVILEGED, 0);
+        // A D3D12 compute channel: the second runqueue goes to the host, on a graphics TSG
+        // only, and nothing else of the guest's flags.
+        assert_eq!(host_channel_flags(0x8020_8030, true), DENY_PHYSICAL_CE | 1 << 4);
+        assert_eq!(host_channel_flags(0x9020_8030, true), DENY_PHYSICAL_CE | 1 << 4 | 1 << 28);
+        assert_eq!(host_channel_flags(0x9020_8030, false), DENY_PHYSICAL_CE);
+        assert_eq!(host_channel_flags(u32::MAX, true) & PRIVILEGED, 0);
         assert!(needs_software_physical_ce(PRIVILEGED, false));
         assert!(!needs_software_physical_ce(PRIVILEGED, true));
         assert!(!needs_software_physical_ce(0, false));
@@ -9721,7 +9812,7 @@ mod tests {
     fn timeslice_host(reg: &Registry, guest: (u32, u32)) -> HostTsg {
         HostTsg { handle: 0x700, vas: (1, 0x20), engine: 1, graphics: true, guest,
             generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None,
-            gfxp: None, preempt: TsgPreempt::default(), zcull: None, struck: false }
+            gfxp: None, preempt: TsgPreempt::default(), shares: Default::default(), zcull: None, struck: false }
     }
 
     /// A group counts as one on the graphics engine by what its channels carry, not by the
@@ -10426,6 +10517,7 @@ mod tests {
                 timeslice_applied: None,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
+                shares: Default::default(),
                 zcull: None,
                 struck: false,
             })]);

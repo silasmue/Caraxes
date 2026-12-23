@@ -15,6 +15,7 @@ channels stay in the device is on [software-executor](software-executor.md).
 |---|---|---|
 | VA space (a guest root) | one `ShadowSpace` with its own host VA space | filtered leaves only ([page-tables-and-shadow](page-tables-and-shadow.md)); one shadow per guest root, after Xid 31 showed one shadow mirroring the wrong context |
 | TSG | one host TSG (`KEPLER_CHANNEL_GROUP_A`) | `NVA06C` preempt and timeslice controls act on it; the builds of one guest TSG share it: the first makes it, the others join (`mbuild.rs` `TsgCell`) |
+| Context share (`FERMI_CONTEXT_SHARE_A`) | one host share per subcontext of the guest's TSG, on the shadow VA space | see "Subcontexts" below; a TSG whose guest channels have no share gets none (`mbuild.rs` `Shares`) |
 | GPFIFO channel | one host channel with the same engine objects, allocated with `NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE` | its USERD in the guest's slice or pool page; on Windows a private host USERD mirrors the guest's sysmem USERD (`CARAXES_SHADOW_USERD`) |
 | CE objects | `TURING_DMA_COPY_A` on the mirror | CE channels run on the filtered shadow like GR; 400 of 400 in the isolation run |
 | GR compute and 3D | `TURING_COMPUTE_A`, `TURING_A` on a host-managed shadow VA space | the GR context buffers the host RM builds are promoted into the shadow (`GPU_PROMOTE_CTX`), never into the guest's root; a host-built context on a guest root raised Xid 38 |
@@ -30,6 +31,28 @@ channels stay in the device is on [software-executor](software-executor.md).
   ([isolation-rules](isolation-rules.md)).
 - The host RM objects belong to the device process, so the host's `nvidia-smi` shows the
   VM's VRAM slice as used memory and the device process as the context owner.
+
+## Subcontexts
+
+A Windows guest puts the D3D12 queues of one process into one TSG and gives each queue its
+own context share: one `SYNC` share (subcontext 0, graphics) and several `ASYNC` ones
+(compute). Every subcontext has its own engine state, so two queues never share a constant
+buffer, a shader header or a bound object. The mirror therefore keeps the guest's choice:
+
+- a guest channel with a `SYNC` share is built with one shared host `SYNC` share, any other
+  share with a host `SPECIFIED` share of the guest's subcontext id;
+- the runqueue follows the share. The host RM (620.85.02, TU106) accepts graphics and compute
+  objects on runqueue 0 only in a `SYNC` subcontext, and on runqueue 1 only in any other. A
+  share asked for as `SPECIFIED` with id 0 is not a `SYNC` one: the objects are refused with
+  `NV_ERR_INVALID_OBJECT` (0x31). `examples/ctxshare-probe.rs` tries the combinations on the
+  host, without a guest;
+- a guest channel without a share (Linux, nouveau) keeps the legacy mode: no host share, and
+  the guest's `THREAD` bits of the channel flags pick the legacy subcontext. The RM wants
+  all channels of a TSG with a share or none.
+
+Before this, all queues of a Windows process ran in one host subcontext. Two queues then
+overwrote each other's state, and 3DMark's DX12 tests ended in a host Xid 31 with a
+constant-cache read (`GPCCLIENT_GCC`) at VA 0.
 
 ## The build
 

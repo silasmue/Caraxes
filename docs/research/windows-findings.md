@@ -1427,7 +1427,7 @@ Runs: `/mnt/vmstore/caraxes/alpha-2026-09-27/windows-plain/<run>/`.
     - C118 (fix2, the gate candidate, natural): stages 12/12, Heaven 155.9 and 153.3 fps,
       Superposition 12228 and 12160. 2 migrations, each switched exactly at the old ring's end
       (GPGet 8017 = last published GPPut 8017; 3334 = 3334).
-- **KNOWN BUG #2: 3DMark DX12 faults at VA 0, then TDR (open, after the gate):** the user's
+- **KNOWN BUG #2: 3DMark DX12 faults at VA 0, then TDR (fixed 2026-12-23, see its end):** the user's
   session C122 (reconnect2, 08:23-08:39), most likely Steel Nomad windowed; exclusive fullscreen
   still fails at dx12_swapchain.cpp:238.
   - Two host Xid 31s on the Windows device, 76 s apart: "ENGINE GRAPHICS GPC1 GPCCLIENT_GCC
@@ -1439,6 +1439,12 @@ Runs: `/mnt/vmstore/caraxes/alpha-2026-09-27/windows-plain/<run>/`.
     native run would tell.
   - The run's times are in 3DMark's result files (C:\Users\silas\Documents\3DMark,
     C:\ProgramData\UL\3DMark\Results): read them at the next Windows start, read-only.
+  - Cause (2026-12-23): neither a missed mapping nor the guest. The driver gives every D3D12
+    queue its own context share (one `SYNC`, the others `ASYNC`), and the mirror dropped the
+    shares, so all queues ran in one host subcontext and overwrote each other's constant
+    buffer bindings. The fault came whenever a graphics and a compute queue were busy at once.
+    With one host share per guest subcontext, Steel Nomad Light, which had ended in the fault in
+    three of three runs, completes with 6998 points and no host Xid.
 - **heaven.ps1** reported every finished run as "FAIL: no score". The PHORONIX define prints
   only "FPS:". Now a run passes on an FPS or Score line (b0d6e05c).
 - Memory model: KNOWN BUG #1 was measured on the BAR1 pool (32 MiB), GPA DMA, and compression

@@ -95,6 +95,7 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
 | 3DMark Fire Strike (DX11), graphics score | 23186 (published median) | - | - | 17859 (2026-12-22) | [g] |
 | 3DMark Time Spy (DX12), graphics score | 9300 (published median) | - | - | 5260 (2026-12-22) | [g] |
 | 3DMark Steel Nomad (DX12), score | 2094 (published median) | - | - | 2092 (2026-12-22, other work on the host) | [g] |
+| 3DMark Steel Nomad Light (DX12), score | - | - | - | 6998 (2026-12-23) | |
 | 3DMark Time Spy Extreme (DX12), graphics score | - | - | - | 2394 (2026-12-22, other work on the host); two of five runs hung ([known issue 11](vfio/known-issues.md)) | |
 
 - glmark2 `build` on the same binary this morning: 4501 to 4756, and 432 once
@@ -190,8 +191,8 @@ Ranked by distance from native, v2 first.
    0.80, small device copies 0.34 (d2d 1 MiB): each submission passes the device's doorbell
    reactor and shadow barrier ([launch path](vfio/launch-path.md), [doorbell poll](vfio/doorbell-poll.md)).
 4. **v2: failing workloads**: Shadow of the Tomb Raider on Linux
-   ([known issue 2](vfio/known-issues.md)), DX12 3DMark ([known issue 1](vfio/known-issues.md)),
-   CUDA managed memory ([known issue 6](vfio/known-issues.md)), vkmark on nouveau
+   ([known issue 2](vfio/known-issues.md)), 3DMark Time Spy Extreme in some runs
+   ([known issue 11](vfio/known-issues.md)), CUDA managed memory ([known issue 6](vfio/known-issues.md)), vkmark on nouveau
    ([known issue 8](vfio/known-issues.md)).
 5. **v2: setup paths**: cuCtxCreate 1.6×, cuCtxDestroy 1.35×: host channel builds, gather
    descriptors, BAR2 syncs ([ctxcreate](research/ctxcreate-2026-09-29.md)).

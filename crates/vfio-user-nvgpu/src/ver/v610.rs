@@ -387,6 +387,8 @@ pub const KEPLER_CHANNEL_GROUP_A: u32 = 0xA06C;
 /// (nvos.h:3223-3234, `NV_CTXSHARE_ALLOCATION_PARAMETERS`).
 pub const FERMI_CONTEXT_SHARE_A: u32 = 0x9067;
 pub const CTXSHARE_HVASPACE: usize = 0;
+pub const CTXSHARE_FLAGS: usize = 4;
+pub const CTXSHARE_SUBCTX_ID: usize = 8;
 
 // ---------------------------------------------------------------------------------
 // Controls of the phase-5 dispatcher (ctrl.rs; sdk/ctrl/ctrl2080/*.h).

@@ -9,7 +9,6 @@ issues at the end are listed because their symptoms are easy to mistake for an o
 
 | # | Issue | Evidence | State |
 |---|---|---|---|
-| 1 | Windows, DX12: a second 3DMark test in the same VM ended once in a host Xid 31 (FAULT_PDE, virtual read) on the device's pid: Steel Nomad right after Time Spy, 2026-12-22. Steel Nomad and Time Spy both complete in a fresh VM | the device log of that run has no refused leaf and no exhausted budget; since then the fault report names the last changes of the faulting 2 MiB unit | open: whether the shadow was late or the guest faults on its own |
 | 2 | Linux, Shadow of the Tomb Raider: once on the 2026-09-30 binary the frame showed "neon" colours with intact geometry (surfaces read in the wrong format); with the evening's binary 3 of 6 runs gave no result (a hang at loading, a crash at start); the game alone takes 3.4 GiB of the 4 GiB guest VRAM beside the desktop. The gate run on the merged binary averaged 34.7 fps (2026-09-29: 12.1 to 15.4) with no Xid; its screenshots came after the benchmark, so the colour check had no frame to judge. The benchmark run of the same day crashed at start with `VK_ERROR_DEVICE_LOST` and no Xid ([performance.md](../performance.md)) | [sottr-invgate-2026-09-29.md](../research/sottr-invgate-2026-09-29.md); the A/B runs A to F under `/mnt/vmstore/caraxes/runs-2026-09-29/sottr-ab` (only A, E and F have an Average FPS); the guest's `nvidia-smi` compute-app reading of 3401 of 4096 MiB in the reference run of 2026-09-30; `caraxes/runs/gate-2026-09-30/frame-check.sh` (the colour check that catches the broken frame) | bisect pending; the gate carries the rendering check |
 | 4 | Two VMs at once can exhaust host VRAM: a shadow map is refused with NO_MEMORY, the leaf stays unmapped (fail closed), the guest's channel faults (host Xid 31, then a guest TDR or RC). The shadow VA space's page tables are host VRAM outside the VM's slice. The gate runs one GPU VM at a time | `caraxes/runs/codec-2026-09-30/matrix.md` (Linux B l2 beside the Windows VM), [host-resources.md](host-resources.md) | at most one VM until the shadow tables are budgeted inside the slice and a failed map cannot leave a runnable channel |
 | 5 | Host disk full: on 2026-09-29 a failed virtio-blk write damaged the Windows guest's NTFS; autochk and `sfc /scannow` repaired it. The Windows kit refuses a start below 30 GiB free and the trace stops below 10 GiB | [windows-findings.md](../research/windows-findings.md), step 22 | keep 30 GiB free on the VM store |
@@ -33,10 +32,13 @@ issues at the end are listed because their symptoms are easy to mistake for an o
 
 ## Closed recently
 
-- 3DMark's DX12 tests ended in a host Xid 31. Two causes, both fixed on 2026-12-22: the
+- 3DMark's DX12 tests ended in a host Xid 31. Four causes, all fixed on 2026-12-22 and 23: the
   mapping budget was too small where guest RAM is mapped GPU cacheable
-  ([mapping](mapping.md) §2), and a leaf with a compressible kind was refused instead of
-  mapped with the uncompressed one ([isolation-rules](../wiki/isolation-rules.md), D16).
+  ([mapping](mapping.md) §2); a leaf with a compressible kind was refused instead of
+  mapped with the uncompressed one ([isolation-rules](../wiki/isolation-rules.md), D16);
+  the Windows KMD's stop of a whole channel group was only acknowledged; all queues of a
+  process ran in one host subcontext ([execution-mirror](../wiki/execution-mirror.md),
+  "Subcontexts").
 - Sunshine with NVENC on Windows seemed slow (31 to 70 ms of host processing latency, known issue 3): that was a static desktop at 21 fps. At 60 fps with a moving scene NVENC averages 6.9 ms against 12.6 ms with x264 ([performance.md](../performance.md)). The Windows-only control 0x20801111 is still only acknowledged.
 - Guest reboots under Cloud Hypervisor killed the VM: CH drops the vfio-user client and
   connects a new one about 0.7 s later, and the device exited on the first disconnect. The

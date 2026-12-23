@@ -37,7 +37,7 @@ use crate::chip::ChannelClasses;
 use crate::fb::{FakeFb, Target};
 use crate::guestmem::GuestMemory;
 use crate::ver::common::{
-    self as v, ADDR_FBMEM, ADDR_SYSMEM, CTXSHARE_HVASPACE, FERMI_CONTEXT_SHARE_A, FERMI_VASPACE_A,
+    self as v, ADDR_FBMEM, ADDR_SYSMEM, CTXSHARE_FLAGS, CTXSHARE_HVASPACE, CTXSHARE_SUBCTX_ID, FERMI_CONTEXT_SHARE_A, FERMI_VASPACE_A,
     KEPLER_CHANNEL_GROUP_A, TSG_ENGINE_TYPE, TSG_HVASPACE,
 };
 
@@ -584,6 +584,8 @@ pub struct Channel {
     /// Guest allocation flags, decoded with the selected guest ABI. These never grant
     /// the host channel additional privileges.
     pub alloc_flags: u32,
+    /// The subcontext of the channel's context share; `None` without one.
+    pub subctx: Option<Subcontext>,
     pub gpfifo_va: u64,
     pub gpfifo_entries: u32,
     /// USERD (GPGet/GPPut page), from `userdMem`.
@@ -810,9 +812,9 @@ pub struct Registry {
     /// honoured by the GSP build at :273-285), by (hClient, hTsg).
     tsg_ids: BTreeMap<(u32, u32), u32>,
     tsg_policy: BTreeMap<(u32, u32), TsgPolicy>,
-    /// (hClient, hCtxShare) → hVASpace (`FERMI_CONTEXT_SHARE_A`): GR channels name their
-    /// VAS only through their context share (cuda-lookahead.md §5 item 2).
-    ctxshares: BTreeMap<(u32, u32), u32>,
+    /// (hClient, hCtxShare) → its hVASpace and subcontext (`FERMI_CONTEXT_SHARE_A`): GR
+    /// channels name their VAS only through their context share (cuda-lookahead.md §5 item 2).
+    ctxshares: BTreeMap<(u32, u32), CtxShare>,
     /// (hClient, hObject) of a `DUP_OBJECT` → its source, for VA spaces: UVM duplicates
     /// CUDA's VAS and sets the page directory on its own handle (§5 item 1).
     aliases: BTreeMap<(u32, u32), (u32, u32)>,
@@ -892,6 +894,33 @@ fn rd64(b: &[u8], off: usize) -> u64 {
     b.get(off..off + 8)
         .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
         .unwrap_or(0)
+}
+
+/// A guest's `FERMI_CONTEXT_SHARE_A`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CtxShare {
+    /// hVASpace, 0: the device's default.
+    vas: u32,
+    /// Its subcontext ([`subctx_of`]).
+    subctx: Option<Subcontext>,
+}
+
+/// A subcontext (VEID) of a TSG, as a context share names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subcontext {
+    pub id: u32,
+    /// The one of the graphics work (`SUBCONTEXT_SYNC`, always 0); the others are for compute
+    /// beside it. The RM takes engine objects on the first runqueue only in this one, and on
+    /// the second only in the others.
+    pub sync: bool,
+}
+
+/// The subcontext of a context share's `flags` and `subctxId`: the guest's RM has assigned
+/// the id when the allocation reaches the GSP. Bits 30:0 (31: whether PREFER_LOWER found a
+/// lower one, nvos.h). Turing has 64; anything else is no assigned one.
+fn subctx_of(flags: u32, subctx_id: u32) -> Option<Subcontext> {
+    let id = subctx_id & 0x7FFF_FFFF;
+    (id < 64).then_some(Subcontext { id, sync: flags & 3 == 0 })
 }
 
 /// The channel ID a GSP client passes in its allocation's `flags`: USERD_INDEX_VALUE (10:8)
@@ -2011,9 +2040,17 @@ impl Registry {
                 ))
             }
             FERMI_CONTEXT_SHARE_A => {
-                let vas = rd32(params, CTXSHARE_HVASPACE);
-                self.ctxshares.insert((h_client, h_object), vas);
-                Some(format!("ctxshare {h_object:#x} vaspace {vas:#x} [guest]"))
+                let share = CtxShare {
+                    vas: rd32(params, CTXSHARE_HVASPACE),
+                    subctx: subctx_of(rd32(params, CTXSHARE_FLAGS), rd32(params, CTXSHARE_SUBCTX_ID)),
+                };
+                self.ctxshares.insert((h_client, h_object), share);
+                Some(format!(
+                    "ctxshare {h_object:#x} vaspace {:#x} flags {:#x} subctxId {:#x} [guest]",
+                    share.vas,
+                    rd32(params, CTXSHARE_FLAGS),
+                    rd32(params, CTXSHARE_SUBCTX_ID)
+                ))
             }
             KEPLER_CHANNEL_GROUP_A => {
                 let vas = rd32(params, TSG_HVASPACE);
@@ -2052,20 +2089,17 @@ impl Registry {
                     params,
                     <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_hContextShare,
                 );
+                let share = self.ctxshares.get(&(h_client, ctxshare)).copied();
                 // The channel's own VAS, else its TSG's, else its context share's.
                 let vas = if own_vas != 0 {
                     Some((h_client, own_vas))
                 } else {
                     self.tsgs
                         .get(&(h_client, h_parent))
-                        .map(|(v, _)| v)
-                        .filter(|v| **v != 0)
-                        .or_else(|| {
-                            self.ctxshares
-                                .get(&(h_client, ctxshare))
-                                .filter(|v| **v != 0)
-                        })
-                        .map(|v| (h_client, *v))
+                        .map(|(v, _)| *v)
+                        .filter(|v| *v != 0)
+                        .or_else(|| share.map(|s| s.vas).filter(|v| *v != 0))
+                        .map(|v| (h_client, v))
                 };
                 let ch = Channel {
                     h_client,
@@ -2082,6 +2116,7 @@ impl Registry {
                     generation: self.allocation_generation,
                     engine_type: rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_engineType),
                     alloc_flags: flags,
+                    subctx: share.and_then(|s| s.subctx),
                     gpfifo_va: rd64(
                         params,
                         <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_gpFifoOffset,
@@ -7486,12 +7521,18 @@ mod tests {
         reg.record_alloc(1, 0x10, 0x30, KEPLER_CHANNEL_GROUP_A, &[0u8; 20]);
         let mut share = vec![0u8; 12];
         share[0..4].copy_from_slice(&0x20u32.to_le_bytes());
+        // ASYNC_PREFER_LOWER, assigned 5.
+        share[4..8].copy_from_slice(&3u32.to_le_bytes());
+        share[8..12].copy_from_slice(&0x8000_0005u32.to_le_bytes());
         reg.record_alloc(1, 0x30, 0x31, FERMI_CONTEXT_SHARE_A, &share);
         let mut cp = channel_params(3, 0x1000_0000, 0x20_0000, 0);
         let o = <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_hContextShare;
         cp[o..o + 4].copy_from_slice(&0x31u32.to_le_bytes());
         reg.record_alloc(1, 0x30, 0x40, TURING_CHANNEL_GPFIFO_A, &cp);
         assert_eq!(reg.channels().next().unwrap().vas, Some((1, 0x20)));
+        assert_eq!(reg.channels().next().unwrap().subctx, Some(Subcontext { id: 5, sync: false }));
+        assert_eq!(subctx_of(0, 0), Some(Subcontext { id: 0, sync: true }));
+        assert_eq!(subctx_of(1, u32::MAX), None, "not assigned");
 
         // Compute on subchannel 1: I2M of 8 bytes into VA page 9 with its semaphore,
         // a one-word report semaphore with ADD reduction, and a launch.
