@@ -88,8 +88,9 @@ channels the device runs in software. The table is the design; the route is exch
     It comes first. It covers only the values registered at start, at most 253: enough for Linux, while
     Windows rang about 500 times per second outside them (Heaven, 2026-09-30).
   - **A window of `leandro_kvm`**, which sees every value; its posted store costs 1.75 us.
-- **The gain over the early ring is CPU, not latency:** short CUDA kernels start every 8.8 to
-  9.8 us now, 7.1 us natively.
+- **The gain over the early ring is CPU, not latency:** short CUDA kernels start every 8.7 us now,
+  5.6 natively ([CUDA suite](cuda-suite-2026-12-23.md)). The route saves at most the 0.5 to 0.8 us
+  after the exit.
 - **The writable page is not planned.** `USERMODE_PAGE=gpu` maps the same page read-only today and
   writable would need little code, but one page serves all channels of a guest, and in no stock guest
   can all of them use it:
@@ -186,9 +187,10 @@ On a card with usable virtual functions the hardware can take over these four; t
 - **Host CPU per VM**, in cores, beside every benchmark. Goal: the 0.03 of VirtIO in the CUDA suite.
 - **Late work:** what a doorbell still finds, counted by kind
   ([launch-path.md](launch-path.md#8-late-work-at-a-doorbell)): changes no invalidate had named, plans
-  not yet applied, changed BAR1 or BAR2 bytes, builds, held rings. A kind must be 0 on every guest
-  before a route skips its look. Built on 2026-12-23, no numbers yet.
-- **64 MiB allocated, used and freed:** under 0.5 ms (3.0 to 3.8 ms on 2026-12-23, natively 0.17).
+  not yet applied, changed BAR1 or BAR2 bytes, builds, held rings. Before a route skips the look, every
+  kind must be 0 on every guest, except `held`, which the table catches, and `unnamed` changes an
+  invalidate followed. Built on 2026-12-23, no numbers yet.
+- **64 MiB allocated and freed:** under 0.5 ms (4.3 ms in the CUDA suite of 2026-12-23, natively 0.16).
   - An estimated 1.1 ms does not depend on the size: waiting for the device and the host driver 570 us,
     comparing tables 260, trapped registers 240. Own page tables alone do not remove it.
   - The rest grows with the size. With colour compression the guest scrubs what it frees, about 5.5 ms
