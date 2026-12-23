@@ -20,6 +20,7 @@ use crate::fb::{FakeFb, FbLayout, Target, VramStore};
 use crate::guestmem::GuestMemory;
 use crate::hostmem::HostMemory;
 use crate::intr::{IntrShared, IntrTree};
+use crate::latework::{found, looked, Late, Look};
 use crate::mirror::Mirror;
 use crate::msgq::{QueueMemory, QueueState, ReplyTo, RpcHeader};
 use crate::rpc::{self, StaticIdentity, WprLayout};
@@ -1211,6 +1212,7 @@ impl BootModel {
         }
         if let Some(m) = &self.ctrl.mirror {
             s.push(m.summary());
+            s.extend(self.ctrl.late_work_line());
             s.push(m.preemption_summary());
             s.push(m.zcull_summary());
         }
@@ -2592,7 +2594,10 @@ impl BootModel {
     /// - Otherwise only the live pages the channels could observe are compared and written
     ///   back ([`Self::bar2_observed`]); none, no sync.
     fn bar2_doorbell_sync(&mut self, mem: &GuestMemory, chids: &[u32]) {
+        let before = self.bar2_scanned();
         if self.settle_deferred_flush(mem, crate::bar2area::Settle::Doorbell) {
+            found(Late::Flush, 1);
+            self.note_bar2_look(before);
             return;
         }
         let now = std::time::Instant::now();
@@ -2633,6 +2638,7 @@ impl BootModel {
         }
         if !keys.is_empty() {
             self.fb.bar2_sync_pages(Some(mem), &keys);
+            self.note_bar2_look(before);
         }
         for chid in &known {
             if let Some(e) = self.bar2_observe.get_mut(chid) {
@@ -2641,10 +2647,23 @@ impl BootModel {
         }
     }
 
+    /// Pages of the BAR2 memfd compared and found changed, over all scans.
+    fn bar2_scanned(&self) -> (u64, u64) {
+        self.fb.bar2_area().map_or((0, 0), |a| (a.stats.compared + a.stats.doorbell_compared, a.stats.dirty))
+    }
+
+    /// What the scans since `before` ([`Self::bar2_scanned`]) add to this ring's record.
+    fn note_bar2_look(&self, before: (u64, u64)) {
+        let (compared, dirty) = self.bar2_scanned();
+        looked(Look::Bar2, compared - before.0);
+        found(Late::Bar2, dirty - before.1);
+    }
+
     /// [`Self::bar2_doorbell_sync`] for a doorbell write of `token` (the channels it rings,
     /// `Dispatcher::doorbell_targets`), or for the token-less doorbell (`None`: the channels
     /// with newly published GPFIFO entries). Nothing without the BAR2 memfd.
     fn bar2_before_ring(&mut self, mem: &GuestMemory, token: Option<u32>) {
+        crate::latework::begin();
         let replicas = self.fb.pool_mut().as_ref().is_some_and(|p| p.has_replicas());
         if self.fb.bar2_area().is_none() && !replicas {
             return;
@@ -2665,6 +2684,7 @@ impl BootModel {
     /// The same hand-over for channels identified by private USERD polling, rather than
     /// by a doorbell token. The caller has already checked which channels are pending.
     fn bar2_before_ring_chids(&mut self, mem: &GuestMemory, chids: &[u32]) {
+        crate::latework::begin();
         let replicas = self
             .fb
             .pool_mut()
@@ -2706,7 +2726,11 @@ impl BootModel {
         }
         let gs: Vec<u64> = gs.into_iter().collect();
         let t0 = std::time::Instant::now();
+        let to_home = |fb: &FakeFb| fb.pool_mut().as_ref().map_or(0, |p| p.stats.ring_to_home);
+        let before = to_home(&self.fb);
         crate::bar1pool::merge_to_home(&mut self.fb, &gs);
+        looked(Look::Bar1, gs.len() as u64);
+        found(Late::Bar1, to_home(&self.fb) - before);
         crate::dlock::work("doorbell", "read the BAR1 replicas the channel sees".into(), t0.elapsed());
     }
 
@@ -6342,6 +6366,13 @@ pub(crate) mod tests {
 
     const DB_BASE: u64 = 0x400_0000;
 
+    /// The late-work line of the ring open on this thread, alone (latework.rs).
+    fn late_line() -> String {
+        let mut s = crate::latework::Stats::default();
+        s.end(false, std::time::Duration::ZERO);
+        s.line(&crate::latework::Beside { early: 0, gp_put_held: 0, unnamed: &Default::default() })
+    }
+
     fn doorbell_world(maps_x: bool, pt_in_bar2: bool, userd: u64, inst: u64, walk: bool) -> DoorbellWorld {
         use nvrm_sys::RmAbi;
         type Abi = nvrm_sys::V610;
@@ -6412,6 +6443,11 @@ pub(crate) mod tests {
         }
         fn stats(&self) -> crate::bar2area::Bar2Stats {
             self.b.fb.bar2_area().unwrap().stats()
+        }
+        /// The late-work line of one ring's hand-over (latework.rs), as a host channel's.
+        fn hand_over(&mut self) -> String {
+            self.b.bar2_before_ring(&self.mem, Some(5));
+            late_line()
         }
         /// The guest reads its flush page (BAR2 0x1f000, trapped).
         fn flush_read(&mut self) {
@@ -6517,13 +6553,21 @@ pub(crate) mod tests {
         b.write32(at, 5, &mem).unwrap();
         let s = b.fb.pool_mut().as_ref().unwrap().stats.clone();
         assert_eq!((s.ring_merges, s.ring_replicas, s.ring_to_home), (2, 2, 1));
+        // The ring's late-work record: the replica read, and carried home once written.
+        b.bar2_before_ring(&mem, Some(5));
+        let l = late_line();
+        assert!(l.contains(" compared=1 late=0 ") && l.contains("compared bar2=0/0 bar1=1/1;"), "{l}");
+        b.fb.write_raw(pool0 + 0x2008, &0x44u64.to_le_bytes());
+        b.bar2_before_ring(&mem, Some(5));
+        let l = late_line();
+        assert!(l.contains(" late=1 ") && l.contains(" bar1=1/1 userd"), "{l}");
         // The channel's VAS no longer maps x: its doorbells merge nothing.
         b.fb.write_u64(gpt + 8, 0);
         b.fb.walk_update(Some(&mem), Target::Fb(root), false, 1 << 16);
         b.fb.write_raw(pool0 + 0x2000, &0x33u64.to_le_bytes());
         b.write32(at, 5, &mem).unwrap();
         assert_eq!(home(&b), 0x22);
-        assert_eq!(b.fb.pool_mut().as_ref().unwrap().stats.ring_replicas, 2);
+        assert_eq!(b.fb.pool_mut().as_ref().unwrap().stats.ring_replicas, 4);
     }
 
     /// A doorbell with no flush owed syncs only what its channel could observe: the page its
@@ -6634,6 +6678,28 @@ pub(crate) mod tests {
         assert_eq!(w.b.early_until(5), None, "its USERD is behind BAR2");
         assert_eq!(w.b.early_until(6), None, "no such channel");
         assert!(!w.b.early_quiet(), "no host channels at all");
+    }
+
+    /// What the hand-over before a ring finds is in the ring's record: a page changed behind
+    /// BAR2, a compare that found nothing, an owed flush with what its full sync wrote back.
+    #[test]
+    fn a_ring_records_what_its_hand_over_found() {
+        let mut w = doorbell_world(true, false, DB_BASE + 0x50_0000, DB_BASE + 0x60_0000, true);
+        w.guest.store_word(2, 0, 0xA1);
+        let l = w.hand_over();
+        assert!(l.contains(" late=1 ") && l.contains(" bar2=1/1 bar1=0/0;") && l.contains(" flush=0/0 "), "{l}");
+        assert!(l.contains(" bar2=1/1 flush"), "{l}");
+        let l = w.hand_over();
+        assert!(l.contains(" compared=1 late=0 ") && l.contains(" bar2=0/0 flush"), "{l}");
+        // Another BAR2 page, which the channel does not see: the owed flush writes it back.
+        w.guest.store_word(3, 0, 0xB1);
+        w.flush_read();
+        let l = w.hand_over();
+        assert!(l.contains(" late=1 ") && l.contains(" bar2=1/1 flush=1/1 "), "{l}");
+        // A doorbell the software executor took counts apart.
+        w.ring();
+        let l = w.b.ctrl.late.line(&crate::latework::Beside { early: 0, gp_put_held: 0, unnamed: &Default::default() });
+        assert!(l.contains("looked_at=0 ") && l.contains(" software=1;"), "{l}");
     }
 
     /// Nothing the channel could observe is behind BAR2: no sync at its doorbell. Once its

@@ -325,6 +325,42 @@ slot, and the reactor writes the slot's next doorbells to the card before it tak
   (`doorbell(s) forwarded (N early)`).
 - Not for Windows: its guests ring their own tokens, not the pool's.
 
+## 8. Late work at a doorbell
+
+Built on 2026-12-23 (`latework.rs`), always on, not measured yet. The
+[target](target-architecture.md#the-rule-that-makes-the-data-lane-possible) is a doorbell at which
+nothing is left to do. This line shows how far a guest is from it. It is in the exit summary and in the
+live state dump (`echo state > <state dir>/device-ctl`), so a benchmark can take it before and after:
+
+`late work: looked_at=… guest=… poller=… again=… early=… gp_put_held=… software=…; clean=… compared=… late=… late_us=… other_us=…; found deferred=R/N …; compared bar2=R/N bar1=R/N; unnamed: named_after=… never_named=…`
+
+| Field | Meaning |
+|---|---|
+| `looked_at` | rings of host channels that went through the device: the guest's (`guest`), submissions only the USERD poller found (`poller`), held rings the device repeated (`again`) |
+| `early` | rings that went to the card without a look; what they would have found is not known |
+| `gp_put_held` | trapped GPPut stores that planned or waited for page tables, so the ring after them found that work done |
+| `software` | rings of channels the device runs itself; they are in no other field |
+| `clean`, `compared`, `late` | `looked_at` split: nothing to do, only comparisons without a result, late work |
+| `late_us`, `other_us` | time from the dispatch to the end of the ring, for the late ones and the others; the memory hand-over before the dispatch is not in it |
+| `found` | per kind `rings/amount`, the kinds below |
+| `named_after`, `never_named` | what followed an `unnamed` change: an invalidate of the root, or the root's next ring without one |
+
+| Kind | Late work | Target item |
+|---|---|---|
+| `deferred` | invalidates put off by `ALLOC_LAZY`, planned at the ring | 1 |
+| `unnamed` | page tables changed and no invalidate had named it (counted as `deferred` when both met) | 1 |
+| `set_b` | the ranges of the host's own context buffers changed | 1 |
+| `unapplied` | plans still in the worker, the ring waits | 1 |
+| `bar2`, `flush` | pages the BAR2 memfd kept from VRAM; a flush that was still owed | 2 |
+| `bar1` | pages of BAR1 replicas carried home | 2 |
+| `build` | the host channel was built, or its build was under way | 3 |
+| `userd` | the submission was copied into the private USERD | 4 |
+| `held` | the ring was held for another reason: a page move, a disabled or quarantined channel, a changed root | 5 |
+
+`never_named` is the number that decides item 1. A guest that writes tables and rings before it
+invalidates only makes `named_after` grow; one that never invalidates relies on the look at the
+doorbell, and every route without that look would run on old tables.
+
 ## Default since 2026-09-29
 
 `CARAXES_LAUNCH_FAST=2` (fast ring path plus the lean evidence) is the default; `=1` keeps the

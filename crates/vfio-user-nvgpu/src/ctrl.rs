@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 mod deferred_context;
 
 use crate::chip::ChipData;
+use crate::latework::{found, Late};
 use crate::rpc::StaticIdentity;
 // Classes, control numbers and parameter layouts of the emulated driver (src/ver).
 use crate::ver::common as v;
@@ -231,6 +232,8 @@ pub struct Dispatcher {
     /// doorbell counter moved): the end of the ring-to-host-doorbell time the doorbell
     /// reactor measures (poll.rs, docs/caraxes/doorbell-poll.md).
     pub host_doorbell_at: Option<std::time::Instant>,
+    /// What the doorbells still found to do (latework.rs).
+    pub late: crate::latework::Stats,
     /// The display engine in the GSP role (display/mod.rs, docs/caraxes/display-ab.md).
     pub display: crate::display::Display,
     /// The VM's VRAM reservation `[B, E)` (fb.rs `FbLayout`): the filtered forwards of
@@ -387,6 +390,7 @@ impl Dispatcher {
             mirror: None,
             mirror_diag: std::env::var("CARAXES_MIRROR_DIAG").as_deref() == Ok("1"),
             host_doorbell_at: None,
+            late: Default::default(),
             display: crate::display::Display::new(),
             reservation: None,
             fb_layout: None,
@@ -800,6 +804,7 @@ impl Dispatcher {
                 .as_mut()
                 .is_some_and(|m| m.userd_pending(&self.channels, gm, chid));
             if pending {
+                crate::latework::source(crate::latework::Source::Poller);
                 notes.extend(self.doorbell_chid(gm, chid, chid, false));
             }
         }
@@ -814,6 +819,7 @@ impl Dispatcher {
             .unwrap_or_default();
         let mut notes = Vec::new();
         for chid in pending {
+            crate::latework::source(crate::latework::Source::Poller);
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
         }
         notes
@@ -859,7 +865,13 @@ impl Dispatcher {
         if let Some(m) = &self.mirror {
             out.extend(m.state_lines(&self.channels));
         }
+        out.extend(self.late_work_line());
         out
+    }
+
+    /// The "late work" line (latework.rs), with host execution only.
+    pub fn late_work_line(&self) -> Option<String> {
+        Some(self.late.line(&self.mirror.as_ref()?.late_work()))
     }
 
     /// The software channels whose blocked semaphore acquire is satisfied now (channel.rs
@@ -898,6 +910,7 @@ impl Dispatcher {
             notes.push(format!(
                 "chid {chid}: enabled again, its held doorbell runs now [guest channel]"
             ));
+            crate::latework::source(crate::latework::Source::Again);
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
         }
         notes
@@ -912,6 +925,7 @@ impl Dispatcher {
         };
         let (started, mut notes) = m.start_again(&self.channels, gm, &chids);
         for chid in started {
+            crate::latework::source(crate::latework::Source::Again);
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
         }
         notes
@@ -996,6 +1010,7 @@ impl Dispatcher {
             .map(|(b, e)| (b, e.saturating_sub(crate::devce::PRIVATE_AT).max(b)));
         let software_runs = self.channels.software_runs;
         let t0 = std::time::Instant::now();
+        crate::latework::begin_if_none();
         crate::dlock::take_spent();
         let tlb0 = gm.fb.exec_tlb_stats();
         let maps0 = gm.fb.vram_stats().map_or(0, |v| v.maps);
@@ -1008,6 +1023,10 @@ impl Dispatcher {
         let tlb1 = gm.fb.exec_tlb_stats();
         let maps = gm.fb.vram_stats().map_or(0, |v| v.maps) - maps0;
         let software = self.channels.software_runs != software_runs;
+        // A ring that ran nothing here counts for the card when its channel has a host twin.
+        let on_host = !software
+            && self.mirror.as_ref().is_some_and(|m| m.is_mirrored(chid) || m.is_shadow(&self.channels, chid));
+        self.late.end(!on_host, spent);
         // The device lock's tags and work table (dlock.rs): what a channel's doorbell cost,
         // with a software run's translations and CPU copies apart.
         let kind = if software { "software" } else { "host" };
@@ -1099,6 +1118,7 @@ impl Dispatcher {
         let off = self.dstate.rc.disabled_chids(&self.channels);
         if off.contains(&chid) && !self.channels.channel(chid).is_some_and(|c| c.mirrored) {
             self.dstate.rc.held.insert(chid);
+            found(Late::Held, 1);
             return vec![format!(
                 "doorbell chid {chid}: scheduling disabled by the guest; held until enabled (rc.rs) [guest channel]"
             )];
@@ -1110,11 +1130,13 @@ impl Dispatcher {
             .deferred_context
             .target_submission_blocked(&self.channels, chid)
         {
+            found(Late::Held, 1);
             return vec![format!(
                 "deferred target chid {chid}: submission held until context promotion"
             )];
         }
         if let Some(notes) = self.root_hold(chid) {
+            found(Late::Held, 1);
             return notes;
         }
         let Some(m) = self.mirror.as_mut() else {
@@ -1220,6 +1242,7 @@ impl Dispatcher {
         // channel, the host GSP's context promotion) reads what the guest wrote to VRAM.
         gm.fb.flush();
         let fresh = !m.is_mirrored(chid);
+        found(Late::Build, u64::from(fresh));
         match m.ensure_channel(&self.channels, gm, chid) {
             Ok((_, n)) => {
                 notes.extend(n);

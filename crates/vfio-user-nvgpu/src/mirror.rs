@@ -58,6 +58,7 @@ use crate::guestmem::GuestMemory;
 use crate::hostmem::{HostMemory, HostUserd, OsEvent};
 use crate::intr::IntrShared;
 use crate::invalidate::Invalidator;
+use crate::latework::{found, Late};
 use crate::profile::submission_timeline::{Ids, Source, Span, Stage};
 use crate::ver::common as v;
 
@@ -2717,6 +2718,12 @@ pub struct Mirror {
     build_stats: crate::mbuild::BuildStats,
     next_build: u64,
     committed: Vec<(u32, u32)>,
+    /// What followed the page-table changes a doorbell found unnamed (latework.rs), and how
+    /// many there were (the first few are logged).
+    unnamed: crate::latework::Unnamed,
+    unnamed_logged: u64,
+    /// Trapped GPPut stores that waited for plans ([`Self::plans_barrier`]).
+    gp_put_held: u64,
     /// `CARAXES_ALLOC_LAZY=1` (lazy.rs, docs/caraxes/alloc-path.md): a guest MMU invalidate
     /// defers its plan to the next shadow doorbell or channel creation.
     lazy: crate::lazy::LazyPlans,
@@ -2902,6 +2909,9 @@ impl Mirror {
             build_stats: Default::default(),
             next_build: 0,
             committed: Vec::new(),
+            unnamed: Default::default(),
+            unnamed_logged: 0,
+            gp_put_held: 0,
             lazy: match crate::lazy::LazyPlans::from_env() {
                 Ok(l) => {
                     if l.enabled() {
@@ -3214,9 +3224,14 @@ impl Mirror {
         gm: &mut GpuMem,
         root: Option<u64>,
     ) -> Vec<String> {
+        self.resync(reg, gm, root).notes
+    }
+
+    /// [`Self::shadow_resync`], and what it submitted.
+    fn resync(&mut self, reg: &Registry, gm: &mut GpuMem, root: Option<u64>) -> Resync {
         let (base, end, reservation) = (self.base, self.leaf_end(), self.reservation);
         let descs = self.descs();
-        let mut out = Vec::new();
+        let mut out = Resync::default();
         // The guest's page-table writes through the BAR2 memfd reach the walks first
         // (bar2-memfd.md §3 rule 2): a guest that updates its tables through BAR2 and
         // invalidates in a pushbuffer (the Windows KMD's paging channel, or a MEM_OP a
@@ -3231,7 +3246,9 @@ impl Mirror {
         // The exclusions follow the guest's live channels (`exclusions_of`).
         let roots: Vec<u64> = self.shadows.keys().copied().filter(|r| root.is_none_or(|x| x == *r)).collect();
         for r in &roots {
-            out.extend(self.refresh_exclusions(reg, *r, gm.fb).0);
+            let (notes, changed) = self.refresh_exclusions(reg, *r, gm.fb);
+            out.notes.extend(notes);
+            out.set_b += u64::from(changed);
         }
         for (r, sp) in self.shadows.iter_mut() {
             if root.is_some_and(|x| x != *r) {
@@ -3242,6 +3259,7 @@ impl Mirror {
                     .plan(gm.fb, gm.sys, base, end, reservation, &sp.exclude, &descs)
             {
                 if !plan.is_empty() {
+                    out.plans += u64::from(plan.maps());
                     self.worker.submit(Job::Apply(plan, Instant::now()));
                 }
             }
@@ -3251,10 +3269,11 @@ impl Mirror {
         // changes, and the root is planned again with it (run P19).
         for r in roots {
             let (notes, changed) = self.refresh_exclusions(reg, r, gm.fb);
-            out.extend(notes);
+            out.notes.extend(notes);
             let Some(sp) = self.shadows.get_mut(&r).filter(|_| changed) else {
                 continue;
             };
+            out.set_b += 1;
             if let Some(plan) =
                 sp.front
                     .plan(gm.fb, gm.sys, base, end, reservation, &sp.exclude, &descs)
@@ -3264,7 +3283,6 @@ impl Mirror {
                 }
             }
         }
-        out.append(&mut Vec::new());
         out
     }
 
@@ -3280,6 +3298,7 @@ impl Mirror {
         pdb: Option<u64>,
     ) -> Vec<String> {
         self.tables_synced = true;
+        self.unnamed.invalidated(pdb);
         let notes = self.shadow_invalidated_synced(reg, gm, pdb);
         // A deferred plan is made later, after its own compare.
         self.tables_synced = false;
@@ -3418,6 +3437,7 @@ impl Mirror {
         let t0 = Instant::now();
         let mut notes = Vec::new();
         for r in &roots {
+            self.unnamed.invalidated(Some(*r));
             notes.extend(self.shadow_resync(reg, gm, Some(*r)));
         }
         let targets = self.worker.targets(&roots.iter().copied().collect::<Vec<_>>());
@@ -3491,6 +3511,7 @@ impl Mirror {
     /// deferred and wait until the worker applied every plan of shadow root `root` (`None`:
     /// every plan; a channel without a shadow root, or a store that hits several roots).
     pub fn plans_barrier(&mut self, reg: &Registry, gm: &mut GpuMem, root: Option<u64>) -> Vec<String> {
+        self.gp_put_held += 1;
         let notes = self.flush_lazy(reg, gm);
         match root {
             Some(r) => self.worker.wait_root(r),
@@ -3925,6 +3946,7 @@ impl Mirror {
             .map(|(r, _)| *r)
             .collect();
         for r in empty {
+            self.unnamed.forget(r);
             if let Some(sp) = self.shadows.remove(&r) {
                 // Freed by the worker in bounded batches, after everything queued before.
                 // Until then the host maps every leaf of the root (bar1-pool.md §14).
@@ -3992,6 +4014,7 @@ impl Mirror {
             return replacement_notes;
         }
         if self.channels.get(&chid).is_some_and(|hc| !hc.context_ready) && submit {
+            found(Late::Held, 1);
             return vec![format!("shadow: chid {chid} held until deferred context promotion")];
         }
         use crate::launch::{mark, Step};
@@ -4003,9 +4026,11 @@ impl Mirror {
         // CARAXES_ALLOC_LAZY: the invalidates deferred since the last doorbell are planned
         // here, before the barrier below or the creation's own wait.
         let mut lazy_notes = replacement_notes;
+        found(Late::Deferred, self.lazy.pending_invalidates());
         lazy_notes.extend(self.flush_lazy(reg, gm));
         // Its mirror build in flight (execution.md §9.2): the doorbell joins the held ring.
         if self.builds.contains_key(&chid) {
+            found(Late::Build, 1);
             let mut notes = lazy_notes;
             notes.extend(ahead_line);
             notes.extend(self.build_doorbell(reg, gm, chid));
@@ -4024,7 +4049,7 @@ impl Mirror {
                 let _plan = Span::new_with_ids(Stage::ShadowPlan, Source::Mirror, || Ids {
                     chid: Some(chid), generation: self.channels.get(&chid).map(|hc| hc.generation),
                 });
-                notes.extend(self.shadow_resync(reg, gm, root));
+                notes.extend(self.resync_at_doorbell(reg, gm, chid, root));
             }
             mark(Step::Plan);
             if !submit {
@@ -4051,6 +4076,8 @@ impl Mirror {
                 doorbells: 1,
             };
             if !crate::ringgate::ready(&ring, &self.worker.progress, &self.ring_gate) {
+                let applied = self.worker.progress.is_done(&ring.target);
+                found(if applied { Late::Held } else { Late::Unapplied }, 1);
                 self.ring_stats.held += 1;
                 match self.held_rings.get_mut(&chid) {
                     Some(h) => {
@@ -4083,7 +4110,47 @@ impl Mirror {
             return vec![format!("shadow: chid {chid} not recorded")];
         };
         drop(ahead_line);
+        found(Late::Build, 1);
         self.shadow_build(reg, gm, chid, ch, submit, lazy_notes)
+    }
+
+    /// The look at the tables before a ring of the built channel `chid`: what it finds, no
+    /// invalidate had named (latework.rs; the deferred ones were planned just before).
+    fn resync_at_doorbell(&mut self, reg: &Registry, gm: &mut GpuMem, chid: u32, root: Option<u64>) -> Vec<String> {
+        const LOG_FIRST: u64 = 8;
+        if let Some(r) = root {
+            self.unnamed.rung(r);
+        }
+        let r = self.resync(reg, gm, root);
+        found(Late::SetB, r.set_b);
+        // A plan after a change of set B re-plans the root, whatever the guest's tables did.
+        if r.plans == 0 || r.set_b > 0 {
+            return r.notes;
+        }
+        found(Late::Unnamed, r.plans);
+        if let Some(root) = root {
+            self.unnamed.found(root);
+        }
+        let mut notes = r.notes;
+        self.unnamed_logged += 1;
+        if self.unnamed_logged <= LOG_FIRST {
+            notes.push(format!(
+                "late work: at {} chid {chid}'s doorbell found page-table changes of root {:#x} that no invalidate had named",
+                crate::untrapped::wall(),
+                root.unwrap_or(0)
+            ));
+            eprintln!("vfio-user-nvgpu: {}", notes.last().expect("just pushed"));
+        }
+        notes
+    }
+
+    /// The parts of the "late work" line that are counted here.
+    pub fn late_work(&self) -> crate::latework::Beside<'_> {
+        crate::latework::Beside {
+            early: self.stats.early_doorbells,
+            gp_put_held: self.gp_put_held,
+            unnamed: &self.unnamed,
+        }
     }
 
     /// A held ring left the gate (`complete_held_rings`, or a later doorbell covered it).
@@ -4236,6 +4303,7 @@ impl Mirror {
             chid: Some(chid), generation: self.channels.get(&chid).map(|hc| hc.generation),
         });
         if self.channels.get(&chid).is_some_and(|hc| hc.cleanup_quarantined || self.gfxp_quarantined(hc.tsg)) {
+            found(Late::Held, 1);
             return vec![format!("shadow: chid {chid} held: owned GFXP cleanup is quarantined")];
         }
         use crate::launch::{mark, Step};
@@ -4245,6 +4313,7 @@ impl Mirror {
             gm.fb.flush();
         }
         mark(Step::Flush);
+        found(Late::Userd, u64::from(self.channels.get(&chid).is_some_and(|hc| hc.userd.is_some())));
         {
             let publish = Span::new(Stage::UserdPublish, Source::Mirror, _handler.ids());
             let enabled = self.channels.get(&chid).is_some_and(|hc| hc.gr_capture.is_some());
@@ -8681,6 +8750,16 @@ impl Mirror {
             + "; "
             + &EVENT_ARMS.line()
     }
+}
+
+/// What a re-sync of the shadows did ([`Mirror::resync`]).
+#[derive(Default)]
+struct Resync {
+    notes: Vec<String>,
+    /// Plans submitted that change mappings.
+    plans: u64,
+    /// Roots whose set B changed.
+    set_b: u64,
 }
 
 /// Work for the shadow worker, applied in submission order.

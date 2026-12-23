@@ -144,6 +144,11 @@ impl LazyPlans {
         !self.pending.is_empty()
     }
 
+    /// How many invalidates wait to be planned.
+    pub fn pending_invalidates(&self) -> u64 {
+        self.pending.invalidates
+    }
+
     /// Whether a deferred invalidate names shadow root `root` (or every root).
     pub fn is_pending_for(&self, root: u64) -> bool {
         !self.pending.is_empty() && (self.pending.all || self.pending.roots.contains(&root))

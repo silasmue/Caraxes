@@ -1177,7 +1177,12 @@ pub struct Plan {
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.units.is_empty() && self.notes.is_empty() && self.sparse.is_none()
+        !self.maps() && self.notes.is_empty()
+    }
+
+    /// Whether it changes mappings, not only notes.
+    pub fn maps(&self) -> bool {
+        !self.units.is_empty() || self.sparse.is_some()
     }
 }
 

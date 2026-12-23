@@ -177,9 +177,10 @@ On a card with usable virtual functions the hardware can take over these four; t
 ## How it is measured
 
 - **Host CPU per VM**, in cores, beside every benchmark. Goal: the 0.03 of VirtIO in the CUDA suite.
-- **Late work:** what a doorbell still finds, counted apart: changes no invalidate had named, plans not
-  yet applied, changed BAR1 or BAR2 bytes, builds, held rings. All must be 0 before a route skips the
-  work. Not built.
+- **Late work:** what a doorbell still finds, counted by kind
+  ([launch-path.md](launch-path.md#8-late-work-at-a-doorbell)): changes no invalidate had named, plans
+  not yet applied, changed BAR1 or BAR2 bytes, builds, held rings. A kind must be 0 on every guest
+  before a route skips its look. Built on 2026-12-23, no numbers yet.
 - **64 MiB allocated, used and freed:** under 0.5 ms (3.0 to 3.8 ms on 2026-12-23, natively 0.17).
   - An estimated 1.1 ms does not depend on the size: waiting for the device and the host driver 570 us,
     comparing tables 260, trapped registers 240. Own page tables alone do not remove it.
