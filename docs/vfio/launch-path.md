@@ -332,18 +332,19 @@ Built on 2026-12-23 (`latework.rs`), always on, not measured yet. The
 nothing is left to do. This line shows how far a guest is from it. It is in the exit summary and in the
 live state dump (`echo state > <state dir>/device-ctl`), so a benchmark can take it before and after:
 
-`late work: looked_at=… guest=… poller=… again=… early=… gp_put_held=… software=…; clean=… compared=… late=… late_us=… other_us=…; found deferred=R/N …; compared bar2=R/N bar1=R/N; unnamed: named_after=… never_named=…`
+`late work: looked_at=… guest=… poller=… again=… early=… gp_put_held=… software=… repeated=…; clean=… compared=… late=… late_us=… other_us=…; found deferred=R/N …; compared bar2=R/N bar1=R/N tables=R/N; unnamed: named_after=… never_named=… open=…`
 
 | Field | Meaning |
 |---|---|
-| `looked_at` | rings of host channels that went through the device: the guest's (`guest`), submissions only the USERD poller found (`poller`), held rings the device repeated (`again`) |
+| `looked_at` | rings of host channels that went through the device: the guest's (`guest`), submissions only the USERD poller found (`poller`), rings the device starts itself for a channel switched on again or whose root is named again (`again`) |
 | `early` | rings that went to the card without a look; what they would have found is not known |
 | `gp_put_held` | trapped GPPut stores that planned or waited for page tables, so the ring after them found that work done |
 | `software` | rings of channels the device runs itself; they are in no other field |
-| `clean`, `compared`, `late` | `looked_at` split: nothing to do, only comparisons without a result, late work |
+| `repeated` | rings the poller or a software channel repeats for a submission that waits already; in no other field either |
+| `clean`, `compared`, `late` | `looked_at` split: nothing to do, only comparisons without a result, late work. With table pages in BAR2 every ring compares them (`tables`), so `clean` stays near 0 |
 | `late_us`, `other_us` | time from the dispatch to the end of the ring, for the late ones and the others; the memory hand-over before the dispatch is not in it |
 | `found` | per kind `rings/amount`, the kinds below |
-| `named_after`, `never_named` | what followed an `unnamed` change: an invalidate of the root, or the root's next ring without one |
+| `named_after`, `never_named`, `open` | what followed an `unnamed` change: an invalidate of the root; a ring more than 100 ms later, or the root's end, without one; nothing yet |
 
 | Kind | Late work | Target item |
 |---|---|---|
@@ -355,11 +356,15 @@ live state dump (`echo state > <state dir>/device-ctl`), so a benchmark can take
 | `bar1` | pages of BAR1 replicas carried home | 2 |
 | `build` | the host channel was built, or its build was under way | 3 |
 | `userd` | the submission was copied into the private USERD | 4 |
-| `held` | the ring was held for another reason: a page move, a disabled or quarantined channel, a changed root | 5 |
+| `held` | the ring was held for another reason: a page move, a disabled or quarantined channel, a changed root (item 5), a context the guest has not promoted yet (item 3) | 5, 3 |
 
-`never_named` is the number that decides item 1. A guest that writes tables and rings before it
-invalidates only makes `named_after` grow; one that never invalidates relies on the look at the
-doorbell, and every route without that look would run on old tables.
+`unnamed` decides item 1, and only 0 proves it, in a run whose every ring is looked at
+(`CARAXES_EARLY_RING=0`). The two fields after it are hints: a guest that writes tables and rings before
+it invalidates makes `named_after` grow, one that never invalidates `never_named`, but the invalidate
+that followed need not be the change's own.
+
+Not counted: a held ring forwarded later (its first look counted), and the looks when a channel group is
+switched on again or the pool moves a page.
 
 ## Default since 2026-09-29
 

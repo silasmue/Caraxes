@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use crate::fb::{FakeFb, FbLayout, Target};
 use crate::guestmem::GuestMemory;
+use crate::latework::{found, looked, Late, Look};
 
 pub const PAGE: u64 = 4096;
 const MIB: u64 = 1 << 20;
@@ -1927,6 +1928,8 @@ fn merge_read(fb: &mut FakeFb, g: u64, last: bool, area: Page, home: Page) -> bo
     let mut guard = fb.pool_mut();
     let pool = guard.as_mut().expect("on");
     pool.stats.replica_to_home += u64::from(!to_home.is_empty());
+    looked(Look::Bar1, 1);
+    found(Late::Bar1, u64::from(!to_home.is_empty()));
     pool.stats.replica_to_area += u64::from(!to_area.is_empty());
     pool.stats.replica_conflicts += conflicts;
     pool.stats.replica_home_reads += u64::from(read_home);
@@ -1981,6 +1984,8 @@ pub fn merge_to_home(fb: &mut FakeFb, gs: &[u64]) -> bool {
         pool.stats.ring_replicas += merged;
         pool.stats.ring_to_home += carried;
     }
+    looked(Look::Bar1, merged);
+    found(Late::Bar1, carried);
     if carried > 0 {
         fb.flush();
     }

@@ -241,6 +241,8 @@ fn unmark(st: &mut Inflight, root: u64) {
 pub struct Seqs {
     submitted: u64,
     last: BTreeMap<u64, u64>,
+    /// The last of a root's jobs that change its mappings.
+    plans: BTreeMap<u64, u64>,
 }
 
 impl Seqs {
@@ -260,9 +262,20 @@ impl Seqs {
         self.last.get(&root).copied().unwrap_or(0)
     }
 
+    /// Job `seq` of `root` changes its mappings.
+    pub fn note_plan(&mut self, root: u64, seq: u64) {
+        self.plans.insert(root, seq);
+    }
+
+    /// The last job for `root` that changes its mappings (0: none).
+    pub fn last_plan_of(&self, root: u64) -> u64 {
+        self.plans.get(&root).copied().unwrap_or(0)
+    }
+
     /// Drop the entries the worker has finished (they can no longer make anyone wait).
     pub fn forget_done(&mut self, done: u64) {
         self.last.retain(|_, s| *s > done);
+        self.plans.retain(|_, s| *s > done);
     }
 }
 

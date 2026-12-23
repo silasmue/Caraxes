@@ -3258,11 +3258,15 @@ impl Mirror {
         }
         // The exclusions follow the guest's live channels (`exclusions_of`).
         let roots: Vec<u64> = self.shadows.keys().copied().filter(|r| root.is_none_or(|x| x == *r)).collect();
+        let mut set_b: Vec<u64> = Vec::new();
         for r in &roots {
             let (notes, changed) = self.refresh_exclusions(reg, *r, gm.fb);
             out.notes.extend(notes);
-            out.set_b += u64::from(changed);
+            if changed {
+                set_b.push(*r);
+            }
         }
+        out.set_b = set_b.len() as u64;
         for (r, sp) in self.shadows.iter_mut() {
             if root.is_some_and(|x| x != *r) {
                 continue;
@@ -3272,7 +3276,7 @@ impl Mirror {
                     .plan(gm.fb, gm.sys, base, end, reservation, &sp.exclude, &descs)
             {
                 if !plan.is_empty() {
-                    out.plans += u64::from(plan.maps());
+                    out.plans += u64::from(plan.maps() && !set_b.contains(r));
                     self.worker.submit(Job::Apply(plan, Instant::now()));
                 }
             }
@@ -4082,6 +4086,8 @@ impl Mirror {
                 notes.push(format!("shadow: chid {chid} context already prepared; no submission"));
                 return notes;
             }
+            // Copied by `ring_now`, here or once the ring is no longer held.
+            found(Late::Userd, u64::from(self.channels.get(&chid).is_some_and(|hc| hc.userd.is_some())));
             // Ordering: the doorbell is forwarded only after the worker applied every plan
             // submitted so far for this root (the mirror is consistent for it; a held
             // invalidate of this root still in flight is among them, invgate.rs) and no hold
@@ -4097,8 +4103,14 @@ impl Mirror {
                 doorbells: 1,
             };
             if !crate::ringgate::ready(&ring, &self.worker.progress, &self.ring_gate) {
-                let applied = self.worker.progress.is_done(&ring.target);
-                found(if applied { Late::Held } else { Late::Unapplied }, 1);
+                // Its plans, or something else: a page move that holds the root, another job.
+                let plans = root.map_or_else(
+                    || ring.target.clone(),
+                    |r| crate::invgate::Target::Roots(vec![(r, self.worker.seqs.last_plan_of(r))]),
+                );
+                let planned = self.worker.progress.is_done(&plans);
+                found(Late::Unapplied, u64::from(!planned));
+                found(Late::Held, u64::from(planned || root.is_some_and(|r| self.ring_gate.held(r))));
                 self.ring_stats.held += 1;
                 match self.held_rings.get_mut(&chid) {
                     Some(h) => {
@@ -4138,31 +4150,41 @@ impl Mirror {
     /// The look at the tables before a ring of the built channel `chid`: what it finds, no
     /// invalidate had named (latework.rs; the deferred ones were planned just before).
     fn resync_at_doorbell(&mut self, reg: &Registry, gm: &mut GpuMem, chid: u32, root: Option<u64>) -> Vec<String> {
-        const LOG_FIRST: u64 = 8;
         if let Some(r) = root {
-            self.unnamed.rung(r);
+            self.unnamed.rung(r, Instant::now());
         }
         let r = self.resync(reg, gm, root);
         found(Late::SetB, r.set_b);
-        // A plan after a change of set B re-plans the root, whatever the guest's tables did.
-        if r.plans == 0 || r.set_b > 0 {
-            return r.notes;
-        }
-        found(Late::Unnamed, r.plans);
-        if let Some(root) = root {
-            self.unnamed.found(root);
-        }
         let mut notes = r.notes;
+        notes.extend(self.note_unnamed(chid, root, r.plans));
+        notes
+    }
+
+    /// `chid`'s doorbell planned `plans` changes of its root's tables that no invalidate named.
+    fn note_unnamed(&mut self, chid: u32, root: Option<u64>, plans: u64) -> Option<String> {
+        const LOG_FIRST: u64 = 8;
+        if plans == 0 {
+            return None;
+        }
+        found(Late::Unnamed, plans);
+        if let Some(root) = root {
+            self.unnamed.found(root, Instant::now());
+        }
         self.unnamed_logged += 1;
-        if self.unnamed_logged <= LOG_FIRST {
-            notes.push(format!(
+        (self.unnamed_logged <= LOG_FIRST).then(|| {
+            let line = format!(
                 "late work: at {} chid {chid}'s doorbell found page-table changes of root {:#x} that no invalidate had named",
                 crate::untrapped::wall(),
                 root.unwrap_or(0)
-            ));
-            eprintln!("vfio-user-nvgpu: {}", notes.last().expect("just pushed"));
-        }
-        notes
+            );
+            eprintln!("vfio-user-nvgpu: {line}");
+            line
+        })
+    }
+
+    /// Whether a doorbell of `chid` waits here already, for its build or its root's jobs.
+    pub fn ring_waits(&self, chid: u32) -> bool {
+        self.held_rings.contains_key(&chid) || self.builds.contains_key(&chid)
     }
 
     /// The parts of the "late work" line that are counted here.
@@ -4334,7 +4356,6 @@ impl Mirror {
             gm.fb.flush();
         }
         mark(Step::Flush);
-        found(Late::Userd, u64::from(self.channels.get(&chid).is_some_and(|hc| hc.userd.is_some())));
         {
             let publish = Span::new(Stage::UserdPublish, Source::Mirror, _handler.ids());
             let enabled = self.channels.get(&chid).is_some_and(|hc| hc.gr_capture.is_some());
@@ -4528,6 +4549,7 @@ impl Mirror {
         }
         // The owned-GFXP slot VA window is never mirrored (gfxpslot.rs).
         .with_slot_window(self.slots.as_ref().map(|s| s.va_window()));
+        let mirrored = self.shadows.contains_key(&root);
         if let std::collections::btree_map::Entry::Vacant(slot) = self.shadows.entry(root) {
             let t0 = Instant::now();
             match crate::shadow::ShadowVas::new(&mut h, self.map_budget.clone(), &layout) {
@@ -4580,6 +4602,10 @@ impl Mirror {
         phase("VAS", &mut phases);
         let leaf_end = self.leaf_end();
         let sp = self.shadows.get_mut(&root).expect("built");
+        // A root another channel built already: what this ring finds changed is late work, as
+        // at a built channel's.
+        let set_b = mirrored && sp.exclude != new_b;
+        found(Late::SetB, u64::from(set_b));
         sp.exclude = new_b;
         sp.exclude_gen = crate::ptcache::fresh_generation();
         sp.set_b_stamp = None;
@@ -4610,7 +4636,9 @@ impl Mirror {
             crate::dlock::tag(|| format!("build chid {chid} walk {} ms", planned.as_millis()));
         }
         if let Some(plan) = plan {
+            let unnamed = u64::from(mirrored && !set_b && plan.maps());
             self.worker.submit(Job::Apply(plan, Instant::now()));
+            notes.extend(self.note_unnamed(chid, Some(root), unnamed));
         }
         // Diagnostics only (`CARAXES_SHADOW_CHANNEL_DIAG=1`): the coverage query waits for
         // the worker.
@@ -4921,7 +4949,7 @@ impl Mirror {
         else {
             return Vec::new();
         };
-        let mut notes = self.shadow_resync(reg, gm, Some(root));
+        let mut notes = self.resync_at_doorbell(reg, gm, chid, Some(root));
         // A zero here is the host RM's clear, not a store: the guest cannot wrap its GPPut
         // back to 0 while nothing it submitted is fetched (GPGet stays 0).
         let put = put_at.and_then(|at| gm.read_u32(at)).filter(|p| *p != 0);
@@ -8777,7 +8805,8 @@ impl Mirror {
 #[derive(Default)]
 struct Resync {
     notes: Vec<String>,
-    /// Plans submitted that change mappings.
+    /// Plans submitted that change mappings because the guest's tables did: a root whose set B
+    /// changed is planned again whatever they did.
     plans: u64,
     /// Roots whose set B changed.
     set_b: u64,
@@ -9119,6 +9148,9 @@ impl ShadowWorker {
             }
         }
         let seq = self.seqs.next(root);
+        if matches!(job, Job::Create(..) | Job::Apply(..)) {
+            self.seqs.note_plan(root, seq);
+        }
         if self.thread.is_some() {
             self.progress.begin(seq, root);
         }

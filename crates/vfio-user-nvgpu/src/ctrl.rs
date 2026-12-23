@@ -804,11 +804,19 @@ impl Dispatcher {
                 .as_mut()
                 .is_some_and(|m| m.userd_pending(&self.channels, gm, chid));
             if pending {
-                crate::latework::source(crate::latework::Source::Poller);
+                crate::latework::source(self.poller_source(chid));
                 notes.extend(self.doorbell_chid(gm, chid, chid, false));
             }
         }
         notes
+    }
+
+    /// The late-work source of a ring the poller asks for: a submission that waits for its
+    /// build, its plans or an enable is found again at every poll (latework.rs).
+    fn poller_source(&self, chid: u32) -> crate::latework::Source {
+        use crate::latework::Source;
+        let waits = self.dstate.rc.held.contains(&chid) || self.mirror.as_ref().is_some_and(|m| m.ring_waits(chid));
+        if waits { Source::Repeat } else { Source::Poller }
     }
 
     pub fn poll_shadow_userds(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
@@ -819,7 +827,7 @@ impl Dispatcher {
             .unwrap_or_default();
         let mut notes = Vec::new();
         for chid in pending {
-            crate::latework::source(crate::latework::Source::Poller);
+            crate::latework::source(self.poller_source(chid));
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
         }
         notes
@@ -910,6 +918,7 @@ impl Dispatcher {
             notes.push(format!(
                 "chid {chid}: enabled again, its held doorbell runs now [guest channel]"
             ));
+            crate::latework::begin();
             crate::latework::source(crate::latework::Source::Again);
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
         }
@@ -925,6 +934,7 @@ impl Dispatcher {
         };
         let (started, mut notes) = m.start_again(&self.channels, gm, &chids);
         for chid in started {
+            crate::latework::begin();
             crate::latework::source(crate::latework::Source::Again);
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
         }
@@ -1010,7 +1020,7 @@ impl Dispatcher {
             .map(|(b, e)| (b, e.saturating_sub(crate::devce::PRIVATE_AT).max(b)));
         let software_runs = self.channels.software_runs;
         let t0 = std::time::Instant::now();
-        crate::latework::begin_if_none();
+        crate::latework::dispatch();
         crate::dlock::take_spent();
         let tlb0 = gm.fb.exec_tlb_stats();
         let maps0 = gm.fb.vram_stats().map_or(0, |v| v.maps);

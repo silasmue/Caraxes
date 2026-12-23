@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use crate::guestmem::GuestMemory;
+use crate::latework::{found, looked, Late, Look};
 
 const PAGE: u64 = 4096;
 const MIB: u64 = 1 << 20;
@@ -1995,6 +1996,8 @@ impl FakeFb {
         let tr = |pa: u64| table.map_or(pa, |t| t.translate(pa));
         let r = a.sync_pages(&mut *self.store, sys, &tr, keys);
         drop(pool);
+        looked(Look::Bar2, keys.len() as u64);
+        found(Late::Bar2, r.dirty.len() as u64);
         if !r.dirty.is_empty() {
             // The written-back bytes must reach VRAM before the doorbell is forwarded.
             self.store.flush();
@@ -2023,8 +2026,10 @@ impl FakeFb {
             epoch: self.table_epoch.get(),
             walked: &walked,
         };
-        let walks_before = a.stats.walks;
+        let (walks_before, compared_before) = (a.stats.walks, a.stats.compared);
         let r = a.sync_only(&mut *self.store, size, root, sys, &tr, None, &view);
+        looked(Look::Bar2, a.stats.compared - compared_before);
+        found(Late::Bar2, r.dirty.len() as u64);
         drop(walks);
         drop(pool);
         self.note_bar2_walks(walks_before);
@@ -2129,6 +2134,8 @@ impl FakeFb {
         };
         let walks_before = a.stats.walks;
         let r = a.sync_only(&mut *self.store, size, root, sys, &tr, Some(&keys), &view);
+        looked(Look::Tables, keys.len() as u64);
+        found(Late::Bar2, r.dirty.len() as u64);
         drop(walks);
         a.stats.table_syncs += 1;
         a.stats.table_key_lists_reused += reused;
