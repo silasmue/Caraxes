@@ -118,6 +118,8 @@ pub struct HoldStats {
     pub memop_held: u64,
     pub memop_total: Duration,
     pub memop_max: Duration,
+    /// Those whose channel waited on without the device lock.
+    pub memop_later: u64,
     /// Doorbells whose host channel had run ahead of them, and of those the ones that found
     /// plans pending (lazy or in the worker).
     pub ahead: u64,
@@ -136,8 +138,11 @@ impl HoldStats {
         self.held_max = self.held_max.max(d);
     }
 
-    pub fn note_memop_held(&mut self, d: Duration) {
+    /// A software TLB invalidate planned, and waited for under the device lock for `d` in
+    /// all; `applied`: the shadow was applied in that time.
+    pub fn note_memop_held(&mut self, d: Duration, applied: bool) {
         self.memop_held += 1;
+        self.memop_later += u64::from(!applied);
         self.memop_total += d;
         self.memop_max = self.memop_max.max(d);
     }
@@ -167,13 +172,14 @@ impl HoldStats {
 
     pub fn summary(&self) -> String {
         format!(
-            "untrapped GPPut: {} invalidate(s) held until applied ({} ms in total, longest {} us); {} software MEM_OP invalidate(s) of a shadow root held until applied ({} ms in total, longest {} us); {} doorbell(s) found the host channel ahead of them, {} of them with plans pending, {} with plans of the channel's own root pending (docs/caraxes/bar1-pool.md §9)",
+            "untrapped GPPut: {} invalidate(s) held until applied ({} ms in total, longest {} us); {} software MEM_OP invalidate(s) of a shadow root planned and waited for under the device lock ({} ms in total, longest {} us), {} of them applied later without it; {} doorbell(s) found the host channel ahead of them, {} of them with plans pending, {} with plans of the channel's own root pending (docs/caraxes/bar1-pool.md §9)",
             self.held,
             self.held_total.as_millis(),
             self.held_max.as_micros(),
             self.memop_held,
             self.memop_total.as_millis(),
             self.memop_max.as_micros(),
+            self.memop_later,
             self.ahead,
             self.ahead_pending,
             self.ahead_own_root
@@ -273,10 +279,10 @@ mod tests {
         s.note_held(Duration::from_micros(100));
         assert_eq!((s.held, s.held_max), (2, Duration::from_micros(300)));
         assert!(s.summary().contains("2 invalidate(s) held"));
-        s.note_memop_held(Duration::from_micros(3123));
+        s.note_memop_held(Duration::from_micros(3123), true);
         assert_eq!((s.memop_held, s.memop_max), (1, Duration::from_micros(3123)));
         assert!(s
             .summary()
-            .contains("1 software MEM_OP invalidate(s) of a shadow root held until applied (3 ms in total, longest 3123 us)"));
+            .contains("1 software MEM_OP invalidate(s) of a shadow root planned and waited for under the device lock (3 ms in total, longest 3123 us), 0 of them applied later without it"));
     }
 }

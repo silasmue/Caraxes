@@ -70,6 +70,6 @@ Scope: the host Xid 31 of Linux guest desktop-b at 21:20:24 (PyTorch ResNet-18, 
 
 - VM validation: convnet 60 s ×3, transformer, llama 1B plain, nvprobe short-kernel. Run it with `gspFeatures` bit 0 = 1, as tonight: that is what routes CUDA through UVM.
 - If bit 0 goes back to 0 (uvm-faults note, option 1), CUDA maps through RM again and this path idles. The hold stays correct for any UVM-mapped VA space.
-- If the lock holds show up next to Sunshine: stop the channel, release the lock, resume it once `Progress` reaches the plan.
+- Done 2026-12-23: a wait longer than 500 us runs without the device lock ([execution.md](../vfio/execution.md) §9.13).
 - The ran-ahead counter should treat dirty, unplanned table pages of the channel's root as pending.
 - Catalogue row in [isolation-and-xids.md](isolation-and-xids.md) after the validation.

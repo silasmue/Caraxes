@@ -392,6 +392,27 @@ pub fn l2_maintenance_line() -> String {
     )
 }
 
+/// A software channel waits for the shadow worker ([`Channel::shadow_wait`]).
+static SHADOW_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The `ce-slices` clock's thread, woken from its pause for such a channel.
+static SLICE_CLOCK: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// The calling thread is the `ce-slices` clock and pauses with `park_timeout`.
+pub fn set_slice_clock() {
+    let _ = SLICE_CLOCK.set(std::thread::current());
+}
+
+/// The shadow worker finished a job: a software channel that waits for one is looked at
+/// again by the slice clock, at once.
+pub fn shadow_job_done() {
+    if SHADOW_WAITS.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        request_ce_slice();
+        if let Some(t) = SLICE_CLOCK.get() {
+            t.unpark();
+        }
+    }
+}
+
 /// The pauses of the `ce-slices` clock between two passes, during which the accesses that wait
 /// for the device lock take it (Windows C81: the KMD's paging channel is the critical path of
 /// a context creation; a 1 ms pause after every 2 ms run idled a third of it).
@@ -643,6 +664,9 @@ pub struct Channel {
     /// The last run stopped at its budget ([`RUN_BUDGET`]) with entries left: the slice
     /// clock continues it at the same GPGet ([`Registry::blocked_software_channels`]).
     budget_stop: bool,
+    /// Stopped after a TLB invalidate until the shadow worker applied the roots it named
+    /// ([`Registry::doorbell_holding`]); `resume` is where the push goes on.
+    shadow_wait: Option<ShadowWait>,
     /// Fail-closed software execution for management channels whose deferred APIs are
     /// completed by the dispatcher through a prepared host context.
     deferred_management: bool,
@@ -673,6 +697,11 @@ pub struct RingSwitch {
 }
 
 impl Channel {
+    /// Stopped after a TLB invalidate until the shadow worker applied its roots.
+    pub fn waits_for_shadow(&self) -> bool {
+        self.shadow_wait.is_some()
+    }
+
     /// NVOS04_FLAGS_PRIVILEGED_CHANNEL, bit 5 in alloc_channel.h.
     pub fn privileged(&self) -> bool {
         self.alloc_flags & (1 << 5) != 0
@@ -2172,6 +2201,7 @@ impl Registry {
                     software_fb_range: None,
                     ce_slice: CE_SLICE,
                     budget_stop: false,
+                    shadow_wait: None,
                     deferred_management: false,
                     deferred: None,
                     sem_diag_seen: std::collections::BTreeSet::new(),
@@ -2813,8 +2843,9 @@ impl Registry {
     /// (docs/research/shadow-fault-race-2026-09-28.md). A `MEM_OP` TLB invalidate that names
     /// one of the `hold` roots (or every root) stops its channel right after the method;
     /// `on_invalidates` then gets every invalidate run so far (the dispatcher plans the
-    /// shadows it names and waits until the worker applied them), and only then do the
-    /// stopped channels continue. So nothing after such an invalidate in a push, above all
+    /// shadows it names), and only when the worker applied them do the stopped channels
+    /// continue: here, or on the slice clock when that takes longer
+    /// ([`Channel::shadow_wait`]). So nothing after such an invalidate in a push, above all
     /// the semaphore release nvidia-uvm waits for before it reports a mapping done, reaches
     /// the guest before the host mappings exist. Without `hold` this is `doorbell_except`
     /// followed by one `on_invalidates` call, as before.
@@ -2834,7 +2865,26 @@ impl Registry {
             let inv = std::mem::take(&mut self.tlb_invalidates);
             if !inv.is_empty() {
                 let _spent = crate::dlock::Spend::new(crate::dlock::Part::Invalidate);
-                notes.extend(on_invalidates(self, mem, &inv));
+                let (n, wait) = on_invalidates(self, mem, &inv);
+                notes.extend(n);
+                if let Some(w) = wait {
+                    if self.held_at_invalidate.is_empty() {
+                        w.wait();
+                    } else {
+                        // Not applied yet: the stopped channels go on when it is
+                        // ([`shadow_job_done`]), and the device lock is free meanwhile.
+                        for c in std::mem::take(&mut self.held_at_invalidate) {
+                            if let Some(ch) = self.channels.get_mut(&c) {
+                                ch.shadow_wait = Some(w.clone());
+                            }
+                        }
+                        SHADOW_WAITS.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if w.is_done() {
+                            shadow_job_done();
+                        }
+                        break;
+                    }
+                }
             }
             // The invalidates of every stopped channel were handed over above: continuing
             // them is safe from here on, also later through the held-doorbell replay
@@ -2900,6 +2950,14 @@ impl Registry {
         let ch = self.channels.get_mut(&chid).expect("checked");
         if ch.mirrored || ch.software_failed {
             return notes;
+        }
+        if let Some(w) = &ch.shadow_wait {
+            // Said before the look: a job done after it wakes the clock.
+            SHADOW_WAITS.store(true, std::sync::atomic::Ordering::SeqCst);
+            if !w.is_done() {
+                return notes;
+            }
+            ch.shadow_wait = None;
         }
         self.software_runs = self.software_runs.wrapping_add(1);
         ch.software_fb_range = self.software_fb_range;
@@ -4667,7 +4725,11 @@ enum Stop {
 
 /// What [`Registry::doorbell_holding`] hands the software executor's `MEM_OP` TLB
 /// invalidates to (the page directory each names, `None`: all); returns the trace notes.
-pub type OnInvalidates<'a> = dyn FnMut(&Registry, &mut GpuMem, &[Option<Target>]) -> Vec<String> + 'a;
+/// Returns the notes and, when the shadows are not applied yet, what to wait for.
+pub type OnInvalidates<'a> =
+    dyn FnMut(&Registry, &mut GpuMem, &[Option<Target>]) -> (Vec<String>, Option<ShadowWait>) + 'a;
+/// The shadow worker's jobs a stopped channel waits for.
+pub type ShadowWait = std::sync::Arc<crate::invgate::Waiter>;
 
 /// The notes one pushbuffer segment leaves: a segment may hold two million methods.
 const MAX_SEGMENT_NOTES: usize = 4096;
@@ -5122,7 +5184,7 @@ mod tests {
                         mem.sys.read_u32(0x4000_1010),
                         reg.channel(9).unwrap().gp_get,
                     ));
-                    vec!["shadow applied".to_string()]
+                    (vec!["shadow applied".to_string()], None)
                 },
             )
             .join("\n")
@@ -5152,6 +5214,71 @@ mod tests {
         assert!(reg.blocked_software_channels().is_empty());
         assert!(reg.tlb_invalidates.is_empty());
         assert!(reg.memop_hold.is_none());
+    }
+
+    /// A shadow that takes longer: the doorbell returns without the release, further
+    /// doorbells run nothing, and the first run after the worker's job continues the push.
+    #[test]
+    fn a_channel_waits_for_a_slow_shadow_without_blocking_the_doorbell() {
+        let mut pb = memop_invalidate(Some(0x1_0000));
+        pb.extend(release(0x1000_9000, 1));
+        let (mut fb, sys, path, mut reg) = software_fixture("memop-slow", &pb);
+        let mut mem = GpuMem { fb: &mut fb, sys: &sys };
+        let progress = std::sync::Arc::new(crate::invgate::Progress::default());
+        progress.begin(7, 0x1_0000);
+        let off = std::collections::BTreeSet::new();
+        let hold = Some(std::collections::BTreeSet::from([0x1_0000u64]));
+        let mut asked = 0;
+        for _ in 0..3 {
+            reg.doorbell_holding(&mut mem, 9, &off, hold.clone(), &mut |_, _, _| {
+                asked += 1;
+                let target = crate::invgate::Target::Roots(vec![(0x1_0000, 7)]);
+                (Vec::new(), Some(crate::invgate::Waiter::new(progress.clone(), target)))
+            });
+            assert_eq!(sys.read_u32(0x4000_1000), Some(0));
+            assert_eq!(reg.blocked_software_channels(), vec![9]);
+            assert_eq!(progress.urgent_roots(), vec![0x1_0000]);
+        }
+        assert_eq!(asked, 1, "the invalidate is handed over once");
+        progress.finish(7);
+        reg.doorbell_holding(&mut mem, 9, &off, hold, &mut |_, _, _| unreachable!());
+        assert_eq!(sys.read_u32(0x4000_1000), Some(1));
+        assert!(reg.blocked_software_channels().is_empty());
+        assert!(progress.urgent_roots().is_empty());
+        std::fs::remove_file(path).ok();
+    }
+
+    /// Neither the replay nor a doorbell of the guest loses a channel that still waits: with
+    /// it lost, the guest waits for its paging channel until it resets the adapter.
+    #[test]
+    fn a_channel_that_waits_for_the_shadow_stays_on_the_replay_list() {
+        let mut pb = memop_invalidate(Some(0x1_0000));
+        pb.extend(release(0x1000_9000, 1));
+        let (mut fb, sys, path, reg) = software_fixture("memop-replay", &pb);
+        let mut mem = GpuMem { fb: &mut fb, sys: &sys };
+        let f = crate::fixture::rtx2070();
+        let mut d = crate::ctrl::Dispatcher::new(f.chip.data(), &f.identity(4 << 30), None);
+        d.channels = reg;
+        let progress = std::sync::Arc::new(crate::invgate::Progress::default());
+        progress.begin(7, 0x1_0000);
+        let hold = Some(std::collections::BTreeSet::from([0x1_0000u64]));
+        d.channels.doorbell_holding(&mut mem, 9, &Default::default(), hold, &mut |_, _, _| {
+            let target = crate::invgate::Target::Roots(vec![(0x1_0000, 7)]);
+            (Vec::new(), Some(crate::invgate::Waiter::new(progress.clone(), target)))
+        });
+        d.dstate.rc.held.insert(9);
+        for _ in 0..2 {
+            d.replay_held(&mut mem);
+            assert!(d.dstate.rc.held.contains(&9), "after a replay");
+            d.doorbell(&mut mem, 9);
+            assert!(d.dstate.rc.held.contains(&9), "after a doorbell");
+            assert_eq!(sys.read_u32(0x4000_1000), Some(0));
+        }
+        progress.finish(7);
+        d.replay_held(&mut mem);
+        assert_eq!(sys.read_u32(0x4000_1000), Some(1));
+        assert!(d.dstate.rc.held.is_empty());
+        std::fs::remove_file(path).ok();
     }
 
     /// The order before the fix, still the order without a hold: the release is in guest

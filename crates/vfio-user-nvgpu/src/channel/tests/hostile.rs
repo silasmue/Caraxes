@@ -220,7 +220,7 @@ fn random_rings_run_without_a_panic() {
                 token,
                 &std::collections::BTreeSet::new(),
                 hold.clone(),
-                &mut |_, _, _| Vec::new(),
+                &mut |_, _, _| (Vec::new(), None),
             );
             assert!(notes.len() < 200_000, "{}", notes.len());
             ran += 1;

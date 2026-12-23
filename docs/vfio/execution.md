@@ -748,3 +748,25 @@ clock's per-tick work takes the display engine's lock and never D.
 - The management channel still waits for the build, as it would wait for the card; D is free for
   the executor, the display and the guest's other accesses meanwhile.
 
+### 9.13 A software invalidate waits for the shadow off the lock (2026-12-23)
+
+- A software channel stops after a `MEM_OP` TLB invalidate that names a shadow root until the
+  worker applied that root ([shadow-fault-race](../research/shadow-fault-race-2026-09-28.md)). The
+  wait ran under D without a bound. While 3DMark loads, one plan holds up to 16,384 mappings and
+  takes up to 1.63 s; a Time Spy run spent 28.4 s of D in this wait.
+- Now the wait under D is at most 500 us (`MEMOP_WAIT`, mirror.rs). A plan that takes longer
+  leaves the channel stopped with an `invgate::Waiter` (`Channel::shadow_wait`), which keeps its
+  roots urgent for the worker. The worker wakes the slice clock after each job
+  (`channel::shadow_job_done`), and the clock continues the channel once its waiter is done.
+- The channel's order does not change: nothing after the invalidate runs, and no semaphore is
+  released, before the mappings exist. Other channels, RPCs and the display go on meanwhile.
+- Counted: the summary's "software MEM_OP invalidate(s)" line says how many were applied without
+  the lock.
+- A waiting channel stays on the replay list (`rc.held`) whoever looks at it: a replay or a guest
+  doorbell that finds it still waiting puts it back. The first version lost it there, and the
+  Windows KMD reset the adapter every 48 s because its paging channel never went on.
+- Measured (Windows, 3DMark Steel Nomad and Time Spy in one session): 10,093 of 62,169 such
+  invalidates went on without the lock; the longest hold of D fell from 1630 ms to 100 ms. The
+  scores did not change (Time Spy graphics 7,317 before, 7,334 after): it is loading that gains.
+- Tests: `a_channel_waits_for_a_slow_shadow_without_blocking_the_doorbell`,
+  `a_channel_that_waits_for_the_shadow_stays_on_the_replay_list`.

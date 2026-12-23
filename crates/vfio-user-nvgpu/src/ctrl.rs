@@ -1028,6 +1028,11 @@ impl Dispatcher {
         }
         crate::dlock::work("doorbell", kind.to_string(), spent);
         if !software {
+            // Nothing ran because the channel still waits for the shadow worker: the replay
+            // continues it (it took the channel out of `held` for this call).
+            if self.channels.channel(chid).is_some_and(|c| c.waits_for_shadow()) {
+                self.dstate.rc.held.insert(chid);
+            }
             return notes;
         }
         // All software routes (including blocked peers retried by Registry) publish
@@ -1190,8 +1195,9 @@ impl Dispatcher {
                         inv.len()
                     )];
                     notes.extend(l2);
-                    notes.extend(m.software_invalidated(reg, gm, inv));
-                    notes
+                    let (n, wait) = m.software_invalidated(reg, gm, inv);
+                    notes.extend(n);
+                    (notes, wait)
                 },
             );
             if let Some(why) = why {

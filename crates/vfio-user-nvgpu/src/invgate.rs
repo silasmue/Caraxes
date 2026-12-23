@@ -80,7 +80,7 @@ impl Inflight {
 /// flight. A job is begun when it is submitted (the server thread) and finished when the
 /// worker applied it; the worker may apply another root's job before an older one (an
 /// urgent root first), so "done" is per job, not a single counter.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Progress {
     st: Mutex<Inflight>,
     cv: Condvar,
@@ -184,6 +184,45 @@ impl Progress {
     /// The roots with a waiter now.
     pub fn urgent_roots(&self) -> Vec<u64> {
         self.st.lock().unwrap().urgent.keys().copied().collect()
+    }
+}
+
+/// A waiter that does not block: a software channel stopped after a TLB invalidate
+/// (channel.rs `doorbell_holding`). Its roots are urgent while it lives.
+#[derive(Debug)]
+pub struct Waiter {
+    progress: Arc<Progress>,
+    target: Target,
+}
+
+impl Waiter {
+    pub fn new(progress: Arc<Progress>, target: Target) -> Arc<Self> {
+        for r in Inflight::roots(&target) {
+            progress.mark_urgent(r);
+        }
+        Arc::new(Waiter { progress, target })
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.progress.is_done(&self.target)
+    }
+
+    /// Block until it is done.
+    pub fn wait(&self) {
+        self.progress.wait(&self.target);
+    }
+
+    /// Block until it is done or `max` passed; whether it is done.
+    pub fn wait_at_most(&self, max: Duration) -> bool {
+        self.progress.wait_at_most(&self.target, max)
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        for r in Inflight::roots(&self.target) {
+            self.progress.unmark_urgent(r);
+        }
     }
 }
 

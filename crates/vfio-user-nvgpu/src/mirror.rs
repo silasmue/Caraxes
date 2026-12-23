@@ -320,6 +320,9 @@ pub fn application_copy_channel(reg: &Registry, ch: &Channel, gr0: u32) -> bool 
 /// `NVA06F_CTRL_CMD_BIND` {engineType} (ctrla06f.h): a host channel needs an engine before
 /// `GPFIFO_SCHEDULE` (docs/caraxes/host-exec.md §1: NV_ERR_INVALID_STATE otherwise).
 const CMD_CHANNEL_BIND: u32 = 0xA06F_0104;
+/// How long a software channel's TLB invalidate waits for the shadow worker under the device
+/// lock. Most plans are done by then; the channel waits for the others without the lock.
+const MEMOP_WAIT: std::time::Duration = std::time::Duration::from_micros(500);
 
 /// The promoted context ranges `[va, va + size)` of a channel (GR set B, a falcon
 /// engine's context), which the shadow keeps out of the guest's set A. A global GR
@@ -3313,8 +3316,9 @@ impl Mirror {
 
     /// `MEM_OP` TLB invalidates the software executor ran (`inv`: the page directory each
     /// names; nvidia-uvm's page-table updates of a CUDA VA space end in one): plan every
-    /// shadow root they name now and wait until the worker applied it. The channel that ran
-    /// them is stopped right after the invalidate meanwhile (channel.rs `doorbell_holding`),
+    /// shadow root they name now and wait at most [`MEMOP_WAIT`] until the worker applied it.
+    /// The channel that ran them is stopped right after the invalidate until then, here or
+    /// with what is returned to wait for (channel.rs `doorbell_holding`),
     /// so UVM's semaphore release after the update reaches the guest only once the host
     /// mappings exist, and no host channel can run the guest's next work on an older shadow
     /// (docs/research/shadow-fault-race-2026-09-28.md). Before, nothing planned a root at
@@ -3325,31 +3329,35 @@ impl Mirror {
         reg: &Registry,
         gm: &mut GpuMem,
         inv: &[Option<Target>],
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Option<crate::channel::ShadowWait>) {
         let Some(held) = self.memop_hold_roots() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let roots = crate::untrapped::memop_roots(inv, &held);
         if roots.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let t0 = Instant::now();
         let mut notes = Vec::new();
         for r in &roots {
             notes.extend(self.shadow_resync(reg, gm, Some(*r)));
         }
-        for r in &roots {
-            self.worker.wait_root(*r);
-        }
+        let targets = self.worker.targets(&roots.iter().copied().collect::<Vec<_>>());
+        let wait = crate::invgate::Waiter::new(
+            self.worker.progress.clone(),
+            crate::invgate::Target::Roots(targets),
+        );
+        let applied = wait.wait_at_most(MEMOP_WAIT);
         let d = t0.elapsed();
-        self.hold.note_memop_held(d);
+        self.hold.note_memop_held(d, applied);
         notes.push(format!(
-            "shadow: {} software TLB invalidate(s) of shadow root(s) {} planned and applied in {} us before the channel continues [host]",
+            "shadow: {} software TLB invalidate(s) of shadow root(s) {} planned{} in {} us before the channel continues [host]",
             inv.len(),
             roots.iter().map(|r| format!("{r:#x}")).collect::<Vec<_>>().join(", "),
+            if applied { " and applied" } else { ", not yet applied" },
             d.as_micros()
         ));
-        notes
+        (notes, (!applied).then_some(wait))
     }
 
     /// The untrapped-GPPut counters (untrapped.rs), for the pool's per-context line.
@@ -8846,6 +8854,7 @@ impl ShadowWorker {
                         intr.note(l);
                     }
                     progress2.finish(seq);
+                    crate::channel::shadow_job_done();
                     // A held ring of this root may be ready now (ringgate.rs).
                     gate2.poke();
                 }
