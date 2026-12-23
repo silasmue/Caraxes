@@ -221,7 +221,7 @@ const LAUNCH_REMAP: u32 = 1 << 10;
 /// The subchannel the device binds its copy object to.
 const SUBCH: u32 = 4;
 
-fn hdr(method: u32, count: u32) -> u32 {
+pub(crate) fn hdr(method: u32, count: u32) -> u32 {
     (1 << 29) | (count << 16) | (SUBCH << 13) | (method >> 2)
 }
 
@@ -310,7 +310,7 @@ fn pte_vid(pa: u64) -> u64 {
     1 | ((pa >> 12) << 8) | (KIND_GENERIC << 56)
 }
 
-fn status_name(st: u32) -> String {
+pub(crate) fn status_name(st: u32) -> String {
     match nvrm_abi::status_name(st) {
         Some(n) => format!("{st:#x} {n}"),
         None => format!("{st:#x}"),

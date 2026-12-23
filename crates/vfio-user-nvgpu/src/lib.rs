@@ -70,6 +70,7 @@ pub mod mbuild;
 pub mod mirror;
 pub mod msgq;
 pub mod nvml;
+pub mod pageread;
 pub mod privilege;
 pub mod poll;
 pub mod preempt;

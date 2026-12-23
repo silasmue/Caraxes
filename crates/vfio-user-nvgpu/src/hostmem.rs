@@ -55,19 +55,20 @@ pub struct Window {
     pub len: usize,
 }
 
-/// One page of the device's own memory under an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`
+/// Pages of the device's own memory under an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`
 /// ([`HostMemory::device_page_object`]): the error notifier of a host mirror channel whose
 /// guest notifier the host cannot reach (one in guest VRAM). Without it the host RM's RC
 /// of that channel fails to write any notifier ("krcErrorWriteNotifier ... Requested
 /// object not found", 2026-09-28) and the guest learns of the RC only by a fence timeout.
-/// The device reads the page (boot.rs `scan_channel_errors`). Unmapped on drop; the RM
-/// pins the page by its page array, so a drop after a failed descriptor free is safe.
+/// The device reads the page (boot.rs `scan_channel_errors`). Also the buffer of the page
+/// reader (pageread.rs), [`HostMemory::device_pages_object`]. Unmapped on drop; the RM pins
+/// the pages by their page array, so a drop after a failed descriptor free is safe.
 pub struct DevicePage {
     ptr: *mut u8,
+    len: usize,
 }
 
-// SAFETY: the page is this value's own anonymous mapping; the device only reads it
-// (volatile), the GPU writes it through the host RM.
+// SAFETY: the pages are this value's own anonymous mapping, shared with the GPU only.
 unsafe impl Send for DevicePage {}
 unsafe impl Sync for DevicePage {}
 
@@ -76,17 +77,51 @@ impl DevicePage {
 
     /// The first `out.len()` bytes of the page.
     pub fn read(&self, out: &mut [u8]) {
-        for (i, b) in out.iter_mut().take(Self::LEN).enumerate() {
-            // SAFETY: `i < LEN`, inside the live mapping.
+        for (i, b) in out.iter_mut().take(self.len).enumerate() {
+            // SAFETY: `i < len`, inside the live mapping.
             *b = unsafe { std::ptr::read_volatile(self.ptr.add(i)) };
         }
+    }
+
+    fn at(&self, off: u64, len: usize) -> *mut u8 {
+        let end = usize::try_from(off).ok().and_then(|o| o.checked_add(len));
+        assert!(end.is_some_and(|e| e <= self.len), "{off:#x} (+{len:#x}) outside {:#x} bytes", self.len);
+        // SAFETY: inside the live mapping, checked above.
+        unsafe { self.ptr.add(off as usize) }
+    }
+
+    /// The aligned dword at `off`, which the GPU may write at any time.
+    pub fn read_u32(&self, off: u64) -> u32 {
+        assert_eq!(off % 4, 0);
+        // SAFETY: `at` checked the range; aligned.
+        unsafe { std::ptr::read_volatile(self.at(off, 4).cast()) }
+    }
+
+    /// Store the aligned dword at `off`, which the GPU may read at any time.
+    pub fn write_u32(&self, off: u64, value: u32) {
+        assert_eq!(off % 4, 0);
+        // SAFETY: `at` checked the range; aligned.
+        unsafe { std::ptr::write_volatile(self.at(off, 4).cast(), value) }
+    }
+
+    /// Store `data` at `off`. The GPU must not read there meanwhile.
+    pub fn write(&self, off: u64, data: &[u8]) {
+        // SAFETY: `at` checked the range; `data` is another allocation.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.at(off, data.len()), data.len()) }
+    }
+
+    /// The bytes `[off, off + len)`. Nothing writes there while the borrow lives: the caller
+    /// saw the GPU's last write to them complete and starts none.
+    pub fn bytes(&self, off: u64, len: usize) -> &[u8] {
+        // SAFETY: `at` checked the range; not written per the caller's contract.
+        unsafe { std::slice::from_raw_parts(self.at(off, len), len) }
     }
 }
 
 impl Drop for DevicePage {
     fn drop(&mut self) {
-        // SAFETY: the mapping made in `device_page_object`, unmapped once.
-        unsafe { libc::munmap(self.ptr.cast(), Self::LEN) };
+        // SAFETY: the mapping made in `device_pages_object`, unmapped once.
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
     }
 }
 
@@ -2176,11 +2211,16 @@ impl HostMemory {
     /// A zeroed page of the device's own memory as an OS descriptor under the device
     /// ([`DevicePage`]). Not guest RAM, so it does not freeze the guest's GPA mappings.
     pub fn device_page_object(&mut self, what: &'static str) -> Result<(u32, DevicePage)> {
+        self.device_pages_object(what, DevicePage::LEN)
+    }
+
+    /// [`Self::device_page_object`] of `len` bytes, whole pages.
+    pub fn device_pages_object(&mut self, what: &'static str, len: usize) -> Result<(u32, DevicePage)> {
         // SAFETY: a fresh anonymous shared mapping; checked below.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                DevicePage::LEN,
+                len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
                 -1,
@@ -2190,8 +2230,8 @@ impl HostMemory {
         if p == libc::MAP_FAILED {
             bail!("device page: mmap: {}", std::io::Error::last_os_error());
         }
-        let page = DevicePage { ptr: p.cast() };
-        let h = self.os_descriptor(page.ptr, DevicePage::LEN as u64)?;
+        let page = DevicePage { ptr: p.cast(), len };
+        let h = self.os_descriptor(page.ptr, len as u64)?;
         self.live.push((self.device, h, what));
         Ok((h, page))
     }

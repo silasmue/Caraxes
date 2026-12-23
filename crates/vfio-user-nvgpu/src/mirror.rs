@@ -2626,6 +2626,8 @@ pub struct Mirror {
     /// shared with the FB store; built once at the first doorbell.
     device_ce: Option<Arc<Mutex<crate::devce::DeviceCe>>>,
     device_ce_tried: bool,
+    /// The reader of whole VRAM pages (pageread.rs); the FB store holds the same one.
+    page_reader: Option<Arc<Mutex<crate::pageread::CopyReader>>>,
     /// One shadow VAS per guest root (per CUDA context: two processes use the same VAs
     /// for different pages, measured in the gpu gate's robustness stage), built at the
     /// first GR channel of that root and freed when its last channel and TSG are gone.
@@ -2823,6 +2825,7 @@ impl Mirror {
             invalidator: None,
             device_ce: None,
             device_ce_tried: false,
+            page_reader: None,
             shadows: BTreeMap::new(),
             sys_cache: crate::shadow::sys_cache_enabled(),
             l2_forwarded: (0, 0),
@@ -7129,7 +7132,32 @@ impl Mirror {
             crate::board::host_class_of(self.chip.channel.gpfifo),
             crate::board::host_class_of(self.chip.channel.copy),
         );
+        // The BAR1 pool's replicas are read back in whole pages (bar1pool.rs).
+        let reader = fb.bar1_pool().map(|_| {
+            crate::pageread::CopyReader::new(
+                &mut h,
+                self.reservation,
+                (self.base, self.end - self.base),
+                crate::board::host_class_of(self.chip.channel.gpfifo),
+                crate::board::host_class_of(self.chip.channel.copy),
+            )
+        });
         drop(h);
+        match reader {
+            None => {}
+            Some(Ok((r, line))) => {
+                crate::guest_log!("{line}");
+                self.intr.note(line);
+                let r = Arc::new(Mutex::new(r));
+                fb.set_page_reader(Some(r.clone()));
+                self.page_reader = Some(r);
+            }
+            Some(Err(e)) => {
+                let line = format!("page reader: not built ({e}); the CPU reads the pages");
+                crate::guest_log!("{line}");
+                self.intr.note(line);
+            }
+        }
         match built {
             Ok((ce, notes)) => {
                 for n in notes {
@@ -8420,6 +8448,10 @@ impl Mirror {
             let mut h = self.hm.lock().unwrap();
             notes.push(ce.lock().unwrap_or_else(|e| e.into_inner()).free(&mut h));
         }
+        if let Some(r) = self.page_reader.take() {
+            let mut h = self.hm.lock().unwrap();
+            notes.push(r.lock().unwrap_or_else(|e| e.into_inner()).free(&mut h));
+        }
         if let Some((h, map)) = self.doorbell.take() {
             drop(map);
             let r = self.hm.lock().unwrap().free_object(h);
@@ -8500,6 +8532,10 @@ impl Mirror {
             .device_ce
             .as_ref()
             .map_or(String::new(), |c| format!("; {}", c.lock().unwrap_or_else(|e| e.into_inner()).summary()))
+            + &self
+                .page_reader
+                .as_ref()
+                .map_or(String::new(), |r| format!("; {}", r.lock().unwrap_or_else(|e| e.into_inner()).summary()))
             + &self.slots.as_ref().map_or("; gfxp slots: none (every host GR context in graphics WFI)".to_string(), |sl| format!(
                 "; gfxp slots: {} of {} in use, {} TSG(s) bound GFXP at build, {} left in WFI",
                 sl.in_use(), sl.count(), self.gfxp_bound, self.gfxp_no_slot

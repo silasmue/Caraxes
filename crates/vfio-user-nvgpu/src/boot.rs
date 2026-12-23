@@ -2607,12 +2607,14 @@ impl BootModel {
                 }
             }
         }
+        crate::dlock::work("doorbell", "find the BAR1 replicas the channel sees".into(), t0.elapsed());
         if gs.is_empty() {
             return;
         }
         let gs: Vec<u64> = gs.into_iter().collect();
+        let t0 = std::time::Instant::now();
         crate::bar1pool::merge_to_home(&mut self.fb, &gs);
-        crate::dlock::work("doorbell", "BAR1 replicas the channel sees".into(), t0.elapsed());
+        crate::dlock::work("doorbell", "read the BAR1 replicas the channel sees".into(), t0.elapsed());
     }
 
     /// The area pages of the BAR1 pool's replicas whose home channel `chid` could observe:

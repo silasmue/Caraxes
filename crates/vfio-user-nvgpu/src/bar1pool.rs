@@ -1767,6 +1767,80 @@ fn admit_after(
     Ok(())
 }
 
+/// The words of 8 bytes in which `now` differs from `before`, as runs `(offset, bytes)`.
+fn changed_runs(now: &[u8], before: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for o in (0..now.len()).step_by(8) {
+        if now[o..o + 8] != before[o..o + 8] {
+            match runs.last_mut() {
+                Some((s, l)) if *s + *l == o => *l += 8,
+                _ => runs.push((o, 8)),
+            }
+        }
+    }
+    runs
+}
+
+/// What a merge knows of the bytes of a page.
+enum Page {
+    /// Not read yet.
+    Unread,
+    /// Read: they are the replica's snapshot.
+    Same,
+    /// Read.
+    Bytes(Vec<u8>),
+}
+
+/// Whether a merge of `r` reads its home: when a write the device saw may have changed it,
+/// at the sweep, and always for a home in the pool (an aliased page), which the guest
+/// writes through its own area page and the GPU without the device seeing it.
+fn reads_home(r: &Replica, table: &RemapTable) -> bool {
+    r.home_dirty || r.quiet + 1 >= HOME_SWEEP || table.is_remapped(r.x)
+}
+
+/// Read the area pages of the replicas `gs`, and with `homes` the homes a merge reads, all
+/// in one go ([`FakeFb::read_pages_raw`]), and compare them with the snapshots: per replica
+/// its area page and its home.
+fn read_replicas(fb: &FakeFb, gs: &[u64], homes: bool) -> Vec<(Page, Page)> {
+    let mut out: Vec<(Page, Page)> = gs.iter().map(|_| (Page::Unread, Page::Unread)).collect();
+    // What to read: the store address, the replica's index, whether it is the home.
+    let mut want: Vec<(u64, usize, bool)> = Vec::with_capacity(gs.len());
+    {
+        let guard = fb.pool_mut();
+        let Some(pool) = guard.as_ref() else { return out };
+        let pool0 = pool.table.pool().0;
+        for (i, g) in gs.iter().enumerate() {
+            if pool.replicas.contains_key(g) {
+                want.push((pool0 + g, i, false));
+            }
+        }
+        if homes {
+            for (i, g) in gs.iter().enumerate() {
+                if let Some(r) = pool.replicas.get(g).filter(|r| reads_home(r, &pool.table)) {
+                    want.push((r.x, i, true));
+                }
+            }
+        }
+    }
+    want.retain_mut(|(pa, _, home)| {
+        let raw = if *home { fb.home_page_raw(*pa) } else { Some(*pa) };
+        raw.map(|raw| *pa = raw).is_some()
+    });
+    let pas: Vec<u64> = want.iter().map(|w| w.0).collect();
+    fb.read_pages_raw(&pas, &mut |k, now| {
+        let (_, i, home) = want[k];
+        let guard = fb.pool_mut();
+        let Some(r) = guard.as_ref().and_then(|p| p.replicas.get(&gs[i])) else { return };
+        let page = if r.snap == now { Page::Same } else { Page::Bytes(now.to_vec()) };
+        if home {
+            out[i].1 = page;
+        } else {
+            out[i].0 = page;
+        }
+    });
+    out
+}
+
 /// Merge the replica of area page `g` both ways: 8-byte words the guest changed through
 /// the area since the last merge are written to the page's home through
 /// [`FakeFb::write`] (so the shadow's walk caches, the BAR TLB, the pool's walk and the
@@ -1775,29 +1849,50 @@ fn admit_after(
 /// sides takes the area's value. With `last`, the replica is dropped after the merge.
 /// Returns whether anything was written.
 fn merge_replica(fb: &mut FakeFb, g: u64, last: bool) -> bool {
+    merge_read(fb, g, last, Page::Unread, Page::Unread)
+}
+
+/// [`merge_replica`] of pages that may have been read already ([`read_replicas`]).
+fn merge_read(fb: &mut FakeFb, g: u64, last: bool, area: Page, home: Page) -> bool {
     let (p, x, mut snap, read_home) = {
         let mut guard = fb.pool_mut();
         let Some(pool) = guard.as_mut() else { return false };
         let pool0 = pool.table.pool().0;
-        // A home in the pool (an aliased page) is written by the guest through its own
-        // area page and by the GPU without the device seeing it: always read.
-        let pooled = |x: u64| pool.table.is_remapped(x);
         let Some(r) = pool.replicas.get(&g) else { return false };
-        let read_home = last || r.home_dirty || r.quiet + 1 >= HOME_SWEEP || pooled(r.x);
+        let read_home = last || reads_home(r, &pool.table);
         let r = pool.replicas.get_mut(&g).expect("just found");
+        if !last && matches!(area, Page::Same) && (!read_home || matches!(home, Page::Same)) {
+            // Nothing changed on either side.
+            r.home_dirty = false;
+            r.quiet = if read_home { 0 } else { r.quiet + 1 };
+            r.merges += 1;
+            r.home_reads += u64::from(read_home);
+            pool.stats.replica_home_reads += u64::from(read_home);
+            return false;
+        }
         (pool0 + g, r.x, std::mem::take(&mut r.snap), read_home)
     };
     let n = PAGE as usize;
-    let mut area = vec![0u8; n];
-    fb.read_raw(p, &mut area);
-    let home = if read_home {
-        let mut home = vec![0u8; n];
-        fb.read_home(x, &mut home);
-        home
-    } else {
+    let area = match area {
+        Page::Bytes(b) => b,
+        Page::Same => snap.clone(),
+        Page::Unread => {
+            let mut b = vec![0u8; n];
+            fb.read_raw(p, &mut b);
+            b
+        }
+    };
+    let home = match home {
         // No device-visible write reached the home since the last merge: it holds the
         // snapshot.
-        snap.clone()
+        _ if !read_home => snap.clone(),
+        Page::Bytes(b) => b,
+        Page::Same => snap.clone(),
+        Page::Unread => {
+            let mut b = vec![0u8; n];
+            fb.read_home(x, &mut b);
+            b
+        }
     };
     let (mut to_home, mut to_area) = (Vec::new(), Vec::new());
     let mut conflicts = 0u64;
@@ -1852,36 +1947,20 @@ fn merge_replica(fb: &mut FakeFb, g: u64, last: bool) -> bool {
 /// are written home; changes at home reach the area at the next full merge (a flush point).
 /// Returns whether anything was written.
 pub fn merge_to_home(fb: &mut FakeFb, gs: &[u64]) -> bool {
-    let mut wrote = false;
-    let mut merged = 0u64;
-    let mut carried = 0u64;
-    for g in gs {
-        let (p, x, mut snap, dirty_before) = {
+    let (mut merged, mut carried) = (0u64, 0u64);
+    for (g, (area, _)) in gs.iter().zip(read_replicas(fb, gs, false)) {
+        merged += u64::from(!matches!(area, Page::Unread));
+        let Page::Bytes(area) = area else { continue };
+        let (x, mut snap, dirty_before) = {
             let mut guard = fb.pool_mut();
-            let Some(pool) = guard.as_mut() else { return false };
-            let pool0 = pool.table.pool().0;
-            let Some(r) = pool.replicas.get_mut(g) else { continue };
-            (pool0 + g, r.x, std::mem::take(&mut r.snap), r.home_dirty)
+            let Some(r) = guard.as_mut().and_then(|p| p.replicas.get_mut(g)) else { continue };
+            (r.x, std::mem::take(&mut r.snap), r.home_dirty)
         };
-        let n = PAGE as usize;
-        let mut area = vec![0u8; n];
-        fb.read_raw(p, &mut area);
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        for o in (0..n).step_by(8) {
-            if area[o..o + 8] != snap[o..o + 8] {
-                match runs.last_mut() {
-                    Some((s, l)) if *s + *l == o => *l += 8,
-                    _ => runs.push((o, 8)),
-                }
-            }
-        }
-        for &(o, l) in &runs {
+        for (o, l) in changed_runs(&area, &snap) {
             fb.write_home(x + o as u64, &area[o..o + l]);
             snap[o..o + l].copy_from_slice(&area[o..o + l]);
         }
-        merged += 1;
-        carried += u64::from(!runs.is_empty());
-        wrote |= !runs.is_empty();
+        carried += 1;
         let mut guard = fb.pool_mut();
         let pool = guard.as_mut().expect("on");
         if let Some(r) = pool.replicas.get_mut(g) {
@@ -1889,7 +1968,7 @@ pub fn merge_to_home(fb: &mut FakeFb, gs: &[u64]) -> bool {
             // Its own writes home are in the snapshot; a device write before them still
             // makes the next full merge read the home.
             r.home_dirty = dirty_before;
-            r.to_home += u64::from(!runs.is_empty());
+            r.to_home += 1;
         }
     }
     if let Some(pool) = fb.pool_mut().as_mut() {
@@ -1897,10 +1976,10 @@ pub fn merge_to_home(fb: &mut FakeFb, gs: &[u64]) -> bool {
         pool.stats.ring_replicas += merged;
         pool.stats.ring_to_home += carried;
     }
-    if wrote {
+    if carried > 0 {
         fb.flush();
     }
-    wrote
+    carried > 0
 }
 
 /// The order in which a sync point merges the replicas: by home page, then area page.
@@ -2075,8 +2154,10 @@ fn sync_inner_where(fb: &mut FakeFb, merge: bool, bd: &mut PollBreakdown, tables
     let homes0 = fb.pool_mut().as_ref().map_or(0, |p| p.stats.replica_home_reads);
     let mut wrote = false;
     let t0 = Instant::now();
-    for g in &gs {
-        wrote |= merge_replica(fb, *g, false);
+    for (g, (area, home)) in gs.iter().zip(read_replicas(fb, &gs, true)) {
+        // A page written meanwhile may be the home of a second replica: read it again.
+        let home = if wrote { Page::Unread } else { home };
+        wrote |= merge_read(fb, *g, false, area, home);
     }
     if merge && !tables_only && !gs.is_empty() {
         if let Some(p) = fb.pool_mut().as_mut() {
@@ -4747,6 +4828,74 @@ mod tests {
         // The engine start's flush point merges the data replica too.
         assert!(sync_untracked(&mut fb));
         assert_eq!(home_u64(&fb, x + 16), 0xabcd);
+    }
+
+    /// A page reader that hands out its own pages and notes what was asked of it.
+    #[derive(Default)]
+    struct TestReader {
+        pages: HashMap<u64, Vec<u8>>,
+        asked: Vec<Vec<u64>>,
+        refuse: bool,
+    }
+
+    impl crate::pageread::PageReader for TestReader {
+        fn read(&mut self, pas: &[u64], seen: &mut dyn FnMut(usize, &[u8])) -> bool {
+            self.asked.push(pas.to_vec());
+            if self.refuse {
+                return false;
+            }
+            for (i, pa) in pas.iter().enumerate() {
+                seen(i, &self.pages[pa]);
+            }
+            true
+        }
+    }
+
+    /// The merges take what the page reader saw, all pages in one read, and the CPU's own
+    /// read when it refuses (bar1-pool.md §19).
+    #[test]
+    fn a_merge_reads_all_its_pages_in_one_go_and_falls_back_to_the_cpu() {
+        let (mut fb, pt, pool0) = setup();
+        assert!(poll(&mut fb, &mut NoGpu));
+        let (x, y) = (BASE + 0x40_0000, BASE + 0x50_0000);
+        for (g, to) in [(5, x), (6, x), (7, y), (8, y)] {
+            fb.write_u64(pt + 8 * g, pte(to));
+        }
+        assert!(poll(&mut fb, &mut NoGpu));
+        let gs: Vec<u64> = fb.pool_mut().as_ref().unwrap().replica_set().1.iter().map(|(g, _)| *g).collect();
+        assert_eq!(gs, vec![0x6000, 0x8000]);
+        let page = |word: u64| {
+            let mut b = vec![0u8; 4096];
+            b[24..32].copy_from_slice(&word.to_le_bytes());
+            b
+        };
+        let (area6, area8) = (pool0 + 0x6000, pool0 + 0x8000);
+        let (home_x, home_y) = (fb.remap(x), fb.remap(y));
+        let r = std::sync::Arc::new(std::sync::Mutex::new(TestReader::default()));
+        r.lock().unwrap().pages =
+            HashMap::from([(area6, page(0)), (area8, page(0x88)), (home_x, page(0)), (home_y, page(0))]);
+        fb.set_page_reader(Some(r.clone()));
+        // The doorbell's merge: the area pages only.
+        assert!(merge_to_home(&mut fb, &gs));
+        assert_eq!(std::mem::take(&mut r.lock().unwrap().asked), vec![vec![area6, area8]]);
+        assert_eq!((home_u64(&fb, x + 24), home_u64(&fb, y + 24)), (0, 0x88));
+        assert_eq!((stats(&fb).ring_replicas, stats(&fb).ring_to_home), (2, 1));
+        assert!(!merge_to_home(&mut fb, &gs), "the same bytes are the snapshot now");
+        // The full merge: the homes too (they live in the pool). A word new at x goes to the
+        // area, one new in the other area page goes home.
+        r.lock().unwrap().asked.clear();
+        r.lock().unwrap().pages =
+            HashMap::from([(area6, page(0)), (area8, page(0x89)), (home_x, page(0x55)), (home_y, page(0x88))]);
+        assert!(sync_untracked(&mut fb));
+        assert_eq!(r.lock().unwrap().asked, vec![vec![area6, area8, home_x, home_y]]);
+        let mut w = [0u8; 8];
+        fb.read_raw(area6 + 24, &mut w);
+        assert_eq!((u64::from_le_bytes(w), home_u64(&fb, y + 24)), (0x55, 0x89));
+        // Refused: the CPU reads the store.
+        r.lock().unwrap().refuse = true;
+        fb.write_raw(area6 + 32, &7u64.to_le_bytes());
+        assert!(merge_to_home(&mut fb, &gs));
+        assert_eq!(home_u64(&fb, x + 32), 7);
     }
 
     /// The pool's walk reads each table page from the FB once and keeps a write-through

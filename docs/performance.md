@@ -93,7 +93,7 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
 | Unigine Heaven 4.0, 1080p High, tessellation normal, windowed, fps | - | - | - | 163.1, 160.3 (2026-12-22) | |
 | Unigine Superposition, 1080p Medium, points | - | - | - | 12103, 11958 (90.5, 89.4 fps; min 40.8, 31.6; 2026-12-22) | |
 | 3DMark Fire Strike (DX11), graphics score | 23186 (published median) | - | - | 17859 (2026-12-22) | [g] |
-| 3DMark Time Spy (DX12), graphics score | 9300 (published median) | - | - | 5260 (2026-12-22) | [g] |
+| 3DMark Time Spy (DX12), graphics score | 9300 (published median) | - | - | 7317 (2026-12-23) | [g] |
 | 3DMark Steel Nomad (DX12), score | 2094 (published median) | - | - | 2092 (2026-12-22, other work on the host) | [g] |
 | 3DMark Steel Nomad Light (DX12), score | - | - | - | 6998 (2026-12-23) | |
 | 3DMark Time Spy Extreme (DX12), graphics score | - | - | - | 2394 (2026-12-22, other work on the host); two of five runs hung ([known issue 11](vfio/known-issues.md)) | |

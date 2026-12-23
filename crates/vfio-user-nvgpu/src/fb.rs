@@ -1304,6 +1304,8 @@ pub struct FakeFb {
     /// The device-owned host copy engine that moves the software CE's large transfers
     /// (devce.rs), when the mirror built one; shared with the mirror, which frees it.
     device_ce: Option<crate::devce::SharedEngine>,
+    /// Reads whole pages into the device's RAM (pageread.rs), when the mirror built one.
+    page_reader: Option<crate::pageread::SharedReader>,
     /// Drops the card's L2 lines of guest RAM; set where guest RAM is mapped GPU cacheable.
     l2_drop: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// The guest's page tables are in the GMMU v3 format (Hopper and Blackwell,
@@ -1351,6 +1353,7 @@ impl FakeFb {
             pool: RefCell::new(None),
             bar2: None,
             device_ce: None,
+            page_reader: None,
             l2_drop: None,
             mmu_v3: false,
             private: Vec::new(),
@@ -1436,6 +1439,48 @@ impl FakeFb {
     /// Hand the software CE a device-owned copy engine (`None`: CPU only again).
     pub fn set_device_ce(&mut self, engine: Option<crate::devce::SharedEngine>) {
         self.device_ce = engine;
+    }
+
+    /// Read whole pages with a host copy engine from now on (`None`: with the CPU again).
+    pub fn set_page_reader(&mut self, reader: Option<crate::pageread::SharedReader>) {
+        self.page_reader = reader;
+    }
+
+    /// Read the 4 KiB pages at the store addresses `pas` ([`Self::read_raw`]) and give each to
+    /// `seen` with its index: by the copy engine where there is one, else through BAR1.
+    pub(crate) fn read_pages_raw(&self, pas: &[u64], seen: &mut dyn FnMut(usize, &[u8])) {
+        let mut b = [0u8; PAGE as usize];
+        if let (Some(r), Some(first)) = (&self.page_reader, pas.first()) {
+            // The guest's own stores through BAR1 are posted: a read behind them brings them
+            // to the card before the engine looks. The device's stores may still be in a
+            // write-combining buffer.
+            self.store.flush();
+            self.store.read(*first, &mut b[..4]);
+            let mut r = r.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, part) in pas.chunks(crate::pageread::MAX_PAGES).enumerate() {
+                let at = k * crate::pageread::MAX_PAGES;
+                if !r.read(part, &mut |i, page| seen(at + i, page)) {
+                    for (i, pa) in part.iter().enumerate() {
+                        self.store.read(*pa, &mut b);
+                        seen(at + i, &b);
+                    }
+                }
+            }
+            return;
+        }
+        for (i, pa) in pas.iter().enumerate() {
+            self.store.read(*pa, &mut b);
+            seen(i, &b);
+        }
+    }
+
+    /// Where the store holds home page `x` alone: its pool page or the page itself. `None`
+    /// while the BAR2 memfd holds it as well ([`Self::read_home`] puts the two together).
+    pub(crate) fn home_page_raw(&self, x: u64) -> Option<u64> {
+        if self.bar2.as_deref().is_some_and(|a| a.backing(x).is_some()) {
+            return None;
+        }
+        Some(self.pool.borrow().as_ref().map_or(x, |p| p.table.translate(x)))
     }
 
     /// Whether `[pa, pa + len)` lives in the store at its own address, where a host engine

@@ -1159,3 +1159,50 @@ before a request is counted as `BAR1 replica merges` among the RPC work of the d
 **Tests.** `bar1pool::tests::the_device_reads_and_writes_a_page_through_both_its_mappings`,
 `bar1pool::tests::a_paced_sync_point_leaves_the_data_replicas_to_a_later_one`,
 `rpc::tests::the_requests_that_may_start_an_engine`.
+
+## 19. Reading the replicas with a copy engine (2026-12-23)
+
+Record: 3DMark Time Spy on Windows with 480 replicas made. The doorbell's merge (§16) held the
+device lock for 468 of 1125 s: 108,319 merges of 57 pages each, 4.3 ms per doorbell. Not one of
+them carried a change home. The card was 3 % busy while the second graphics test loaded for more
+than six minutes.
+
+The merge has to look at every one of these pages: the guest writes them without an exit, so
+nothing tells the device whether it did. What can change is how it looks. `pageread.rs` gives the
+device a host copy engine that copies all pages of a merge into its RAM in one push. The CPU
+then compares them with the snapshots there.
+
+- **The channel** belongs to the device, on COPY4. It is not privileged, and the RM denies it
+  physical mode. Its VA space maps the VM's slice and one buffer of the device's RAM (ring,
+  pushbuffer, semaphore, 512 pages), nothing else. No guest address reaches the push: the pages
+  come from the replica table.
+- **Order.** The guest's stores to the area are posted PCIe writes. The device reads four bytes
+  through BAR1 before the push; that read cannot pass them, so they are in video memory when the
+  engine copies. The CPU's own read relied on the same rule.
+- **The end** of the push writes a semaphore in RAM after a flush. The device spins on it, at
+  most as long as the CPU would have needed (76 µs per page, at least 500 µs). After that the CPU
+  reads the pages, and the reader takes no new read until the late push is done. A push not done
+  in two seconds switches the reader off, with one line in the log.
+- **Full merges** use it too: the area pages and the homes that must be read are one batch. A home
+  that the BAR2 memfd holds as well is still read by the CPU. Once a merge wrote anything, the
+  homes after it are read again, because two replicas can have the same home.
+
+The same test afterwards: 161,262 merges in 11.2 s, 69 µs each, and Time Spy's graphics score rose
+from 5260 to 7317. The second graphics test loads in about a minute, and both run with the card
+96 % busy.
+
+`examples/page-read.rs` compares both ways on the host, without a guest (median of 500 reads,
+every byte checked):
+
+| Pages | Engine | CPU |
+|---|---|---|
+| 1 | 11 µs | 16 µs |
+| 8 | 23 µs | 141 µs |
+| 57 | 109 µs | 599 µs |
+| 480 | 393 µs | 2780 µs |
+
+**Counters.** Exit summary: `page reader: N read(s) of N page(s) in N ms (max N us), N wait(s) ran
+out, N read(s) refused`. The device lock's work by kind has two rows for a doorbell now: `find the
+BAR1 replicas the channel sees` and `read the BAR1 replicas the channel sees`.
+
+**Tests.** `pageread::tests`, `bar1pool::tests::a_merge_reads_all_its_pages_in_one_go_and_falls_back_to_the_cpu`.
