@@ -19,6 +19,11 @@ binary with `CAP_SYS_ADMIN`. Tested on 2026-12-23: RTX 2070, driver 620, Linux g
   with an Xid 31 on the host, as natively. A fault nobody answers ends its channel after 2 s.
 - The copies of nvidia-uvm's own channels run on the device's copy engine, also those to and from guest RAM.
 
+- The guest reads the buffer up to PUT and writes GET in the invalidate page, without a trap. PUT there must
+  never go back: nvidia-uvm would wait for entries all the way round its ring, with its fault handler stopped.
+  Until 2026-12-24 the reactor's scan could put an old PUT back when the device moved it at that moment. That
+  ended one of three full test runs. With the moment made 20 us longer 3 of 3 runs hung, and with the
+  corrected scan none of 3 (772,000 faults).
 - What the GPU uses is in the card's memory, as natively: 512 MiB of managed memory took 512 MiB of it and ran
   at the speed of `cudaMalloc` memory (321 to 364 GB/s against 322).
 
@@ -40,6 +45,10 @@ out of memory at 6 GiB of RAM and passed at 9 GiB.
 | prefetch | 30 ms | 21 ms |
 
 The guest's values are from the second round on; the first round of a program takes 650 to 840 ms.
+
+**Start and end of a CUDA program:** 0.5 to 0.66 s against 0.26 s natively. Until 2026-12-24 the end alone took 760 to
+890 ms, because `leandro_uvm` let go of its 20 channels one by one, each after 20 ms of quiet. It now takes 134 to
+206 ms (natively 62).
 
 ## Limits
 

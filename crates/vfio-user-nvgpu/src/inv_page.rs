@@ -315,6 +315,18 @@ impl InvPage {
         }
     }
 
+    /// Undo a store of the guest to a read-only word, which should hold `value()`. The device
+    /// moves a PUT pointer meanwhile ([`Self::set_put`]): what the word should be is read after
+    /// what it is, and goes in only where the word is still the same. An old PUT in the page is
+    /// behind the guest's GET, and nvidia-uvm then waits for faults all the way round its ring.
+    fn restore(&self, word: &AtomicU32, value: impl FnOnce() -> u32) {
+        let v = word.load(Ordering::Acquire);
+        let c = value();
+        if v != c && word.compare_exchange(v, c, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.stats.restored.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// The reactor's scan: restore the read-only words, mask the GET words, and return a
     /// trigger if the guest stored one. `blocked` says the scan follows a blocking wait.
     pub fn scan(&self, blocked: bool) -> Option<Trigger> {
@@ -324,17 +336,8 @@ impl InvPage {
         for &(off, w) in &self.layout.words {
             let word = self.word(off);
             match w {
-                Word::Const(_) | Word::Put(_) => {
-                    let c = match w {
-                        Word::Const(c) => c,
-                        Word::Put(i) => self.puts[i].load(Ordering::Acquire),
-                        _ => unreachable!("matched above"),
-                    };
-                    if word.load(Ordering::Acquire) != c {
-                        word.store(c, Ordering::Release);
-                        self.stats.restored.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                Word::Const(c) => self.restore(word, || c),
+                Word::Put(i) => self.restore(word, || self.puts[i].load(Ordering::Acquire)),
                 Word::Get => {
                     let v = word.load(Ordering::Acquire);
                     if v & !GET_MASK != 0
@@ -640,6 +643,37 @@ mod tests {
         );
         assert_eq!(model.read32(0xB8_30A0), Some(0x1e75520));
         assert_eq!(model.read32(0xB8_30B0), Some(0xc1));
+    }
+
+    /// The device moves PUT while the reactor scans: the guest never sees an older one again.
+    #[test]
+    fn a_scan_never_puts_an_old_put_back() {
+        let p = InvPage::create(&intr(), layout()).unwrap();
+        let off = p.off_of(Word::Put(0));
+        p.set_put(0, 44);
+        p.restore(p.word(off), || {
+            p.set_put(0, 45);
+            p.set_put(0, 46);
+            45
+        });
+        assert_eq!(p.read32(off), 46);
+        let stop = AtomicBool::new(false);
+        let back = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    p.scan(false);
+                }
+            });
+            let back = (47..400_000)
+                .filter(|v| {
+                    p.set_put(0, *v);
+                    (0..20).any(|_| p.read32(off) != *v)
+                })
+                .count();
+            stop.store(true, Ordering::Relaxed);
+            back
+        });
+        assert_eq!(back, 0);
     }
 
     /// Fail closed: read-only words are restored and counted, GET words masked, a change
