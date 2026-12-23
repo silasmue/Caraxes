@@ -180,6 +180,8 @@ pub struct BootModel {
     l2_ops: BTreeMap<u64, u32>,
     /// The BAR2 memfd's doorbell rule: what each channel could observe (`bar2_observed`).
     bar2_observe: std::collections::HashMap<u32, ObserveEntry>,
+    /// When a doorbell last compared every live page.
+    bar2_compared: Option<std::time::Instant>,
     /// The BAR1 pool's replicas each channel could observe, with the stamp of the channel's
     /// memory and the replica set's generation (`pool_observed`).
     pool_observe: std::collections::HashMap<u32, ([u64; 5], u64, Vec<u64>)>,
@@ -339,6 +341,7 @@ impl BootModel {
             mmu_invalidate: (0, 0, 0),
             l2_ops: BTreeMap::new(),
             bar2_observe: Default::default(),
+            bar2_compared: None,
             pool_observe: Default::default(),
             l2_op_counts: (0, 0, 0),
             #[cfg(test)]
@@ -2634,7 +2637,13 @@ impl BootModel {
                         && e.compared.is_some_and(|t| now.saturating_duration_since(t) < crate::bar2area::DOORBELL_RECHECK);
                     known.push(chid);
                 }
-                None => (unknown, fresh) = (true, false),
+                None => {
+                    // The software executor reads what BAR2 holds: a channel that stays there
+                    // needs no compare of its own.
+                    fresh &= self.ctrl.stays_software(chid)
+                        && self.bar2_compared.is_some_and(|t| now.saturating_duration_since(t) < crate::bar2area::DOORBELL_RECHECK);
+                    unknown = true;
+                }
             }
         }
         if fresh {
@@ -2660,6 +2669,9 @@ impl BootModel {
         }
         if !keys.is_empty() {
             self.fb.bar2_sync_pages(Some(mem), &keys);
+        }
+        if unknown {
+            self.bar2_compared = Some(now);
         }
         for chid in &known {
             if let Some(e) = self.bar2_observe.get_mut(chid) {

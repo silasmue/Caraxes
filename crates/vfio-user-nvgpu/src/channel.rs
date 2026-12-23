@@ -4593,9 +4593,14 @@ impl Registry {
                 on_device.map_or(String::new(), |seq| format!(", device CE push {seq}"))
             ));
         }
-        // BAR1 WC stores must be visible before a CPU/GPU waiter observes completion.
-        mem.fb.flush();
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        // BAR1 WC stores must be visible before a CPU/GPU waiter observes completion. A launch
+        // without one (FLUSH_ENABLE 2:2 included) leaves that to whatever publishes next:
+        // nvidia-uvm writes page tables an entry per launch.
+        let publishes = sem != 0 || interrupt != 0 || v & (1 << 2) != 0;
+        if publishes {
+            mem.fb.flush();
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
         // A copy engine writes guest RAM through the card's L2, so no line of it stays old.
         // The CPU wrote behind the L2 here: it drops its lines before a waiter goes on.
         if std::mem::take(&mut c.wrote_sys) {
@@ -4626,8 +4631,10 @@ impl Registry {
             ce_publish(mem, &sem_pieces, &b, 4)?;
             parts.push(format!("ce semaphore release (four words) va {sem_va:#x} = {:#x} [guest] + timestamp {now} [synthesized]", c.sem_payload));
         }
-        mem.fb.flush();
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if publishes {
+            mem.fb.flush();
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
         if interrupt == 2 {
             parts.push("non-stall interrupt queued after completion".into());
         }

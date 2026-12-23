@@ -989,9 +989,14 @@ impl Dispatcher {
     /// the page where theirs was at first.
     fn root_held(&self, chid: u32) -> Option<((u32, u32), crate::pdbwatch::Mismatch)> {
         let mismatch = self.channels.root_mismatch(chid)?;
-        let m = self.mirror.as_ref()?;
-        let to_host = m.is_mirrored(chid) || m.is_shadow(&self.channels, chid) || m.eligible(&self.channels, chid).is_ok();
-        to_host.then_some(mismatch)
+        (self.mirror.is_some() && !self.stays_software(chid)).then_some(mismatch)
+    }
+
+    /// Whether channel `chid` fetches nothing on the host.
+    pub fn stays_software(&self, chid: u32) -> bool {
+        self.mirror.as_ref().is_none_or(|m| {
+            !m.is_mirrored(chid) && !m.is_shadow(&self.channels, chid) && m.eligible(&self.channels, chid).is_err()
+        })
     }
 
     /// Fix 2 of run P17 (pdbwatch.rs): a channel bound for the host whose VAS is walked from

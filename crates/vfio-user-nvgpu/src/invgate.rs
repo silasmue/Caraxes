@@ -117,6 +117,9 @@ struct Held {
 /// one that comes while a channel of its root is built waits for the build, some 10 ms.
 const HELD_GOAL: Duration = Duration::from_micros(100);
 
+/// How long a waiter and the worker look for each other before they sleep.
+pub const SPIN: Duration = Duration::from_micros(60);
+
 impl Progress {
     /// A held invalidate completed `d` after its trigger.
     pub fn note_held(&self, d: Duration) {
@@ -242,7 +245,17 @@ impl Progress {
 
     /// Block until what `t` names is finished or `max` passed; whether it is finished.
     pub fn wait_at_most(&self, t: &Target, max: Duration) -> bool {
-        let end = Instant::now() + max;
+        // Most jobs take less than going to sleep and being woken.
+        let start = Instant::now();
+        while start.elapsed() < SPIN.min(max) {
+            if self.st.lock().unwrap().done(t) {
+                return true;
+            }
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+        }
+        let end = start + max;
         let mut st = self.st.lock().unwrap();
         while !st.done(t) {
             let now = Instant::now();

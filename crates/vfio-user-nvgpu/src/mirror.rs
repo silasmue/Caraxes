@@ -9062,7 +9062,18 @@ impl ShadowWorker {
                 // root's jobs stay in order, and a root someone waits for (a doorbell
                 // barrier, a held invalidate) goes before the others (`pick_job`).
                 let mut queues = JobQueues::default();
+                // Jobs come in runs (nvidia-uvm invalidates several times in a push).
+                let mut worked = Instant::now();
                 loop {
+                    if queues.is_empty() {
+                        while worked.elapsed() < crate::invgate::SPIN {
+                            if let Ok((seq, job)) = rx.try_recv() {
+                                queues.push(seq, job);
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
                     if queues.is_empty() {
                         let first = if graveyard.is_empty() {
                             match rx.recv() {
@@ -9201,6 +9212,7 @@ impl ShadowWorker {
                         intr.note(l);
                     }
                     progress2.finish(seq);
+                    worked = Instant::now();
                     crate::channel::shadow_job_done();
                     // A held ring of this root may be ready now (ringgate.rs).
                     gate2.poke();
