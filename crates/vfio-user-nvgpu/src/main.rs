@@ -1790,10 +1790,15 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     } else {
         None
     };
-    // The reactor's side of the page; from here on raises go through it.
+    // The reactor's side of the page; from here on raises go through it. A flush read wakes
+    // it for the trigger that follows in the invalidate page.
+    let mut flush_wake = None;
     let page_hook: Option<PageHook> = match &intr_page {
         Some(p) => {
             let (hook, wake) = PageHook::new(p.clone()).context("intr page wake eventfd")?;
+            if inv.is_some() {
+                flush_wake = Some(wake.try_clone().context("flush wake eventfd")?);
+            }
             intr_shared.attach_page(wake);
             if intr_direct && intr_shared.attach_direct(p) {
                 eprintln!(
@@ -2260,6 +2265,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         .unwrap_or_else(PoisonError::into_inner)
         .bar2_flush_clock();
     if let Some(c) = flush_clock {
+        if let Some(w) = flush_wake {
+            c.announce_to(w);
+        }
         let d = device.clone();
         c.spawn_clock(Box::new(move || {
             vfio_user_nvgpu::dlock::lock(&d, "bar2 flush clock").settle_bar2_flush()

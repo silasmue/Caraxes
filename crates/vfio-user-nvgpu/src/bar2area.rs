@@ -967,6 +967,8 @@ pub struct DeferredFlush {
     since_ns: AtomicU64,
     epoch: std::sync::OnceLock<Instant>,
     thread: Mutex<Option<std::thread::Thread>>,
+    /// The wake eventfd of the reactor that polls the invalidate page ([`Self::announce_to`]).
+    announce: std::sync::OnceLock<std::fs::File>,
 }
 
 impl DeferredFlush {
@@ -974,8 +976,19 @@ impl DeferredFlush {
         self.epoch.get_or_init(Instant::now).elapsed().as_nanos() as u64
     }
 
+    /// Wake a reactor at every flush, `wake` being its eventfd: the guest RM flushes before
+    /// it invalidates a TLB, and with the invalidate page (inv_page.rs) the trigger that
+    /// follows some microseconds later is a store nobody else announces.
+    pub fn announce_to(&self, wake: std::fs::File) {
+        let _ = self.announce.set(wake);
+    }
+
     /// Mark a sync owed; returns whether none was owed before (the clock is woken then).
     pub fn mark(&self) -> bool {
+        if let Some(mut w) = self.announce.get() {
+            // A full counter (EAGAIN) is a wake that is still to be read.
+            let _ = std::io::Write::write(&mut w, &1u64.to_ne_bytes());
+        }
         if self.pending.load(Ordering::Acquire) {
             return false;
         }
@@ -2246,6 +2259,12 @@ mod tests {
         assert_eq!(d.due_in(), None);
         assert!(d.mark());
         assert!(!d.mark(), "a second flush read in the burst changes nothing");
+        // Every flush read wakes the invalidate page's reactor, owed already or not.
+        let (mut wake, writer) = std::io::pipe().unwrap();
+        d.announce_to(std::fs::File::from(std::os::fd::OwnedFd::from(writer)));
+        assert!(!d.mark() && !d.mark());
+        let mut b = [0u8; 16];
+        std::io::Read::read_exact(&mut wake, &mut b).unwrap();
         assert!(d.due_in().unwrap() <= DEFER_BOUND);
         assert!(d.clear());
         assert!(!d.clear());

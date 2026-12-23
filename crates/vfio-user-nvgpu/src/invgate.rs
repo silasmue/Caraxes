@@ -55,6 +55,20 @@ struct Inflight {
     urgent: BTreeMap<u64, usize>,
     /// The highest sequence number begun.
     submitted: u64,
+    /// What runs once its target is finished ([`Progress::then`]).
+    then: Vec<Then>,
+}
+
+/// A call the worker makes when it finished `target`.
+struct Then {
+    target: Target,
+    run: Box<dyn FnOnce() + Send>,
+}
+
+impl std::fmt::Debug for Then {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Then({:?})", self.target)
+    }
 }
 
 impl Inflight {
@@ -145,7 +159,31 @@ impl Progress {
                 }
             }
         }
+        let mut due = Vec::new();
+        let mut i = 0;
+        while i < st.then.len() {
+            if st.done(&st.then[i].target) {
+                due.push(st.then.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        drop(st);
         self.cv.notify_all();
+        for t in due {
+            (t.run)();
+        }
+    }
+
+    /// Run `f` once what `t` names is finished: here and now if it is, else on the worker's
+    /// thread, right after the job that finishes it. `f` must not wait for the worker.
+    pub fn then(&self, t: Target, f: Box<dyn FnOnce() + Send>) {
+        let mut st = self.st.lock().unwrap();
+        if st.done(&t) {
+            drop(st);
+            return f();
+        }
+        st.then.push(Then { target: t, run: f });
     }
 
     /// Every job below this sequence number is finished (the oldest job in flight, less
@@ -369,6 +407,19 @@ impl Hold {
     /// the time since the invalidate was armed.
     pub fn wait(self) -> Duration {
         self.progress.wait(&Target::Roots(self.targets.clone()));
+        self.finished()
+    }
+
+    /// As [`Self::wait`], without a waiting thread: `f` gets the time since the invalidate
+    /// was armed, on the worker's thread as soon as the last job is applied
+    /// ([`Progress::then`]).
+    pub fn then(self, f: impl FnOnce(Duration) + Send + 'static) {
+        let progress = self.progress.clone();
+        let t = Target::Roots(self.targets.clone());
+        progress.then(t, Box::new(move || f(self.finished())));
+    }
+
+    fn finished(self) -> Duration {
         for (r, _) in &self.targets {
             self.progress.unmark_urgent(*r);
         }
@@ -679,5 +730,44 @@ mod tests {
         let mut g = InvalidateGate::default();
         g.arm(vec![(0xA000, 0)], Instant::now(), &progress);
         assert!(matches!(g.read(&progress), Trigger::Done(Some(_))));
+    }
+
+    /// A call for a target runs at once when the target is finished, else on the thread that
+    /// finishes the last job of it, once, and not for another root's job.
+    #[test]
+    fn a_call_runs_when_its_target_is_finished() {
+        let p = Arc::new(Progress::default());
+        let runs = Arc::new(AtomicU64::new(0));
+        let call = |t: Target| {
+            let r = runs.clone();
+            p.then(t, Box::new(move || {
+                r.fetch_add(1, Ordering::Relaxed);
+            }));
+        };
+        call(Target::Roots(vec![(0xA000, 3)]));
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "nothing in flight");
+        p.begin(4, 0xA000);
+        p.begin(5, 0xB000);
+        p.begin(6, 0xA000);
+        call(Target::Roots(vec![(0xA000, 6)]));
+        p.finish(5);
+        p.finish(4);
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "job 6 is not applied");
+        p.finish(6);
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        p.begin(7, 0xA000);
+        p.finish(7);
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "once");
+        // A hold's call gets the time since it was armed; its root is urgent until then.
+        p.begin(8, 0xA000);
+        let h = Hold::new(p.clone(), vec![(0xA000, 8)], Instant::now());
+        let us = Arc::new(AtomicU64::new(0));
+        let u = us.clone();
+        h.then(move |d| u.store(d.as_micros() as u64, Ordering::Relaxed));
+        assert_eq!(p.urgent_roots(), vec![0xA000]);
+        std::thread::sleep(Duration::from_millis(2));
+        p.finish(8);
+        assert!(us.load(Ordering::Relaxed) >= 2000);
+        assert!(p.urgent_roots().is_empty());
     }
 }

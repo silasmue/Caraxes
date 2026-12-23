@@ -19,8 +19,12 @@
 //! trapped write would have returned. `TRIGGER` is the hardware's own busy bit, so a memory
 //! word can report it: the guest never stores a trigger while one is shown. A held
 //! invalidate (invgate.rs: TRIGGER busy until the shadow worker applied the plans of the
-//! roots it names) leaves the lock: the page's completion thread waits for the worker and
-//! then clears `TRIGGER` (execution.md §9.8); until then the reactor takes no new trigger.
+//! roots it names) leaves the lock: the worker's thread clears `TRIGGER` right after the apply
+//! (execution.md §9.8); until then the reactor takes no new trigger.
+//!
+//! A memory word wakes nobody, and a reactor without events sleeps up to a millisecond. The
+//! guest RM flushes BAR2 by a trapped read before it invalidates, so that read wakes the
+//! reactor (bar2area.rs `DeferredFlush::announce_to`), which then spins for the trigger.
 //!
 //! The rest of the page is latched memory, as the trapped path latches it, except the
 //! words the VF model answers (uvm.rs `VfRegs`): the fault-buffer and access-counter PUT
@@ -30,7 +34,7 @@
 //! refuses the start ([`InvPage::check`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::Arc;
 
 use crate::intr_page::{IntrPage, Mapping, PAGE};
 
@@ -166,7 +170,7 @@ pub struct Stats {
     /// Triggers the device took [`GUEST_TIMEOUT_US`] or longer for (an inconsistency).
     pub over_timeout: AtomicU64,
     pub apply_us_sum: AtomicU64,
-    /// Held invalidates completed by the completion thread, and the time from the trigger's
+    /// Held invalidates completed by the worker's thread, and the time from the trigger's
     /// arming to its completion (the worker's part).
     pub holds: AtomicU64,
     pub hold_us_sum: AtomicU64,
@@ -177,54 +181,32 @@ pub struct InvPage {
     layout: Layout,
     map: Mapping,
     pub stats: Stats,
-    /// A held trigger waits for its completion thread: no new trigger is taken meanwhile
+    /// A held trigger waits for the worker: no new trigger is taken meanwhile
     /// (the guest stores none while `TRIGGER` shows).
     in_flight: AtomicBool,
-    /// The completion thread's queue: the trigger, its hold, the apply time under the lock.
-    done_tx: Mutex<Option<std::sync::mpsc::Sender<(Trigger, crate::invgate::Hold, u64)>>>,
 }
 
 impl InvPage {
     /// Map the page from the interrupt page's memfd and show the models' values.
     pub fn create(intr: &IntrPage, layout: Layout) -> Result<Arc<Self>, String> {
         let map = intr.map_page(layout.base)?;
-        let (tx, rx) = std::sync::mpsc::channel::<(Trigger, crate::invgate::Hold, u64)>();
         let p = Arc::new(InvPage {
             layout,
             map,
             stats: Stats::default(),
             in_flight: AtomicBool::new(false),
-            done_tx: Mutex::new(Some(tx)),
         });
         p.reset();
-        // The completion thread: in the guest's order (one trigger at a time), without the
-        // device lock. It ends when the page goes (the sender with it).
-        let weak: Weak<InvPage> = Arc::downgrade(&p);
-        std::thread::Builder::new()
-            .name("inv-complete".into())
-            .spawn(move || {
-                while let Ok((t, hold, apply_us)) = rx.recv() {
-                    let held = hold.wait();
-                    let Some(page) = weak.upgrade() else { break };
-                    page.finish_hold(t, apply_us, held);
-                }
-            })
-            .map_err(|e| format!("the invalidate page's completion thread: {e}"))?;
         Ok(p)
     }
 
-    /// A held trigger: `TRIGGER` stays set until the completion thread saw the worker apply
-    /// the hold's roots. Without the thread, waited for here.
-    pub fn complete_later(&self, t: Trigger, hold: crate::invgate::Hold, apply_us: u64) {
+    /// A held trigger: `TRIGGER` stays set until the worker applied the hold's roots; the
+    /// worker's own thread clears it then (invgate.rs `Hold::then`), so no thread has to
+    /// wake up between the apply and the guest's poll.
+    pub fn complete_later(self: &Arc<Self>, t: Trigger, hold: crate::invgate::Hold, apply_us: u64) {
         self.in_flight.store(true, Ordering::Release);
-        let sent = match self.done_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            Some(tx) => tx.send((t, hold, apply_us)).map_err(|e| e.0 .1),
-            None => Err(hold),
-        };
-        if let Err(hold) = sent {
-            let held = hold.wait();
-            self.finish_hold(t, apply_us, held);
-        }
+        let page = self.clone();
+        hold.then(move |held| page.finish_hold(t, apply_us, held));
     }
 
     fn finish_hold(&self, t: Trigger, apply_us: u64, held: std::time::Duration) {
@@ -436,7 +418,7 @@ pub type Driver = dyn Fn(Trigger) -> Option<crate::invgate::Hold> + Send + Sync;
 /// The reactor's side: scan, run the driver for a trigger, complete it (at once, or when
 /// its hold is applied).
 pub fn poll(
-    page: &InvPage,
+    page: &Arc<InvPage>,
     driver: &dyn Fn(Trigger) -> Option<crate::invgate::Hold>,
     blocked: bool,
 ) -> bool {
@@ -447,11 +429,7 @@ pub fn poll(
     let hold = driver(t);
     let us = t0.elapsed().as_micros() as u64;
     match hold {
-        Some(h) if !h.is_done() => page.complete_later(t, h, us),
-        Some(h) => {
-            let held = h.wait();
-            page.finish_hold(t, us, held);
-        }
+        Some(h) => page.complete_later(t, h, us),
         None => page.complete(t, us),
     }
     true
@@ -562,7 +540,7 @@ mod tests {
 
     /// A held invalidate leaves the device lock (execution.md §9.8): the driver returns its
     /// hold, `TRIGGER` stays set and no new trigger is taken while the worker has not applied
-    /// the root's jobs; once it has, the completion thread clears `TRIGGER`, counted as a hold.
+    /// the root's jobs; once it has, its thread clears `TRIGGER`, counted as a hold.
     #[test]
     fn a_held_trigger_completes_when_the_worker_applied_its_root() {
         let p = InvPage::create(&intr(), layout()).unwrap();
