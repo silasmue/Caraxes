@@ -3677,7 +3677,13 @@ impl Mirror {
         })?;
         eprintln!(
             "vfio-user-nvgpu: {} {line}",
-            if own { "ERROR" } else { "WARN (other roots' plans only)" }
+            // Without a plan nobody waits for, the pending ones belong to an invalidate the
+            // guest still waits for: work it submitted before cannot depend on it.
+            match own {
+                true if own_lazy || since > 0 => "ERROR",
+                true => "WARN (the guest still waits for these plans)",
+                false => "WARN (other roots' plans only)",
+            }
         );
         Some(line)
     }

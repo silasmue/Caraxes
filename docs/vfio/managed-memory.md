@@ -19,6 +19,9 @@ binary with `CAP_SYS_ADMIN`. Tested on 2026-12-23: RTX 2070, driver 620, Linux g
   with an Xid 31 on the host, as natively. A fault nobody answers ends its channel after 2 s.
 - The copies of nvidia-uvm's own channels run on the device's copy engine, also those to and from guest RAM.
 
+- What the GPU uses is in the card's memory, as natively: 512 MiB of managed memory took 512 MiB of it and ran
+  at the speed of `cudaMalloc` memory (321 to 364 GB/s against 322).
+
 ## What was tested
 
 The managed-memory tests, repeated illegal accesses, threads, a guest that uses more memory than the card
