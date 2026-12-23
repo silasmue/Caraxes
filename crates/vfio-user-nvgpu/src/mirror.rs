@@ -3227,6 +3227,18 @@ impl Mirror {
         self.resync(reg, gm, root).notes
     }
 
+    /// [`Self::shadow_resync`] of each of `roots`, with one compare of the table pages for all.
+    fn resync_roots(&mut self, reg: &Registry, gm: &mut GpuMem, roots: &[u64]) -> Vec<String> {
+        let synced = self.tables_synced;
+        let mut notes = Vec::new();
+        for r in roots {
+            notes.extend(self.shadow_resync(reg, gm, Some(*r)));
+            self.tables_synced = true;
+        }
+        self.tables_synced = synced;
+        notes
+    }
+
     /// [`Self::shadow_resync`], and what it submitted.
     fn resync(&mut self, reg: &Registry, gm: &mut GpuMem, root: Option<u64>) -> Resync {
         let (base, end, reservation) = (self.base, self.leaf_end(), self.reservation);
@@ -3239,8 +3251,8 @@ impl Mirror {
         // would have synced them. The live table pages are compared and the changed ones
         // marked dirty in the walks, so the plan below re-reads them (C80: without this,
         // host Xid 31 at the KMD's GPFIFO and USERD VAs).
-        // The register invalidate did it just before (`shadow_invalidated`): not twice.
-        if !std::mem::take(&mut self.tables_synced) {
+        // Once per invalidate, however many roots it names (`resync_roots`).
+        if !self.tables_synced {
             gm.fb.bar2_sync_tables(None, Some(gm.sys));
         }
         // The exclusions follow the guest's live channels (`exclusions_of`).
@@ -3332,10 +3344,7 @@ impl Mirror {
                     self.held_scope.2 += held.len() as u64;
                 }
             }
-            let mut notes = Vec::new();
-            for r in &held {
-                notes.extend(self.shadow_resync(reg, gm, Some(*r)));
-            }
+            let mut notes = self.resync_roots(reg, gm, &held);
             let targets = self.worker.targets(&held);
             // The guest polls TRIGGER until it reads FALSE before its map call returns
             // (`kgmmuCommitTlbInvalidate_TU102`) ([`Mirror::invalidate_busy`]). The device
@@ -3387,10 +3396,7 @@ impl Mirror {
     ) -> Vec<String> {
         match p.roots() {
             None => self.shadow_resync(reg, gm, None),
-            Some(roots) => roots
-                .into_iter()
-                .flat_map(|r| self.shadow_resync(reg, gm, Some(r)))
-                .collect(),
+            Some(roots) => self.resync_roots(reg, gm, &roots),
         }
     }
 
@@ -3435,12 +3441,12 @@ impl Mirror {
             return (Vec::new(), None);
         }
         let t0 = Instant::now();
-        let mut notes = Vec::new();
         for r in &roots {
             self.unnamed.invalidated(Some(*r));
-            notes.extend(self.shadow_resync(reg, gm, Some(*r)));
         }
-        let targets = self.worker.targets(&roots.iter().copied().collect::<Vec<_>>());
+        let roots: Vec<u64> = roots.into_iter().collect();
+        let mut notes = self.resync_roots(reg, gm, &roots);
+        let targets = self.worker.targets(&roots);
         let wait = crate::invgate::Waiter::new(
             self.worker.progress.clone(),
             crate::invgate::Target::Roots(targets),
