@@ -2304,6 +2304,13 @@ impl FakeFb {
         self.bar2.as_deref().is_some_and(|a| a.flush_pending())
     }
 
+    /// A flush point's sync begins: it covers the flushes until now.
+    pub fn bar2_flush_begins(&mut self) {
+        if let Some(a) = self.bar2.as_deref_mut() {
+            a.flush_begins();
+        }
+    }
+
     /// A flush point's sync ran: an owed flush is settled (counted by `cause`).
     pub fn bar2_flush_settled(&mut self, cause: crate::bar2area::Settle) {
         if let Some(a) = self.bar2.as_deref_mut() {

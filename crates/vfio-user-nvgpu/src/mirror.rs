@@ -1612,6 +1612,7 @@ fn sync_private_userd_data(gm: &mut GpuMem) {
     let owed = gm.fb.bar2_flush_pending().then(Instant::now);
     {
         let _sync = Span::new(Stage::Bar2Sync, Source::Mirror, Ids::NONE);
+        gm.fb.bar2_flush_begins();
         gm.fb.bar2_sync(None, Some(gm.sys));
     }
     if let (Some(t0), Some(a)) = (owed, gm.fb.bar2_area_mut()) {

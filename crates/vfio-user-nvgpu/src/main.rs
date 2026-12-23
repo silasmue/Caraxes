@@ -1796,9 +1796,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     let page_hook: Option<PageHook> = match &intr_page {
         Some(p) => {
             let (hook, wake) = PageHook::new(p.clone()).context("intr page wake eventfd")?;
-            if inv.is_some() {
-                flush_wake = Some(wake.try_clone().context("flush wake eventfd")?);
-            }
+            flush_wake = Some(wake.try_clone().context("flush wake eventfd")?);
             intr_shared.attach_page(wake);
             if intr_direct && intr_shared.attach_direct(p) {
                 eprintln!(
@@ -2000,11 +1998,15 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     });
     // Stores KVM takes instead of the VMM (lkvm.rs): the interrupt tree's, which the guest
     // waits for, and BAR2's, posted. With the local IRQ page the VMM owns the tree; with the
-    // BAR2 memfd the guest's writes do not trap.
-    let (mut tree_window, mut bar2_window) = (None, None);
+    // BAR2 memfd the guest's writes do not trap, only its flush reads, which KVM answers then.
+    let (mut tree_window, mut bar2_window, mut flush_window) = (None, None, None);
     if lkvm::requested().map_err(anyhow::Error::msg)? {
-        let mut offer = |name, index: u32, offset: u64, size: u64, posted_writes: bool| {
-            let w = lkvm::Window::open(name, size).map_err(anyhow::Error::msg)?;
+        let mut offer = |name, index: u32, offset: u64, size: u64, posted_writes: bool, loads: Option<std::fs::File>| {
+            let w = match loads {
+                Some(wake) => lkvm::Window::open_loads(name, size, wake),
+                None => lkvm::Window::open(name, size),
+            }
+            .map_err(anyhow::Error::msg)?;
             let (fd, size) = w.node().context("no node")?;
             server
                 .add_ioregionfd(index, vfio_user::IoRegionFdSubRegion { offset, size, posted_writes, fd })
@@ -2017,13 +2019,23 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         };
         if let Some(p) = intr_page.as_ref().filter(|_| !local_irq) {
             let page = vfio_user_nvgpu::intr_page::PAGE;
-            tree_window = Some(offer("interrupt tree", VFIO_PCI_BAR0_REGION_INDEX, p.tree_base(), page, false)?);
+            tree_window = Some(offer("interrupt tree", VFIO_PCI_BAR0_REGION_INDEX, p.tree_base(), page, false, None)?);
         }
         if a.boot_model && bar2_region.is_none() {
             let size = region_size(&a.board_data, 3);
-            let w = offer("BAR2", 3, 0, size, true)?;
+            let w = offer("BAR2", 3, 0, size, true, None)?;
             device.set_bar2_window(w.clone());
             bar2_window = Some(w);
+        }
+        let page_at = vfio_user_nvgpu::bar2area::DEFAULT_TRAP;
+        let trapped = bar2_region.is_some() && bar2_config.as_ref().is_some_and(|c| c.traps == [page_at]);
+        if let (true, Some(wake), Some(c)) = (trapped, &flush_wake, device.bar2_flush_clock()) {
+            let wake = wake.try_clone().context("flush wake eventfd")?;
+            let page = vfio_user_nvgpu::intr_page::PAGE;
+            let w = offer("BAR2 flush page", 3, page_at, page, true, Some(wake))?;
+            c.count_loads_of(w.clone());
+            device.serve_flush_through(page_at, w.clone());
+            flush_window = Some(w);
         }
     }
     let routes = Routes {
@@ -2116,7 +2128,14 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         None
     };
 
+    let kvm_flush = flush_window.as_ref().and_then(|_| {
+        device.lock().unwrap_or_else(PoisonError::into_inner).bar2_flush_clock()
+    });
     let mut page_hook: Option<Box<dyn vfio_user_nvgpu::poll::Hook>> = page_hook.map(|h| {
+        let h = match &kvm_flush {
+            Some(f) => h.with_flush(f.clone()),
+            None => h,
+        };
         let h = match &inv {
             Some(i) => {
                 let d = device.clone();
@@ -2265,7 +2284,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         .unwrap_or_else(PoisonError::into_inner)
         .bar2_flush_clock();
     if let Some(c) = flush_clock {
-        if let Some(w) = flush_wake {
+        if let (Some(w), true) = (flush_wake, inv.is_some()) {
             c.announce_to(w);
         }
         let d = device.clone();
@@ -2529,6 +2548,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     soak_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = ce_slices.join();
     let _ = device_ctl.join();
+    if let Some(w) = &flush_window {
+        eprintln!("vfio-user-nvgpu: {}", w.summary());
+    }
     for (w, t) in [(tree_window, tree_writes), (bar2_window, bar2_writes)] {
         if let (Some(w), Some(t)) = (w, t) {
             w.wake();

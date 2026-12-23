@@ -13,7 +13,7 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-#define LKVM_VERSION 2
+#define LKVM_VERSION 3
 #define LKVM_REGS_MAX 0x4000		/* bytes: a window up to here has a policy per register */
 #define LKVM_WINDOW_MAX 0x10000000	/* bytes: a larger one has policy[0] for all of it */
 #define LKVM_RING 4096			/* entries, a power of two */
@@ -29,6 +29,7 @@ enum lkvm_policy {
 	LKVM_STORE = 2,	/* a store changes regs[] */
 	LKVM_POST = 4,	/* a store goes into the ring */
 	LKVM_WAIT = 8,	/* with LKVM_POST: the vCPU waits until the device is done with it */
+	LKVM_NOTE = 16,	/* with LKVM_READ: a load signals the eventfd as a store does */
 };
 
 struct lkvm_entry {
@@ -53,7 +54,7 @@ struct lkvm_shared {
 	__u32 sleeping;	/* not 0: signal the eventfd for a new entry */
 	__u8 pad3[60];
 
-	/* written by the module: counters, approximate */
+	/* written by the module: counters, approximate except reads, which changes with every load */
 	__u64 reads, writes, waits, timeouts, full, wakes;
 	__u8 pad4[4096 - 4 * 64 - 6 * 8];
 

@@ -1761,6 +1761,8 @@ pub struct PageHook {
     /// From a display raise to the reactor's wake-up for it (a blocked reactor only).
     pub raise_wake: Arc<Mutex<crate::display::engine::Hist>>,
     wake: File,
+    /// The BAR2 flush whose reads KVM answers: each of them writes `wake` (lkvm.rs).
+    flush: Option<Arc<crate::bar2area::DeferredFlush>>,
     iterations: u32,
     last_tick: Instant,
 }
@@ -1787,6 +1789,7 @@ impl PageHook {
                 relaxed: None,
                 raise_wake: Arc::new(Mutex::new(Default::default())),
                 wake,
+                flush: None,
                 iterations: 0,
                 last_tick: Instant::now(),
             },
@@ -1814,6 +1817,12 @@ impl PageHook {
     ) -> Self {
         self.page.others_polled.store(true, Ordering::Relaxed);
         self.inv = Some((page, driver));
+        self
+    }
+
+    /// A wake may be a flush read KVM answered: `flush` is told.
+    pub fn with_flush(mut self, flush: Arc<crate::bar2area::DeferredFlush>) -> Self {
+        self.flush = Some(flush);
         self
     }
 
@@ -1919,6 +1928,9 @@ impl crate::poll::Hook for PageHook {
     fn drain_wake(&mut self) {
         let mut b = [0u8; 8];
         let _ = std::io::Read::read(&mut self.wake, &mut b);
+        if let Some(f) = &self.flush {
+            f.note_loads();
+        }
     }
 }
 

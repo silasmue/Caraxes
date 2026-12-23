@@ -1263,6 +1263,7 @@ impl BootModel {
     fn flush_point(&mut self, mem: &GuestMemory, point: crate::bar2area::Point) {
         let root = self.bar_root(3);
         let t0 = std::time::Instant::now();
+        self.fb.bar2_flush_begins();
         if self.fb.bar2_sync(root, Some(mem)) {
             let ns = t0.elapsed().as_nanos() as u64;
             if let Some(a) = self.fb.bar2_area_mut() {

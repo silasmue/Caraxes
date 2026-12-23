@@ -423,6 +423,29 @@ static void two_vcpus(void)
 	win_free(&w); vm_free(&v);
 }
 
+/* Loads that announce themselves: every one counted, whoever makes it, and none unsignalled. */
+static void loads_are_counted(void)
+{
+	struct vm v = vm_new(2);
+	struct win w = win_new();
+	uint64_t c = 0;
+	int n = 20000;
+	struct run r[2] = { { &v, 0, n, 0, 0, NULL, NULL, NULL }, { &v, 1, n, 0, 0, NULL, NULL, NULL } };
+	pthread_t p[2];
+	w.sh->policy[4] = LKVM_READ | LKVM_NOTE;
+	w.sh->regs[4] = 0xF1;
+	CHECK(!win_bind(&w, v.fd, 10));
+	/* Awake, the device looks for itself. */
+	CHECK(go(&v, 0, 5, 0, 0x10, 0, NULL, NULL, NULL) == 0 && w.sh->reads == 5 && w.sh->wakes == 0);
+	STORE(w.sh->sleeping, 1);
+	for (int i = 0; i < 2; i++) pthread_create(&p[i], NULL, runner, &r[i]);
+	for (int i = 0; i < 2; i++) pthread_join(p[i], NULL);
+	CHECK(w.sh->reads == 5 + 2 * (uint64_t)n && w.sh->head == 0);
+	CHECK(read(w.wake, &c, 8) == 8 && c == 2 * (uint64_t)n);
+	times(&v, n, "read, from the module's memory, announced");
+	win_free(&w); vm_free(&v);
+}
+
 /* The device writes rubbish all over the shared area while the vCPUs run. */
 static void hostile_device(void)
 {
@@ -526,6 +549,7 @@ int main(void)
 	RUN(moved());
 	RUN(a_dead_device_costs_the_limit());
 	RUN(two_vcpus());
+	RUN(loads_are_counted());
 	RUN(hostile_device());
 	RUN(churn());
 	RUN(killed());

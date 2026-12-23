@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 pub const ENV: &str = "LEA_KVM";
 const NODE: &str = "/dev/leandro_kvm";
 
-// leandro_kvm.h, version 2.
-const VERSION: u32 = 2;
+// leandro_kvm.h, version 3.
+const VERSION: u32 = 3;
 /// Up to here a window has a policy per 32-bit register, above it one for all.
 pub const REGS_MAX: u64 = 0x4000;
 pub const RING: u32 = 4096;
@@ -32,6 +32,8 @@ pub const UNBIND: libc::c_ulong = 0x4CE1;
 /// A store goes into the ring. Whether the vCPU waits until it is applied is for the
 /// sub-region's flag to say.
 const POST: u8 = 4;
+/// A load is answered from the registers, and it signals the eventfd.
+const READ_NOTE: u8 = 1 | 16;
 /// The longest wait of a vCPU for one store. The device's thread is there within microseconds
 /// unless the host has no CPU for it.
 const WAIT_US: u32 = 10_000;
@@ -42,7 +44,8 @@ const SLEEPING: usize = 192;
 /// reads, writes, waits, timeouts, full, wakes
 const COUNTERS: usize = 256;
 const POLICY: usize = 4096;
-const ENTRIES: usize = POLICY + (REGS_MAX as usize / 4) + REGS_MAX as usize;
+const REGS: usize = POLICY + REGS_MAX as usize / 4;
+const ENTRIES: usize = REGS + REGS_MAX as usize;
 const LEN: usize = ENTRIES + 16 * RING as usize;
 
 #[repr(C)]
@@ -95,13 +98,31 @@ unsafe impl Sync for Window {}
 impl Window {
     /// Open and set up a window of `size` bytes whose stores all go into the ring.
     pub fn open(name: &'static str, size: u64) -> Result<Arc<Self>, String> {
+        let w = Self::open_shut(name, size, None)?;
+        w.set_policy(POST);
+        Ok(w)
+    }
+
+    /// Open and set up a window of `size` bytes (at most [`REGS_MAX`]) whose loads KVM answers
+    /// once there is something to answer ([`Self::show`]). Each one signals `wake`.
+    pub fn open_loads(name: &'static str, size: u64, wake: File) -> Result<Arc<Self>, String> {
+        let w = Self::open_shut(name, size, Some(wake))?;
+        w.word(SLEEPING).store(1, Ordering::SeqCst);
+        Ok(w)
+    }
+
+    /// A window that leaves every access to the VMM so far.
+    fn open_shut(name: &'static str, size: u64, wake: Option<File>) -> Result<Arc<Self>, String> {
         let node = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(NODE)
             .map_err(|e| format!("{NODE}: {e}"))?;
         let err = |what: &str| format!("{NODE}: {what}: {}", std::io::Error::last_os_error());
-        let w = Self::map(name, size, Some(Arc::new(node.into())))?;
+        let mut w = Self::map(name, size, Some(Arc::new(node.into())))?;
+        if let Some(e) = wake {
+            w.wake = e;
+        }
         let found = w.word(0).load(Ordering::Relaxed);
         if found != VERSION {
             return Err(format!("{NODE}: version {found}, this build knows {VERSION}"));
@@ -116,7 +137,6 @@ impl Window {
         if unsafe { libc::ioctl(w.fd(), SETUP, &raw const s) } != 0 {
             return Err(err("set up"));
         }
-        w.set_policy(POST);
         Ok(Arc::new(w))
     }
 
@@ -173,6 +193,27 @@ impl Window {
             // SAFETY: inside the policy page.
             unsafe { &*self.map.add(POLICY + i).cast::<AtomicU8>() }.store(policy, Ordering::Release);
         }
+    }
+
+    /// From here on KVM answers loads, with `bytes` (the window's content).
+    pub fn show(&self, bytes: &[u8]) {
+        assert!(self.size <= REGS_MAX && bytes.len() as u64 == self.size);
+        for (i, b) in bytes.chunks_exact(4).enumerate() {
+            let v = u32::from_le_bytes(b.try_into().expect("four bytes"));
+            self.word(REGS + 4 * i).store(v, Ordering::Release);
+        }
+        self.set_policy(READ_NOTE);
+    }
+
+    /// Loads go to the VMM again.
+    pub fn hide(&self) {
+        self.set_policy(0);
+    }
+
+    /// How many loads KVM answered. What the guest stored before one of them is in memory
+    /// for whoever sees it counted.
+    pub fn loads(&self) -> u64 {
+        self.long(COUNTERS).load(Ordering::Acquire)
     }
 
     /// Whether stores wait in the ring.
@@ -243,8 +284,9 @@ impl Window {
         let c = |i: usize| self.long(COUNTERS + 8 * i).load(Ordering::Relaxed);
         let s = |a: &AtomicU64| a.load(Ordering::Relaxed);
         format!(
-            "leandro_kvm {}: {} store(s) taken in KVM, {} applied ({} by a thread that served another access, at most {} in one go), {} waited for ({} timed out), {} wake-up(s), {} found the ring full",
+            "leandro_kvm {}: {} load(s) answered in KVM; {} store(s) taken in KVM, {} applied ({} by a thread that served another access, at most {} in one go), {} waited for ({} timed out), {} wake-up(s), {} found the ring full",
             self.name,
+            c(0),
             c(1),
             s(&self.stats.applied),
             s(&self.stats.by_others),
@@ -278,6 +320,21 @@ pub(crate) mod tests {
         Window::map("test", size, None).unwrap()
     }
 
+    /// What the module does for a load of register `i`: its value if KVM answers it.
+    pub(crate) fn load(w: &Window, i: usize) -> Option<u32> {
+        // SAFETY: inside the policy page.
+        let p = unsafe { &*w.map.add(POLICY + i).cast::<AtomicU8>() }.load(Ordering::Acquire);
+        if p & 1 == 0 {
+            return None;
+        }
+        let v = w.word(REGS + 4 * i).load(Ordering::Acquire);
+        w.long(COUNTERS).fetch_add(1, Ordering::SeqCst);
+        if p & 16 != 0 && w.word(SLEEPING).load(Ordering::SeqCst) != 0 {
+            w.wake();
+        }
+        Some(v)
+    }
+
     /// What the module does for a store it takes; false when the ring is full.
     pub(crate) fn put(w: &Window, offset: u32, data: &[u8]) -> bool {
         let head = w.word(HEAD).load(Ordering::Relaxed);
@@ -302,11 +359,14 @@ pub(crate) mod tests {
     fn the_layout_is_the_modules() {
         let h = include_str!("../../../host-module/leandro_kvm/leandro_kvm.h");
         for line in [
-            "#define LKVM_VERSION 2",
+            "#define LKVM_VERSION 3",
             "#define LKVM_REGS_MAX 0x4000",
             "#define LKVM_RING 4096",
             "#define LKVM_WAIT_MAX_US 10000",
+            "	LKVM_READ = 1,",
             "	LKVM_POST = 4,",
+            "	LKVM_NOTE = 16,",
+            "	__u64 reads, writes, waits, timeouts, full, wakes;",
             "#define LKVM_SETUP _IOW('L', 0xE2, struct lkvm_setup)",
             "#define LKVM_UNBIND _IO('L', 0xE1)",
         ] {
@@ -316,6 +376,24 @@ pub(crate) mod tests {
         assert_eq!(parse(None), Ok(false));
         assert_eq!(parse(Some("1")), Ok(true));
         assert!(parse(Some("yes")).is_err());
+    }
+
+    #[test]
+    fn loads_are_answered_while_there_is_something_to_show() {
+        let w = window(0x1000);
+        w.word(SLEEPING).store(1, Ordering::SeqCst);
+        assert_eq!(load(&w, 0), None, "nothing shown yet");
+        let mut page = vec![0u8; 0x1000];
+        page[..4].copy_from_slice(&7u32.to_le_bytes());
+        page[0xFFC..].copy_from_slice(&9u32.to_le_bytes());
+        w.show(&page);
+        assert_eq!((load(&w, 0), load(&w, 0x3FF), load(&w, 1)), (Some(7), Some(9), Some(0)));
+        assert_eq!(w.loads(), 3);
+        let mut count = [0u8; 8];
+        std::io::Read::read_exact(&mut &w.wake, &mut count).unwrap();
+        assert_eq!(u64::from_ne_bytes(count), 3, "each load signals");
+        w.hide();
+        assert_eq!((load(&w, 0), w.loads()), (None, 3));
     }
 
     #[test]

@@ -75,6 +75,16 @@ static s64 offset_of(struct window *w, gpa_t addr, int len, u8 *policy)
 	return len == 4 && off % 4 == 0 ? off : -1;
 }
 
+/* Against the device: it sets sleeping, then looks at head and reads once more. */
+static void wake_sleeper(struct window *w)
+{
+	smp_mb();
+	if (READ_ONCE(w->sh->sleeping)) {
+		WRITE_ONCE(w->sh->wakes, w->sh->wakes + 1);
+		eventfd_signal(w->wake);
+	}
+}
+
 static int window_read(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t addr, int len, void *val)
 {
 	struct window *w = container_of(dev, struct window, dev);
@@ -86,7 +96,10 @@ static int window_read(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t a
 		return -EOPNOTSUPP;
 	v = smp_load_acquire(&w->sh->regs[off / 4]);
 	memcpy(val, &v, 4);
-	WRITE_ONCE(w->sh->reads, w->sh->reads + 1);
+	/* What the guest stored before this load is visible to whoever sees the new count. */
+	atomic64_inc_return((atomic64_t *)&w->sh->reads);
+	if (policy & LKVM_NOTE)
+		wake_sleeper(w);
 	return 0;
 }
 
@@ -148,12 +161,7 @@ static int window_write(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t 
 	sh->writes++;
 	spin_unlock(&w->ring);
 
-	/* Against the device: it sets sleeping, then looks at head once more. */
-	smp_mb();
-	if (READ_ONCE(sh->sleeping)) {
-		WRITE_ONCE(sh->wakes, sh->wakes + 1);
-		eventfd_signal(w->wake);
-	}
+	wake_sleeper(w);
 	if (policy & LKVM_WAIT || !w->posted) {
 		WRITE_ONCE(sh->waits, sh->waits + 1);
 		wait_done(w, seq);

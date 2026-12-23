@@ -29,7 +29,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -958,7 +958,14 @@ impl Point {
 /// see the guest's BAR2 bytes without a sync (they read the memfd, `read_through`).
 #[derive(Default)]
 pub struct DeferredFlush {
-    pending: AtomicBool,
+    /// Flushes marked, and how many of them a sync covered: one is owed while they differ. A
+    /// flush during a sync stays owed, since the sync may have compared its page before.
+    marks: AtomicU64,
+    covered: AtomicU64,
+    /// The window through which KVM answers flush reads (lkvm.rs) and how many of those a sync
+    /// covered.
+    window: std::sync::OnceLock<Arc<crate::lkvm::Window>>,
+    loads_covered: AtomicU64,
     /// The flush page is memory (`CARAXES_BAR2_FLUSH_PAGE=memory`): no read marks a sync
     /// owed, so one stands from every sync on and the clock settles it [`DEFER_BOUND`]
     /// after the last one.
@@ -969,6 +976,13 @@ pub struct DeferredFlush {
     thread: Mutex<Option<std::thread::Thread>>,
     /// The wake eventfd of the reactor that polls the invalidate page ([`Self::announce_to`]).
     announce: std::sync::OnceLock<std::fs::File>,
+}
+
+/// The flushes a sync covers ([`DeferredFlush::so_far`]).
+#[derive(Clone, Copy, Debug)]
+struct Covered {
+    marks: u64,
+    loads: u64,
 }
 
 impl DeferredFlush {
@@ -983,17 +997,42 @@ impl DeferredFlush {
         let _ = self.announce.set(wake);
     }
 
+    /// KVM answers flush reads through `w` and counts them.
+    pub fn count_loads_of(&self, w: Arc<crate::lkvm::Window>) {
+        let _ = self.window.set(w);
+    }
+
+    fn loads(&self) -> u64 {
+        self.window.get().map_or(0, |w| w.loads())
+    }
+
+    /// The reactor was woken: if KVM answered flush reads, the clock hears of the owed sync.
+    pub fn note_loads(&self) {
+        if self.loads() != self.loads_covered.load(Ordering::Acquire) && self.clock_idle() {
+            self.mark_owed();
+        }
+    }
+
+    /// No mark is owed, so the clock does not run.
+    fn clock_idle(&self) -> bool {
+        !self.standing && self.marks.load(Ordering::Acquire) == self.covered.load(Ordering::Acquire)
+    }
+
     /// Mark a sync owed; returns whether none was owed before (the clock is woken then).
     pub fn mark(&self) -> bool {
         if let Some(mut w) = self.announce.get() {
             // A full counter (EAGAIN) is a wake that is still to be read.
             let _ = std::io::Write::write(&mut w, &1u64.to_ne_bytes());
         }
-        if self.pending.load(Ordering::Acquire) {
-            return false;
+        self.mark_owed()
+    }
+
+    fn mark_owed(&self) -> bool {
+        let first = self.clock_idle();
+        if first {
+            self.since_ns.store(self.now_ns(), Ordering::Release);
         }
-        self.since_ns.store(self.now_ns(), Ordering::Release);
-        let first = !self.pending.swap(true, Ordering::AcqRel);
+        self.marks.fetch_add(1, Ordering::AcqRel);
         if first {
             if let Some(t) = self.thread.lock().unwrap().as_ref() {
                 t.unpark();
@@ -1004,7 +1043,9 @@ impl DeferredFlush {
 
     /// Whether a sync is owed.
     pub fn pending(&self) -> bool {
-        self.pending.load(Ordering::Acquire)
+        self.standing
+            || self.marks.load(Ordering::Acquire) != self.covered.load(Ordering::Acquire)
+            || self.loads() != self.loads_covered.load(Ordering::Acquire)
     }
 
     /// The owed flush of the flush page as memory (`CARAXES_BAR2_FLUSH_PAGE=memory`,
@@ -1016,18 +1057,25 @@ impl DeferredFlush {
             ..Default::default()
         };
         d.since_ns.store(d.now_ns(), Ordering::Release);
-        d.pending.store(true, Ordering::Release);
         d
     }
 
-    /// The sync ran: nothing is owed now (standing: owed again from now on); returns
-    /// whether something was.
-    fn clear(&self) -> bool {
-        if self.standing {
-            self.since_ns.store(self.now_ns(), Ordering::Release);
-            return self.pending.swap(true, Ordering::AcqRel);
+    /// The flushes so far. Taken before a sync, it is what the sync covers.
+    fn so_far(&self) -> Covered {
+        Covered {
+            marks: self.marks.load(Ordering::Acquire),
+            loads: self.loads(),
         }
-        self.pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// A sync of `c` ran: what was flushed since is still owed, for another [`DEFER_BOUND`]
+    /// (standing: owed again from now on). Returns whether something was owed.
+    fn clear(&self, c: Covered) -> bool {
+        let was = self.pending();
+        self.since_ns.store(self.now_ns(), Ordering::Release);
+        self.covered.store(c.marks, Ordering::Release);
+        self.loads_covered.store(c.loads, Ordering::Release);
+        was
     }
 
     /// How long the owed sync may still wait (zero when due, `None` when none is owed).
@@ -1322,6 +1370,8 @@ pub struct Bar2Area {
     trapped: Cell<u64>,
     /// The owed flush when flush reads defer ([`Config::defer_flush`]).
     defer: Option<Arc<DeferredFlush>>,
+    /// What the sync that runs now covers ([`Self::flush_begins`]).
+    covers: Option<Covered>,
     /// Reads that look like the RM's flush, and whether the guest used a trapped page for
     /// anything else ([`Self::note_trapped_access`]).
     flush_reads: u32,
@@ -1362,6 +1412,7 @@ impl Bar2Area {
             cache_root: Cell::new(u64::MAX),
             stats: Bar2Stats::default(),
             trapped: Cell::new(0),
+            covers: None,
             defer: cfg.defer_flush.then(|| {
                 Arc::new(if cfg.flush_page_memory {
                     DeferredFlush::standing()
@@ -1645,10 +1696,16 @@ impl Bar2Area {
         self.defer.as_ref().is_some_and(|d| d.pending())
     }
 
+    /// A flush point's sync begins: it covers the flushes until now.
+    pub fn flush_begins(&mut self) {
+        self.covers = self.defer.as_ref().map(|d| d.so_far());
+    }
+
     /// A flush point's sync ran (`BootModel::flush_point`): an owed flush is settled, and
     /// counted by `cause`.
     pub fn flush_settled(&mut self, cause: Settle) {
-        if self.defer.as_ref().is_some_and(|d| d.clear()) {
+        let covers = self.covers.take();
+        if self.defer.as_ref().is_some_and(|d| d.clear(covers.unwrap_or_else(|| d.so_far()))) {
             match cause {
                 Settle::SyncPoint => self.stats.settled_sync_point += 1,
                 Settle::Doorbell => self.stats.settled_doorbell += 1,
@@ -2238,7 +2295,7 @@ mod flush_page_tests {
         let d = DeferredFlush::standing();
         assert!(d.pending());
         assert!(d.due_in().is_some());
-        assert!(d.clear());
+        assert!(d.clear(d.so_far()));
         assert!(d.pending(), "owed again from the sync on");
         assert!(d.due_in().unwrap() <= DEFER_BOUND);
         assert!(!d.mark(), "a trapped flush read (a client without the mapping) adds nothing");
@@ -2266,14 +2323,21 @@ mod tests {
         let mut b = [0u8; 16];
         std::io::Read::read_exact(&mut wake, &mut b).unwrap();
         assert!(d.due_in().unwrap() <= DEFER_BOUND);
-        assert!(d.clear());
-        assert!(!d.clear());
+        assert!(d.clear(d.so_far()));
+        assert!(!d.clear(d.so_far()));
+        // A flush while a sync runs is not covered by it.
+        d.mark();
+        let sync = d.so_far();
+        assert!(!d.mark());
+        assert!(d.clear(sync));
+        assert!(d.pending() && d.due_in().unwrap() <= DEFER_BOUND);
+        assert!(d.clear(d.so_far()) && !d.pending());
         let settled = Arc::new(AtomicU64::new(0));
         let (d2, s2) = (d.clone(), settled.clone());
         let marked = Instant::now();
         d.spawn_clock(Box::new(move || {
             s2.fetch_add(1, Ordering::SeqCst);
-            d2.clear();
+            d2.clear(d2.so_far());
         }))
         .unwrap();
         d.mark();
@@ -2285,6 +2349,27 @@ mod tests {
         assert!(!d.pending());
         std::thread::sleep(3 * DEFER_BOUND);
         assert_eq!(settled.load(Ordering::SeqCst), 1, "nothing owed, nothing settled");
+    }
+
+    /// Flush reads KVM answers are owed from the read on, whether or not anyone was woken; a
+    /// wake tells the clock.
+    #[test]
+    fn a_flush_read_in_kvm_is_owed_like_a_trapped_one() {
+        use crate::lkvm::tests::{load, window};
+        let d = DeferredFlush::default();
+        let w = Arc::new(window(PAGE));
+        d.count_loads_of(w.clone());
+        d.note_loads();
+        assert!(!d.pending(), "no read yet");
+        w.show(&[0; PAGE as usize]);
+        load(&w, 0).unwrap();
+        assert!(d.pending());
+        d.note_loads();
+        assert!(d.due_in().unwrap() <= DEFER_BOUND);
+        let sync = d.so_far();
+        load(&w, 0).unwrap();
+        assert!(d.clear(sync) && d.pending(), "read while the sync ran");
+        assert!(d.clear(d.so_far()) && !d.pending());
     }
 
     #[test]

@@ -2344,6 +2344,13 @@ impl Device {
         }
     }
 
+    /// KVM answers the guest's reads of the BAR2 flush page through `w` (lkvm.rs).
+    pub fn serve_flush_through(&self, bar2_page: u64, w: Arc<crate::lkvm::Window>) {
+        if let Some(b) = self.bar0.boot() {
+            b.fast().serve_flush_through(bar2_page, w);
+        }
+    }
+
     /// The guest's BAR2 writes go through `w` (lkvm.rs), a window on all of the region.
     pub fn set_bar2_window(&mut self, w: Arc<crate::lkvm::Window>) {
         self.bar2_window = Some(w);
