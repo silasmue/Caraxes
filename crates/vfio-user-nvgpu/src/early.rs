@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 pub const EARLY_ENV: &str = "CARAXES_EARLY_RING";
 
 /// How long a full ring's check stands.
-pub const ARMED_FOR: Duration = Duration::from_millis(1);
+pub const ARMED_FOR: Duration = Duration::from_millis(10);
 
 pub fn requested() -> Result<bool, String> {
     parse(std::env::var(EARLY_ENV).ok().as_deref())

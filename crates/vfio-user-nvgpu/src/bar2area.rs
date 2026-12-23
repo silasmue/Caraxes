@@ -1111,8 +1111,9 @@ impl DeferredFlush {
 }
 
 /// How long a doorbell may rely on the last compare of its channels' pages when the guest's
-/// flush is seen ([`Bar2Area::flush_is_seen`]): the bound an owed flush has as well.
-pub const DOORBELL_RECHECK: Duration = DEFER_BOUND;
+/// flush is seen ([`Bar2Area::flush_is_seen`]). What such a guest hands to an engine it flushes,
+/// and a flush is settled within [`DEFER_BOUND`]; the compare only finds what it forgot.
+pub const DOORBELL_RECHECK: Duration = Duration::from_millis(10);
 /// Reads of a trapped page's first word, and nothing else there, that name it the guest's flush
 /// page ([`Bar2Area::note_trapped_access`]).
 pub const FLUSH_READS: u32 = 4;
@@ -2186,7 +2187,7 @@ impl Bar2Area {
             format!("{} ({} us)", s.by_point[x as usize], s.point_ns[x as usize] / 1000)
         };
         format!(
-            "full syncs by point: {} flush read(s), {} FB flush(es) ({} NV_UFLUSH_FB_FLUSH write(s)), {} MMU invalidate(s), {} GSP queue head(s), {} BAR2 bind(s), {} doorbell(s) with a flush owed, {} by the clock; MMU invalidates: {} table sync(s) of {} live table page(s) ({} us; walks' live lists {} reused, {} listed), {} of them with a flush owed left to the next engine start; channel doorbells: {} set(s) computed (at most {} live page(s), at most {} live table page(s) left to the invalidate), {} checked, {} with nothing observable behind the memfd, {} with memory the device cannot name (all live pages), {} spared (the guest's flush is seen, compared less than 1 ms before), {} partial sync(s) ({} page compare(s), {} dirty page(s), {} us total, {} us max)",
+            "full syncs by point: {} flush read(s), {} FB flush(es) ({} NV_UFLUSH_FB_FLUSH write(s)), {} MMU invalidate(s), {} GSP queue head(s), {} BAR2 bind(s), {} doorbell(s) with a flush owed, {} by the clock; MMU invalidates: {} table sync(s) of {} live table page(s) ({} us; walks' live lists {} reused, {} listed), {} of them with a flush owed left to the next engine start; channel doorbells: {} set(s) computed (at most {} live page(s), at most {} live table page(s) left to the invalidate), {} checked, {} with nothing observable behind the memfd, {} with memory the device cannot name (all live pages), {} spared (the guest's flush is seen, compared less than 10 ms before), {} partial sync(s) ({} page compare(s), {} dirty page(s), {} us total, {} us max)",
             p(Point::FlushRead),
             p(Point::FbFlush),
             s.fb_flushes,

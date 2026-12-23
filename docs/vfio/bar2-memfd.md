@@ -304,7 +304,7 @@ guest's tables. So no other page needs to trap.
    - A channel whose memory the device cannot name (no VAS root, no cached walk of it) could observe
      anything: every live page is synced.
    - Since 2026-12-23 a guest whose flush the device does see is compared at most once per
-     millisecond and channel (`DOORBELL_RECHECK`, the bound of an owed flush). Seen means: the
+     10 ms and channel (`DOORBELL_RECHECK`). Seen means: the
      guest read the first word of the trapped page four times and did nothing else there
      (`Bar2Area::note_trapped_access`), as NVIDIA's driver does with its `pReadToFlush`. Its BAR2
      writes reach the GPU by rule 3, so the compare is only a second line of defence there. A channel whose own GPFIFO or USERD is behind BAR2 is compared at every

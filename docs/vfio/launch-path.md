@@ -313,7 +313,7 @@ slot, and the reactor writes the slot's next doorbells to the card before it tak
 
 - **Armed when** no plan is deferred or being applied, no root is held, no ring or build waits,
   the channel is built and simply rung, its USERD is the guest's own page, no BAR1 replica of its
-  memory exists, and its BAR2 pages were compared less than 1 ms ago by a guest whose flush the
+  memory exists, and its BAR2 pages were compared less than 10 ms ago by a guest whose flush the
   device sees ([bar2-memfd.md](bar2-memfd.md) §3 rule 4).
 - **Disarmed by** anybody who takes the device lock: every trapped access, every RPC, every
   invalidate, the display clock. Asked again at each ring: a flush owed and posted doorbells,
@@ -321,7 +321,7 @@ slot, and the reactor writes the slot's next doorbells to the card before it tak
 - **Excluded from holds.** A holder first announces itself, then waits for a ring under way; a
   ring first announces itself, then looks for a holder. So a ring is either complete before the
   holder's first action or takes the full path. Test: `early::no_early_ring_lands_inside_a_hold`.
-- **Bound:** 1 ms, then one ring takes the full path and counts those before it
+- **Bound:** 10 ms, then one ring takes the full path and counts those before it
   (`doorbell(s) forwarded (N early)`).
 - Not for Windows: its guests ring their own tokens, not the pool's.
 
