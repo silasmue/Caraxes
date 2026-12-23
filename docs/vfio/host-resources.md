@@ -28,8 +28,13 @@ script is `caraxes/tools/soak-watch.sh`.
     and pass (`admit_class`, hostmem.rs:861).
   - `HostMemory::map_dma_fixed` (hostmem.rs:1046): a shadow map can allocate page tables.
 - **The check.** `HEAP_FREE` of `NV2080_CTRL_CMD_FB_GET_INFO_V2` (read-only; the query the
-  reservation rule already made) against `CARAXES_HOST_VRAM_FLOOR_MIB`:
-  - default 768 MiB; `0` turns the floor off;
+  reservation rule already made) against the floor (`hostfloor::DEFAULT_FLOOR_MIB`):
+  - 1024 MiB, fixed since 2026-09-30 (before: `CARAXES_HOST_VRAM_FLOOR_MIB`, default 768);
+  - maps into a shadow VA space and the ranges they need may go 256 MiB below it
+    (`MAP_RESERVE`, 2026-12-23). A refused channel fails where the guest asked for it. A refused
+    map leaves a hole in tables the guest already uses, and the GPU faults on it (host Xid 31 at
+    998 MiB free with a guest of 5376 MiB). So new contexts stop first, and what runs keeps its
+    page tables. Test: `maps_may_use_the_reserve_below_the_floor`;
   - the free size is cached for 250 ms, so the check is a clock read per allocation;
   - an unreadable free size refuses (fail closed).
 - **Back-off.** An RM answer of `NV_ERR_NO_MEMORY` to an allocation or map stops every host

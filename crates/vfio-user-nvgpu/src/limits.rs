@@ -186,6 +186,16 @@ pub fn vram_need(what: &str) -> u64 {
     }
 }
 
+/// How far below the floor (hostfloor.rs) an allocation `what` may go: maps into a shadow VA
+/// space and the ranges they need ([`crate::hostfloor::MAP_RESERVE`]), nothing else.
+pub fn map_reserve(what: &str) -> u64 {
+    if what == "shadow map" || what.starts_with("shadow-virtual") {
+        crate::hostfloor::MAP_RESERVE
+    } else {
+        0
+    }
+}
+
 /// A guest request beyond what the device keeps for a guest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {

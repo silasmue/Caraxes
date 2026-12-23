@@ -4,8 +4,8 @@
 //! makes outside the VM's reservation passes [`HostGuard::admit`] first, in
 //! `HostMemory::alloc_object`, `alloc_object_admin` and `map_dma_fixed` (hostmem.rs).
 //!
-//! - **Floor.** The host keeps at least `CARAXES_HOST_VRAM_FLOOR_MIB` (default
-//!   [`DEFAULT_FLOOR_MIB`], `0` turns the floor off) of free VRAM. The free size is the RM's
+//! - **Floor.** The host keeps at least [`DEFAULT_FLOOR_MIB`] of free VRAM; only maps into a
+//!   shadow VA space may go [`MAP_RESERVE`] below it. The free size is the RM's
 //!   `NV2080_CTRL_CMD_FB_GET_INFO_V2` `HEAP_FREE` (read-only, the same query the reservation
 //!   rule makes at start), cached for [`FREE_TTL`] so the check costs a clock read per
 //!   allocation. Below the floor, or when the free size cannot be read, the allocation is
@@ -38,6 +38,12 @@ use std::time::{Duration, Instant};
 /// production launcher ran 1024 MiB (`CARAXES_HOST_VRAM_FLOOR_MIB=1024`: Linux B 615,
 /// nouveau+NVK, the Windows kit) until the variable went on 2026-09-30.
 pub const DEFAULT_FLOOR_MIB: u64 = 1024;
+/// How far maps into a shadow VA space may go below the floor ([`crate::limits::map_reserve`]).
+/// A new channel or context that is refused fails where the guest asked for it. A refused map
+/// cannot: the guest wrote its page table and goes on, and the GPU faults on the hole (host Xid
+/// 31, 2026-12-23: 998 MiB free, a guest of 5376 MiB). So the floor stops what grows first and
+/// leaves the maps of what runs already their page tables. 768 MiB stay with the host.
+pub const MAP_RESERVE: u64 = 256 * MIB;
 /// What sets the VRAM floor, for the log.
 pub const VRAM_FLOOR: &str = "the device's host VRAM floor";
 /// How long a read free size stands.
@@ -206,7 +212,20 @@ impl HostGuard {
     /// fails the guest-visible operation. An admitted `need` is debited from the cached
     /// free size.
     pub fn admit(&self, what: &str, need: u64, now: Instant, read: impl Fn() -> Option<u64>) -> Result<(), u32> {
+        self.admit_below(what, need, 0, now, read)
+    }
+
+    /// [`Self::admit`] with a floor `reserve` bytes lower.
+    pub fn admit_below(
+        &self,
+        what: &str,
+        need: u64,
+        reserve: u64,
+        now: Instant,
+        read: impl Fn() -> Option<u64>,
+    ) -> Result<(), u32> {
         let r = self.resource;
+        let floor = self.floor.saturating_sub(reserve);
         if let Some(until) = self.backoff_until.get() {
             if now < until {
                 self.bump(|s| s.backoff += 1);
@@ -219,7 +238,7 @@ impl HostGuard {
             self.bump(|s| s.admitted += 1);
             return Ok(());
         }
-        let fits = |f: u64| f.saturating_sub(need) >= self.floor && f >= need;
+        let fits = |f: u64| f.saturating_sub(need) >= floor && f >= need;
         let mut free = self.free(now, &read);
         if self.estimates && self.debited.get() > 0 && free.is_some_and(|f| !fits(f)) {
             self.refresh();
@@ -241,7 +260,7 @@ impl HostGuard {
                         "host {r}: {what} refused: {} MiB free, {} MiB asked, the floor is {} MiB",
                         f / MIB,
                         need.div_ceil(MIB),
-                        self.floor / MIB
+                        floor / MIB
                     )
                 });
                 Err(NO_MEMORY)
@@ -376,6 +395,30 @@ mod tests {
         // The host frees memory again: admitted after the next read.
         free.set(900 * MIB);
         assert_eq!(g.admit("map", 0, t + FREE_TTL * 2, read), Ok(()));
+    }
+
+    /// Between the floor and the reserve below it a map of a shadow VA space is admitted, a new
+    /// channel is not; below the reserve and in a back-off nothing is.
+    #[test]
+    fn maps_may_use_the_reserve_below_the_floor() {
+        use crate::limits::{map_reserve, vram_need, GR_CHANNEL, GR_GROUP};
+        let g = HostGuard::device();
+        let t = Instant::now();
+        let ask = |what: &str, free: u64, t: Instant| {
+            g.refresh();
+            g.admit_below(what, vram_need(what), map_reserve(what), t, || Some(free))
+        };
+        for what in ["shadow map", "shadow-virtual-fixed", "shadow-virtual-sparse"] {
+            assert_eq!(ask(what, 998 * MIB, t), Ok(()), "{what}");
+            assert_eq!(ask(what, 767 * MIB, t), Err(NO_MEMORY), "{what}");
+        }
+        for what in [GR_GROUP, GR_CHANNEL, "shadow-channel", "shadow-vaspace", "shadow-engine", "gfxp-virtual"] {
+            assert_eq!(ask(what, 998 * MIB, t), Err(NO_MEMORY), "{what}");
+            assert_eq!(ask(what, 2 * GIB, t), Ok(()), "{what}");
+        }
+        g.note_status("shadow map", NO_MEMORY, t);
+        assert_eq!(ask("shadow map", 2 * GIB, t), Err(NO_MEMORY));
+        assert_eq!(MAP_RESERVE, GIB - 768 * MIB);
     }
 
     #[test]

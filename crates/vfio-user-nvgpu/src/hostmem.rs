@@ -1706,8 +1706,8 @@ impl HostMemory {
         if what == crate::limits::GR_GROUP {
             self.guard.refresh();
         }
-        let need = crate::limits::vram_need(what);
-        self.guard.admit(what, need, Instant::now(), || self.heap_free())
+        let (need, reserve) = (crate::limits::vram_need(what), crate::limits::map_reserve(what));
+        self.guard.admit_below(what, need, reserve, Instant::now(), || self.heap_free())
     }
 
     /// The host's `HEAP_FREE` in bytes (read-only `FB_GET_INFO_V2`), `None` when the
