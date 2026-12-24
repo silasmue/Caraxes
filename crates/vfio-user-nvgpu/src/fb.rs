@@ -298,6 +298,11 @@ pub trait FbStore: Send {
     fn read(&self, pa: u64, buf: &mut [u8]);
     /// Store `data` at FB address `pa`.
     fn write(&mut self, pa: u64, data: &[u8]);
+    /// [`Self::write`], in VRAM only after the next [`Self::flush`]; reads through the store see
+    /// it at once.
+    fn post(&mut self, pa: u64, data: &[u8]) {
+        self.write(pa, data)
+    }
     /// Store the bytes of `data` that `mask` marks at FB address `pa`; the others stay as they are.
     fn write_masked(&mut self, pa: u64, data: &[u8], mask: &[bool]) {
         for (at, end) in marked_runs(mask) {
@@ -478,6 +483,10 @@ pub trait WindowBacking: Send {
     fn flush(&self) {}
     fn read(&self, off: u64, buf: &mut [u8]);
     fn write(&self, off: u64, data: &[u8]);
+    /// [`Self::write`] that may stay in the CPU's write-combining buffers until a flush.
+    fn post(&self, off: u64, data: &[u8]) {
+        self.write(off, data)
+    }
     /// Store the bytes of `data` that `mask` marks.
     fn write_masked(&self, off: u64, data: &[u8], mask: &[bool]) {
         for (at, end) in marked_runs(mask) {
@@ -498,6 +507,9 @@ impl WindowBacking for crate::hostmem::Window {
     }
     fn write(&self, off: u64, data: &[u8]) {
         crate::hostmem::Window::write(self, off, data)
+    }
+    fn post(&self, off: u64, data: &[u8]) {
+        crate::hostmem::Window::post(self, off, data)
     }
     fn write_masked(&self, off: u64, data: &[u8], mask: &[bool]) {
         crate::hostmem::Window::write_masked(self, off, data, mask)
@@ -821,8 +833,6 @@ pub struct VramStats {
 struct Slot {
     win: Box<dyn WindowBacking>,
     last_use: u64,
-    /// Written since its last flush.
-    dirty: Cell<bool>,
 }
 
 /// The reserved host VRAM as the FB backing (E5b part 2, option C): every guest FB
@@ -853,6 +863,8 @@ pub struct VramStore {
     stats: RefCell<VramStats>,
     /// A store went through a window since the last flush (launch.rs `flush_needed`).
     dirty: Cell<bool>,
+    /// A store may still be in the CPU's write-combining buffers ([`FbStore::post`]).
+    posted: Cell<bool>,
     /// The side windows ([`BAR2_WINDOWS`] of [`BAR2_WINDOW`], LRU among themselves): the
     /// BAR2 memfd's write-backs, page loads and drift samples and the walks' page-table
     /// reads map here, so the few scattered pages they touch neither evict the data windows
@@ -932,6 +944,7 @@ impl VramStore {
             last_line: Cell::new(None),
             outside: RefCell::new(HostRamStore::default()),
             dirty: Cell::new(true),
+            posted: Cell::new(false),
             stats: RefCell::new(VramStats::default()),
             bar2: RefCell::new(Vec::new()),
             bar2_max: BAR2_WINDOWS,
@@ -998,7 +1011,7 @@ impl VramStore {
                 let tick = self.tick.get() + 1;
                 self.tick.set(tick);
                 let mut ws = self.bar2.borrow_mut();
-                ws.push(Slot { win: w, last_use: tick, dirty: Cell::new(false) });
+                ws.push(Slot { win: w, last_use: tick });
                 Some(ws.len() - 1)
             }
             Err(st) => {
@@ -1119,7 +1132,6 @@ impl VramStore {
                     ws.push(Slot {
                         win: w,
                         last_use: tick,
-                        dirty: Cell::new(false),
                     });
                     return Some(ws.len() - 1);
                 }
@@ -1304,6 +1316,9 @@ impl FbStore for VramStore {
             st.reads += 1;
             st.bytes_read += buf.len() as u64;
         }
+        if self.posted.replace(false) {
+            self.fence();
+        }
         let len = buf.len();
         self.pieces(pa, len, |w, a, n, done| match w {
             Piece::Window(i) => self.windows.borrow()[i]
@@ -1327,17 +1342,35 @@ impl FbStore for VramStore {
         self.dirty.set(true);
         let len = data.len();
         self.pieces(pa, len, |w, a, n, done| match w {
-            Piece::Window(i) => {
-                let ws = self.windows.borrow();
-                ws[i].dirty.set(true);
-                ws[i].win.write(a - self.base, &data[done..done + n]);
-            }
+            Piece::Window(i) => self.windows.borrow()[i]
+                .win
+                .write(a - self.base, &data[done..done + n]),
             Piece::Pinned(i) => self.pinned[i].write(a - self.base, &data[done..done + n]),
             Piece::Bar2(i) => self.bar2.borrow()[i]
                 .win
                 .write(a - self.base, &data[done..done + n]),
             Piece::Outside => self.outside.borrow_mut().write(a, &data[done..done + n]),
             Piece::Unmapped => {}
+        });
+    }
+
+    fn post(&mut self, pa: u64, data: &[u8]) {
+        {
+            let mut st = self.stats.borrow_mut();
+            st.writes += 1;
+            st.bytes_written += data.len() as u64;
+        }
+        self.dirty.set(true);
+        self.posted.set(true);
+        self.pieces(pa, data.len(), |w, a, n, done| {
+            let (off, data) = (a - self.base, &data[done..done + n]);
+            match w {
+                Piece::Window(i) => self.windows.borrow()[i].win.post(off, data),
+                Piece::Pinned(i) => self.pinned[i].post(off, data),
+                Piece::Bar2(i) => self.bar2.borrow()[i].win.post(off, data),
+                Piece::Outside => self.outside.borrow_mut().write(a, data),
+                Piece::Unmapped => {}
+            }
         });
     }
 
@@ -1352,11 +1385,7 @@ impl FbStore for VramStore {
         self.pieces(pa, data.len(), |w, a, n, done| {
             let (data, mask) = (&data[done..done + n], &mask[done..done + n]);
             match w {
-                Piece::Window(i) => {
-                    let ws = self.windows.borrow();
-                    ws[i].dirty.set(true);
-                    ws[i].win.write_masked(a - self.base, data, mask);
-                }
+                Piece::Window(i) => self.windows.borrow()[i].win.write_masked(a - self.base, data, mask),
                 Piece::Pinned(i) => self.pinned[i].write_masked(a - self.base, data, mask),
                 Piece::Bar2(i) => self.bar2.borrow()[i].win.write_masked(a - self.base, data, mask),
                 Piece::Outside => self.outside.borrow_mut().write_masked(a, data, mask),
@@ -1377,19 +1406,15 @@ impl FbStore for VramStore {
         if !crate::launch::flush_needed(self.dirty.get()) {
             return;
         }
-        // Every flush reads the card once: only the windows written since their last one.
-        for slot in self.windows.borrow().iter() {
-            if crate::launch::flush_needed(slot.dirty.replace(false)) {
-                slot.win.flush();
-            }
-        }
-        for slot in self.bar2.borrow().iter() {
-            slot.win.flush();
-        }
-        for w in &self.pinned {
+        // The windows are parts of one BAR: the fence empties the CPU's buffers of them all, and
+        // one read, a bus round trip, follows every store to the card.
+        let (data, side) = (self.windows.borrow(), self.bar2.borrow());
+        let any = data.iter().chain(side.iter()).map(|s| &s.win).chain(&self.pinned).next();
+        if let Some(w) = any {
             w.flush();
         }
         self.dirty.set(false);
+        self.posted.set(false);
     }
 
     fn shutdown(&mut self) {
@@ -1643,6 +1668,15 @@ impl FakeFb {
             return false;
         }
         self.write(pa, data)
+    }
+
+    /// [`Self::write_guest`] with [`FbStore::post`].
+    pub fn post_guest(&mut self, pa: u64, data: &[u8]) -> bool {
+        if self.private_overlaps(pa, data.len() as u64) {
+            self.note_private_refused();
+            return false;
+        }
+        self.post(pa, data)
     }
 
     /// Count a guest access refused at the private pages (returns the new count).
@@ -2575,7 +2609,16 @@ impl FakeFb {
     /// Write FB `[pa, pa + data.len())` as an engine would. A page the guest also maps at a
     /// second BAR1 address gets the bytes there too (bar1-pool.md §18).
     pub fn write(&mut self, pa: u64, data: &[u8]) -> bool {
-        if !self.write_home(pa, data) {
+        self.write_as(pa, data, false)
+    }
+
+    /// [`Self::write`] with [`FbStore::post`].
+    pub fn post(&mut self, pa: u64, data: &[u8]) -> bool {
+        self.write_as(pa, data, true)
+    }
+
+    fn write_as(&mut self, pa: u64, data: &[u8], post: bool) -> bool {
+        if !self.write_home_as(pa, data, post) {
             return false;
         }
         if let Some(p) = self.pool.borrow_mut().as_mut().filter(|p| p.has_replicas()) {
@@ -2586,6 +2629,10 @@ impl FakeFb {
 
     /// [`Self::write`] of the page alone: what a merge carries home.
     pub(crate) fn write_home(&mut self, pa: u64, data: &[u8]) -> bool {
+        self.write_home_as(pa, data, false)
+    }
+
+    fn write_home_as(&mut self, pa: u64, data: &[u8], post: bool) -> bool {
         self.check('w', pa, data.len());
         if pa.saturating_add(data.len() as u64) > self.size {
             return false;
@@ -2599,11 +2646,13 @@ impl FakeFb {
         let pool = self.pool.borrow();
         let table = pool.as_ref().map(|p| &p.table).filter(|t| !t.is_empty());
         let store = &mut self.store;
+        let mut put = |pa: u64, data: &[u8]| match post {
+            true => store.post(pa, data),
+            false => store.write(pa, data),
+        };
         match table {
-            None => store.write(pa, data),
-            Some(t) => t.for_each_piece(pa, data.len(), |hpa, off, n| {
-                store.write(hpa, &data[off..off + n])
-            }),
+            None => put(pa, data),
+            Some(t) => t.for_each_piece(pa, data.len(), |hpa, off, n| put(hpa, &data[off..off + n])),
         }
         if let Some(a) = self.bar2.as_deref_mut() {
             a.device_write(pa, data);
@@ -4538,19 +4587,19 @@ mod tests {
         s.write(base + 0x1000, &1u32.to_le_bytes());
         s.write(base + (40 << 20), &2u32.to_le_bytes());
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 2, "both windows drained after the stores");
+        assert_eq!(flushes.load(Relaxed), 1, "one read behind the stores to both windows");
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 2, "nothing stored since: skipped");
+        assert_eq!(flushes.load(Relaxed), 1, "nothing stored since: skipped");
         let mut b = [0u8; 4];
         s.read(base + 0x1000, &mut b);
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 2, "a read stores nothing");
-        s.write(base + 0x2000, &3u32.to_le_bytes());
+        assert_eq!(flushes.load(Relaxed), 1, "a read stores nothing");
+        s.post(base + 0x2000, &3u32.to_le_bytes());
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 3, "a new store is drained again, the other window has none");
+        assert_eq!(flushes.load(Relaxed), 2, "a new store is drained again");
         crate::launch::set_fast_here(false);
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 5, "switch off: every flush runs");
+        assert_eq!(flushes.load(Relaxed), 3, "switch off: every flush runs");
     }
 
     #[test]

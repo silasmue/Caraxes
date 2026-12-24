@@ -840,20 +840,18 @@ impl Dispatcher {
     /// never rang is never pending, so no host mirror is created for it. The note reports
     /// the scan so the cost per wakeup is visible in the trace.
     pub fn doorbell_pending(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
-        let t0 = std::time::Instant::now();
-        let chids: Vec<u32> = self.channels.channels().map(|c| c.chid).collect();
-        let pending: Vec<u32> = chids
-            .iter()
-            .copied()
-            .filter(|c| self.channels.pending(gm, *c))
-            .collect();
+        let pending = self.pending_channels(gm);
+        self.ring_pending(gm, &pending)
+    }
+
+    /// [`Self::doorbell_pending`] of the channels [`Self::pending_channels`] found.
+    pub fn ring_pending(&mut self, gm: &mut crate::channel::GpuMem, pending: &[u32]) -> Vec<String> {
         let mut notes = vec![format!(
-            "doorbell (ioeventfd, no token): {} of {} recorded channel(s) pending {pending:?}, scan {} us",
+            "doorbell (ioeventfd, no token): {} of {} recorded channel(s) pending {pending:?}",
             pending.len(),
-            chids.len(),
-            t0.elapsed().as_micros()
+            self.channels.channels().count(),
         )];
-        for chid in pending {
+        for &chid in pending {
             // A guest token of this channel: ChID in 11:0, runlist 0 (the runlist id only
             // reaches the notes).
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
@@ -908,7 +906,7 @@ impl Dispatcher {
         // guest's invalidates name the walked root again.
         let (run, keep): (Vec<u32>, Vec<u32>) = held
             .into_iter()
-            .partition(|c| !off.contains(c) && self.root_held(*c).is_none());
+            .partition(|c| !off.contains(c) && !self.channels.still_waits(gm, *c) && self.root_held(*c).is_none());
         self.dstate.rc.held = keep.into_iter().collect();
         let mut notes = Vec::new();
         for chid in run {

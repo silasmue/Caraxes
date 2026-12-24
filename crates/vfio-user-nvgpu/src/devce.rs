@@ -866,16 +866,16 @@ impl Engine for DeviceCe {
         }
         let words = push_words(ops, self.copy_class, SEMAPHORE_VA, seq);
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        if bytes.len() as u64 > PUSHBUF_PAGES * 0x1000 || !fb.write(self.at + PUSHBUF, &bytes) {
+        if bytes.len() as u64 > PUSHBUF_PAGES * 0x1000 || !fb.post(self.at + PUSHBUF, &bytes) {
             return Err("device CE push does not fit its pushbuffer".into());
         }
         let e0 = (PUSHBUF_VA as u32) & !3;
         let e1 = ((PUSHBUF_VA >> 32) as u32 & 0xFF) | ((words.len() as u32) << 10);
         let idx = u64::from(self.gp_put % GPFIFO_ENTRIES);
-        fb.write(self.at + GPFIFO + 8 * idx, &e0.to_le_bytes());
-        fb.write(self.at + GPFIFO + 8 * idx + 4, &e1.to_le_bytes());
+        fb.post(self.at + GPFIFO + 8 * idx, &e0.to_le_bytes());
+        fb.post(self.at + GPFIFO + 8 * idx + 4, &e1.to_le_bytes());
         self.gp_put = (self.gp_put + 1) % GPFIFO_ENTRIES;
-        fb.write(self.at + USERD + USERD_GP_PUT, &self.gp_put.to_le_bytes());
+        fb.post(self.at + USERD + USERD_GP_PUT, &self.gp_put.to_le_bytes());
         fb.flush();
         let Some((_, map)) = self.doorbell.as_ref() else {
             return Err("device CE freed".into());

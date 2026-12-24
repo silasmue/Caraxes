@@ -2938,37 +2938,37 @@ impl BootModel {
             notes.extend(self.scan_channel_errors(mem, false));
             return (1, notes);
         }
-        {
-            let gm = crate::channel::GpuMem {
-                fb: &mut self.fb,
-                sys: mem,
-            };
-            let any = self
-                .ctrl
-                .channels
-                .channels()
-                .map(|c| c.chid)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .any(|c| self.ctrl.channels.pending(&gm, c));
-            if !any {
-                return (0, Vec::new());
-            }
+        let pending = self.pending_channels(mem);
+        if pending.is_empty() {
+            return (0, Vec::new());
         }
-        let notes = self.doorbell_pending(mem);
-        let rung = notes.first().map_or(0, |n| crate::um_page::pending_count(n));
-        (rung, notes)
+        (pending.len(), self.ring_pending(mem, &pending))
+    }
+
+    fn pending_channels(&mut self, mem: &GuestMemory) -> Vec<u32> {
+        self.ctrl.pending_channels(&crate::channel::GpuMem {
+            fb: &mut self.fb,
+            sys: mem,
+        })
     }
 
     /// A token-less doorbell from the ioeventfd path (device.rs): ring every channel with
     /// newly published GPFIFO entries (`Dispatcher::doorbell_pending`).
     pub fn doorbell_pending(&mut self, mem: &GuestMemory) -> Vec<String> {
-        self.bar2_before_ring(mem, None);
+        crate::latework::begin();
+        let pending = self.pending_channels(mem);
+        self.ring_pending(mem, &pending)
+    }
+
+    /// Ring the channels `pending`. Finding them reads each channel's GPPut in VRAM, a bus
+    /// round trip, so the callers do it once.
+    fn ring_pending(&mut self, mem: &GuestMemory, pending: &[u32]) -> Vec<String> {
+        self.bar2_before_ring_chids(mem, pending);
         let mut gm = crate::channel::GpuMem {
             fb: &mut self.fb,
             sys: mem,
         };
-        let mut notes = self.ctrl.doorbell_pending(&mut gm);
+        let mut notes = self.ctrl.ring_pending(&mut gm, pending);
         notes.extend(self.uvm_answers(mem));
         notes.extend(self.scan_channel_errors(mem, false));
         notes

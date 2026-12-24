@@ -456,16 +456,6 @@ impl UmPage {
     }
 }
 
-/// The channels a token-less scan rang, from its first note (ctrl.rs `doorbell_pending`:
-/// "doorbell (ioeventfd, no token): N of M recorded channel(s) pending ...").
-pub fn pending_count(note: &str) -> usize {
-    note.split(": ")
-        .nth(1)
-        .and_then(|t| t.split(' ').next())
-        .and_then(|t| t.parse().ok())
-        .unwrap_or(0)
-}
-
 /// What the reactor asks of the device (main.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {

@@ -63,6 +63,9 @@ const VAS_INDEX_GPU_DEVICE: u32 = 3;
 /// GR buffer ids stop at 12 (`NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*`).
 pub const PROMOTE_ID_FALCON_CTX: u16 = 0x100;
 
+/// The GPU's time when it is asked for.
+type Now<'a> = &'a dyn Fn() -> u64;
+
 /// Where a GPU virtual address space's root page directory lives.
 fn gmmu_aperture(aperture: u32, pa: u64) -> Option<Target> {
     // GMMU_APERTURE_VIDEO 1, _PEER 2, _SYS_NONCOH 3, _SYS_COH 4
@@ -96,6 +99,15 @@ impl GpuMem<'_> {
             Target::Fb(pa) => self.fb.write_guest(pa, data),
             Target::Sys(pa) => self.sys.write(pa, data),
             _ => false,
+        }
+    }
+
+    /// [`Self::write`] without its bus round trip: the card has the bytes after the next
+    /// `fb.flush()`, which every ring of a software channel ends with.
+    fn post(&mut self, t: Target, data: &[u8]) -> bool {
+        match t {
+            Target::Fb(pa) => self.fb.post_guest(pa, data),
+            t => self.write(t, data),
         }
     }
 
@@ -1411,25 +1423,30 @@ impl Registry {
         let mut ready = Vec::new();
         let mut waiting = false;
         for ch in self.channels.values() {
-            let Some(w) = ch.acquire_wait else { continue };
-            if ch.mirrored || ch.software_failed || ch.resume.is_none() {
-                continue;
-            }
-            let n = if w.wide { 8 } else { 4 };
-            let mut b = [0u8; 8];
-            let read = ce_pieces(mem, w.root, false, 0, w.va, n as u64, ch.software_fb_range)
-                .and_then(|pieces| ce_read(mem, &pieces, &mut b[..n]));
-            match read {
-                Ok(()) if w.op.ready(u64::from_le_bytes(b), w.payload, w.wide) => ready.push(ch.chid),
-                // Unreadable now: the channel's next run reports it.
-                Err(_) => ready.push(ch.chid),
-                Ok(()) => waiting = true,
+            match Self::acquire_ready(mem, ch) {
+                Some(true) => ready.push(ch.chid),
+                Some(false) => waiting = true,
+                None => {}
             }
         }
         if waiting {
             ACQUIRE_WAITS.store(true, std::sync::atomic::Ordering::Release);
         }
         ready
+    }
+
+    /// Whether the acquire `ch` is blocked at holds now; `None` when it is at none.
+    fn acquire_ready(mem: &GpuMem, ch: &Channel) -> Option<bool> {
+        let w = ch.acquire_wait?;
+        if ch.mirrored || ch.software_failed || ch.resume.is_none() {
+            return None;
+        }
+        let n = if w.wide { 8 } else { 4 };
+        let mut b = [0u8; 8];
+        let read = ce_pieces(mem, w.root, false, 0, w.va, n as u64, ch.software_fb_range)
+            .and_then(|pieces| ce_read(mem, &pieces, &mut b[..n]));
+        // Unreadable now: the channel's next run reports it.
+        Some(read.is_err() || w.op.ready(u64::from_le_bytes(b), w.payload, w.wide))
     }
 
     /// One line per guest channel for a live state dump (main.rs `device-ctl`, "state"):
@@ -2907,10 +2924,11 @@ impl Registry {
         if diagnosed {
             notes.push(self.semaphore_diag_peers(mem, chid, off));
         }
+        // A channel that waits for a semaphore is looked at below.
         let blocked: Vec<u32> = self
             .channels
             .iter()
-            .filter(|(c, ch)| **c != chid && ch.resume.is_some() && !off.contains(c))
+            .filter(|(c, ch)| **c != chid && ch.resume.is_some() && ch.acquire_wait.is_none() && !off.contains(c))
             .map(|(c, _)| *c)
             .collect();
         for c in blocked {
@@ -2921,7 +2939,33 @@ impl Registry {
                 notes.push(self.semaphore_diag_peers(mem, c, off));
             }
         }
+        self.run_released(mem, off, &mut notes);
         notes
+    }
+
+    /// The channels whose semaphore was released go on now, and those they release in turn.
+    /// What is left after a bounded number of passes goes on at the slice clock.
+    fn run_released(&mut self, mem: &mut GpuMem, off: &std::collections::BTreeSet<u32>, notes: &mut Vec<String>) {
+        for _ in 0..RELEASED_PASSES {
+            let mut ready = self.ready_acquires(mem);
+            ready.retain(|c| !off.contains(c));
+            if ready.is_empty() {
+                break;
+            }
+            for c in ready {
+                let ran = self.run(mem, c);
+                let diagnosed = self.sem_diag && ran.iter().any(|n| n.starts_with("SEMAPHORE DIAG"));
+                notes.extend(ran);
+                if diagnosed {
+                    notes.push(self.semaphore_diag_peers(mem, c, off));
+                }
+            }
+        }
+    }
+
+    /// Whether channel `chid` waits for a semaphore that is not released yet.
+    pub fn still_waits(&self, mem: &GpuMem, chid: u32) -> bool {
+        self.channels.get(&chid).is_some_and(|ch| Self::acquire_ready(mem, ch) == Some(false))
     }
 
     /// [`Self::doorbell_except`] for a dispatcher with shadow VA spaces
@@ -2983,6 +3027,7 @@ impl Registry {
                     notes.extend(self.run(mem, c));
                 }
             }
+            self.run_released(mem, off, &mut notes);
         }
         self.memop_hold = None;
         self.held_at_invalidate.clear();
@@ -3038,7 +3083,12 @@ impl Registry {
     /// Consume the channel's GPFIFO from GPGet up to GPPut.
     fn run(&mut self, mem: &mut GpuMem, chid: u32) -> Vec<String> {
         let mut notes = Vec::new();
-        let now = self.gpu_now_ns();
+        // Read where a release writes it: a look at the card's timer is a bus round trip.
+        let (clock, start) = (self.gpu_clock.clone(), self.start);
+        let now = move || match &clock {
+            Some(c) => c.now_ns(),
+            None => start.map_or(0, |s| s.elapsed().as_nanos() as u64),
+        };
         let classes = self.classes;
         let Some(root) = self.channels.get(&chid).and_then(|c| self.root_of(c)) else {
             notes.push(format!("chid {chid}: VAS root unknown, nothing run"));
@@ -3134,7 +3184,7 @@ impl Registry {
                     root,
                     pb_va,
                     length as usize,
-                    now,
+                    &now,
                     &classes,
                     diagnose,
                     self.memop_hold.as_ref(),
@@ -3179,7 +3229,7 @@ impl Registry {
             ch.entries_done += 1;
             let stored = {
                 let _spent = crate::dlock::Spend::new(crate::dlock::Part::GpGet);
-                mem.write(userd_at(USERD_GP_GET), &ch.gp_get.to_le_bytes())
+                mem.post(userd_at(USERD_GP_GET), &ch.gp_get.to_le_bytes())
             };
             if !stored {
                 notes.push(format!("chid {chid}: GPGet write to {userd:?} failed"));
@@ -3248,7 +3298,7 @@ impl Registry {
         root: Target,
         va: u64,
         dwords: usize,
-        now: u64,
+        now: Now<'_>,
         classes: &ChannelClasses,
         diagnose: bool,
         hold: Option<&std::collections::BTreeSet<u64>>,
@@ -3495,7 +3545,7 @@ impl Registry {
         subch: usize,
         addr: u32,
         data: u32,
-        now: u64,
+        now: Now<'_>,
         strict: bool,
     ) -> Result<Option<String>, MethodError> {
         let h = &mut ch.host;
@@ -3539,7 +3589,7 @@ impl Registry {
                     let mut b = [0u8; 16];
                     b[..4].copy_from_slice(&payload.to_le_bytes());
                     if size == 16 {
-                        b[8..].copy_from_slice(&now.to_le_bytes());
+                        b[8..].copy_from_slice(&now().to_le_bytes());
                     }
                     ce_publish(mem, &pieces, &b[..size as usize], 4)
                         .map_err(MethodError::Failed)?;
@@ -3703,7 +3753,7 @@ impl Registry {
                         let mut b = [0u8; 16];
                         let size = if data & (1 << 25) != 0 {
                             b[..8].copy_from_slice(&payload.to_le_bytes());
-                            b[8..].copy_from_slice(&now.to_le_bytes());
+                            b[8..].copy_from_slice(&now().to_le_bytes());
                             16
                         } else if wide {
                             b[..8].copy_from_slice(&payload.to_le_bytes());
@@ -3923,7 +3973,7 @@ impl Registry {
         root: Target,
         addr: u32,
         data: u32,
-        now: u64,
+        now: Now<'_>,
     ) -> Option<String> {
         let c = &mut ch.compute;
         match addr {
@@ -4066,7 +4116,7 @@ impl Registry {
                 } else {
                     let mut b = [0u8; 16];
                     b[..4].copy_from_slice(&value.to_le_bytes());
-                    b[8..].copy_from_slice(&now.to_le_bytes());
+                    b[8..].copy_from_slice(&now().to_le_bytes());
                     mem.write_va(root, va, &b)
                 };
                 Some(match r {
@@ -4096,7 +4146,7 @@ impl Registry {
         c: &mut ComputeState,
         mem: &mut GpuMem,
         root: Target,
-        now: u64,
+        now: Now<'_>,
     ) -> Option<String> {
         let (launch, _, buf) = c.i2m.take()?;
         let dst = ((c.offset_out.0 as u64) << 32) | c.offset_out.1 as u64;
@@ -4135,7 +4185,7 @@ impl Registry {
             } else {
                 let mut b = [0u8; 16];
                 b[..4].copy_from_slice(&c.i2m_sem[2].to_le_bytes());
-                b[8..].copy_from_slice(&now.to_le_bytes());
+                b[8..].copy_from_slice(&now().to_le_bytes());
                 mem.write_va(root, va, &b)
             };
             parts.push(match r {
@@ -4158,7 +4208,7 @@ impl Registry {
         root: Target,
         addr: u32,
         data: u32,
-        now: u64,
+        now: Now<'_>,
     ) -> Result<Option<String>, MethodError> {
         let c = &mut ch.ce;
         match addr {
@@ -4230,7 +4280,7 @@ impl Registry {
         mem: &mut GpuMem,
         root: Target,
         v: u32,
-        now: u64,
+        now: Now<'_>,
         fb_range: Option<(u64, u64)>,
         budget: std::time::Duration,
     ) -> Result<CeOutcome, String> {
@@ -4689,6 +4739,7 @@ impl Registry {
         } else if sem == 2 {
             let mut b = [0u8; 16];
             b[..4].copy_from_slice(&c.sem_payload.to_le_bytes());
+            let now = now();
             b[8..].copy_from_slice(&now.to_le_bytes());
             ce_publish(mem, &sem_pieces, &b, 4)?;
             parts.push(format!("ce semaphore release (four words) va {sem_va:#x} = {:#x} [guest] + timestamp {now} [synthesized]", c.sem_payload));
@@ -4897,6 +4948,9 @@ const MAX_SEGMENT_NOTES: usize = 4096;
 /// after them continues through the held-doorbell replay (its invalidates are handed over).
 const MAX_INVALIDATE_ROUNDS: usize = 256;
 
+/// The passes of [`Registry::run_released`] in one ring.
+const RELEASED_PASSES: usize = 16;
+
 /// One memset line from the remap constants: LINE_LENGTH_IN elements of
 /// NUM_DST_COMPONENTS (25:24, +1) components of COMPONENT_SIZE (17:16, +1)
 /// bytes, each component from CONST_A (4) or CONST_B (5) (clc5b5.h:155-206).
@@ -4931,7 +4985,7 @@ fn ce_fill(mem: &mut GpuMem, pieces: &[(Target, usize)], elem: &[u8]) -> Result<
                 t => t,
             };
             let failed = mem.fb.vram_stats().map_or(0, |s| s.failed);
-            if !mem.write(at, &pattern[phase..phase + len])
+            if !mem.post(at, &pattern[phase..phase + len])
                 || mem.fb.vram_stats().map_or(0, |s| s.failed) != failed
             {
                 return Err(format!("CE fill {at:?}+{len:#x} failed"));
@@ -5514,7 +5568,7 @@ mod tests {
         for (target, dst, want) in [(0, 0x4000, 0), (1, 0x4000_0000, 1), (1, 0x4000_0000, 2)] {
             let mut ce = physical_copy(0, dst, 0x1000);
             ce.dst_phys = target;
-            let r = Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, CE_SLICE);
+            let r = Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, &|| 1, None, CE_SLICE);
             assert!(matches!(r, Ok(CeOutcome::Done(_))), "{r:?}");
             assert_eq!(drops.load(Relaxed), want);
         }
@@ -5523,7 +5577,7 @@ mod tests {
         ce.dst_phys = 1;
         let mut slices = 0;
         while let CeOutcome::Sliced(_) =
-            Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, std::time::Duration::ZERO).unwrap()
+            Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, &|| 1, None, std::time::Duration::ZERO).unwrap()
         {
             slices += 1;
             assert_eq!(drops.load(Relaxed), 2);
@@ -5559,7 +5613,7 @@ mod tests {
         let mut done = 0u64;
         for _ in 0..4 {
             let (t, c) = (std::time::Instant::now(), cpu());
-            let r = Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, CE_SLICE);
+            let r = Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, &|| 1, None, CE_SLICE);
             let (took, worked) = (t.elapsed(), cpu() - c);
             assert!(worked <= bound, "one slice worked {worked:?}");
             assert!(took <= std::time::Duration::from_secs(1), "one slice took {took:?}");
@@ -5623,7 +5677,7 @@ mod tests {
         let mut ce = physical_copy(0x100_0000, 0x200_0000, n);
         let mut slices = 0;
         loop {
-            match Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, zero).unwrap() {
+            match Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, &|| 1, None, zero).unwrap() {
                 CeOutcome::Sliced(_) | CeOutcome::OnDevice(_) => slices += 1,
                 CeOutcome::Done(note) => {
                     assert!(note.contains(&format!("memcopy {n} bytes")), "{note}");
@@ -5650,7 +5704,7 @@ mod tests {
         let v = 0x2582;
         let mut fills = 0;
         while let CeOutcome::Sliced(_) =
-            Registry::launch_dma(&mut fill, &mut gm, root, v, 1, None, zero).unwrap()
+            Registry::launch_dma(&mut fill, &mut gm, root, v, &|| 1, None, zero).unwrap()
         {
             fills += 1;
         }
@@ -6088,7 +6142,7 @@ mod tests {
         loop {
             let t = std::time::Instant::now();
             let r =
-                Registry::launch_dma(&mut ce, &mut gm, root, 0x2582, 1, None, CE_SLICE).unwrap();
+                Registry::launch_dma(&mut ce, &mut gm, root, 0x2582, &|| 1, None, CE_SLICE).unwrap();
             assert!(t.elapsed() <= bound, "a call took {:?}", t.elapsed());
             calls += 1;
             if let CeOutcome::Done(note) = r {
@@ -6216,28 +6270,28 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, 1, None, CE_SLICE)
+            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, &|| 1, None, CE_SLICE)
                 .unwrap_err()
                 .contains("overflow")
         );
         ce.offset_out = (0, 0x30_0000);
         ce.line_length_in = u32::MAX;
         assert!(
-            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, 1, None, CE_SLICE)
+            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, &|| 1, None, CE_SLICE)
                 .unwrap_err()
                 .contains("budget")
         );
         // Zero rows must not hide an oversized per-row staging allocation.
         ce.line_count = 0;
         assert!(
-            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_278e, 1, None, CE_SLICE)
+            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_278e, &|| 1, None, CE_SLICE)
                 .unwrap_err()
                 .contains("budget")
         );
         ce.line_length_in = 1;
         ce.dst_phys = 3;
         assert!(
-            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, 1, None, CE_SLICE)
+            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, &|| 1, None, CE_SLICE)
                 .unwrap_err()
                 .contains("mode/kind")
         );
@@ -7579,13 +7633,12 @@ mod tests {
         mem.fb.write(0x20_0000 + USERD_GP_PUT, &1u32.to_le_bytes());
         mem.fb.write(0x20_1000 + USERD_GP_PUT, &1u32.to_le_bytes());
         let notes = d.doorbell_pending(&mut mem);
-        assert_eq!(crate::um_page::pending_count(&notes[0]), 2, "{notes:#?}");
-        assert!(notes[0].contains("[9, 10]"), "{notes:#?}");
+        assert!(notes[0].ends_with("pending [9, 10]"), "{notes:#?}");
         assert_eq!(mem.read_u32(Target::Fb(0x20_0000 + USERD_GP_GET)), Some(1));
         assert_eq!(mem.read_u32(Target::Fb(0x20_1000 + USERD_GP_GET)), Some(1));
         // Nothing advanced since: a second scan (the watchdog's) rings nothing.
         let notes = d.doorbell_pending(&mut mem);
-        assert_eq!(crate::um_page::pending_count(&notes[0]), 0, "{notes:#?}");
+        assert!(notes[0].ends_with("pending []"), "{notes:#?}");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -8239,7 +8292,7 @@ mod tests {
         let zero = std::time::Duration::ZERO;
         let mut slices = 0;
         let note = loop {
-            match Registry::launch_dma(&mut ce, &mut gm, root, 0x2582, 1, None, zero).unwrap() {
+            match Registry::launch_dma(&mut ce, &mut gm, root, 0x2582, &|| 1, None, zero).unwrap() {
                 CeOutcome::Sliced(_) | CeOutcome::OnDevice(_) => slices += 1,
                 CeOutcome::Done(note) => break note,
             }
@@ -8290,7 +8343,7 @@ mod tests {
         // Physical source and destination, pitch both, remap, multi-line.
         let v = PHYS_COPY | (1 << 10) | (1 << 9);
         let second = std::time::Duration::from_secs(1);
-        let note = match Registry::launch_dma(&mut ce, &mut gm, root, v, 1, None, second).unwrap() {
+        let note = match Registry::launch_dma(&mut ce, &mut gm, root, v, &|| 1, None, second).unwrap() {
             CeOutcome::Done(note) => note,
             CeOutcome::Sliced(s) | CeOutcome::OnDevice(s) => panic!("sliced: {s}"),
         };
