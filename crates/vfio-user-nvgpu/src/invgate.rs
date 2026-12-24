@@ -151,6 +151,12 @@ impl Progress {
         st.submitted = st.submitted.max(seq);
     }
 
+    /// Job `seq` was never in flight: who submitted it did it.
+    pub fn applied(&self, seq: u64) {
+        let mut st = self.st.lock().unwrap();
+        st.submitted = st.submitted.max(seq);
+    }
+
     /// The worker finished job `seq`.
     pub fn finish(&self, seq: u64) {
         let mut st = self.st.lock().unwrap();
@@ -549,6 +555,19 @@ mod tests {
     /// once; a trapped access (here: the display tick) takes the lock while the walk runs;
     /// a doorbell of root B does not wait; the trigger reads busy and a doorbell of root A
     /// waits until the walk is done.
+    #[test]
+    fn a_job_its_submitter_did_is_never_in_flight() {
+        let p = Progress::default();
+        p.begin(1, 0x10);
+        p.finish(1);
+        p.applied(2);
+        assert!(p.idle());
+        assert_eq!(p.done(), 2);
+        assert!(p.is_done(&Target::Roots(vec![(0x10, 2)])));
+        p.begin(3, 0x10);
+        assert_eq!(p.done(), 2);
+    }
+
     #[test]
     fn a_slow_walk_blocks_neither_the_lock_nor_another_root() {
         const A: u64 = 0x1_2980_0000;

@@ -6527,13 +6527,6 @@ impl Mirror {
         Some(vector)
     }
 
-    /// A push of the guest's nvidia-uvm runs, and most end in an invalidate.
-    pub fn expect_invalidate(&mut self) {
-        if self.has_uvm() {
-            self.worker.nudge();
-        }
-    }
-
     /// Whether the registry's channel `chid` is one the mirror takes: a child of a
     /// guest TSG whose VA space has a known root inside the reservation.
     pub fn eligible(&self, reg: &Registry, chid: u32) -> Result<(u64, (u32, u32)), String> {
@@ -8946,8 +8939,6 @@ enum Job {
     /// A ZCULL lease request for a host GR context on root's shadow VAS (zcull.rs), in
     /// order with root's plans: the worker knows what the shadow maps.
     Zcull(u64, crate::zcull::Op),
-    /// Nothing: a plan follows shortly, and waking takes as long as applying it.
-    Nudge,
 }
 
 /// A host RM call the worker runs ([`Job::Call`]): its trace lines.
@@ -8963,7 +8954,6 @@ impl Job {
             Job::Create(r, _) | Job::Free(r) | Job::Coverage(r, _, _, _) | Job::Call(r, _, _)
             | Job::Zcull(r, _) | Job::Space(r, _) => *r,
             Job::Apply(plan, _) => plan.root,
-            Job::Nudge => 0,
         }
     }
 }
@@ -9027,6 +9017,8 @@ struct WorkerStats {
     queued_us: std::sync::atomic::AtomicU64,
     queued_max_us: std::sync::atomic::AtomicU64,
     applies: std::sync::atomic::AtomicU64,
+    /// Those applied without the worker.
+    here: std::sync::atomic::AtomicU64,
     promoted: std::sync::atomic::AtomicU64,
 }
 
@@ -9074,8 +9066,61 @@ struct ShadowWorker {
     /// the cached walks ([`Ghost`]); the ones below the oldest job in flight are dropped at
     /// the next submit (a root's jobs may finish before older jobs of other roots).
     ghosts: std::collections::VecDeque<(u64, u64, Ghost)>,
-    /// The last [`Self::nudge`].
-    nudged: Instant,
+    /// What the worker works on, for the plans applied without it ([`Self::apply_here`]).
+    spaces: Spaces,
+    hm: Arc<Mutex<HostMemory>>,
+    intr: Arc<IntrShared>,
+}
+
+/// The shadow VA spaces by guest root. Locked for one job at a time.
+type Spaces = Arc<Mutex<BTreeMap<u64, crate::shadow::ShadowVas>>>;
+
+/// Apply `plan`, submitted at `queued`: its trace lines.
+fn apply_plan(
+    sv: Option<&mut crate::shadow::ShadowVas>,
+    mut plan: crate::shadow::Plan,
+    queued: Instant,
+    hm: &Mutex<HostMemory>,
+    intr: &IntrShared,
+    stats: &WorkerStats,
+) -> Vec<String> {
+    plan.queued_us = queued.elapsed().as_micros();
+    let q = plan.queued_us as u64;
+    stats.queued_us.fetch_add(q, Ordering::Relaxed);
+    stats.queued_max_us.fetch_max(q, Ordering::Relaxed);
+    stats.applies.fetch_add(1, Ordering::Relaxed);
+    crate::profile::record(
+        crate::profile::Key::Window("shadow worker: plan queued before apply"),
+        std::time::Duration::from_micros(q),
+        1,
+        None,
+        "",
+    );
+    let busy0 = Instant::now();
+    let _busy = BusyTimer(stats, busy0);
+    let descs: Vec<(u32, u64, u64)> = hm
+        .lock()
+        .unwrap()
+        .descriptors()
+        .iter()
+        .map(|d| (d.handle, d.range.iova, d.range.size))
+        .collect();
+    let Some(sv) = sv else {
+        return vec![format!("shadow: plan for unknown root {:#x} dropped", plan.root)];
+    };
+    let calls = sv.calls;
+    sv.quiet = intr.notes_off.load(Ordering::Relaxed);
+    let (changed, n) = sv.apply(hm, &plan, &descs);
+    if busy0.elapsed() >= crate::shadow::SLOW_PLAN {
+        crate::guest_log!(
+            "shadow worker: a plan of root {:#x} took {} ms ({} before it): {}",
+            plan.root,
+            busy0.elapsed().as_millis(),
+            if calls.total() == 0 { "nothing" } else { "others" },
+            sv.calls.since(&calls).line()
+        );
+    }
+    if changed { n } else { Vec::new() }
 }
 
 impl ShadowWorker {
@@ -9089,12 +9134,13 @@ impl ShadowWorker {
         let gate2 = gate;
         let idle = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
         let idle2 = idle.clone();
+        let shared = Spaces::default();
+        let (spaces2, hm2, intr2) = (shared.clone(), hm.clone(), intr.clone());
         let thread = std::thread::Builder::new()
             .name("shadow-worker".into())
             .spawn(move || {
                 // Someone usually waits for it.
                 let _ = crate::poll::wake_promptly(std::time::Duration::from_micros(100));
-                let mut spaces: BTreeMap<u64, crate::shadow::ShadowVas> = BTreeMap::new();
                 // Shadow VASes being torn down, a bounded step at a time whenever no job
                 // waits: a teardown never delays a plan (the doorbell barrier waits only
                 // for plans), and never holds the host RM lock for more than one step.
@@ -9166,59 +9212,21 @@ impl ShadowWorker {
                         }
                         continue;
                     };
-                    if matches!(job, Job::Nudge) {
-                        worked = Instant::now();
-                        continue;
-                    }
                     // A VM that keeps the host driver busy waits here (limits.rs).
                     crate::limits::host_time().pause();
+                    let mut spaces = shared.lock().unwrap();
                     let lines: Vec<String> = match job {
-                        Job::Nudge => continue,
                         Job::Create(root, sv) => {
                             spaces.insert(root, *sv);
                             Vec::new()
                         }
-                        Job::Apply(mut plan, queued) => {
-                            plan.queued_us = queued.elapsed().as_micros();
-                            let q = plan.queued_us as u64;
-                            worker_stats2.queued_us.fetch_add(q, Ordering::Relaxed);
-                            worker_stats2.queued_max_us.fetch_max(q, Ordering::Relaxed);
-                            worker_stats2.applies.fetch_add(1, Ordering::Relaxed);
-                            crate::profile::record(
-                                crate::profile::Key::Window("shadow worker: plan queued before apply"),
-                                std::time::Duration::from_micros(q),
-                                1,
-                                None,
-                                "",
-                            );
-                            let busy0 = Instant::now();
-                            let _busy = BusyTimer(&worker_stats2, busy0);
-                            let descs: Vec<(u32, u64, u64)> = hm
-                                .lock()
-                                .unwrap()
-                                .descriptors()
-                                .iter()
-                                .map(|d| (d.handle, d.range.iova, d.range.size))
-                                .collect();
-                            match spaces.get_mut(&plan.root) {
-                                Some(sv) => {
-                                    let calls = sv.calls;
-                                    sv.quiet = intr.notes_off.load(Ordering::Relaxed);
-                                    let (changed, n) = sv.apply(&hm, &plan, &descs);
-                                    sv.settle_again(&hm, OWED_WAIT);
-                                    if busy0.elapsed() >= crate::shadow::SLOW_PLAN {
-                                        crate::guest_log!(
-                                            "shadow worker: a plan of root {:#x} took {} ms ({} before it): {}",
-                                            plan.root,
-                                            busy0.elapsed().as_millis(),
-                                            if calls.total() == 0 { "nothing" } else { "others" },
-                                            sv.calls.since(&calls).line()
-                                        );
-                                    }
-                                    if changed { n } else { Vec::new() }
-                                }
-                                None => vec![format!("shadow: plan for unknown root {:#x} dropped", plan.root)],
+                        Job::Apply(plan, queued) => {
+                            let root = plan.root;
+                            let n = apply_plan(spaces.get_mut(&root), plan, queued, &hm, &intr, &worker_stats2);
+                            if let Some(sv) = spaces.get_mut(&root) {
+                                sv.settle_again(&hm, OWED_WAIT);
                             }
+                            n
                         }
                         Job::Free(root) => {
                             if let Some(sv) = spaces.remove(&root) {
@@ -9256,6 +9264,7 @@ impl ShadowWorker {
                             Vec::new()
                         }
                     };
+                    drop(spaces);
                     for l in lines {
                         intr.note(l);
                     }
@@ -9276,19 +9285,36 @@ impl ShadowWorker {
             notes,
             thread,
             ghosts: Default::default(),
-            nudged: Instant::now(),
+            spaces: spaces2,
+            hm: hm2,
+            intr: intr2,
         }
     }
 
-    /// Have the thread awake for a plan that follows shortly.
-    fn nudge(&mut self) {
-        if self.nudged.elapsed() < crate::invgate::SPIN / 2 {
-            return;
+    /// Apply `plan` on this thread if the worker has nothing to do and it takes no RM call: a
+    /// small change of page tables of our own takes less than handing it over, and the guest
+    /// waits for it. What it returns goes to the worker, in its place in the order.
+    fn apply_here(&self, plan: crate::shadow::Plan, queued: Instant) -> Option<Job> {
+        if !plan.is_small() || !self.progress.idle() || !*self.idle.0.lock().unwrap() {
+            return Some(Job::Apply(plan, queued));
         }
-        self.nudged = Instant::now();
-        if let Some(tx) = &self.tx {
-            let _ = tx.send((0, Job::Nudge));
+        let root = plan.root;
+        let mut spaces = self.spaces.lock().unwrap();
+        let Some(sv) = spaces.get_mut(&root).filter(|sv| sv.has_own_tables()) else {
+            return Some(Job::Apply(plan, queued));
+        };
+        self.stats.here.fetch_add(1, Ordering::Relaxed);
+        for l in apply_plan(Some(&mut *sv), plan, queued, &self.hm, &self.intr, &self.stats) {
+            self.intr.note(l);
         }
+        sv.owes_invalidate().then(|| {
+            Job::Space(root, Box::new(|hm, sv| {
+                if let Some(sv) = sv {
+                    sv.settle_again(hm, OWED_WAIT);
+                }
+                Vec::new()
+            }))
+        })
     }
 
     fn submit(&mut self, job: Job) {
@@ -9311,9 +9337,6 @@ impl ShadowWorker {
         if matches!(job, Job::Create(..) | Job::Apply(..)) {
             self.seqs.note_plan(root, seq);
         }
-        if self.thread.is_some() {
-            self.progress.begin(seq, root);
-        }
         let ghost = match &mut job {
             Job::Apply(plan, _) if !plan.ghosts.is_empty() => {
                 Some(Ghost::Ranges(std::mem::take(&mut plan.ghosts)))
@@ -9324,8 +9347,17 @@ impl ShadowWorker {
             }),
             _ => None,
         };
-        if let (Some(g), true) = (ghost, self.thread.is_some()) {
-            self.ghosts.push_back((seq, root, g));
+        if self.thread.is_some() {
+            if let Job::Apply(plan, queued) = job {
+                match self.apply_here(plan, queued) {
+                    Some(rest) => job = rest,
+                    None => return self.progress.applied(seq),
+                }
+            }
+            self.progress.begin(seq, root);
+            if let Some(g) = ghost {
+                self.ghosts.push_back((seq, root, g));
+            }
         }
         if let Some(tx) = &self.tx {
             let _ = tx.send((seq, job));
@@ -9395,9 +9427,10 @@ impl ShadowWorker {
         let s = &self.stats;
         let n = s.applies.load(Ordering::Relaxed);
         format!(
-            "shadow worker: {} plan(s) applied in {} ms, queued {} ms in total ({} us max), {} job(s) of a waited-for root applied before older ones",
+            "shadow worker: {} plan(s) applied in {} ms, {} of them where they were made, queued {} ms in total ({} us max), {} job(s) of a waited-for root applied before older ones",
             n,
             s.busy_us.load(Ordering::Relaxed) / 1000,
+            s.here.load(Ordering::Relaxed),
             s.queued_us.load(Ordering::Relaxed) / 1000,
             s.queued_max_us.load(Ordering::Relaxed),
             s.promoted.load(Ordering::Relaxed),

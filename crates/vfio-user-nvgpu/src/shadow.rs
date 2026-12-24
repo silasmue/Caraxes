@@ -1192,6 +1192,11 @@ impl Plan {
         !self.maps() && self.notes.is_empty()
     }
 
+    /// Whether applying it to page tables of our own takes some microseconds only.
+    pub fn is_small(&self) -> bool {
+        self.sparse.is_none() && self.units.len() <= 64 && self.units.iter().map(|(_, w)| w.len()).sum::<usize>() <= 1024
+    }
+
     /// Whether it changes mappings, not only notes.
     pub fn maps(&self) -> bool {
         !self.units.is_empty() || self.sparse.is_some()
@@ -2180,6 +2185,16 @@ impl ShadowVas {
             crate::guest_log!("{line}");
             self.settle_notes.push(line);
         }
+    }
+
+    /// Whether a TLB invalidate failed and is still to be made.
+    pub fn owes_invalidate(&self) -> bool {
+        self.tlb_owed
+    }
+
+    /// Whether its mappings are entries in page tables of our own, not objects of the host RM.
+    pub fn has_own_tables(&self) -> bool {
+        self.own.is_some()
     }
 
     /// Try an invalidate that failed on page tables of ours again until it works or `within` is

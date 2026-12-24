@@ -1222,7 +1222,6 @@ impl Dispatcher {
             // after it reaches the guest only once the host mappings exist (channel.rs
             // `doorbell_holding`, docs/research/shadow-fault-race-2026-09-28.md).
             let hold = m.memop_hold_roots();
-            m.expect_invalidate();
             let mut notes = self.channels.doorbell_holding(
                 gm,
                 token,
