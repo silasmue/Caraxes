@@ -1743,12 +1743,11 @@ impl Device {
 
     fn sync_msi_enabled(&self) {
         if let Some(page) = &self.local_irq_page {
-            if page.remote_owned() {
-                if page.remote_msi_enabled(self.cfg.msi_enabled()).is_err() {
+            if page.remote_owned()
+                && page.remote_msi_enabled(self.cfg.msi_enabled()).is_err() {
                     self.terminal_fault.store(true, Ordering::Release);
                     page.remote_violation();
                 }
-            }
         }
         if let Some(s) = &self.intr {
             s.set_msi_enabled(!self.terminal_fault.load(Ordering::Acquire) && self.cfg.msi_enabled());

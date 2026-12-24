@@ -1372,10 +1372,7 @@ mod tests {
             }
         }
 
-        assert!(
-            v::FS_MAX_GPC >= 32,
-            "all u32 mask bits fit the guest arrays"
-        );
+        const { assert!(v::FS_MAX_GPC >= 32, "all u32 mask bits fit the guest arrays") };
         for guest in [GuestAbi::V610, GuestAbi::V615] {
             let _guest = TestGuest::set(guest);
             let fs = &crate::ver::layouts().fs;

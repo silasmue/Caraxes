@@ -56,7 +56,7 @@ thread_local! {
 }
 
 /// Tag the device-lock hold this thread is in with what it does now (computed only inside a
-/// hold, and only for the first [`TAGS`] tags).
+/// hold, and only for the first `TAGS` tags).
 pub fn tag(f: impl FnOnce() -> String) {
     tag_with_stats(stats_enabled(), f);
 }

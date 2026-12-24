@@ -42,7 +42,7 @@ pub const ENV: &str = "LEA_OWN_TABLES";
 pub const RM_VA: u64 = (RM_SLOT as u64) << PD2_SHIFT;
 pub const RM_SIZE: u64 = 8 << 30;
 /// The PD2 entry the RM's part lies under. The RM's PD1 stays there: its first entries are the
-/// RM's, ours go behind them ([`Tables::rm_pd1`]). CUDA allocates downwards from 896 GiB, so the
+/// RM's, ours go behind them (`Tables::rm_pd1`). CUDA allocates downwards from 896 GiB, so the
 /// slot cannot be the RM's whole (host Xid 31 at 0xdf_fdfe_0000, 2026-12-23).
 pub const RM_SLOT: usize = 3;
 /// The VA no guest leaf can have here.

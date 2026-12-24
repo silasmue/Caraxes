@@ -436,11 +436,11 @@ pub struct Stats {
     /// SET attempts with pending leaf bits but no top-enabled pending subtree.
     pub msi_edge_top_masked: AtomicU64,
     pub msi_watchdog: AtomicU64,
-    /// Watchdog MSIs the guest acknowledged a vector for within [`WATCHDOG_SERVED`]: it had
+    /// Watchdog MSIs the guest acknowledged a vector for within `WATCHDOG_SERVED`: it had
     /// been waiting for them. The others found a guest that was busy or not servicing.
     pub watchdog_served: AtomicU64,
     /// Watchdog MSIs with the tagged display while the guest had masked every pending vector
-    /// ([`State::unmasked`]): repeats the card would not send, nothing was late.
+    /// (`State::unmasked`): repeats the card would not send, nothing was late.
     pub watchdog_masked: AtomicU64,
     pub msi_refused: AtomicU64,
     pub cas_retries: AtomicU64,
@@ -448,7 +448,7 @@ pub struct Stats {
     /// MSIs they sent (at most one per coalesced eventfd wake).
     pub rearms: AtomicU64,
     pub msi_rearm: AtomicU64,
-    /// Tagged display: MSIs sent [`State::retry`] after a re-arm that found the vector
+    /// Tagged display: MSIs sent `State::retry` after a re-arm that found the vector
     /// unserviced again.
     pub msi_retry: AtomicU64,
     /// Host hints withdrawn at a re-arm, and their raises dropped while muted.
@@ -669,7 +669,7 @@ impl IntrPage {
     /// `NV_PCFG` + `NV_XVE_CYA_2`, "HW only looks at the offset", at the end of every
     /// interrupt service): the card sends its MSI again while an enabled interrupt is still
     /// pending. Exact mode does that; the tagged display with [`TAGGED_REARM_ENV`]
-    /// ([`Self::rearm_tagged`]), else it leaves the retrigger to its watchdog. Needs no
+    /// (`Self::rearm_tagged`), else it leaves the retrigger to its watchdog. Needs no
     /// device mutex (docs/caraxes/display-own-clock.md §2.4).
     ///
     /// Host hints ([`Self::set_hint_vectors`]): the card raises an engine's non-stall vector
@@ -678,7 +678,7 @@ impl IntrPage {
     /// guest work waiting). A handler in its reset path neither acknowledges nor masks
     /// them but re-arms, and the re-arm's MSI then livelocks the vCPU (C74, C78: 16-19
     /// million MSIs, the Windows KMD's config save before its FLR never finished). When the
-    /// MSI would be for pending host hints only and the guest re-armed [`HINT_REARMS`]
+    /// MSI would be for pending host hints only and the guest re-armed `HINT_REARMS`
     /// times without acknowledging one, they are withdrawn and muted.
     pub fn rearm(&self) -> bool {
         self.rearm_count(1)

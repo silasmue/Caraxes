@@ -306,7 +306,7 @@ const SKIP_CTXBUFFER_ALLOC: u32 = 1 << 31;
 /// CUDA context's address space, the KMD's own paging and scrub channels (the physical-mode
 /// page-table writers) run in the system address space with only the KMD's management GR
 /// channel. Such a channel is mirrored like any other, unprivileged: its host channel
-/// denies physical-mode CE ([`HOST_MIRROR_CHANNEL_FLAGS`]), so a physical-mode method there
+/// denies physical-mode CE (`HOST_MIRROR_CHANNEL_FLAGS`), so a physical-mode method there
 /// faults that channel only (run P29: CUDA's copies in software ran at 10-200 MB/s and a
 /// 64 MiB read-back held the device 6.7 s). Linux never sets bit 31: unchanged there.
 pub fn application_copy_channel(reg: &Registry, ch: &Channel, gr0: u32) -> bool {
@@ -1395,7 +1395,7 @@ struct NextRing {
     since: Instant,
 }
 
-/// A migration the host completed ([`ShadowUserd::settle`]): the old ring and USERD, the
+/// A migration the host completed (`ShadowUserd::settle`): the old ring and USERD, the
 /// new ones, and where the old ring stopped.
 pub struct Migrated {
     pub api: u32,
@@ -3517,7 +3517,7 @@ impl Mirror {
 
     /// `MEM_OP` TLB invalidates the software executor ran (`inv`: the page directory each
     /// names; nvidia-uvm's page-table updates of a CUDA VA space end in one): plan every
-    /// shadow root they name now and wait at most [`MEMOP_WAIT`] until the worker applied it.
+    /// shadow root they name now and wait at most `MEMOP_WAIT` until the worker applied it.
     /// The channel that ran them is stopped right after the invalidate until then, here or
     /// with what is returned to wait for (channel.rs `doorbell_holding`),
     /// so UVM's semaphore release after the update reaches the guest only once the host
@@ -3835,6 +3835,7 @@ impl Mirror {
     /// whose scheduling is off, for the guest or by a limit, or that waits for its context, is
     /// left out: it does not run, and the barrier's end must not start it. `Err`: a channel
     /// there is still being built and starts by itself, or only its teardown is left.
+    #[allow(clippy::type_complexity)]
     pub fn stoppable(&self, roots: &BTreeSet<u64>) -> Result<Vec<(u64, Vec<(u32, u32)>)>, String> {
         if let Some((chid, _)) = self.builds.iter().find(|(_, b)| roots.contains(&b.root)) {
             return Err(format!("chid {chid} is being built"));
@@ -4332,7 +4333,7 @@ impl Mirror {
         self.ring_gate.clone()
     }
 
-    /// Hold the rings of `roots` until [`Self::release_rings`] or a [`Job::Call`] releases the
+    /// Hold the rings of `roots` until [`Self::release_rings`] or a `Job::Call` releases the
     /// token (the BAR1 pool, ringgate.rs).
     pub fn hold_rings(&self, roots: Vec<u64>) -> u64 {
         self.ring_gate.hold(roots)
@@ -5643,7 +5644,7 @@ impl Mirror {
     /// a new private USERD for the new ring, and the guest's GPFIFO VA (the shadow VAS maps it
     /// as the guest does). The host RM moves the host channel in its stream at the software
     /// method; until the host has fetched on the new ring both rings are published
-    /// ([`ShadowUserd::publish`], [`Self::settle_migrations`]).
+    /// (`ShadowUserd::publish`, [`Self::settle_migrations`]).
     #[allow(clippy::too_many_arguments)]
     pub fn begin_migration(
         &mut self,
@@ -6833,6 +6834,7 @@ impl Mirror {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_tsg(
         &mut self,
         key: TsgKey,
@@ -7171,7 +7173,7 @@ impl Mirror {
         }
     }
 
-    /// [`Self::root_exclusions`] for diagnostics (ctrl.rs `gr_exception_postmortem`).
+    /// `Self::root_exclusions` for diagnostics (ctrl.rs `gr_exception_postmortem`).
     pub fn set_b_of(&self, reg: &Registry, root: u64) -> Vec<(u64, u64)> {
         self.root_exclusions(reg, root, None)
     }
@@ -7413,7 +7415,9 @@ impl Mirror {
                 .unwrap()
                 .map_doorbell()
                 .map_err(|e| format!("host doorbell: {e:#}"))?;
-            self.doorbell = Some((h, Arc::new(map)));
+            #[allow(clippy::arc_with_non_send_sync)]
+            let map = Arc::new(map);
+            self.doorbell = Some((h, map));
         }
         let (_, map) = self.doorbell.as_ref().expect("mapped");
         {
@@ -9024,7 +9028,7 @@ enum Job {
     Zcull(u64, crate::zcull::Op),
 }
 
-/// A host RM call the worker runs ([`Job::Call`]): its trace lines.
+/// A host RM call the worker runs (`Job::Call`): its trace lines.
 pub type HostCall = Box<dyn FnOnce(&Mutex<HostMemory>) -> Vec<String> + Send>;
 
 /// The same for [`Job::Space`].

@@ -468,7 +468,7 @@ impl Census {
         [self.bytes(false, false), self.bytes(false, true), self.bytes(true, false), self.bytes(true, true)]
     }
 
-    /// Whether a class of [`Self::classes`] appeared, vanished, doubled or halved against `noted`.
+    /// Whether a class of `Self::classes` appeared, vanished, doubled or halved against `noted`.
     pub fn moved(&self, noted: &Census) -> bool {
         self.classes()
             .iter()
@@ -625,7 +625,7 @@ pub struct Update {
     /// victim cache drops their snapshots once no walk reads them (fb.rs `forget_victims`).
     pub left: Vec<u64>,
     /// Nodes whose table lives in guest sysmem, re-read in this update (they cannot be
-    /// watched; [`WalkCache::sys_uses`]).
+    /// watched; `WalkCache::sys_uses`).
     pub sys_nodes: usize,
 }
 
@@ -662,7 +662,7 @@ pub struct WalkCache {
     census: Census,
     /// Leaves cached at most (a guest cannot make the device hold unbounded state), sparse
     /// runs counted with them; units past the cap are not cached and `truncated` is set. The
-    /// units and directories have caps of their own ([`Self::max_units`], [`Self::max_dirs`]):
+    /// units and directories have caps of their own (`Self::max_units`, `Self::max_dirs`):
     /// tables that name each other in a loop reach 2^28 units without a single leaf.
     pub max_leaves: usize,
     pub truncated: bool,
@@ -873,8 +873,8 @@ impl WalkCache {
     }
 
     /// The VA ranges `[lo, hi)` the card reads as zero without a fault, merged and
-    /// ascending: the span of every sparse directory entry (a dual PDE as [`sparse_dual`])
-    /// and the sparse PTEs of every unit ([`unit_sparse_runs`]). A leaf never lies in one.
+    /// ascending: the span of every sparse directory entry (a dual PDE as `sparse_dual`)
+    /// and the sparse PTEs of every unit (`unit_sparse_runs`). A leaf never lies in one.
     pub fn sparse_ranges(&self) -> Vec<(u64, u64)> {
         let mut v: Vec<(u64, u64)> = Vec::new();
         for ((level, va), d) in self.dirs.iter().filter(|(_, d)| d.sparse > 0) {

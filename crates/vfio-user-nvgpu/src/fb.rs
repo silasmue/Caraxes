@@ -1648,7 +1648,7 @@ impl FakeFb {
         }
     }
 
-    /// See [`FakeFb::private`] (`FbLayout::private_ranges`); the BAR2 memfd follows.
+    /// See `FakeFb::private` (`FbLayout::private_ranges`); the BAR2 memfd follows.
     pub fn set_private(&mut self, private: Vec<(u64, u64)>) {
         if let Some(a) = self.bar2.as_deref_mut() {
             a.set_private(private.clone());
@@ -1656,7 +1656,7 @@ impl FakeFb {
         self.private = private;
     }
 
-    /// See [`FakeFb::carve_out`] (`FbLayout::carve_out`).
+    /// See `FakeFb::carve_out` (`FbLayout::carve_out`).
     pub fn set_carve_out(&mut self, range: Option<(u64, u64)>) {
         self.carve_out = range;
     }
@@ -3167,7 +3167,7 @@ impl FakeFb {
         out
     }
 
-    /// Whether the guest maps `va` with a generic compressible kind ([`packed`]).
+    /// Whether the guest maps `va` with a generic compressible kind (`packed`).
     pub fn packed_at(&self, sys: Option<&GuestMemory>, root: Target, va: u64) -> bool {
         if self.mmu_v3 {
             return false;

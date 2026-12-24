@@ -530,7 +530,7 @@ impl GspControls {
     }
 }
 
-/// [`GspControls::note`] of the table of the guest's driver. `None` when the device has no
+/// `GspControls::note` of the table of the guest's driver. `None` when the device has no
 /// table of it: its ids may name other controls.
 pub fn firmware_note(tables: &[GspControls], chip: &str, cmd: u32, len: usize) -> Option<String> {
     let driver = crate::ver::layouts().driver;

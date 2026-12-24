@@ -410,6 +410,7 @@ mod tests {
     use super::*;
 
     /// Decode a push: `(from, to, len, launch)` per launch, and the semaphore.
+    #[allow(clippy::type_complexity)]
     fn decode(words: &[u32]) -> (Vec<(u64, u64, u32, u32)>, (u64, u32)) {
         let mut m = std::collections::HashMap::new();
         let (mut ops, mut i) = (Vec::new(), 0);

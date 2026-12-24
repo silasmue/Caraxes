@@ -37,8 +37,7 @@ impl RoChanPage {
     /// `base` identifies exactly one NVC57E window instance, never a core,
     /// window-immediate, cursor or host register page.
     pub fn create(intr: &Arc<IntrPage>, base: u64) -> Result<Self, String> {
-        if base < WIN_USERD
-            || base >= WIN_USERD + WINDOW_PAGES * PAGE
+        if !(WIN_USERD..WIN_USERD + WINDOW_PAGES * PAGE).contains(&base)
             || (base - WIN_USERD) % PAGE != 0
         {
             return Err(format!("BAR0 {base:#x}: not a window-channel USERD page"));
@@ -214,7 +213,7 @@ mod tests {
         for instance in 0..WINDOW_PAGES {
             let base = WIN_USERD + instance * PAGE;
             let page = page(base);
-            page.refresh(&mut display).unwrap();
+            page.refresh(&display).unwrap();
             equal_full_page(&page, &mut display);
         }
     }
@@ -323,7 +322,7 @@ mod tests {
         if std::env::var_os("RO_CHAN_BENCH").is_some() {
             let start = std::time::Instant::now();
             for _ in 0..1000 {
-                page.refresh(&mut display).unwrap();
+                page.refresh(&display).unwrap();
             }
             eprintln!(
                 "ro channel full-page refresh: {} ns/call (1000 calls, debug/release as built)",
@@ -331,7 +330,7 @@ mod tests {
             );
             let start = std::time::Instant::now();
             for _ in 0..1000 {
-                page.publish_word(&mut display, base + CHN_ARMED + 0x22c)
+                page.publish_word(&display, base + CHN_ARMED + 0x22c)
                     .unwrap();
             }
             eprintln!(

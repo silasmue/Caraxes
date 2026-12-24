@@ -119,7 +119,7 @@ impl State {
 
     /// At most one publication per deadline; delays never cause catch-up bursts.
     fn due(&mut self, now: Instant, now_ns: u64) {
-        if !self.next.is_some_and(|deadline| now >= deadline) {
+        if self.next.is_none_or(|deadline| now < deadline) {
             return;
         }
         let ok = self.page.as_ref().is_some_and(|p| {

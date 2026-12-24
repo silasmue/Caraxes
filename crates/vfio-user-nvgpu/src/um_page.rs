@@ -30,7 +30,7 @@
 //!   not tell apart (the guest storing the sentinel itself). Both count what they find.
 //!
 //! Fail closed: the three registers must share the page with TIME_0/TIME_1 as one aligned
-//! qword, no other register model may answer in the page ([`UmPage::check`]), and the
+//! qword, no other register model may answer in the page (`UmPage::check`), and the
 //! switch needs the interrupt page (its memfd and reactor) and the boot model. A store to
 //! TIME_0/1 is overwritten at the next publish and counted as an inconsistency.
 //!

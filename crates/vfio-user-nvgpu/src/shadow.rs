@@ -73,8 +73,8 @@
 //!   and with pages of one size, get one virtual object together, up to [`BLOCK_UNITS_MAX`]
 //!   regions, and one map per piece that is contiguous in the backing; units the guest
 //!   empties together go in one unmap, a block that loses its last leaf in one free. A
-//!   64 MiB allocation was 32 objects and 32 maps, its free 32 unmaps ([`ShadowVas::fill_blocks`]
-//!   and [`ShadowVas::empty_blocks`]; `CARAXES_SHADOW_BLOCKS=0` turns them off).
+//!   64 MiB allocation was 32 objects and 32 maps, its free 32 unmaps (`ShadowVas::fill_blocks`
+//!   and `ShadowVas::empty_blocks`; `CARAXES_SHADOW_BLOCKS=0` turns them off).
 //! - *Counted.* Every RM call of the shadow is counted by kind with its time ([`RmCalls`]),
 //!   per sync line and in the summary.
 //!
@@ -85,20 +85,20 @@
 //! `NVOS32_ALLOC_FLAGS_SPARSE`), so the host card does the same, and nothing else is ever
 //! sparse on the host:
 //! - *Exact ranges.* A range is cut into pieces one object each can hold without the RM
-//!   rounding it ([`sparse_pieces`]): whole 2 MiB units, 64 KiB aligned pieces inside a
+//!   rounding it (`sparse_pieces`): whole 2 MiB units, 64 KiB aligned pieces inside a
 //!   unit, 4 KiB pieces. The host's answer is checked against the request.
 //! - *Mapped over.* A leaf the guest maps over sparse VA is mapped into the sparse object
 //!   that holds it; the RM keeps the rest sparse and returns the leaf's VA to sparse at the
 //!   unmap (`gvaspaceUnmap_IMPL`). No other VA changes on the way there or back.
 //! - *No longer sparse.* An object goes when a VA in it is neither sparse in the guest nor
-//!   under a leaf mapped into it ([`ShadowVas::sparse_holds`]): freed whole, what is still
+//!   under a leaf mapped into it (`ShadowVas::sparse_holds`): freed whole, what is still
 //!   sparse made again, the leaves it held mapped again. A leaf that cannot be mapped into
 //!   its object (the host, the budget) ends the object the same way, so a VA never reads
 //!   zero where the guest has a page or nothing.
 //! - *Beside leaves.* A sparse object and a 2 MiB region object cannot share a region. A
 //!   region that holds sparse VA, or held some since the VAS was made, has no region
 //!   object: each coalesced run of its other leaves gets a virtual object of exactly its
-//!   size ([`RunObj`]; a single leaf a per-leaf object), so a run is still one map call. A
+//!   size (`RunObj`; a single leaf a per-leaf object), so a run is still one map call. A
 //!   region object that is there when the first sparse range arrives is freed and its
 //!   leaves mapped again that way; they are unmapped meanwhile (counted, with the time).
 //!   A run object over VA that turns sparse later is replaced the same way.
@@ -113,7 +113,7 @@
 //! the buffer is a mirrored leaf ([`ShadowVas::covered`]), and every path that takes a host
 //! mapping away (a leaf's unmap, the whole run of a refused split, a region, sparse or run
 //! object freed whole, the teardown) takes the binding back first
-//! ([`ShadowVas::zcull_before_unmap`]): a save into an unmapped VA would be a GR MMU fault of
+//! (`ShadowVas::zcull_before_unmap`): a save into an unmapped VA would be a GR MMU fault of
 //! that context on the host. Sparse VA is no leaf: a buffer with a sparse page is not bound,
 //! because its save would be dropped and its restore would load zeros.
 
@@ -177,7 +177,7 @@ pub const OWN_MAP_BUDGET: usize = 1 << 20;
 pub const REGION_POOL_MAX: usize = 64;
 
 /// The most regions one block spans (128 MiB): bounds what one host RM call maps, and what is
-/// mapped again when a block has to go ([`ShadowVas::fill_blocks`]).
+/// mapped again when a block has to go (`ShadowVas::fill_blocks`).
 pub const BLOCK_UNITS_MAX: usize = 64;
 
 /// Refused per-leaf objects in one region and sync after which the rest of the region's
@@ -212,7 +212,7 @@ const BIG_PAGE: u64 = 0x1_0000;
 /// `NV_MMU_PTE_KIND_GENERIC_MEMORY`: what a leaf without a kind of its own gets on our own page
 /// tables.
 const KIND_GENERIC: u8 = 0x06;
-/// Regions remembered as having held sparse VA at most ([`ShadowVas::sparse_units`]).
+/// Regions remembered as having held sparse VA at most (`ShadowVas::sparse_units`).
 pub const SPARSE_UNITS_MAX: usize = 4096;
 
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START`/`_SIZE` (g_gpu_vaspace_nvoc.h:90-91): the range a
@@ -695,7 +695,7 @@ pub struct Leaf {
 /// and the 2D engine faulted (Xid 13 "2D KIND Violation" on FERMI_TWOD_A, SotTR's first
 /// frames, 2026-09-28). The host RM accepts any kind the chip supports as an override,
 /// vidmem or sysmem (virtual_mem.c:1319-1328). Compressible kinds never get here:
-/// [`map_kind`] decides for them, and for every kind with compression per slice (D16b).
+/// `map_kind` decides for them, and for every kind with compression per slice (D16b).
 pub fn kind_override(kind: u8) -> Option<u8> {
     (0x00..=0x06).contains(&kind).then_some(kind)
 }
@@ -847,7 +847,7 @@ pub struct SparseStats {
     pub cut: u64,
     pub cut_leaves: u64,
     pub inside: u64,
-    /// Run objects made ([`RunObj`]).
+    /// Run objects made (`RunObj`).
     pub run_objects: u64,
 }
 
@@ -1029,7 +1029,7 @@ pub struct ShadowStats {
     pub regions_freed: u64,
     pub regions_refused: u64,
     pub leaf_objects: u64,
-    /// Blocks made ([`ShadowVas::fill_blocks`]), the regions they span, blocks freed whole when the
+    /// Blocks made (`ShadowVas::fill_blocks`), the regions they span, blocks freed whole when the
     /// guest emptied them, and blocks taken apart (their other leaves mapped again).
     pub blocks: u64,
     pub block_units: u64,
@@ -1259,7 +1259,7 @@ fn blocks_enabled() -> bool {
 /// the leaves they mapped and their bytes ([`Leaf::cached`]; for the device log).
 static CACHEABLE_MAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// [`CACHEABLE_MAPS`]: `(calls, leaves, bytes)`.
+/// `CACHEABLE_MAPS`: `(calls, leaves, bytes)`.
 pub fn cacheable_maps() -> (u64, u64, u64) {
     let n = |i: usize| CACHEABLE_MAPS[i].load(std::sync::atomic::Ordering::Relaxed);
     (n(0), n(1), n(2))
@@ -1330,7 +1330,7 @@ pub struct ShadowFront {
 }
 
 impl ShadowFront {
-    /// Whether the guest's leaf at `va` was refused at the last plan ([`resolve_leaf`]).
+    /// Whether the guest's leaf at `va` was refused at the last plan (`resolve_leaf`).
     pub fn refuses(&self, va: u64) -> bool {
         self.refused.contains_key(&va)
     }
@@ -1534,7 +1534,7 @@ impl ShadowFront {
         let moved = census.moved(&self.census_noted);
         let peak = census.total_bytes() > self.census_peak.total_bytes();
         let spans = if moved || peak {
-            fb.with_walk(root, |c| sys_spans(c)).unwrap_or_default()
+            fb.with_walk(root, sys_spans).unwrap_or_default()
         } else {
             String::new()
         };
@@ -1710,7 +1710,7 @@ pub struct ShadowVas {
     /// Fence changes: pieces carved out for regions, pieces put back, placeholders refused.
     pub fence_stats: (u64, u64, u64),
     /// Fence pieces freed by a batched carve of many per-leaf objects
-    /// ([`Self::fence_carve_many`]), and the regions carved that way.
+    /// (`fence_carve_many`), and the regions carved that way.
     pub fence_batched: u64,
     pub fence_batch_regions: u64,
     /// Fence lines for the next sync's notes.
@@ -2364,6 +2364,7 @@ impl ShadowVas {
     /// The runs `runs` of `todo` ([`coalesce`]) cut where the sparse object or run object
     /// that holds the leaves changes, each with that object: a run is mapped into one
     /// virtual object.
+    #[allow(clippy::type_complexity)]
     fn by_container(
         &self,
         todo: &[ToMap],
@@ -2564,8 +2565,8 @@ impl ShadowVas {
             self.free_virtual(h, hd);
             self.stats.regions_freed += 1;
         }
-        !self.runs.range(..b).next_back().is_some_and(|(v, r)| v + r.size > a)
-            && !self.run_objs.range(..b).next_back().is_some_and(|(_, o)| o.end > a)
+        self.runs.range(..b).next_back().is_none_or(|(v, r)| v + r.size <= a)
+            && self.run_objs.range(..b).next_back().is_none_or(|(_, o)| o.end <= a)
     }
 
     /// Make the sparse objects the guest's ranges still lack: every piece
@@ -4164,9 +4165,7 @@ impl ShadowVas {
             s.extents()
         ) + &self.comp.as_ref().map(|p| format!("; {}", p.summary())).unwrap_or_default()
             + &self.fence_span.map(|_| self.fence_line()).unwrap_or_default()
-            + &(self.sparse_stats != SparseStats::default())
-                .then(|| self.sparse_line())
-                .unwrap_or_default()
+            + &if self.sparse_stats != SparseStats::default() { self.sparse_line() } else { Default::default() }
             + &self
                 .own
                 .as_ref()
@@ -6975,9 +6974,11 @@ mod tests {
         objects: BTreeMap<u32, (u64, u64, bool)>,
         gathers: BTreeMap<u32, Vec<u64>>,
         /// VA -> object, memory handle, offset in descriptor 7, cacheable, the map's number.
+        #[allow(clippy::type_complexity)]
         pages: RefCell<BTreeMap<u64, (u32, u32, u64, bool, u32)>>,
         /// The L2: guest page -> the addresses (handle, offset) it may be cached under, and
         /// whether the page had another one since (a write there would not reach the line).
+        #[allow(clippy::type_complexity)]
         lines: RefCell<BTreeMap<u64, BTreeMap<(u32, u64), bool>>>,
         /// The gathers made for cacheable maps.
         hot: BTreeSet<u32>,
@@ -7428,6 +7429,7 @@ mod tests {
                 for u in units {
                     let first = ((u - base) >> 12) as usize;
                     let mut want = Vec::new();
+                    #[allow(clippy::needless_range_loop)]
                     for i in first..first + 512 {
                         let G::Page(pa, size, volatile) = guest[i] else { continue };
                         if va(i) % size != 0 {

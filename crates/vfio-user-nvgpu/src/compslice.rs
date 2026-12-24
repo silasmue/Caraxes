@@ -17,7 +17,7 @@
 //! comptag range there, only the mark "physically based" (`ctagId` -1,
 //! `kmemsysAllocComprResources_KERNEL`, kern_mem_sys.c:456-503); a compressible kind mapped
 //! onto an uncompressed allocation is treated the same (mem_mgr.c:2598-2616). Every
-//! compressible PTE the host RM writes then carries COMPTAGLINE = 1 + SPA[35:16] of its own physical page
+//! compressible PTE the host RM writes then carries COMPTAGLINE = 1 + SPA\[35:16\] of its own physical page
 //! (`memmgrGetKindComprForGpu_KERNEL`, mem_mgr.c:2598-2616; `kgmmuFieldSetKindCompTags`,
 //! kern_gmmu.c:975-996; `memmgrDetermineComptag_TU102`, mem_mgr_tu102.c:505-513;
 //! `_BITS_FROM_SPA` 35:16, tu102/dev_fb_addendum.h:27). A comptag line belongs to whoever
@@ -120,7 +120,7 @@ pub fn uncompressed(kind: u8) -> Option<u8> {
 }
 
 /// The comptag line the host RM writes for a compressible PTE of physical page `spa`:
-/// 1 + SPA[35:16] (`memmgrDetermineComptag_TU102`, mem_mgr_tu102.c:505-513).
+/// 1 + SPA\[35:16\] (`memmgrDetermineComptag_TU102`, mem_mgr_tu102.c:505-513).
 pub fn comptag_line(spa: u64) -> u32 {
     1 + ((spa >> 16) & 0xF_FFFF) as u32
 }

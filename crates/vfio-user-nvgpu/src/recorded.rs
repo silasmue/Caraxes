@@ -602,7 +602,7 @@ pub fn class_list(chip: &'static ChipData, cmd: u32, params: &[u8]) -> Option<An
 /// bHopperSec2WorkLaunchAEnabled}`, ctrl2080internal.h:4089-4093 of 615.71.09) from the
 /// chip's own class database: a class the chip does not list cannot be enabled. No class
 /// list of the open tree names MAXWELL_SEC2 or NV95A1_TSEC (g_allclasses.h has neither), so
-/// a chip without [`HOPPER_SEC2_WORK_LAUNCH_A`] has none of the three. `None` for another
+/// a chip without `HOPPER_SEC2_WORK_LAUNCH_A` has none of the three. `None` for another
 /// control, a chip without a database, and a chip that lists the class: whether it is
 /// enabled there is the card's to say.
 pub fn sec2_classes(chip: &'static ChipData, cmd: u32, params: &[u8]) -> Option<Answer> {

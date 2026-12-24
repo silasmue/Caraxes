@@ -384,104 +384,6 @@ pub fn map_doorbell(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cpu_map() -> CpuMap {
-        let len = 4096;
-        // SAFETY: a fresh anonymous mapping, released by CpuMap::drop.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(ptr, libc::MAP_FAILED);
-        CpuMap {
-            _fd: NvDevice::open("/dev/null").unwrap(),
-            ptr: ptr.cast(),
-            len,
-            readable: true,
-        }
-    }
-
-    #[test]
-    fn cpu_access_checks_alignment_bounds_and_overflow() {
-        let map = cpu_map();
-        map.write_u32(4092, 42);
-        assert_eq!(map.read_u32(4092), 42);
-        map.write_u64(4088, 17);
-        for off in [1, 4096, usize::MAX - 3] {
-            assert!(std::panic::catch_unwind(|| map.write_u32(off, 0)).is_err());
-            assert!(std::panic::catch_unwind(|| map.read_u32(off)).is_err());
-        }
-        for off in [4, 4096, usize::MAX - 7] {
-            assert!(std::panic::catch_unwind(|| map.write_u64(off, 0)).is_err());
-        }
-    }
-
-    #[test]
-    fn write_only_mapping_rejects_reads() {
-        let mut map = cpu_map();
-        map.readable = false;
-        map.write_u32(0, 42);
-        assert!(std::panic::catch_unwind(|| map.read_u32(0)).is_err());
-    }
-
-    // Construct a reservation without requiring a GPU.
-    fn range(base: u64, size: u64, next: u64) -> VaRange {
-        VaRange {
-            handle: 0xdead_beef,
-            base,
-            size,
-            next,
-        }
-    }
-
-    #[test]
-    fn bump_rounds_the_next_address_up_to_the_alignment() {
-        let base = 0x7000_0000;
-        let mut r = range(base, 0x10_0000, base + 1);
-        assert_eq!(r.bump(0x1000, 4096).unwrap(), base + 4096);
-        // The next reservation starts after the previous one.
-        assert_eq!(r.bump(0x1000, 4096).unwrap(), base + 2 * 4096);
-    }
-
-    #[test]
-    fn bump_accepts_an_allocation_that_exactly_fills_the_range() {
-        let base = 0x7000_0000;
-        let mut r = range(base, 0x2000, base);
-        assert_eq!(r.bump(0x2000, 4096).unwrap(), base);
-        assert_eq!(r.next, base + 0x2000);
-        // Full: not even a single byte more.
-        assert!(r.bump(1, 4096).is_err());
-    }
-
-    #[test]
-    fn an_exhausted_range_refuses_without_consuming_anything() {
-        let base = 0x7000_0000;
-        let mut r = range(base, 0x2000, base);
-        let err = r.bump(0x2001, 4096).unwrap_err();
-        assert!(
-            matches!(err, nvrm_abi::Error::Rm { nr, status }
-                     if nr == sys::NV_ESC_RM_MAP_MEMORY_DMA
-                        && status == sys::NV_ERR_NO_MEMORY as u32),
-            "unexpected error: {err:?}",
-        );
-        assert_eq!(r.next, base, "a refused request costs no address space");
-
-        // Alignment padding also consumes reserved VA.
-        let mut r = range(base, 0x2000, base + 1);
-        assert!(r.bump(0x2000, 4096).is_err());
-        assert_eq!(r.next, base + 1);
-    }
-}
-
 /// Private read-only usermode timer mapping. No writable pointer, FD or writes
 /// are exposed. Its owner must retain the allocating RM client until this drops.
 pub struct ReadOnlyTimer {
@@ -602,4 +504,102 @@ unsafe fn rm_map_timer(rm: &RmClient, fd: NvDevice, subdevice: u32, usermode: u3
     check_status(sys::NV_ESC_RM_MAP_MEMORY, p.params.status as u32)?;
     Ok(ReadOnlyTimer { _fd: fd, ctl, root: rm.root(), subdevice, usermode,
         linear: p.params.pLinearAddress, ptr: std::ptr::null() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cpu_map() -> CpuMap {
+        let len = 4096;
+        // SAFETY: a fresh anonymous mapping, released by CpuMap::drop.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        CpuMap {
+            _fd: NvDevice::open("/dev/null").unwrap(),
+            ptr: ptr.cast(),
+            len,
+            readable: true,
+        }
+    }
+
+    #[test]
+    fn cpu_access_checks_alignment_bounds_and_overflow() {
+        let map = cpu_map();
+        map.write_u32(4092, 42);
+        assert_eq!(map.read_u32(4092), 42);
+        map.write_u64(4088, 17);
+        for off in [1, 4096, usize::MAX - 3] {
+            assert!(std::panic::catch_unwind(|| map.write_u32(off, 0)).is_err());
+            assert!(std::panic::catch_unwind(|| map.read_u32(off)).is_err());
+        }
+        for off in [4, 4096, usize::MAX - 7] {
+            assert!(std::panic::catch_unwind(|| map.write_u64(off, 0)).is_err());
+        }
+    }
+
+    #[test]
+    fn write_only_mapping_rejects_reads() {
+        let mut map = cpu_map();
+        map.readable = false;
+        map.write_u32(0, 42);
+        assert!(std::panic::catch_unwind(|| map.read_u32(0)).is_err());
+    }
+
+    // Construct a reservation without requiring a GPU.
+    fn range(base: u64, size: u64, next: u64) -> VaRange {
+        VaRange {
+            handle: 0xdead_beef,
+            base,
+            size,
+            next,
+        }
+    }
+
+    #[test]
+    fn bump_rounds_the_next_address_up_to_the_alignment() {
+        let base = 0x7000_0000;
+        let mut r = range(base, 0x10_0000, base + 1);
+        assert_eq!(r.bump(0x1000, 4096).unwrap(), base + 4096);
+        // The next reservation starts after the previous one.
+        assert_eq!(r.bump(0x1000, 4096).unwrap(), base + 2 * 4096);
+    }
+
+    #[test]
+    fn bump_accepts_an_allocation_that_exactly_fills_the_range() {
+        let base = 0x7000_0000;
+        let mut r = range(base, 0x2000, base);
+        assert_eq!(r.bump(0x2000, 4096).unwrap(), base);
+        assert_eq!(r.next, base + 0x2000);
+        // Full: not even a single byte more.
+        assert!(r.bump(1, 4096).is_err());
+    }
+
+    #[test]
+    fn an_exhausted_range_refuses_without_consuming_anything() {
+        let base = 0x7000_0000;
+        let mut r = range(base, 0x2000, base);
+        let err = r.bump(0x2001, 4096).unwrap_err();
+        assert!(
+            matches!(err, nvrm_abi::Error::Rm { nr, status }
+                     if nr == sys::NV_ESC_RM_MAP_MEMORY_DMA
+                        && status == sys::NV_ERR_NO_MEMORY as u32),
+            "unexpected error: {err:?}",
+        );
+        assert_eq!(r.next, base, "a refused request costs no address space");
+
+        // Alignment padding also consumes reserved VA.
+        let mut r = range(base, 0x2000, base + 1);
+        assert!(r.bump(0x2000, 4096).is_err());
+        assert_eq!(r.next, base + 1);
+    }
 }

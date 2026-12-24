@@ -961,7 +961,7 @@ pub struct Registry {
     pub scanned: bool,
     /// Host-backed execution confines software CE accesses to this VM's reservation.
     pub software_fb_range: Option<(u64, u64)>,
-    /// The software CE's slice ([`CE_SLICE`]; shorter in tests).
+    /// The software CE's slice (`CE_SLICE`; shorter in tests).
     pub ce_slice: std::time::Duration,
     /// A software run's budget between GPFIFO entries ([`RUN_BUDGET`]; other in tests).
     pub run_budget: std::time::Duration,
@@ -2700,6 +2700,7 @@ impl Registry {
 
     /// The surviving DUP handles that keep each freed VAS alive. The mirror and registry
     /// must choose the same first heir before either changes its ownership keys.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn vas_rehomes_for_free(
         &self,
         h_client: u32,
@@ -3013,7 +3014,7 @@ impl Registry {
         }
     }
 
-    /// [`Channel::clock_continues`] of channel `chid`.
+    /// `Channel::clock_continues` of channel `chid`.
     pub fn clock_continues(&self, chid: u32) -> bool {
         self.channels.get(&chid).is_some_and(Channel::clock_continues)
     }
@@ -3030,7 +3031,7 @@ impl Registry {
     /// `on_invalidates` then gets every invalidate run so far (the dispatcher plans the
     /// shadows it names), and only when the worker applied them do the stopped channels
     /// continue: here, or on the slice clock when that takes longer
-    /// ([`Channel::shadow_wait`]). So nothing after such an invalidate in a push, above all
+    /// (`Channel::shadow_wait`). So nothing after such an invalidate in a push, above all
     /// the semaphore release nvidia-uvm waits for before it reports a mapping done, reaches
     /// the guest before the host mappings exist. Without `hold` this is `doorbell_except`
     /// followed by one `on_invalidates` call, as before.

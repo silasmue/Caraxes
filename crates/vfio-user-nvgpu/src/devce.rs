@@ -130,7 +130,7 @@ fn running() -> std::sync::MutexGuard<'static, Option<(Page, u32)>> {
 }
 
 /// Wait, without the device lock, until no push runs, until `other` work came up, or for
-/// [`LOOK`]. The pauses grow with the wait, so the end is seen within a sixteenth of it.
+/// `LOOK`. The pauses grow with the wait, so the end is seen within a sixteenth of it.
 pub fn wait_done(other: impl Fn() -> bool) {
     // The lock is held for one read only: `DeviceCe::free` unmaps the page under it.
     wait_for(other, || running().as_ref().is_none_or(|(page, seq)| semaphore(page) == *seq))
@@ -593,7 +593,7 @@ unsafe impl Send for DeviceCe {}
 impl DeviceCe {
     /// Build the engine: its page tables and ring in the private pages below the
     /// invalidator's, mapping the guest's usable FB `[guest.0, usable_end)` (host VRAM
-    /// `[host.0, ...)`) at [`WINDOW_VA`], and once more compressible when the VM may compress
+    /// `[host.0, ...)`) at `WINDOW_VA`, and once more compressible when the VM may compress
     /// (`compression`); `reservation` is the host handle of the VRAM.
     #[allow(clippy::too_many_arguments)]
     pub fn new(

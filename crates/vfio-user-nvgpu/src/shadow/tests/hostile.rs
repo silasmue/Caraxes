@@ -208,7 +208,7 @@ impl Guest {
             0 => self.rng.u64(),
             1 => at & !(size - 1),
             2 => at,
-            _ => (if sysmem { 0 } else { BASE }) + self.rng.below(if sysmem { RAM } else { END - BASE }) & !(size - 1),
+            _ => ((if sysmem { 0 } else { BASE }) + self.rng.below(if sysmem { RAM } else { END - BASE })) & !(size - 1),
         }
     }
 

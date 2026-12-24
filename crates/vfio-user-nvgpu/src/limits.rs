@@ -303,7 +303,7 @@ impl RaisePacer {
         false
     }
 
-    /// Whether a raise waits; the caller comes back after [`Self::INTERVAL`].
+    /// Whether a raise waits; the caller comes back after `Self::INTERVAL`.
     pub fn wait(&self) -> Option<Duration> {
         (self.held != 0).then_some(Self::INTERVAL)
     }

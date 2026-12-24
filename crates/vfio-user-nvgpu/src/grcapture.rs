@@ -900,7 +900,7 @@ impl Capture {
                                 .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
                                 .collect()
                         })
-                        .map_err(|error| format!("{error}")),
+                        .map_err(|error| error.to_string()),
                 );
             }
         }

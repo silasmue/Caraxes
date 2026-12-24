@@ -255,7 +255,7 @@ const PATIENCE: Duration = Duration::from_millis(500);
 /// Faults the guest's RAM in before it is pinned, outside hostmem's lock (the slow part under
 /// host memory pressure): in huge pages (guestmem.rs) as long as the host has them at hand. On
 /// a host with fragmented memory the kernel moves pages around for each one; 6 GiB took it 10 s.
-/// After [`PATIENCE`] the rest gets small pages.
+/// After `PATIENCE` the rest gets small pages.
 #[derive(Default)]
 pub struct Prefault {
     late: Duration,

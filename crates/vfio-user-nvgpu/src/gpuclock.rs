@@ -212,11 +212,7 @@ mod tests {
     #[test]
     fn full_timer_wrap_is_returned_in_its_native_domain() {
         assert_eq!(
-            coherent_read(|offset| if offset == TIME_HIGH {
-                u32::MAX
-            } else {
-                u32::MAX
-            }),
+            coherent_read(|_| u32::MAX),
             Some(0x1fff_ffff_ffff_ffe0)
         );
         assert_eq!(coherent_read(|_| 0), Some(0));
@@ -230,12 +226,12 @@ mod tests {
     fn logical_cpu_clock_stays_separate_from_selected_gpu_clock() {
         let mut reg = crate::channel::Registry::new(crate::fixture::rtx2070().chip.data().channel);
         let before = reg.now_ns();
-        let (clock, value) = GpuClock::for_test(0x1234_5678_90);
+        let (clock, value) = GpuClock::for_test(0x12_3456_7890);
         reg.set_gpu_clock(clock.clone());
-        assert_eq!(reg.gpu_now_ns(), 0x1234_5678_90);
-        assert!(reg.now_ns() >= before && reg.now_ns() < 0x1234_5678_90);
-        value.store(0x1234_5678_a0, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(reg.gpu_clock().now_ns(), 0x1234_5678_a0);
+        assert_eq!(reg.gpu_now_ns(), 0x12_3456_7890);
+        assert!(reg.now_ns() >= before && reg.now_ns() < 0x12_3456_7890);
+        value.store(0x12_3456_78a0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reg.gpu_clock().now_ns(), 0x12_3456_78a0);
     }
     #[test]
     fn gpu_timer_routes_through_locked_fast_vf_and_function_reset() {

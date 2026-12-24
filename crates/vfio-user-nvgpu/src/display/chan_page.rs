@@ -12,9 +12,9 @@
 //! moves `GET` to `PUT`. That is 1.33 traps per Mutter frame (series D to P1).
 //!
 //! With the switch the 64 pages are one sparse area of the interrupt page's memfd. The
-//! reactor compares each page's `PUT` with the last one it saw ([`ChanPage::scan`]); a
+//! reactor compares each page's `PUT` with the last one it saw (`ChanPage::scan`); a
 //! change runs the same kick under the device lock (`Device::poll_display_kicks`) and
-//! stores the resulting `GET` ([`ChanPage::complete`]). Multiple `PUT` writes before the
+//! stores the resulting `GET` (`ChanPage::complete`). Multiple `PUT` writes before the
 //! reactor looks become one kick to the last value; intermediate stores are not retained.
 //! A `PUT` written back to
 //! the value the reactor saw last is no change. This legacy path assumes the guest does

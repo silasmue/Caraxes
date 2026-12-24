@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Device log lines (stderr) that a guest causes. The log is a plain file beside the VM
-//! images in most setups, so what one guest can add to it is limited: [`BURST`] lines at
-//! once, [`PER_SECOND`] after that, [`TOTAL`] in the life of the process. What is dropped is
+//! images in most setups, so what one guest can add to it is limited: `BURST` lines at
+//! once, `PER_SECOND` after that, `TOTAL` in the life of the process. What is dropped is
 //! counted and said with the next line. The trace gets every line all the same (trace.rs has
 //! its own limits).
 //!
@@ -63,7 +63,7 @@ impl Limiter {
 static LIMITER: Mutex<Limiter> = Mutex::new(Limiter::new());
 static SAID: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 
-/// One line of the device log that the guest caused ([`guest_log!`]).
+/// One line of the device log that the guest caused (`guest_log!`).
 pub fn line(text: std::fmt::Arguments<'_>) {
     let verdict = LIMITER
         .lock()
@@ -84,7 +84,7 @@ pub fn once(kind: &'static str, text: std::fmt::Arguments<'_>) {
     }
 }
 
-/// `eprintln!` for a line the guest causes, with the device's prefix and [`line`]'s limits.
+/// `eprintln!` for a line the guest causes, with the device's prefix and [`line()`]'s limits.
 #[macro_export]
 macro_rules! guest_log {
     ($($arg:tt)*) => { $crate::guestlog::line(format_args!($($arg)*)) };

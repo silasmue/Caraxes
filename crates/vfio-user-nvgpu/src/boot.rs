@@ -152,7 +152,7 @@ pub struct BootModel {
     /// The `GspSystemInfo` the CPU sent (kept for E4).
     pub system_info: Option<Vec<u8>>,
     /// Requests the device could not answer, for the trace summary (the first
-    /// [`MAX_UNANSWERED`]).
+    /// `MAX_UNANSWERED`).
     pub unanswered: Vec<String>,
     /// The RM user shared data page GSP-RM keeps (rusd.rs, `CARAXES_RUSD=1`).
     rusd: crate::rusd::Rusd,
@@ -1526,6 +1526,7 @@ impl BootModel {
         s.push(']');
         // Enabled mirror TSGs of the queue's engine the list leaves out.
         let rc = &self.ctrl.dstate.rc;
+        #[allow(clippy::type_complexity)]
         let mut absent: BTreeMap<(u32, u32), Vec<(u32, Option<Target>)>> = BTreeMap::new();
         for c in reg.channels().filter(|c| c.mirrored && !c.stopped) {
             let key = (c.h_client, c.h_parent);
@@ -5755,7 +5756,7 @@ pub(crate) mod tests {
             q.b.set_rpc_diagnostics(diagnostics);
             let (notes, success) = q.rpc(
                 crate::gsprpc::FN_DUMP_PROTOBUF_COMPONENT,
-                &vec![0u8; crate::gsprpc::DUMP_FIXED],
+                &[0u8; crate::gsprpc::DUMP_FIXED],
             );
             assert_eq!(notes.iter().any(|n| n.starts_with("rx seq ")), diagnostics);
             assert_eq!(notes.iter().any(|n| n.starts_with("tx seq ")), diagnostics);
@@ -7131,6 +7132,7 @@ pub(crate) mod tests {
         struct FenceStore {
             inner: crate::fb::HostRamStore,
             hosts: [usize; 2],
+            #[allow(clippy::type_complexity)]
             flushes: std::sync::Arc<std::sync::Mutex<Vec<(u64, [u32; 2])>>>,
         }
         impl crate::fb::FbStore for FenceStore {

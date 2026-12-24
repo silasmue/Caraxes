@@ -13,13 +13,13 @@
 //! - Landlock ([`LANDLOCK_ENV`]): files by name only in the directories the device writes to,
 //!   the two NVIDIA device files and `/proc`; no network, no connection to a socket of another
 //!   program, no signal to one, no mount.
-//! - seccomp ([`SECCOMP_ENV`]): the system calls of [`CALLS`] and [`CHECKED`]. By default a call
+//! - seccomp ([`SECCOMP_ENV`]): the system calls of `CALLS` and `CHECKED`. By default a call
 //!   that is not listed is logged and runs; with `1` it is logged and fails with EPERM.
 //!
 //! seccomp writes to the kernel's log: `journalctl -k | grep type=1326`, `syscall=` is the
 //! number (`ausyscall <n>` or asm/unistd_64.h names it), `code=0x7ffc0000` a call that ran and
 //! `code=0x5....` a refused one. Without auditd the kernel prints at most 10 such lines in 5 s.
-//! One refused clone3 (435) in each run belongs to it, see [`program`]. A file Landlock refuses
+//! One refused clone3 (435) in each run belongs to it, see `program`. A file Landlock refuses
 //! shows as an error of the device (`Permission denied`), and as `type=1423` where auditing is on.
 //!
 //! CAP_SYS_ADMIN stays permitted (privilege.rs): the host RM asks for it at every registration of

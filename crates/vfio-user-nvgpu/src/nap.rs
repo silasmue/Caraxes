@@ -25,7 +25,7 @@ fn supported() -> bool {
     })
 }
 
-/// Rest while `word` holds `idle`, for [`TICKS`] at most. Returns at once on a CPU that
+/// Rest while `word` holds `idle`, for `TICKS` at most. Returns at once on a CPU that
 /// cannot, after one `PAUSE`.
 #[cfg(target_arch = "x86_64")]
 #[inline]

@@ -131,7 +131,7 @@ mod tests {
             INTERNAL_CLIENT,
             INTERNAL_SUBDEVICE,
             v::CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG,
-            &vec![0; v::MEMSYS_SIZE],
+            &[0; v::MEMSYS_SIZE],
         );
         assert_eq!(answer.status, NV_OK);
         assert_eq!(answer.params.len(), v::MEMSYS_SIZE);

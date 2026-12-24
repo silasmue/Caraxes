@@ -29,6 +29,7 @@ struct Variant {
     name: &'static str,
     tsg_vas: bool,
     /// `(flags, subctxId, channel flags, objects)` per channel; `None` flags: no share.
+    #[allow(clippy::type_complexity)]
     channels: &'static [(Option<(u32, u32)>, u32, &'static [u32])],
 }
 

@@ -1275,7 +1275,7 @@ pub struct HostMemory {
     /// GPU cacheable maps of guest RAM made since the card's L2 was last known to hold
     /// none of it ([`Self::l2_may_hold_guest_ram`]).
     cacheable_maps: std::sync::atomic::AtomicU64,
-    /// L2 evicts before a descriptor free ([`Self::free_descriptor`]), and the failed ones.
+    /// L2 evicts before a descriptor free (`Self::free_descriptor`), and the failed ones.
     pub l2_evicts: (u64, u64),
     /// Guest RAM zones mapped by the client but not registered yet (the linear
     /// registration waits for all of them, `CARAXES_GUEST_RAM_BYTES`).
@@ -1944,6 +1944,7 @@ impl HostMemory {
         self.alloc_virtual_fixed_as(vaspace, va, size, Some(0x1000), true, true, "shadow-virtual-fixed")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn alloc_virtual_fixed_as(
         &mut self,
         vaspace: u32,
@@ -3173,7 +3174,7 @@ impl HostMemory {
     }
 
     /// The shadow is done with a gather descriptor (its last mapping is gone): kept in the
-    /// cache for the same pages again ([`Self::gather_cache`]); the oldest cached one beyond
+    /// cache for the same pages again (`Self::gather_cache`); the oldest cached one beyond
     /// [`GATHER_CACHE_MAX`] is freed (unpins its page references). Returns the status.
     pub fn free_gather(&mut self, h: u32) -> Status {
         if !self.gathers.contains(&h) {

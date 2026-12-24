@@ -358,7 +358,7 @@ pub struct Live {
     pub snap: Box<PageBuf>,
 }
 
-/// The drift check's period (one mapped page per period, [`Bar2Area::check_drift`]).
+/// The drift check's period (one mapped page per period, `Bar2Area::check_drift`).
 pub const DRIFT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Page key of a page-aligned target: FB page number, or a guest sysmem page tagged.
@@ -587,6 +587,7 @@ impl RemapTable {
     /// mask)` gets the page from its first to its last changed byte, and `mask` marks the bytes
     /// the guest changed. A page-table update changes one to three bytes in every entry; one
     /// store per such run cost a page about 70 us of an MMU invalidate.
+    #[allow(clippy::type_complexity)]
     pub fn scan_pages(
         &mut self,
         mem: &SharedView,
@@ -901,7 +902,7 @@ pub enum Point {
     /// the read completes after every earlier posted write.
     FlushRead,
     /// `NV_UFLUSH_FB_FLUSH` (BAR0 0x070000, maxwell/gm107/dev_flush.h:30): the sysmembar
-    /// that "flush[es] all outstanding writes to the GPU from the PCIE path" (615
+    /// that "flush\[es\] all outstanding writes to the GPU from the PCIE path" (615
     /// kern_bus_gh100.c:2946-2950, its XAL successor); started by writing PENDING (bit 0)
     /// and done when PENDING and OUTSTANDING (bit 1) read 0 (Linux 7.2.7
     /// nvkm/subdev/bar/g84.c:29-40).
@@ -1452,7 +1453,7 @@ impl Bar2Area {
         }
     }
 
-    /// See [`Bar2Area::private`]; set before the first sync.
+    /// See `Bar2Area::private`; set before the first sync.
     pub fn set_private(&mut self, private: Vec<(u64, u64)>) {
         self.private = private;
     }
@@ -1608,7 +1609,7 @@ impl Bar2Area {
 
     /// Read guest FB `[pa, pa + buf.len())` as the device and the GPU see it: VRAM (the
     /// store at `tr(address)`) with the bytes the guest wrote through BAR2 since the last
-    /// sync over it ([`read_merged`]).
+    /// sync over it (`read_merged`).
     pub fn read_merged(
         &self,
         store: &dyn FbStore,
@@ -1790,7 +1791,7 @@ impl Bar2Area {
     /// [`Self::sync`] whose scan covers only the live pages among `only` (all for `None`):
     /// the MMU invalidate's sync of the table pages ([`crate::fb::FakeFb::bar2_sync_tables`]).
     /// A page that leaves the BAR2 mapping is written back first all the same
-    /// ([`Self::apply_work`]).
+    /// (`Self::apply_work`).
     #[allow(clippy::too_many_arguments)]
     pub fn sync_only(
         &mut self,

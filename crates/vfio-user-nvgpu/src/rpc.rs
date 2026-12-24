@@ -122,7 +122,7 @@ pub fn may_start_an_engine(function: u32, payload: &[u8]) -> bool {
         return true;
     }
     let cmd = u32_at(payload, v::RM_CONTROL_CMD);
-    matches!((cmd >> 16) & 0xFF, 0x6C | 0x6F) || cmd >> 8 == 0x2080_11
+    matches!((cmd >> 16) & 0xFF, 0x6C | 0x6F) || cmd >> 8 == 0x20_8011
 }
 
 /// One line describing a request payload, for the trace.

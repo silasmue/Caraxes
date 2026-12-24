@@ -243,14 +243,14 @@ fn parse_guest_token_extras(value: Option<&str>) -> std::result::Result<Vec<(u32
         if pairs.len() >= tokens::MAX_TOKENS {
             return Err(format!("{GUEST_TOKEN_EXTRAS_ENV}: at most {} pairs", tokens::MAX_TOKENS));
         }
-        let (runlist, chid) = pair.split_once(':').ok_or_else(&invalid)?;
+        let (runlist, chid) = pair.split_once(':').ok_or_else(invalid)?;
         let decimal = |v: &str| -> Option<u32> {
             (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
                 .then(|| v.parse().ok())
                 .flatten()
         };
-        let runlist = decimal(runlist).filter(|v| *v <= tokens::TOKEN_RUNLIST_MAX).ok_or_else(&invalid)?;
-        let chid = decimal(chid).filter(|v| *v < 1 << tokens::TOKEN_VECTOR_BITS).ok_or_else(&invalid)?;
+        let runlist = decimal(runlist).filter(|v| *v <= tokens::TOKEN_RUNLIST_MAX).ok_or_else(invalid)?;
+        let chid = decimal(chid).filter(|v| *v < 1 << tokens::TOKEN_VECTOR_BITS).ok_or_else(invalid)?;
         pairs.push((runlist, chid));
     }
     Ok(pairs)
@@ -322,136 +322,6 @@ fn requested_bar_shmem(idle_poll: IdlePollMode) -> Result<Option<std::time::Dura
         Err(std::env::VarError::NotUnicode(_)) => bail!("CARAXES_BAR_SHMEM is not Unicode"),
     };
     parse_bar_shmem(value.as_deref(), idle_poll).map_err(anyhow::Error::msg)
-}
-
-#[cfg(test)]
-mod vfio_idle_poll_tests {
-    use super::*;
-
-    #[test]
-    fn signal_host_control_drain_finishes_actual_call_before_memory_teardown() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        struct BlockingHost(mpsc::Sender<()>, mpsc::Receiver<()>);
-        impl vfio_user_nvgpu::ctrl::HostRm for BlockingHost {
-            fn control(&mut self, _: u32, _: u32, _: &mut [u8]) -> u32 {
-                self.0.send(()).unwrap();
-                self.1.recv_timeout(Duration::from_secs(5)).unwrap();
-                0
-            }
-        }
-        let (entered, running) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
-        let worker =
-            vfio_user_nvgpu::host_control::Worker::start(Box::new(BlockingHost(entered, blocked)))
-                .unwrap();
-        let service = worker.service();
-        service.submit(0, 0x2080_a612, vec![0; 54352]).unwrap();
-        running.recv_timeout(Duration::from_secs(5)).unwrap();
-        let state = Mutex::new(Some(service.clone()));
-        let (teardown, observed) = mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                drain_signal_host_control(&state).unwrap();
-                teardown.send(()).unwrap(); // The HostMemory shutdown hook is after this barrier.
-            });
-            assert!(observed.recv_timeout(Duration::from_millis(30)).is_err());
-            release.send(()).unwrap();
-            observed.recv_timeout(Duration::from_secs(5)).unwrap();
-        });
-        assert!(service.submit(0, 0x2080_a612, vec![0; 54352]).is_err());
-        worker.stop().unwrap();
-    }
-
-    #[test]
-    fn bar_shmem_is_explicit_and_bounded() {
-        let hybrid = IdlePollMode::Hybrid(std::time::Duration::from_micros(70));
-        for off in [None, Some("0")] {
-            for mode in [IdlePollMode::Off, hybrid, IdlePollMode::Spin] {
-                assert_eq!(parse_bar_shmem(off, mode).unwrap(), None);
-            }
-        }
-        assert_eq!(parse_bar_shmem(Some("1"), IdlePollMode::Off).unwrap(), Some(BAR_SHMEM_SPIN));
-        assert_eq!(
-            parse_bar_shmem(Some("1"), hybrid).unwrap(),
-            Some(std::time::Duration::from_micros(70))
-        );
-        assert!(parse_bar_shmem(Some("1"), IdlePollMode::Spin).is_err());
-        for bad in ["", "on", "true", "2", " 1", "1 "] {
-            assert!(parse_bar_shmem(Some(bad), IdlePollMode::Off).is_err());
-        }
-    }
-
-    #[test]
-    fn read_only_window_selection_excludes_other_display_pages() {
-        assert_eq!(parse_display_window_ro(None).unwrap(), None);
-        assert_eq!(parse_display_window_ro(Some("0")).unwrap(), None);
-        assert_eq!(parse_display_window_ro(Some("window:0")).unwrap(), Some(0x690000));
-        assert_eq!(parse_display_window_ro(Some("window:4")).unwrap(), Some(0x694000));
-        assert_eq!(parse_display_window_ro(Some("window:31")).unwrap(), Some(0x6af000));
-        for bad in ["", "4", "on", "window:", "window:-1", "window:32", "window:0x4", "window:4 ", " window:4", "window:18446744073709551616"] {
-            assert!(parse_display_window_ro(Some(bad)).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn read_only_display_refuses_incomplete_and_conflicting_settings() {
-        use fe_page::Mode::*;
-        let window = Some(0x69_0000);
-        for (mode, window, complete, refused) in [
-            (None, None, false, None),
-            (Some(LegacyTagged), None, false, None),
-            (Some(ReadOnlyDisplay), None, true, None),
-            (Some(ExactReadOnly), window, true, None),
-            (None, window, true, None),
-            (Some(ReadOnlyDisplay), None, false, Some("needs --host-exec")),
-            (None, window, false, Some("needs --host-exec")),
-            (Some(LegacyTagged), window, true, Some("overlaps")),
-            (Some(ReadOnlyDisplay), window, true, Some("unset CARAXES_DISPLAY_WINDOW_RO")),
-        ] {
-            let r = check_read_only_display(mode, window, complete);
-            match refused {
-                None => assert_eq!(r, Ok(()), "{mode:?} {window:?} {complete}"),
-                Some(why) => assert!(r.unwrap_err().contains(why), "{mode:?} {window:?} {complete}"),
-            }
-        }
-    }
-
-    #[test]
-    fn sparse_guest_token_values_are_strict_and_bounded() {
-        assert_eq!(parse_guest_token_extras(None).unwrap(), vec![]);
-        assert_eq!(parse_guest_token_extras(Some("0")).unwrap(), vec![]);
-        assert_eq!(parse_guest_token_extras(Some("0:55,2:56")).unwrap(), vec![(0, 55), (2, 56)]);
-        assert_eq!(parse_guest_token_extras(Some("127:4095")).unwrap(), vec![(127, 4095)]);
-        for bad in ["", "off", "0x0:55", "0:4096", "128:0", "0:-1", "0:55,", "0:55:1", " 0:55", "0:55 ", "4294967296:0"] {
-            assert!(parse_guest_token_extras(Some(bad)).is_err(), "{bad:?}");
-        }
-        let too_many = std::iter::repeat_n("0:55", tokens::MAX_TOKENS + 1).collect::<Vec<_>>().join(",");
-        assert!(parse_guest_token_extras(Some(&too_many)).is_err());
-    }
-
-    #[test]
-    fn opt_in_modes_are_strict_and_hybrid_is_bounded() {
-        assert_eq!(parse_vfio_idle_poll(None).unwrap(), IdlePollMode::Off);
-        assert_eq!(parse_vfio_idle_poll(Some("0")).unwrap(), IdlePollMode::Off);
-        assert_eq!(parse_vfio_idle_poll(Some("spin")).unwrap(), IdlePollMode::Spin);
-        assert_eq!(
-            parse_vfio_idle_poll(Some("hybrid:100")).unwrap(),
-            IdlePollMode::Hybrid(std::time::Duration::from_micros(100))
-        );
-        for bad in [
-            "",
-            "1",
-            "hybrid:",
-            "hybrid:0",
-            "hybrid:1001",
-            "hybrid:-1",
-            "hybrid: 100",
-            "spin ",
-        ] {
-            assert!(parse_vfio_idle_poll(Some(bad)).is_err(), "{bad:?}");
-        }
-    }
 }
 
 fn parse_args() -> Result<Args> {
@@ -2886,4 +2756,134 @@ fn main() -> Result<()> {
         return Ok(());
     }
     serve(&a, a.socket.as_deref().expect("socket is set"), privilege)
+}
+
+#[cfg(test)]
+mod vfio_idle_poll_tests {
+    use super::*;
+
+    #[test]
+    fn signal_host_control_drain_finishes_actual_call_before_memory_teardown() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        struct BlockingHost(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl vfio_user_nvgpu::ctrl::HostRm for BlockingHost {
+            fn control(&mut self, _: u32, _: u32, _: &mut [u8]) -> u32 {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+                0
+            }
+        }
+        let (entered, running) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let worker =
+            vfio_user_nvgpu::host_control::Worker::start(Box::new(BlockingHost(entered, blocked)))
+                .unwrap();
+        let service = worker.service();
+        service.submit(0, 0x2080_a612, vec![0; 54352]).unwrap();
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        let state = Mutex::new(Some(service.clone()));
+        let (teardown, observed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                drain_signal_host_control(&state).unwrap();
+                teardown.send(()).unwrap(); // The HostMemory shutdown hook is after this barrier.
+            });
+            assert!(observed.recv_timeout(Duration::from_millis(30)).is_err());
+            release.send(()).unwrap();
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        assert!(service.submit(0, 0x2080_a612, vec![0; 54352]).is_err());
+        worker.stop().unwrap();
+    }
+
+    #[test]
+    fn bar_shmem_is_explicit_and_bounded() {
+        let hybrid = IdlePollMode::Hybrid(std::time::Duration::from_micros(70));
+        for off in [None, Some("0")] {
+            for mode in [IdlePollMode::Off, hybrid, IdlePollMode::Spin] {
+                assert_eq!(parse_bar_shmem(off, mode).unwrap(), None);
+            }
+        }
+        assert_eq!(parse_bar_shmem(Some("1"), IdlePollMode::Off).unwrap(), Some(BAR_SHMEM_SPIN));
+        assert_eq!(
+            parse_bar_shmem(Some("1"), hybrid).unwrap(),
+            Some(std::time::Duration::from_micros(70))
+        );
+        assert!(parse_bar_shmem(Some("1"), IdlePollMode::Spin).is_err());
+        for bad in ["", "on", "true", "2", " 1", "1 "] {
+            assert!(parse_bar_shmem(Some(bad), IdlePollMode::Off).is_err());
+        }
+    }
+
+    #[test]
+    fn read_only_window_selection_excludes_other_display_pages() {
+        assert_eq!(parse_display_window_ro(None).unwrap(), None);
+        assert_eq!(parse_display_window_ro(Some("0")).unwrap(), None);
+        assert_eq!(parse_display_window_ro(Some("window:0")).unwrap(), Some(0x690000));
+        assert_eq!(parse_display_window_ro(Some("window:4")).unwrap(), Some(0x694000));
+        assert_eq!(parse_display_window_ro(Some("window:31")).unwrap(), Some(0x6af000));
+        for bad in ["", "4", "on", "window:", "window:-1", "window:32", "window:0x4", "window:4 ", " window:4", "window:18446744073709551616"] {
+            assert!(parse_display_window_ro(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_display_refuses_incomplete_and_conflicting_settings() {
+        use fe_page::Mode::*;
+        let window = Some(0x69_0000);
+        for (mode, window, complete, refused) in [
+            (None, None, false, None),
+            (Some(LegacyTagged), None, false, None),
+            (Some(ReadOnlyDisplay), None, true, None),
+            (Some(ExactReadOnly), window, true, None),
+            (None, window, true, None),
+            (Some(ReadOnlyDisplay), None, false, Some("needs --host-exec")),
+            (None, window, false, Some("needs --host-exec")),
+            (Some(LegacyTagged), window, true, Some("overlaps")),
+            (Some(ReadOnlyDisplay), window, true, Some("unset CARAXES_DISPLAY_WINDOW_RO")),
+        ] {
+            let r = check_read_only_display(mode, window, complete);
+            match refused {
+                None => assert_eq!(r, Ok(()), "{mode:?} {window:?} {complete}"),
+                Some(why) => assert!(r.unwrap_err().contains(why), "{mode:?} {window:?} {complete}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_guest_token_values_are_strict_and_bounded() {
+        assert_eq!(parse_guest_token_extras(None).unwrap(), vec![]);
+        assert_eq!(parse_guest_token_extras(Some("0")).unwrap(), vec![]);
+        assert_eq!(parse_guest_token_extras(Some("0:55,2:56")).unwrap(), vec![(0, 55), (2, 56)]);
+        assert_eq!(parse_guest_token_extras(Some("127:4095")).unwrap(), vec![(127, 4095)]);
+        for bad in ["", "off", "0x0:55", "0:4096", "128:0", "0:-1", "0:55,", "0:55:1", " 0:55", "0:55 ", "4294967296:0"] {
+            assert!(parse_guest_token_extras(Some(bad)).is_err(), "{bad:?}");
+        }
+        let too_many = std::iter::repeat_n("0:55", tokens::MAX_TOKENS + 1).collect::<Vec<_>>().join(",");
+        assert!(parse_guest_token_extras(Some(&too_many)).is_err());
+    }
+
+    #[test]
+    fn opt_in_modes_are_strict_and_hybrid_is_bounded() {
+        assert_eq!(parse_vfio_idle_poll(None).unwrap(), IdlePollMode::Off);
+        assert_eq!(parse_vfio_idle_poll(Some("0")).unwrap(), IdlePollMode::Off);
+        assert_eq!(parse_vfio_idle_poll(Some("spin")).unwrap(), IdlePollMode::Spin);
+        assert_eq!(
+            parse_vfio_idle_poll(Some("hybrid:100")).unwrap(),
+            IdlePollMode::Hybrid(std::time::Duration::from_micros(100))
+        );
+        for bad in [
+            "",
+            "1",
+            "hybrid:",
+            "hybrid:0",
+            "hybrid:1001",
+            "hybrid:-1",
+            "hybrid: 100",
+            "spin ",
+        ] {
+            assert!(parse_vfio_idle_poll(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
 }

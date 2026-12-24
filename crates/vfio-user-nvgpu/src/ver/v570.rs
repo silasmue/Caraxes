@@ -14,7 +14,7 @@
 //! - `GspStaticConfigInfo` in the 570.144 layout ([`crate::ver::v570::static_info`], the generated table
 //!   of `caraxes/tools/gsp-remap.py` over the snapshots `caraxes/abi/gsp-610.57.04` and
 //!   `caraxes/abi/gsp-570.144`);
-//! - `rpc_gsp_rm_control_v03_00` with the params at 24 ([`RM_CONTROL_PARAMS`],
+//! - `rpc_gsp_rm_control_v03_00` with the params at 24 (`RM_CONTROL_PARAMS`,
 //!   [`crate::ver::RmControlFrame`]).
 //!
 //! Every function and event number nova uses is the same in 570.144 and 610.57.04
