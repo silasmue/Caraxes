@@ -112,6 +112,14 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
 
   The two runs of a pair start and end a few seconds apart, which raises the sum by an
   estimated 2 to 3 %.
+  Repeats with 4000 on the same day gave 93.8 and 90.5 fps together, against 90.6 alone. The
+  price is latency: a compositor-like frame of a third client took 6.5 ms (p95 11.4) beside the
+  two VMs, against 3.4 ms (p95 5.6) with the driver's slice. That is why 4000 is no default.
+- ZCULL bind (`CARAXES_ZCULL_BIND=1`), two runs each in the order off, on, on, off, 2026-12-24:
+  Steel Nomad 1718 and 1726 without, 1764 and 1765 with; Time Spy graphics 7314 and 7446
+  without, 7449 and 7451 with. No hang. It stays off.
+- Compression per slice, after the fix of 2026-12-24: Time Spy graphics 7466, 7595 and 7568,
+  Steel Nomad 1699 and 1802, no host Xid. Other work ran on the host, so this shows no gain.
 - glmark2 `build` on the same binary this morning: 4501 to 4756, and 432 once
   (`caraxes/runs/gate-2026-09-30/stack/RESULT.md`).
 - v1 SotTR at texture and shadow 1, LOD 2: 67.2 fps (2026-08-21) and 48.0 (2026-09-19) [e].

@@ -48,7 +48,8 @@ Results of 2026-12-24 (Ryzen 7 3800X, kernel 7.3.9 on L0):
 The test found two bugs of ours, both fixed:
 
 - The emulated GSP did not clear the root of the BAR1 page tables when it booted, so nova found
-  stale entries after an unbind and a bind.
+  stale entries after an unbind and a bind. The fix passed the gates of nouveau with NVK, nova
+  and Linux with the same build, and Windows ran Time Spy with it.
 - A reset of the VM put the framebuffer back into the device's own memory. The first runs of L2
   passed without a slice behind them; the missing BAR1 accesses in L0 gave it away.
 
