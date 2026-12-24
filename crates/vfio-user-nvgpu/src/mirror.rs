@@ -1058,6 +1058,8 @@ struct ShadowSpace {
     /// The inputs `exclude` was last computed from ([`GlobalExtents::refresh`]); `None`:
     /// compute it again at the next refresh.
     set_b_stamp: Option<SetBStamp>,
+    /// What the last computation asked of the guest's walk ([`guest_first_mapped`]).
+    set_b_looked: Vec<Looked>,
     /// Set-B ranges of guest channels already freed, held by the host TSG that still
     /// stands for their GR context ([`held_at_free`]); released at that TSG's host free.
     /// Changed only through [`ShadowSpace::hold`] and [`ShadowSpace::release`].
@@ -1074,6 +1076,7 @@ impl ShadowSpace {
             exclude: Vec::new(),
             exclude_gen: crate::ptcache::fresh_generation(),
             set_b_stamp: None,
+            set_b_looked: Vec::new(),
             held: BTreeMap::new(),
             chids: Default::default(),
             tsgs: Default::default(),
@@ -2438,6 +2441,9 @@ impl GlobalCtxSizeCache {
     }
 }
 
+/// A range `(lo, hi)`, and the lowest VA in it the guest mapped when set B was computed.
+type Looked = (u64, u64, Option<u64>);
+
 /// The inputs of a shadow root's set B by generation ([`GlobalExtents::refresh`]), besides
 /// the root's held and private ranges (whose change clears [`ShadowSpace::set_b_stamp`]):
 /// while they stand, so does set B, and a doorbell reuses it instead of computing it again.
@@ -2472,6 +2478,8 @@ struct GlobalExtents {
     clip_seen: RefCell<std::collections::BTreeSet<(u64, u64, u64)>>,
     /// WARN lines not yet in the trace ([`Self::refresh`] hands them out).
     clip_notes: RefCell<Vec<String>>,
+    /// The looks at the guest's walk since they were last taken.
+    looked: RefCell<Vec<Looked>>,
     /// Refreshes that reused set B (no input changed), and those that computed it.
     reused: std::cell::Cell<u64>,
     computed: std::cell::Cell<u64>,
@@ -2505,7 +2513,11 @@ impl GlobalExtents {
             let end = self.clips.borrow().get(&(root, va)).copied();
             return Some(end.unwrap_or_else(|| global_exclusion(va, raw, |_, _| None).0) - va);
         };
-        let (end, clip) = global_exclusion(va, raw, |lo, hi| guest_first_mapped(fb, root, lo, hi));
+        let (end, clip) = global_exclusion(va, raw, |lo, hi| {
+            let first = guest_first_mapped(fb, root, lo, hi);
+            self.looked.borrow_mut().push((lo, hi, first));
+            first
+        });
         self.clips.borrow_mut().insert((root, va), end);
         if clip != GlobalClip::Full && self.clip_seen.borrow_mut().insert((root, va, end)) {
             let line = match clip {
@@ -2582,15 +2594,25 @@ impl GlobalExtents {
         sp: &mut ShadowSpace,
         query: CtxSizeQuery,
     ) -> (Vec<String>, bool) {
-        if sp.set_b_stamp.is_some_and(|s| s == self.stamp(reg, root, fb)) {
+        let stamp = self.stamp(reg, root, fb);
+        // Most changes of the walk are nowhere near a global buffer.
+        let same = sp.set_b_stamp.is_some_and(|s| {
+            s == stamp
+                || SetBStamp { walk: stamp.walk, ..s } == stamp
+                    && sp.set_b_looked.iter().all(|&(lo, hi, first)| guest_first_mapped(fb, root, lo, hi) == first)
+        });
+        if same {
+            sp.set_b_stamp = Some(stamp);
             self.reused.set(self.reused.get() + 1);
             return (self.take_notes(), false);
         }
         self.computed.set(self.computed.get() + 1);
+        self.looked.borrow_mut().clear();
         let retries = self.sizes.borrow().retries;
         let now = self.set_b(reg, root, Some(fb), Some(sp), sp.front.layout.fence, query);
         // A size the host did not answer for good is asked again at the next refresh.
         sp.set_b_stamp = (self.sizes.borrow().retries == retries).then(|| self.stamp(reg, root, fb));
+        sp.set_b_looked = self.looked.take();
         let mut notes = self.take_notes();
         if sp.exclude == now {
             return (notes, false);
@@ -3264,11 +3286,13 @@ impl Mirror {
 
     /// [`Self::shadow_resync`] of each of `roots`, with one compare of the table pages for all.
     fn resync_roots(&mut self, reg: &Registry, gm: &mut GpuMem, roots: &[u64]) -> Vec<String> {
-        let synced = self.tables_synced;
+        let synced = std::mem::replace(&mut self.tables_synced, true);
+        if !synced {
+            gm.fb.sync_tables_of(Some(roots), None, Some(gm.sys));
+        }
         let mut notes = Vec::new();
         for r in roots {
             notes.extend(self.shadow_resync(reg, gm, Some(*r)));
-            self.tables_synced = true;
         }
         self.tables_synced = synced;
         notes
@@ -3286,11 +3310,12 @@ impl Mirror {
         // would have synced them. The live table pages are compared and the changed ones
         // marked dirty in the walks, so the plan below re-reads them (C80: without this,
         // host Xid 31 at the KMD's GPFIFO and USERD VAs).
-        // Once per invalidate, however many roots it names (`resync_roots`): the compare covers
-        // the pages watched before the plans. A page a plan links in is read from the memfd as
+        // Once per invalidate, however many roots it names (`resync_roots`), and for those only:
+        // the compare covers the pages watched before the plans. A page a plan links in is read from the memfd as
         // it is now, and again after the next compare (fb.rs `uncompared`).
         if !self.tables_synced {
-            gm.fb.bar2_sync_tables(None, Some(gm.sys));
+            let of = root.map(|r| [r]);
+            gm.fb.sync_tables_of(of.as_ref().map(|r| &r[..]), None, Some(gm.sys));
         }
         // The exclusions follow the guest's live channels (`exclusions_of`).
         let roots: Vec<u64> = self.shadows.keys().copied().filter(|r| root.is_none_or(|x| x == *r)).collect();
@@ -11579,6 +11604,10 @@ mod tests {
         assert!(!sp.exclude.contains(&(bundle, bundle + 0x1_0000)));
         assert!(ext.take_notes().is_empty(), "handed out with the refresh");
         assert!(!resync_root(&ext, &mut sp, &reg, &tree.fb, &mem, &[], false));
+        assert_eq!(ext.computed.get(), computed(4));
+        // A page far from every global buffer: planned, and set B stands.
+        tree.map(0x2_3000_0000, 0x1000, 1);
+        assert!(resync_root(&ext, &mut sp, &reg, &tree.fb, &mem, &[], false));
         assert_eq!(ext.computed.get(), computed(4));
         let set_b = sp.exclude.clone();
         // A hold for a host TSG not yet freed, and its release at that free.

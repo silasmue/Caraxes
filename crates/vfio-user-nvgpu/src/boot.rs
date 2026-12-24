@@ -6843,6 +6843,33 @@ pub(crate) mod tests {
         assert_eq!(w.b.fb.with_walk(root, |c| c.is_dirty()), Some(false));
     }
 
+    /// An invalidate of one page directory compares the table pages of that walk alone; what
+    /// the guest wrote to another walk's waits for that one's compare, and is not lost.
+    #[test]
+    fn a_compare_of_named_roots_leaves_the_other_walks_for_later() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(false, true, y_userd, inst, false);
+        let root = Target::Fb(w.root);
+        w.guest.store_word(4, 2, ((DB_BASE + 0x70_0000) >> 12 << 8) | 1);
+        let leaves = |w: &DoorbellWorld| {
+            w.b.fb.walk_update(Some(&w.mem), root, false, 1 << 16);
+            w.b.fb.with_walk(root, |c| c.leaf_count()).unwrap()
+        };
+        assert_eq!(leaves(&w), 2);
+        w.guest.store_word(4, 2, 0);
+        let other = w.root + 0x1000_0000;
+        w.b.fb.sync_tables_of(Some(&[other]), None, Some(&w.mem));
+        assert_eq!(leaves(&w), 2);
+        w.b.fb.sync_tables_of(Some(&[w.root]), None, Some(&w.mem));
+        assert_eq!(leaves(&w), 1);
+        // The same for a page compared before: the change is found by the root's own compare.
+        w.guest.store_word(4, 2, ((DB_BASE + 0x70_0000) >> 12 << 8) | 1);
+        w.b.fb.sync_tables_of(Some(&[other]), None, Some(&w.mem));
+        assert_eq!(leaves(&w), 1);
+        w.b.fb.sync_tables_of(Some(&[w.root]), None, Some(&w.mem));
+        assert_eq!(leaves(&w), 2);
+    }
+
     /// The walks' live table pages (fb.rs `bar2_sync_tables`): an invalidate with the walks'
     /// table pages and the BAR2 live set unchanged reuses the lists and syncs the same pages
     /// (a guest write to a table page through BAR2 still reaches VRAM); once a page left

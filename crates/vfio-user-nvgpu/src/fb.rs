@@ -2242,9 +2242,16 @@ impl FakeFb {
     /// (a doorbell, a GSP command, or the flush clock for an owed flush): an owed flush stays
     /// owed. Returns false when the memfd is off.
     pub fn bar2_sync_tables(&mut self, root: Option<u64>, sys: Option<&GuestMemory>) -> bool {
+        self.sync_tables_of(None, root, sys)
+    }
+
+    /// [`Self::bar2_sync_tables`] of the pages the walks of `roots` watch (all for `None`): an
+    /// invalidate that names a page directory says nothing about the tables of another one.
+    pub fn sync_tables_of(&mut self, roots: Option<&[u64]>, root: Option<u64>, sys: Option<&GuestMemory>) -> bool {
         let Some(a) = self.bar2.as_deref() else {
             return false;
         };
+        let named = |key: &u64| roots.is_none_or(|r| r.contains(key));
         let t0 = std::time::Instant::now();
         // The table pages of every cache, kept where they are live. A walk's live list is
         // listed again only when its table pages or the BAR2 live set changed since (SotTR
@@ -2268,21 +2275,23 @@ impl FakeFb {
                 }
             }
         };
-        if let Some(gen) = a.tables_generation() {
+        if let Some(gen) = a.tables_generation().filter(|_| roots.is_none()) {
             live_of(BAR2_WALK_KEY, gen, &mut a.table_pages().into_iter());
         }
         let walks = self.walks.borrow();
-        for (&root, c) in walks.iter() {
+        for (&root, c) in walks.iter().filter(|(k, _)| named(k)) {
             live_of(root, c.tables_generation(), &mut c.watched_pages());
         }
         memo.retain(|k, _| *k == BAR2_WALK_KEY || walks.contains_key(k));
         drop(walks);
         drop(memo);
         let from_walks = keys.len();
-        if let Some(p) = self.pool.borrow().as_ref() {
-            keys.extend(p.tracked_pages());
+        if roots.is_none() {
+            if let Some(p) = self.pool.borrow().as_ref() {
+                keys.extend(p.tracked_pages());
+            }
+            keys.extend(self.bar_tlb_pages.borrow().iter().copied());
         }
-        keys.extend(self.bar_tlb_pages.borrow().iter().copied());
         // The walks' pages are live already; the rest is checked here.
         let mut rest = keys.split_off(from_walks);
         rest.retain(|&k| a.is_live(k));
@@ -2319,7 +2328,9 @@ impl FakeFb {
         }
         self.note_pages_changed(&r.dirty);
         let mut walks = self.walks.borrow_mut();
-        for (key, page) in self.uncompared.take() {
+        let (compared, later): (Vec<_>, Vec<_>) = self.uncompared.take().into_iter().partition(|(k, _)| named(k));
+        self.uncompared.replace(later);
+        for (key, page) in compared {
             if let Some(c) = walks.get_mut(&key).filter(|c| c.watches(page)) {
                 c.mark_dirty(page);
             }
