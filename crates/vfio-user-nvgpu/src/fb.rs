@@ -16,6 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+use crate::pagemap::{PageMap, PageSet};
 use crate::guestmem::GuestMemory;
 use crate::latework::{found, looked, Late, Look};
 
@@ -681,7 +682,7 @@ pub fn pages_in(first: u64, last: u64, len: usize, has: impl Fn(u64) -> bool, ke
 /// walk through a sysmem table, a pooled or a private table page is not cached.
 #[derive(Default)]
 pub struct ExecTlb {
-    roots: HashMap<u64, RootTlb>,
+    roots: PageMap<RootTlb>,
     /// What the units of all roots take ([`EXEC_TLB_MAX`]).
     slots: usize,
     /// Pages found here, units walked, roots flushed.
@@ -692,9 +693,9 @@ pub struct ExecTlb {
 
 #[derive(Default)]
 struct RootTlb {
-    units: HashMap<u64, TlbUnit>,
+    units: PageMap<TlbUnit>,
     /// The table pages its walks read.
-    pages: std::collections::HashSet<u64>,
+    pages: PageSet,
 }
 
 enum TlbUnit {
@@ -723,7 +724,7 @@ impl ExecTlb {
     }
 
     /// Flush the roots whose table pages `hit` names.
-    fn flush_if(&mut self, hit: impl Fn(&std::collections::HashSet<u64>) -> bool) {
+    fn flush_if(&mut self, hit: impl Fn(&PageSet) -> bool) {
         let gone: Vec<u64> = self.roots.iter().filter(|(_, r)| hit(&r.pages)).map(|(k, _)| *k).collect();
         for r in gone {
             self.flush_root(r);
@@ -1507,7 +1508,7 @@ pub struct FakeFb {
     /// The live BAR2 pages among each walk's table pages, as of the walk's tables
     /// generation and the BAR2 live generation ([`Self::bar2_sync_tables`]): key, the two
     /// generations, the pages. The BAR2 walk's own under [`BAR2_WALK_KEY`].
-    live_tables: RefCell<HashMap<u64, LiveTables>>,
+    live_tables: RefCell<PageMap<LiveTables>>,
     /// The state trapped status reads are answered from without the device lock
     /// (fastread.rs): a write to the BAR2 flush page's FB page drops its copy.
     fast: Option<std::sync::Arc<crate::fastread::FastReads>>,
@@ -1521,7 +1522,7 @@ pub struct FakeFb {
     /// 100k of them. Flushed whole when a guest write reaches a table page any entry was
     /// walked through (`bar_tlb_pages`); `CARAXES_BAR_TLB=0` walks every access.
     bar_tlb: RefCell<HashMap<(u64, u64), Target>>,
-    bar_tlb_pages: RefCell<std::collections::HashSet<u64>>,
+    bar_tlb_pages: RefCell<PageSet>,
     /// The display's FB record windows granted with the BAR1 pool on
     /// ([`Self::share_record_window`]).
     record_grants: RefCell<Vec<RecordGrant>>,
@@ -1534,8 +1535,8 @@ pub struct FakeFb {
     /// doorbell scan (channel.rs `Registry::pending`, USERD GPPut of every channel) costs a
     /// map lookup instead of an uncached BAR1 read (measured 1.6 us per read, 2.5 ms on a
     /// window miss). `watched_pages` is the page set for the fast check in `note_write`.
-    watched: RefCell<HashMap<u64, u32>>,
-    watched_pages: RefCell<std::collections::HashSet<u64>>,
+    watched: RefCell<PageMap<u32>>,
+    watched_pages: RefCell<PageSet>,
     /// P21 design H: the BAR1 pool and its remap table, when on (bar1pool.rs). Every FB
     /// access of this model goes through [`Self::remap`].
     pool: RefCell<Option<crate::bar1pool::Bar1Pool>>,
@@ -1581,17 +1582,17 @@ impl FakeFb {
             pte_kinds: RefCell::new(std::collections::BTreeMap::new()),
             walks: RefCell::new(std::collections::BTreeMap::new()),
             uncompared: RefCell::default(),
-            live_tables: RefCell::new(HashMap::new()),
+            live_tables: RefCell::default(),
             fast: None,
             table_epoch: Cell::new(0),
             bar_tlb: RefCell::new(HashMap::new()),
-            bar_tlb_pages: RefCell::new(std::collections::HashSet::new()),
+            bar_tlb_pages: RefCell::default(),
             record_grants: RefCell::new(Vec::new()),
             records_revoked: Cell::new(0),
             bar_tlb_stats: Cell::new((0, 0, 0)),
             exec_tlb: RefCell::new(ExecTlb::default()),
-            watched: RefCell::new(HashMap::new()),
-            watched_pages: RefCell::new(std::collections::HashSet::new()),
+            watched: RefCell::default(),
+            watched_pages: RefCell::default(),
             pool: RefCell::new(None),
             bar2: None,
             device_ce: None,
@@ -3522,7 +3523,7 @@ impl crate::ptcache::TableReader for FbReader<'_> {
 
 /// Copies of FB table pages (4 KiB page number -> bytes), kept write-through by the BAR1
 /// pool (bar1pool.rs `Bar1Pool::note_write_data`).
-pub(crate) type TablePageCache = HashMap<u64, Box<[u8; 4096]>>;
+pub(crate) type TablePageCache = PageMap<Box<[u8; 4096]>>;
 
 /// One 2 MiB unit of the BAR1 area as [`FakeFb::area_walk_unit_parts`] walked it.
 #[derive(Debug, Clone, Default)]

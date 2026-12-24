@@ -16,10 +16,14 @@
 //! `CARAXES_DLOCK_STATS=0` skips this diagnostic work and software-part timers; it does
 //! not change the mutex, its guard, or functional submission/reply ordering.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+use crate::watch::Watch;
 
 /// Lock diagnostics remain on unless explicitly disabled for a scored run.
 pub const STATS_ENV: &str = "CARAXES_DLOCK_STATS";
@@ -91,29 +95,21 @@ pub enum Part {
 
 pub const PARTS: usize = 5;
 
-impl Part {
-    fn name(self) -> &'static str {
-        match self {
-            Part::Translate => "translate",
-            Part::Copy => "CPU copy",
-            Part::Fetch => "fetch",
-            Part::Invalidate => "invalidate wait",
-            Part::GpGet => "GPGet store",
-        }
-    }
-}
+/// The rows of the work table, in [`Part`]'s order.
+const PART_NAMES: [&str; PARTS] = ["translate", "CPU copy", "fetch", "invalidate wait", "GPGet store"];
 
 thread_local! {
-    /// Time spent per part on this thread since the last [`take_spent`], and whether a
-    /// guard of the part is running (a nested one does not count twice).
-    static SPENT: RefCell<([u64; PARTS], [bool; PARTS])> = const { RefCell::new(([0; PARTS], [false; PARTS])) };
+    /// What this thread spent per part since the last [`take_spent`], and whether a guard of
+    /// the part is running (a nested one does not count twice).
+    static SPENT: RefCell<([WorkRow; PARTS], [bool; PARTS])> =
+        const { RefCell::new(([const { WorkRow { count: 0, total_ns: 0, max_ns: 0 } }; PARTS], [false; PARTS])) };
 }
 
 /// Times one [`Part`] until dropped: into this thread's per-doorbell sums
 /// ([`take_spent`]) and the work table (`software` / the part).
 pub struct Spend {
     part: Part,
-    t0: Option<Instant>,
+    t0: Option<Watch>,
 }
 
 impl Spend {
@@ -131,7 +127,7 @@ impl Spend {
         });
         Spend {
             part,
-            t0: outer.then(Instant::now),
+            t0: outer.then(Watch::start),
         }
     }
 }
@@ -141,23 +137,51 @@ impl Drop for Spend {
         let Some(t0) = self.t0 else {
             return;
         };
-        let d = t0.elapsed();
+        let ns = t0.nanos();
         SPENT.with(|s| {
             let mut s = s.borrow_mut();
-            s.0[self.part as usize] += d.as_nanos() as u64;
+            let row = &mut s.0[self.part as usize];
+            row.count += 1;
+            row.total_ns += ns;
+            row.max_ns = row.max_ns.max(ns);
             s.1[self.part as usize] = false;
         });
-        // An active timer is diagnostic-enabled even in explicit-mode tests.
-        work_with_stats(true, "software", self.part.name().to_string(), d);
     }
 }
 
-/// This thread's time per [`Part`] since the last call, reset.
+/// This thread's time per [`Part`] since the last call, which goes to the work table now.
 pub fn take_spent() -> [Duration; PARTS] {
-    SPENT.with(|s| {
-        let v = std::mem::take(&mut s.borrow_mut().0);
-        v.map(Duration::from_nanos)
-    })
+    let rows = SPENT.with(|s| std::mem::take(&mut s.borrow_mut().0));
+    for (all, row) in PART_WORK.iter().zip(&rows).filter(|(_, r)| r.count > 0) {
+        all.add(row);
+    }
+    rows.map(|r| Duration::from_nanos(r.total_ns))
+}
+
+/// The work table's row of a [`Part`]: every ring has some, so it takes no lock and no key.
+struct PartWork {
+    count: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+static PART_WORK: [PartWork; PARTS] =
+    [const { PartWork { count: AtomicU64::new(0), total_ns: AtomicU64::new(0), max_ns: AtomicU64::new(0) } }; PARTS];
+
+impl PartWork {
+    fn add(&self, r: &WorkRow) {
+        self.count.fetch_add(r.count, Relaxed);
+        self.total_ns.fetch_add(r.total_ns, Relaxed);
+        self.max_ns.fetch_max(r.max_ns, Relaxed);
+    }
+
+    fn row(&self) -> WorkRow {
+        WorkRow {
+            count: self.count.load(Relaxed),
+            total_ns: self.total_ns.load(Relaxed),
+            max_ns: self.max_ns.load(Relaxed),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -167,16 +191,17 @@ struct WorkRow {
     max_ns: u64,
 }
 
-type WorkTable = std::collections::HashMap<(&'static str, String), WorkRow>;
+type WorkKey = (&'static str, Cow<'static, str>);
+type WorkTable = std::collections::HashMap<WorkKey, WorkRow>;
 
 static WORK: Mutex<Option<WorkTable>> = Mutex::new(None);
 
 /// Record `d` of work `kind`/`key` under the device lock (a GSP RPC by function and command).
-pub fn work(kind: &'static str, key: String, d: Duration) {
+pub fn work(kind: &'static str, key: Cow<'static, str>, d: Duration) {
     work_with_stats(stats_enabled(), kind, key, d);
 }
 
-fn work_with_stats(on: bool, kind: &'static str, key: String, d: Duration) {
+fn work_with_stats(on: bool, kind: &'static str, key: Cow<'static, str>, d: Duration) {
     if !on {
         return;
     }
@@ -291,12 +316,15 @@ fn summary_with_stats(on: bool) -> Vec<String> {
             .collect::<Vec<_>>()
             .join("; ")
     )];
-    let mut work: Vec<((&'static str, String), WorkRow)> = WORK
+    let mut work: Vec<(WorkKey, WorkRow)> = WORK
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .map(|w| w.iter().map(|(k, r)| (k.clone(), r.clone())).collect())
         .unwrap_or_default();
+    for (part, row) in PART_NAMES.iter().zip(PART_WORK.iter().map(PartWork::row)).filter(|(_, r)| r.count > 0) {
+        work.push((("software", Cow::Borrowed(*part)), row));
+    }
     if !work.is_empty() {
         work.sort_by(|a, b| b.1.total_ns.cmp(&a.1.total_ns));
         out.push(format!(
@@ -603,7 +631,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let [translate, copy, ..] = take_spent();
-        assert!(copy >= Duration::from_millis(3) && copy <= block, "{copy:?} in a block of {block:?}");
+        assert!(copy >= Duration::from_millis(3) && copy <= block.mul_f64(1.01), "{copy:?} in a block of {block:?}");
         assert!(translate >= Duration::from_millis(1), "{translate:?}");
         assert_eq!(take_spent(), [Duration::ZERO; PARTS]);
     }

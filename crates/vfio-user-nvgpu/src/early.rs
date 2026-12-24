@@ -210,8 +210,8 @@ impl ByToken {
 
     /// Look for doorbells that were lost, under the device lock taken when [`Gate::count`] was
     /// `before`: an armed channel with entries the card has not fetched is rung again, which
-    /// costs one store and does no harm to one that is merely busy. `None` when a channel
-    /// without an arm has something pending: that takes the full scan.
+    /// costs one store and does no harm to one that is merely busy, and one without an arm is
+    /// rung in full. `None` when this cannot tell: that takes the full scan.
     pub fn scan(&mut self, d: &mut crate::device::Device, before: u64) -> Option<usize> {
         let quiet = d.early_quiet();
         self.slots.renew(&GATE, before, quiet);
@@ -224,7 +224,13 @@ impl ByToken {
                 rung += 1;
             }
         }
-        (!d.early_others_pending(&armed)).then_some(rung)
+        let lost = d.early_others_pending(&armed);
+        if !lost.is_empty() {
+            self.settle(d);
+            d.ring_lost(&lost);
+            self.renew(d, before, None);
+        }
+        Some(rung + lost.len())
     }
 
     /// Before a full ring of `token` or a scan (`None`), under the device lock: count the early

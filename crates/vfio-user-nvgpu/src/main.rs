@@ -1225,6 +1225,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     let chip = a.chip;
     let identity = chip.data().identity;
     let trace = Trace::new(a.trace.as_deref())?;
+    vfio_user_nvgpu::guestlog::set_notes(trace.records_events());
     let mut bar0 = Bar0::new(chip, rom, vbios);
     // The physical card's captured registers for unmodelled offsets; fail closed (no table)
     // on anything wrong with the file.

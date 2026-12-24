@@ -2881,6 +2881,9 @@ fn as_bytes<T>(p: &mut T) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(p as *mut T as *mut u8, std::mem::size_of::<T>()) }
 }
 
+/// The graphics engine's `NV2080_ENGINE_TYPE`.
+static GR0: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1));
+
 impl Mirror {
     pub fn new(
         hm: Arc<Mutex<HostMemory>>,
@@ -3539,7 +3542,7 @@ impl Mirror {
         let applied = wait.wait_at_most(MEMOP_WAIT);
         let d = t0.elapsed();
         self.hold.note_memop_held(d, applied);
-        notes.push(format!(
+        notes.push(crate::note!(
             "shadow: {} software TLB invalidate(s) of shadow root(s) {} planned{} in {} us before the channel continues [host]",
             inv.len(),
             roots.iter().map(|r| format!("{r:#x}")).collect::<Vec<_>>().join(", "),
@@ -4947,7 +4950,7 @@ impl Mirror {
             )
         });
         for (n, us) in &phases {
-            crate::dlock::work("mirror build snapshot", n.to_string(), std::time::Duration::from_micros(*us as u64));
+            crate::dlock::work("mirror build snapshot", n.to_string().into(), std::time::Duration::from_micros(*us as u64));
         }
         crate::dlock::work("mirror", "build snapshot".into(), since.elapsed());
         notes
@@ -6542,9 +6545,11 @@ impl Mirror {
 
     /// Whether the registry's channel `chid` is one the mirror takes: a child of a
     /// guest TSG whose VA space has a known root inside the reservation.
+    ///
+    /// Asked at every ring of a software channel, so its reason is a line for the trace.
     pub fn eligible(&self, reg: &Registry, chid: u32) -> Result<(u64, (u32, u32)), String> {
         let ch = reg.channel(chid).ok_or("no such channel")?;
-        let gr0 = v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1);
+        let gr0 = *GR0;
         let bare = reg.tsg((ch.h_client, ch.h_parent)).is_none();
         // A bare copy-engine channel (no guest TSG: the NVIDIA GL/EGL driver's CE channels,
         // display-e.md) and a bare video channel (libnvidia-encode's and libnvcuvid's, under
@@ -6573,7 +6578,7 @@ impl Mirror {
             .iter()
             .any(|(c, _)| *c == self.chip.channel.uvm_sw)
         {
-            return Err(format!(
+            return Err(crate::note!(
                 "carries GP100_UVM_SW {:#x} (kernel-privileged on the host): stays with the software executor",
                 self.chip.channel.uvm_sw
             ));
@@ -6587,7 +6592,7 @@ impl Mirror {
         // CUDA's copy engines (COPY2-4 TSGs) run on the host. `TURING_COMPUTE_A` on the
         // channel, or a GRAPHICS-engine TSG, marks a GR channel.
         let (_, engine) = reg.tsg((ch.h_client, ch.h_parent)).unwrap_or((0, 0));
-        let is_gr = engine == v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1)
+        let is_gr = engine == gr0
             || ch
                 .engine_objects
                 .iter()
@@ -6599,7 +6604,7 @@ impl Mirror {
         // bounded software executor. Every other CE and video channel, bare or in a TSG,
         // remains eligible; its host channel denies physical-mode CE methods.
         if privileged_stays_in_software(reg, ch, gr0, is_gr) {
-            return Err(format!(
+            return Err(crate::note!(
                 "channel may issue guest physical-mode work (engine {:#x}, allocation flags {:#x}, bare {bare}): host privilege is not inherited; stays with the bounded software executor",
                 ch.engine_type, ch.alloc_flags
             ));

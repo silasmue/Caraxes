@@ -567,7 +567,7 @@ impl Dispatcher {
             )];
         };
         let note = |token: u32, chid: u32| {
-            format!(
+            crate::note!(
                 "doorbell token {token:#x} ({}) -> chid {chid}",
                 if trapped { "trapped" } else { "eventfd" }
             )
@@ -846,7 +846,7 @@ impl Dispatcher {
 
     /// [`Self::doorbell_pending`] of the channels [`Self::pending_channels`] found.
     pub fn ring_pending(&mut self, gm: &mut crate::channel::GpuMem, pending: &[u32]) -> Vec<String> {
-        let mut notes = vec![format!(
+        let mut notes = vec![crate::note!(
             "doorbell (ioeventfd, no token): {} of {} recorded channel(s) pending {pending:?}",
             pending.len(),
             self.channels.channels().count(),
@@ -1056,7 +1056,7 @@ impl Dispatcher {
             .map_or(self.reservation, |l| l.reservation)
             .map(|(b, e)| (b, e.saturating_sub(crate::devce::PRIVATE_AT).max(b)));
         let software_runs = self.channels.software_runs;
-        let t0 = std::time::Instant::now();
+        let t0 = crate::watch::Watch::start();
         crate::latework::dispatch();
         crate::dlock::take_spent();
         let tlb0 = gm.fb.exec_tlb_stats();
@@ -1092,7 +1092,7 @@ impl Dispatcher {
                 )
             });
         }
-        crate::dlock::work("doorbell", kind.to_string(), spent);
+        crate::dlock::work("doorbell", kind.into(), spent);
         if !software {
             // Nothing ran because the channel still waits for the shadow worker: the replay
             // continues it (it took the channel out of `held` for this call).
@@ -1126,7 +1126,7 @@ impl Dispatcher {
                     .as_ref()
                     .and_then(|m| m.raise_software_nonstall(event.engine_type))
                 {
-                    Some(vector) => notes.push(format!(
+                    Some(vector) => notes.push(crate::note!(
                         "software chid {}: non-stall vector {vector} raised after completion",
                         event.chid
                     )),
@@ -1231,9 +1231,8 @@ impl Dispatcher {
             }
             return notes;
         }
-        let eligible = m.is_mirrored(chid) || m.eligible(&self.channels, chid).is_ok();
-        if !eligible {
-            let why = m.eligible(&self.channels, chid).err();
+        let why = if m.is_mirrored(chid) { None } else { m.eligible(&self.channels, chid).err() };
+        if let Some(why) = why {
             // The software executor's TLB invalidates reach the physical GPU's TLBs
             // through the mirror VA spaces (every one, as above). One that names a shadow
             // root (nvidia-uvm's page-table updates of a CUDA VA space end in one) stops its
@@ -1260,7 +1259,7 @@ impl Dispatcher {
                     // shadow's re-plan below (mirror.rs `shadow_resync`), as at the register
                     // invalidate (bar2-memfd.md §3 rule 2).
                     let n: usize = inv.iter().map(|_| m.invalidate_tlb(gm.fb, None)).sum();
-                    let mut notes = vec![format!(
+                    let mut notes = vec![crate::note!(
                         "mirror: {} software TLB invalidate(s) -> invalidated on {n} mirror VA space(s) [host]",
                         inv.len()
                     )];
@@ -1270,9 +1269,7 @@ impl Dispatcher {
                     (notes, wait)
                 },
             );
-            if let Some(why) = why {
-                notes.push(format!("mirror: chid {chid} in software: {why}"));
-            }
+            notes.push(crate::note!("mirror: chid {chid} in software: {why}"));
             return notes;
         }
         self.channels.doorbells += 1;

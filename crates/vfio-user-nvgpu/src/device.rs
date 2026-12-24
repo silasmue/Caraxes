@@ -1386,9 +1386,18 @@ impl Device {
         self.bar0.boot_mut()?.early_unfetched(&self.mem, slot)
     }
 
-    /// Whether a channel in use, other than those of `slots`, has an unrung doorbell.
-    pub fn early_others_pending(&mut self, slots: &[usize]) -> bool {
-        self.bar0.boot_mut().is_some_and(|b| b.early_others_pending(&self.mem, slots))
+    /// The channels in use, other than those of `slots`, with an unrung doorbell.
+    pub fn early_others_pending(&mut self, slots: &[usize]) -> Vec<u32> {
+        self.bar0.boot_mut().map_or(Vec::new(), |b| b.early_others_pending(&self.mem, slots))
+    }
+
+    /// Ring the channels `chids`, whose doorbells were lost.
+    pub fn ring_lost(&mut self, chids: &[u32]) {
+        self.ring_posted_first();
+        let Some(boot) = self.bar0.boot_mut() else { return };
+        for n in boot.ring_pending(&self.mem, chids) {
+            self.trace.event(&n);
+        }
     }
 
     pub fn note_early(&mut self, slot: usize, n: u64) {
@@ -2639,7 +2648,7 @@ impl Device {
         if let Some(v) = hint {
             self.doorbell_wakeups += 1;
             self.doorbell_writes += 1;
-            self.trace.event(&format!("usermode page: doorbell {v:#x} taken by the reactor"));
+            self.trace.event(&crate::note!("usermode page: doorbell {v:#x} taken by the reactor"));
         } else if rung > 0 {
             self.trace.event("usermode page: watchdog found pending channel(s)");
         }

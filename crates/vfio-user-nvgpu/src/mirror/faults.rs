@@ -154,7 +154,7 @@ impl<'a> Look<'a> {
     }
 
     fn at(&self) -> (u64, u64) {
-        *self.at.get_or_init(|| (self.reg.gpu_now_ns(), crate::uvmhost::now_ns()))
+        *self.at.get_or_init(|| self.reg.both_clocks())
     }
 
     /// Whether the access `f` is older than the last time the guest took a page out there.

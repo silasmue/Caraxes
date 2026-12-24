@@ -26,9 +26,10 @@
 //! entries (P17: a PD1 installed as the root, 2 MiB "leaves" of kind 0xff), so a count well
 //! above zero says the root is wrong.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fb::Target;
+use crate::pagemap::{PageMap, PageSet};
 
 /// One present leaf: `(va, target, size, kind)`.
 pub type Leaf = (u64, Target, u64, u8);
@@ -575,7 +576,7 @@ pub struct WalkCache {
     dirs: BTreeMap<(u8, u64), Dir>,
     units: BTreeMap<u64, Unit>,
     /// FB table page (4 KiB page number) -> the nodes that read it.
-    uses: HashMap<u64, BTreeSet<Use>>,
+    uses: PageMap<BTreeSet<Use>>,
     dirty: BTreeSet<u64>,
     built: bool,
     /// A table of this tree lives in guest sysmem: it cannot be watched.
@@ -611,7 +612,7 @@ pub struct WalkCache {
     /// page and patched with every guest write to it (`note_write`), so an update reads the
     /// store (an uncached BAR1 read, about 0.8 ms per 4 KiB page) only for pages it has not
     /// seen. `CARAXES_SHADOW_REREAD=1` drops a dirty page's copy instead (re-read from VRAM).
-    raw: HashMap<u64, Box<[u64; 512]>>,
+    raw: PageMap<Box<[u64; 512]>>,
     pub reread: bool,
     /// Pages that entered `uses` and whether one left it, during the running update.
     added: Vec<u64>,
@@ -684,7 +685,7 @@ impl WalkCache {
             root,
             dirs: BTreeMap::new(),
             units: BTreeMap::new(),
-            uses: HashMap::new(),
+            uses: PageMap::default(),
             dirty: BTreeSet::new(),
             built: false,
             sys_tables: false,
@@ -699,7 +700,7 @@ impl WalkCache {
             max_leaves,
             truncated: false,
             reads: 0,
-            raw: HashMap::new(),
+            raw: PageMap::default(),
             reread: false,
             added: Vec::new(),
             gone: Vec::new(),
@@ -1118,7 +1119,7 @@ impl WalkCache {
         // A page dropped and added again in this update was watched before.
         let mut new = Vec::new();
         if !added.is_empty() {
-            let was: std::collections::HashSet<u64> = self.left.iter().copied().collect();
+            let was: PageSet = self.left.iter().copied().collect();
             new.extend(added.iter().copied().filter(|p| !was.contains(p)));
         }
         // A dropped leaf that a changed unit maps again (a re-walked directory) is still in the

@@ -90,6 +90,25 @@ macro_rules! guest_log {
     ($($arg:tt)*) => { $crate::guestlog::line(format_args!($($arg)*)) };
 }
 
+/// Whether somebody reads the lines a doorbell leaves for the trace: the process says once, at
+/// its start, when there is none.
+static NOTES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_notes(on: bool) {
+    NOTES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn notes() -> bool {
+    NOTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `format!` for a line of the trace on a path nvidia-uvm runs tens of thousands of times a
+/// second; empty when nobody reads it ([`set_notes`]).
+#[macro_export]
+macro_rules! note {
+    ($($arg:tt)*) => { if $crate::guestlog::notes() { format!($($arg)*) } else { String::new() } };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

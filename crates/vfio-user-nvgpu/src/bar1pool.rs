@@ -825,7 +825,7 @@ impl Bar1Pool {
             pooled_tables: BTreeMap::new(),
             recheck_replicas: false,
             last: PollBreakdown::default(),
-            pt_raw: HashMap::new(),
+            pt_raw: crate::fb::TablePageCache::default(),
             replica_homes: HashSet::new(),
             replica_gen: 0,
             reported: HashSet::new(),

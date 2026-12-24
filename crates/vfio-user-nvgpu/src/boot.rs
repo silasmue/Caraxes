@@ -1716,14 +1716,14 @@ impl BootModel {
         self.ctrl.channels.unfetched(&gm, chid)
     }
 
-    /// Whether a channel rung lately, other than those of `slots`, has a doorbell unrung.
-    pub fn early_others_pending(&mut self, mem: &GuestMemory, slots: &[usize]) -> bool {
+    /// The channels rung lately, other than those of `slots`, with a doorbell unrung.
+    pub fn early_others_pending(&mut self, mem: &GuestMemory, slots: &[usize]) -> Vec<u32> {
         let reg = &self.ctrl.channels;
         let skip: Vec<u32> = slots.iter()
             .filter_map(|s| reg.tokens.as_ref()?.chid(crate::tokens::TokenPool::token(*s)))
             .collect();
         let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
-        reg.rung_within(crate::um_page::IN_USE).any(|c| !skip.contains(&c) && reg.pending(&gm, c))
+        reg.rung_within(crate::um_page::IN_USE).filter(|c| !skip.contains(c) && reg.pending(&gm, *c)).collect()
     }
 
     /// `n` early rings of slot `slot` since its last full ring.
@@ -2017,7 +2017,7 @@ impl BootModel {
         if let Some(t) = lock_started {
             crate::dlock::work(
                 "rpc finish",
-                format!("ctrl {:#x}", pending.request.cmd),
+                format!("ctrl {:#x}", pending.request.cmd).into(),
                 t.elapsed(),
             );
         }
@@ -2555,7 +2555,7 @@ impl BootModel {
             // The parts of an invalidate in the device lock's work table (dlock.rs).
             let mut t = std::time::Instant::now();
             let mut part = |name: &str| {
-                crate::dlock::work("invalidate", name.to_string(), t.elapsed());
+                crate::dlock::work("invalidate", name.to_string().into(), t.elapsed());
                 t = std::time::Instant::now();
             };
             let host_walks = self.ctrl.mirror.as_ref().is_some_and(|m| m.walks_guest_tables());
@@ -2970,7 +2970,7 @@ impl BootModel {
 
     /// Ring the channels `pending`. Finding them reads each channel's GPPut in VRAM, a bus
     /// round trip, so the callers do it once.
-    fn ring_pending(&mut self, mem: &GuestMemory, pending: &[u32]) -> Vec<String> {
+    pub(crate) fn ring_pending(&mut self, mem: &GuestMemory, pending: &[u32]) -> Vec<String> {
         self.bar2_before_ring_chids(mem, pending);
         let mut gm = crate::channel::GpuMem {
             fb: &mut self.fb,
@@ -3323,7 +3323,7 @@ impl BootModel {
                                             records: None, rpc_started: t_rpc, control_started: t_ctl,
                                         });
                                         if let Some((start, key)) = work {
-                                            crate::dlock::work("rpc prepare", key, start.elapsed());
+                                            crate::dlock::work("rpc prepare", key.into(), start.elapsed());
                                         }
                                         break;
                                     }
@@ -3852,7 +3852,7 @@ impl BootModel {
                     if spent >= std::time::Duration::from_millis(1) {
                         crate::dlock::tag(|| format!("rpc {work_key} {} ms", spent.as_millis()));
                     }
-                    crate::dlock::work("rpc", work_key, spent);
+                    crate::dlock::work("rpc", work_key.into(), spent);
                 }
                 if let Some(t) = t_rpc {
                     crate::profile::record(
