@@ -36,6 +36,9 @@ pub type Leaf = (u64, Target, u64, u8);
 /// A 2 MiB unit: one PD0 entry.
 pub const UNIT: u64 = 2 << 20;
 
+/// So long a unit's lost leaves are remembered at least, in ns ([`WalkCache::lost_at`]).
+const LOST_FOR: u64 = 1_000_000_000;
+
 /// A generation stamp unique in the process: a cache keyed by stamps from several sources
 /// (the walks, the registry, mirror.rs `SetBStamp`) never mistakes a new source for an old
 /// one, even across a dropped walk or a replaced registry.
@@ -506,6 +509,26 @@ fn bytemuck_bytes(a: &mut [u64; 512]) -> &mut [u8; 4096] {
     unsafe { &mut *(a as *mut [u64; 512] as *mut [u8; 4096]) }
 }
 
+/// Leaves a unit lost: `[lo, hi)` covers them, the last went at `at` ns (CLOCK_MONOTONIC).
+#[derive(Debug, Clone, Copy)]
+struct Lost {
+    at: u64,
+    lo: u64,
+    hi: u64,
+}
+
+/// The leaves of `old` that begin where `new` maps nothing, as `(first VA, end)`.
+fn lost_leaves(old: &[Leaf], new: &[Leaf]) -> Option<(u64, u64)> {
+    if old == new {
+        return None;
+    }
+    // A unit has its big pages before its small ones.
+    let mut new: Vec<(u64, u64)> = new.iter().map(|l| (l.0, l.0 + l.2)).collect();
+    new.sort_unstable();
+    let maps = |va| new[..new.partition_point(|n| n.0 <= va)].last().is_some_and(|n| va < n.1);
+    old.iter().filter(|l| !maps(l.0)).map(|l| (l.0, l.0 + l.2)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
 /// What an update did.
 #[derive(Debug, Default, Clone)]
 pub struct Update {
@@ -586,6 +609,10 @@ pub struct WalkCache {
     added: Vec<u64>,
     dropped: bool,
     /// FB `(start, end)` of every leaf dropped during the running update ([`Update::removed`]).
+    /// The leaves of the units dropped in the running update.
+    gone: Vec<(u64, Vec<Leaf>)>,
+    /// Where units lost leaves lately ([`Self::lost_at`]).
+    lost: BTreeMap<u64, Lost>,
     removed: Vec<(u64, u64)>,
     /// The pages that left `uses` during the running update ([`Update::left`]).
     left: Vec<u64>,
@@ -652,6 +679,8 @@ impl WalkCache {
             raw: HashMap::new(),
             reread: false,
             added: Vec::new(),
+            gone: Vec::new(),
+            lost: BTreeMap::new(),
             removed: Vec::new(),
             left: Vec::new(),
             dropped: false,
@@ -968,7 +997,7 @@ impl WalkCache {
                 .collect();
             self.removed.extend(old);
             self.dirs.clear();
-            self.units.clear();
+            self.gone.extend(std::mem::take(&mut self.units).into_iter().map(|(va, u)| (va, u.leaves)));
             self.dropped |= !self.uses.is_empty();
             self.left.extend(self.uses.keys().copied());
             self.uses.clear();
@@ -1022,6 +1051,7 @@ impl WalkCache {
                 }
             }
         }
+        self.note_lost();
         self.sys_tables = !self.sys_uses.is_empty();
         if full || !changed.is_empty() {
             self.generation = fresh_generation();
@@ -1291,7 +1321,34 @@ impl WalkCache {
             }
             self.sparse_touched |= !u.sparse_runs.is_empty();
             self.census.sub(&u.census);
+            if !u.leaves.is_empty() {
+                self.gone.push((va, u.leaves));
+            }
         }
+    }
+
+    /// Note which of the units dropped in this update came back without a leaf they had.
+    fn note_lost(&mut self) {
+        if self.gone.is_empty() {
+            return;
+        }
+        let now = crate::uvmhost::now_ns();
+        for (va, old) in std::mem::take(&mut self.gone) {
+            let Some((mut lo, mut hi)) = lost_leaves(&old, self.unit_leaves(va)) else { continue };
+            if let Some(l) = self.lost.get(&va).filter(|l| now - l.at < LOST_FOR) {
+                (lo, hi) = (lo.min(l.lo), hi.max(l.hi));
+            }
+            self.lost.insert(va, Lost { at: now, lo, hi });
+        }
+        if self.lost.len() > 4096 {
+            self.lost.retain(|_, l| now - l.at < LOST_FOR);
+        }
+    }
+
+    /// When the walk last lost a leaf at `va` or around it in its unit, in ns of
+    /// CLOCK_MONOTONIC: an access older than that says nothing about the page now.
+    pub fn lost_at(&self, va: u64) -> Option<u64> {
+        self.lost.get(&(va & !(UNIT - 1))).filter(|l| (l.lo..l.hi).contains(&va)).map(|l| l.at)
     }
 
     fn rebuild_unit(
@@ -1629,6 +1686,37 @@ mod tests {
             v
         });
         assert_eq!(c.observed_keys(&[], &[0x50]).unwrap(), Vec::<u64>::new());
+    }
+
+    /// A unit that lost a leaf says so for the VAs from the first lost one to the last; one that
+    /// only gained or moved pages does not.
+    #[test]
+    fn a_walk_remembers_where_it_lost_leaves() {
+        let m = tree();
+        let mut c = WalkCache::new(Target::Fb(0x10000), 1 << 20);
+        c.update(&m, false);
+        m.w(0x14000 + 8 * 5, pte(0x21000));
+        m.w(0x14000 + 8 * 3, pte(0x23000));
+        c.mark_dirty(0x14);
+        c.update(&m, false);
+        assert_eq!((c.lost_at(0x3000), c.lost_at(0x5000)), (None, None), "gained and moved");
+        let before = crate::uvmhost::now_ns();
+        m.w(0x14000 + 8 * 5, 0);
+        c.mark_dirty(0x14);
+        c.update(&m, false);
+        assert!(c.lost_at(0x5abc).is_some_and(|t| t >= before));
+        assert_eq!((c.lost_at(0x3000), c.lost_at(0x6000), c.lost_at(0x20_5000)), (None, None, None));
+        // The directory above it: every leaf of the unit goes.
+        m.w(0x12000, 0);
+        c.mark_dirty(0x12);
+        c.update(&m, false);
+        assert!(c.lost_at(0x3000).is_some() && c.lost_at(0x10000).is_some());
+        // A full walk that finds them all again loses nothing.
+        let t = c.lost_at(0x3000);
+        m.w(0x12000, vid(0x13000));
+        c.update(&m, true);
+        c.update(&m, true);
+        assert_eq!(c.lost_at(0x3000), t);
     }
 
     /// The leaves an update took out of the walk, as FB ranges: what the host shadow still

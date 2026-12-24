@@ -18,10 +18,6 @@ const STUCK: u32 = 32;
 /// the host RM ends the channel itself.
 const ANSWER_WITHIN: u64 = 2_000_000_000;
 
-/// So long a cancel of the guest holds, in ns: the access it means may be on its way through a
-/// replay and come back as a new fault. On the card it waits there all the time.
-const CANCEL_HOLDS: u64 = 1_000_000_000;
-
 /// So long the host RM has to end the channel of a cancelled access.
 const RC_WITHIN: Duration = Duration::from_millis(500);
 /// Accesses cancelled at a time.
@@ -88,6 +84,8 @@ struct Open {
 pub(super) struct Stats {
     reported: u64,
     synced: u64,
+    /// Older than the last time a page was taken out there.
+    stale: u64,
     given: u64,
     /// Of those, given again at a replay that came without the page.
     again: u64,
@@ -141,6 +139,13 @@ fn allows(prot: u8, access: u8) -> bool {
         3 | 4 => prot & (PROT_READ_ONLY | PROT_NO_ATOMICS) == 0,
         _ => true,
     }
+}
+
+/// Whether the access `f` is older than the last time the guest took a page out there.
+fn before_unmap(reg: &Registry, gm: &GpuMem, root: u64, f: &Fault) -> bool {
+    let Some(at) = gm.fb.with_walk(Target::Fb(root), |c| c.lost_at(f.va)).flatten() else { return false };
+    let since = crate::uvmhost::now_ns().saturating_sub(at);
+    reg.gpu_clock().is_physical() && f.gpu_ns < reg.gpu_now_ns().saturating_sub(since)
 }
 
 fn describe(f: &Fault) -> String {
@@ -211,9 +216,6 @@ impl Mirror {
     /// it is repaired here. The others are for the guest.
     pub fn uvm_faults(&mut self, reg: &Registry, gm: &mut GpuMem) -> Taken {
         let mut out = Taken::default();
-        let now = crate::uvmhost::now_ns();
-        self.uvm_cancels.retain(|(t, _)| now.saturating_sub(*t) < CANCEL_HOLDS);
-        let held = self.uvm_cancels.clone();
         let roots: Vec<(u64, Arc<Session>)> = self.uvm_roots.iter().map(|(r, u)| (*r, u.session.clone())).collect();
         for (root, session) in roots {
             let new = match session.faults() {
@@ -245,13 +247,15 @@ impl Mirror {
                     continue;
                 };
                 let instance = ch.structures.first().map(|(t, _)| *t);
-                if held.iter().any(|(_, op)| cancels(op, root, &f, instance)) {
-                    out.dead.push(no_page(root, ch.chid, &f));
-                    continue;
-                }
                 match (self.uvm_verdict(reg, gm, root, &f), instance) {
                     (Verdict::Synced, _) => {
                         self.uvm_stats.synced += 1;
+                        repaired.push(f.id);
+                    }
+                    // The guest would take it for an access to memory it has freed, and cancel
+                    // it. If the access still waits, the replay brings a newer packet.
+                    (Verdict::Guest, _) if before_unmap(reg, gm, root, &f) => {
+                        self.uvm_stats.stale += 1;
                         repaired.push(f.id);
                     }
                     (Verdict::Guest, Some(instance)) => {
@@ -310,8 +314,10 @@ impl Mirror {
     }
 
     /// A push of the guest's nvidia-uvm asks for `op`; it has read the first `read` faults it was
-    /// given. A cancel ends whatever waits, read or not. After a replay the accesses try again, on tables that have what the guest wrote
-    /// before it: nvidia-uvm invalidates no TLB for a page that was not mapped.
+    /// given. A cancel ends whatever waits, read or not; one that finds nothing was for an old
+    /// packet and says nothing about the next access there, which may be another allocation's.
+    /// After a replay the accesses try again, on tables that have what the guest wrote before
+    /// it: nvidia-uvm invalidates no TLB for a page that was not mapped.
     pub fn uvm_op(&mut self, reg: &Registry, gm: &mut GpuMem, op: FaultOp, read: u64) -> Taken {
         let mut out = Taken::default();
         let now = crate::uvmhost::now_ns();
@@ -321,7 +327,6 @@ impl Mirror {
                 let instance = |chid| reg.channel(chid).and_then(|c| c.structures.first().map(|(t, _)| *t));
                 out.dead.extend(r.open.iter().filter(|o| cancels(&op, *root, &o.fault, instance(o.chid))).map(|o| no_page(*root, o.chid, &o.fault)));
             }
-            self.uvm_cancels.push((now, op));
             return out;
         }
         let mut roots = Vec::new();
@@ -450,8 +455,8 @@ impl Mirror {
         self.uvm.as_ref()?;
         let s = &self.uvm_stats;
         Some(format!(
-            "uvm: {} fault(s) reported by the host: {} repaired without the guest, {} given to it ({} again), {} answered by {} replay(s) (the slowest after {} us); {} VA space(s) ended by a fault",
-            s.reported, s.synced, s.given, s.again, s.answered, s.replays, s.longest_us, s.dead
+            "uvm: {} fault(s) reported by the host: {} repaired without the guest, {} from before an unmap, {} given to it ({} again), {} answered by {} replay(s) (the slowest after {} us); {} VA space(s) ended by a fault",
+            s.reported, s.synced, s.stale, s.given, s.again, s.answered, s.replays, s.longest_us, s.dead
         ))
     }
 }
