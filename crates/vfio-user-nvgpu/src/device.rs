@@ -2789,6 +2789,9 @@ impl Device {
                     crate::channel::CE_RAW_PACKED.load(Ordering::Relaxed),
                     b.fb.bar_packed()
                 ));
+                for t in crate::channel::CE_RAW_FIRST.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    s.push_str(&format!("  copied raw: {t}\n"));
+                }
             }
         }
         s

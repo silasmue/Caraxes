@@ -341,6 +341,8 @@ static L2_REGISTER_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static CE_SYS_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Transfers from or to compressed memory the CPU did, on its raw words.
 pub static CE_RAW_PACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The first of them, with the reason.
+pub static CE_RAW_FIRST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// The guest controls counted as L2 cache maintenance: the kernel driver's internal ones
 /// (ctrl2080internal.h) and the public flushes (ctrl2080fb.h, ctrl0041.h, ctrl0080dma.h).
@@ -4497,6 +4499,7 @@ impl Registry {
             let to = ends(dst_phys, dst, c.pitch_out, bytes_per_line);
             let (from_packed, to_packed) = (from.0 && from.1, to.0 && to.1);
             let packed = from_packed || to_packed;
+            let mut refused = None;
             if let Some(w) = c.device_wait.take().filter(|w| w.key == key) {
                 let polled = w
                     .engine
@@ -4644,6 +4647,7 @@ impl Registry {
                             }
                             _ => None,
                         };
+                        refused = plan.as_ref().err().cloned();
                         if let Some((ops, ranges)) =
                             plan.ok().filter(|_| !general || check.is_some())
                         {
@@ -4668,7 +4672,7 @@ impl Registry {
                                         "ce {what} of {bytes} bytes waits for the device CE (busy) [host]"
                                     )));
                                 }
-                                Err(_) => {}
+                                Err(why) => refused = Some(why),
                             }
                         }
                     }
@@ -4676,6 +4680,14 @@ impl Registry {
             }
             if (from.0 || from.1 || to.0 || to.1) && on_device.is_none() && c.progress.is_none() {
                 CE_RAW_PACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut first = CE_RAW_FIRST.lock().unwrap_or_else(|e| e.into_inner());
+                if first.len() < 4 {
+                    first.push(format!(
+                        "{what} of {lines} x {bytes_per_line} bytes, compressed at (first, last byte) source {from:?}, target {to:?}, components {:#x}: {}",
+                        c.remap_components,
+                        refused.as_deref().unwrap_or("not a transfer for the device CE")
+                    ));
+                }
             }
             let (mut line, mut offset) = match c.progress.take() {
                 // Done on the device CE: nothing left for the CPU.

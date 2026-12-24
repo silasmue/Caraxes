@@ -14,7 +14,8 @@ The example is a series of nine patches for Linux 7.4, not sent yet. It adds:
   that lead into one slice only). Two fixes in the page table code come first.
 - **nova-slice**, a second-level driver of about 700 lines: an open `/dev/nova-slice` holds one
   slice. The process maps it as a whole, and page faults move the windows behind it. GPU mappings
-  go by offset in the slice; the process never sees a physical address.
+  go by offset in the slice; the process never sees a physical address. VFIO cannot map a slice
+  for a device, because it would not notice that a window has moved.
 - a self-test, the uAPI header and `Documentation/gpu/nova/core/slice.rst`.
 
 The model of the GPU stays in user space. The kernel only keeps what one VM must not break for
@@ -38,7 +39,7 @@ finds it zeroed (`novaslice.rs`).
 
 Results of 2026-12-24 (Ryzen 7 3800X, kernel 7.3.9 on L0):
 
-- The script passes in 45 s: the self-test with 23 of 23 checks in L1, and nova-core in L2 with
+- The script passes in 42 s: the self-test with 23 of 23 checks in L1, and nova-core in L2 with
   probe and three cycles.
 - L2 can run nova-slice as well; its self-test passes there too.
 - nova-core never reads its framebuffer in L2 and writes 32 KiB of it. The self-test in L2 moves
