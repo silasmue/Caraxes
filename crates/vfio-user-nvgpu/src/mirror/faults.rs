@@ -141,11 +141,28 @@ fn allows(prot: u8, access: u8) -> bool {
     }
 }
 
-/// Whether the access `f` is older than the last time the guest took a page out there.
-fn before_unmap(reg: &Registry, gm: &GpuMem, root: u64, f: &Fault) -> bool {
-    let Some(at) = gm.fb.with_walk(Target::Fb(root), |c| c.lost_at(f.va)).flatten() else { return false };
-    let since = crate::uvmhost::now_ns().saturating_sub(at);
-    reg.gpu_clock().is_physical() && f.gpu_ns < reg.gpu_now_ns().saturating_sub(since)
+/// One look at the card's clock, a few microseconds, for all faults taken together.
+struct Look<'a> {
+    reg: &'a Registry,
+    /// The card's time and CLOCK_MONOTONIC's.
+    at: std::cell::OnceCell<(u64, u64)>,
+}
+
+impl<'a> Look<'a> {
+    fn new(reg: &'a Registry) -> Self {
+        Look { reg, at: std::cell::OnceCell::new() }
+    }
+
+    fn at(&self) -> (u64, u64) {
+        *self.at.get_or_init(|| (self.reg.gpu_now_ns(), crate::uvmhost::now_ns()))
+    }
+
+    /// Whether the access `f` is older than the last time the guest took a page out there.
+    fn before_unmap(&self, gm: &GpuMem, root: u64, f: &Fault) -> bool {
+        let Some(lost) = gm.fb.with_walk(Target::Fb(root), |c| c.lost_at(f.va)).flatten() else { return false };
+        let (gpu, host) = self.at();
+        self.reg.gpu_clock().is_physical() && f.gpu_ns < gpu.saturating_sub(host.saturating_sub(lost))
+    }
 }
 
 fn describe(f: &Fault) -> String {
@@ -229,6 +246,7 @@ impl Mirror {
             self.uvm_stats.reported += new.len() as u64;
             out.notes.extend(self.resync(reg, gm, Some(root)).notes);
             let mut repaired = Vec::new();
+            let look = Look::new(reg);
             for f in new {
                 let chid = self
                     .channels
@@ -247,14 +265,14 @@ impl Mirror {
                     continue;
                 };
                 let instance = ch.structures.first().map(|(t, _)| *t);
-                match (self.uvm_verdict(reg, gm, root, &f), instance) {
+                match (self.uvm_verdict(&look, gm, root, &f), instance) {
                     (Verdict::Synced, _) => {
                         self.uvm_stats.synced += 1;
                         repaired.push(f.id);
                     }
                     // The guest would take it for an access to memory it has freed, and cancel
                     // it. If the access still waits, the replay brings a newer packet.
-                    (Verdict::Guest, _) if before_unmap(reg, gm, root, &f) => {
+                    (Verdict::Guest, _) if look.before_unmap(gm, root, &f) => {
                         self.uvm_stats.stale += 1;
                         repaired.push(f.id);
                     }
@@ -284,7 +302,7 @@ impl Mirror {
         out
     }
 
-    fn uvm_verdict(&mut self, reg: &Registry, gm: &GpuMem, root: u64, f: &Fault) -> Verdict {
+    fn uvm_verdict(&mut self, look: &Look, gm: &GpuMem, root: u64, f: &Fault) -> Verdict {
         if f.kind >= KIND_FATAL || f.flags & F_PHYSICAL != 0 {
             return Verdict::Dead("no mapping can repair it");
         }
@@ -307,7 +325,7 @@ impl Mirror {
         if r.synced.len() > 4096 {
             r.synced.clear();
         }
-        if r.synced.entry(f.va).or_default().again(generation, f.gpu_ns, reg.gpu_now_ns()) > STUCK {
+        if r.synced.entry(f.va).or_default().again(generation, f.gpu_ns, look.at().0) > STUCK {
             return Verdict::Dead("the page is mapped, and the access faults all the same");
         }
         Verdict::Synced
@@ -340,10 +358,17 @@ impl Mirror {
         for (root, hit) in roots {
             out.notes.extend(self.resync(reg, gm, Some(root)).notes);
             let mut repaired = Vec::new();
+            let look = Look::new(reg);
             for mut o in hit {
                 let ch = reg.channel(o.chid);
                 let instance = ch.and_then(|c| c.structures.first().map(|(t, _)| *t));
-                match (self.uvm_verdict(reg, gm, root, &o.fault), ch, instance) {
+                match (self.uvm_verdict(&look, gm, root, &o.fault), ch, instance) {
+                    // nvidia-uvm replays before it cancels, to see whether the access is still
+                    // there: this one may have been served long ago.
+                    (Verdict::Guest, ..) if look.before_unmap(gm, root, &o.fault) => {
+                        self.uvm_stats.stale += 1;
+                        repaired.push(o.fault.id);
+                    }
                     // On the card the access comes back at once, before the replay is done.
                     (Verdict::Guest, Some(ch), Some(instance)) => {
                         out.give.push(guest_fault(&o.fault, ch, instance));
