@@ -1112,6 +1112,8 @@ struct HostTsg {
     generation: u64,
     /// Only a successful physical SET advances this record.
     timeslice_applied: Option<crate::channel::TimesliceRequest>,
+    /// It has a slice from [`crate::limits::graphics_slice_min`], the guest asked for none.
+    own_slice: bool,
     gfxp: Option<OwnedGfxp>,
     /// Steps 0 and 1 of the GR preemption fix (preempt.rs) on a GR TSG.
     preempt: TsgPreempt,
@@ -1154,6 +1156,14 @@ fn first_schedule(
             return Err(format!("host TSG SET_TIMESLICE before first schedule: {}", status_name(st)));
         }
         tsg.timeslice_applied = Some(request);
+    }
+    let least = crate::limits::graphics_slice_min();
+    if desired.is_none() && tsg.graphics && least != 0 && !tsg.own_slice {
+        let mut p = crate::limits::host_timeslice(true, least).to_le_bytes();
+        let st = control(tsg.handle, v::CMD_TSG_SET_TIMESLICE, &mut p);
+        // The host's own slice does as well.
+        crate::guest_log!("host TSG {:#x}: time slice {} us of ours: {}", tsg.handle, u64::from_le_bytes(p), status_name(st));
+        tsg.own_slice = true;
     }
     let mut sched = [1u8, 0, 0];
     let st = control(channel, CMD_GPFIFO_SCHEDULE, &mut sched);
@@ -5241,7 +5251,7 @@ impl Mirror {
                 graphics: pb.graphics,
                 guest: pb.tsg_guest,
                 generation: pb.tsg_generation,
-                timeslice_applied: None,
+                timeslice_applied: None, own_slice: false,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
                 shares: out.shares,
@@ -6868,7 +6878,7 @@ impl Mirror {
                 graphics: false,
                 guest,
                 generation,
-                timeslice_applied: None,
+                timeslice_applied: None, own_slice: false,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
                 shares: Default::default(),
@@ -10401,7 +10411,7 @@ mod tests {
 
     fn timeslice_host(reg: &Registry, guest: (u32, u32)) -> HostTsg {
         HostTsg { handle: 0x700, vas: (1, 0x20), engine: 1, graphics: true, guest,
-            generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None,
+            generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None, own_slice: false,
             gfxp: None, preempt: TsgPreempt::default(), shares: Default::default(), zcull: None, struck: false }
     }
 
@@ -11104,7 +11114,7 @@ mod tests {
                 graphics: true,
                 guest: (0xb4, 0x30),
                 generation: reg.tsg_generation((0xb4, 0x30)).unwrap(),
-                timeslice_applied: None,
+                timeslice_applied: None, own_slice: false,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
                 shares: Default::default(),
