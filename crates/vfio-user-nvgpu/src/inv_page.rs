@@ -186,7 +186,8 @@ pub struct InvPage {
     /// A held trigger waits for the worker: no new trigger is taken meanwhile
     /// (the guest stores none while `TRIGGER` shows).
     in_flight: AtomicBool,
-    puts: [AtomicU32; 2],
+    /// The PUT pointers, each with the one before it in the upper half.
+    puts: [AtomicU64; 2],
 }
 
 impl InvPage {
@@ -286,7 +287,8 @@ impl InvPage {
 
     /// Show `v` in the PUT pointer `i` of the fault buffers.
     pub fn set_put(&self, i: usize, v: u32) {
-        self.puts[i].store(v, Ordering::Release);
+        let before = self.puts[i].load(Ordering::Relaxed) as u32;
+        self.puts[i].store(u64::from(before) << 32 | u64::from(v), Ordering::Release);
         if let Some(&(off, _)) = self.layout.words.iter().find(|w| w.1 == Word::Put(i)) {
             self.word(off).store(v, Ordering::Release);
         }
@@ -315,16 +317,22 @@ impl InvPage {
         }
     }
 
-    /// Undo a store of the guest to a read-only word, which should hold `value()`. The device
-    /// moves a PUT pointer meanwhile ([`Self::set_put`]): what the word should be is read after
-    /// what it is, and goes in only where the word is still the same. An old PUT in the page is
-    /// behind the guest's GET, and nvidia-uvm then waits for faults all the way round its ring.
-    fn restore(&self, word: &AtomicU32, value: impl FnOnce() -> u32) {
+    /// Undo a store of the guest to a read-only word: `right(v)` is what should be where `v` is.
+    /// It reads that after the word, and changes the word only if it is still the same, because the
+    /// device moves the PUT pointers meanwhile ([`Self::set_put`]). An old PUT is behind the guest's
+    /// GET, and nvidia-uvm then waits for faults all the way round its ring.
+    fn restore(&self, word: &AtomicU32, right: impl FnOnce(u32) -> u32) {
         let v = word.load(Ordering::Acquire);
-        let c = value();
+        let c = right(v);
         if v != c && word.compare_exchange(v, c, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             self.stats.restored.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// What PUT pointer `i` should be where `v` is. The one before is about to be replaced.
+    fn right_put(&self, i: usize, v: u32) -> u32 {
+        let p = self.puts[i].load(Ordering::Acquire);
+        if v == (p >> 32) as u32 { v } else { p as u32 }
     }
 
     /// The reactor's scan: restore the read-only words, mask the GET words, and return a
@@ -336,8 +344,8 @@ impl InvPage {
         for &(off, w) in &self.layout.words {
             let word = self.word(off);
             match w {
-                Word::Const(c) => self.restore(word, || c),
-                Word::Put(i) => self.restore(word, || self.puts[i].load(Ordering::Acquire)),
+                Word::Const(c) => self.restore(word, |_| c),
+                Word::Put(i) => self.restore(word, |v| self.right_put(i, v)),
                 Word::Get => {
                     let v = word.load(Ordering::Acquire);
                     if v & !GET_MASK != 0
@@ -651,7 +659,7 @@ mod tests {
         let p = InvPage::create(&intr(), layout()).unwrap();
         let off = p.off_of(Word::Put(0));
         p.set_put(0, 44);
-        p.restore(p.word(off), || {
+        p.restore(p.word(off), |_| {
             p.set_put(0, 45);
             p.set_put(0, 46);
             45
@@ -673,7 +681,7 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             back
         });
-        assert_eq!(back, 0);
+        assert_eq!((back, p.stats.restored.load(Ordering::Relaxed)), (0, 0));
     }
 
     /// Fail closed: read-only words are restored and counted, GET words masked, a change
