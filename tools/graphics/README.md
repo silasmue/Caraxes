@@ -41,6 +41,13 @@ process, while an external harness should also apply its own timeout. One run
 does not establish sustained FPS, physical DRAM bandwidth, clock equivalence,
 or a depth-rendering result.
 
+## Desktop latency beside a busy VM
+
+`vk-frame-latency [seconds] [iterations] [Hz]` (`build.sh /absolute/output/vk-frame-latency`)
+runs on the host. Like a compositor it submits a little GPU work at every frame of a 60 Hz
+screen (1000 iterations: about 1 ms on an idle RTX 2070) and prints how long the work took
+and how many frames missed their period.
+
 ## Vulkan per-draw timing
 
 `vk-draw-timing` (`build.sh /absolute/output/vk-draw-timing`) is the Linux counterpart of
