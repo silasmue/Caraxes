@@ -2784,6 +2784,11 @@ impl Device {
                         .join(" "),
                     crate::compression::pte_kinds_verdict(view.as_ref(), &kinds)
                 ));
+                s.push_str(&format!(
+                    "compressed memory seen raw: {} software copies by the CPU, {} page lookups of the guest's CPU through a BAR\n",
+                    crate::channel::CE_RAW_PACKED.load(Ordering::Relaxed),
+                    b.fb.bar_packed()
+                ));
             }
         }
         s

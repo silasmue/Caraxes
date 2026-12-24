@@ -852,7 +852,7 @@ fn host_scrubs(text: &str) -> Result<Option<String>, String> {
     }))
 }
 
-/// The BAR1 windows of the slice clear (`HostMemory::clear_slice`, D16b invariant (d)):
+/// The BAR1 windows of the slice clear (`HostMemory::clear_slice`):
 /// `[0, size)` in back-to-back pieces of at most `step` bytes, every byte once.
 fn clear_windows(size: u64, step: u64) -> impl Iterator<Item = (u64, usize)> {
     let step = step.max(HUGE);
@@ -984,9 +984,12 @@ pub struct Reservation {
     pub heap_free: u64,
     pub smi_free: u64,
     pub alloc_ms: u128,
-    /// What the host granted when the reservation was allocated compressed
-    /// (`CARAXES_COMPRESSION=slice`, compslice.rs); `None`: uncompressed (D16).
+    /// The host's rules for compressed pages, applied to this reservation
+    /// (`CARAXES_COMPRESSION=slice`, compslice.rs); `None`: no compression (D16).
     pub compression: Option<crate::compslice::Grant>,
+    /// The small compressed object those rules were read from. While it lives, the host
+    /// counts a ZBC surface and keeps the VM's clear colours.
+    pub compressed_mark: Option<u32>,
 }
 
 impl Reservation {
@@ -2466,6 +2469,32 @@ impl HostMemory {
         )
     }
 
+    /// A compressed object of one compression page, and what the host granted for it. In 1:1
+    /// mode that holds for every page of the card (compslice.rs).
+    fn compressed_mark(&mut self) -> std::result::Result<(u32, crate::compslice::Grant), String> {
+        use crate::compslice as c;
+        let mut p = sys::NV_MEMORY_ALLOCATION_PARAMS::default();
+        p.owner = OWNER_TAG;
+        p.type_ = sys::NVOS32_TYPE_IMAGE;
+        p.attr = nvos32_attr::LOCATION.set(sys::NVOS32_ATTR_LOCATION_VIDMEM)
+            | nvos32_attr::PHYSICALITY.set(sys::NVOS32_ATTR_PHYSICALITY_CONTIGUOUS)
+            | nvos32_attr::PAGE_SIZE.set(sys::NVOS32_ATTR_PAGE_SIZE_BIG)
+            | c::ATTR_COMPR_DISABLE_PLC_ANY << c::ATTR_COMPR_SHIFT;
+        // `ZBC_SKIP_ZBCREFCOUNT` stays `_NO`: it counts as a ZBC surface.
+        debug_assert_eq!(p.attr2 & c::ATTR2_ZBC_SKIP_ZBCREFCOUNT, 0);
+        p.size = c::COMPR_PAGE;
+        let h = self.rm.next_handle();
+        // SAFETY: NV_MEMORY_ALLOCATION_PARAMS matches NV01_MEMORY_LOCAL_USER; no pointers.
+        unsafe { self.rm.alloc(self.device, h, v::NV01_MEMORY_LOCAL_USER, Some(&mut p)) }
+            .map_err(|e| format!("the host gave no compressed page ({e})"))?;
+        let g = self.query_grant(h, p.offset, c::COMPR_PAGE, p.attr, p.attr2, p.format);
+        if let Err(why) = g.verdict() {
+            let _ = self.rm.free(h);
+            return Err(format!("the host's grant does not isolate a slice ({why}); {}", g.describe()));
+        }
+        Ok((h, g))
+    }
+
     /// Read back what the host granted for the compressed vidmem object `handle` at host
     /// `[base, base + size)`, returned `attr`, `attr2` and kind `kind` (compslice.rs `Grant`):
     /// `GET_SURFACE_INFO` ATTRS and COMPR_COVERAGE and `GET_SURFACE_COMPRESSION_COVERAGE` on
@@ -2513,24 +2542,17 @@ impl HostMemory {
         g
     }
 
-    /// D16b invariant (d), the device's part: write zeros over the whole compressed slice
-    /// through its own BAR1 windows, one window at a time. The windows carry the
-    /// reservation's kind 0x09 with physically based comptags, the kind the host scrubber
-    /// writes with (compslice.rs), so every 64 KiB page ends up uncompressed zeros whatever
-    /// its compbits said before. An uncompressed slot is cleared the same way in its own kind
-    /// (unless [`SLOT_CLEAR_ENV`] is 0): the host scrubs what it frees, but not what was never
-    /// freed since its driver loaded. The host's scrub-on-free does the same at the free; this
-    /// is the device's own guarantee, after the allocation, before the free and between two
-    /// clients of one process. `Err` when a window is refused.
+    /// Write zeros over the whole slot through BAR1 windows, one at a time (unless
+    /// [`SLOT_CLEAR_ENV`] is 0): the host scrubs what it frees, but not what was never freed
+    /// since its driver loaded. This is the device's own guarantee, after the allocation,
+    /// before the free and between two clients of one process. The windows are uncompressed:
+    /// the comptags of the slot are the host's to clear, at its free (compslice.rs).
+    /// `Err` when a window is refused.
     pub fn clear_slice(&mut self, when: &str) -> Result<String, String> {
         let r = self.reservation.clone().ok_or("no reservation")?;
-        let (name, kind) = match r.compression {
-            Some(_) => ("compression: cleared the slice", " (kind 0x09, the slice's own comptag lines)"),
-            None if !slot_clear(std::env::var(SLOT_CLEAR_ENV).ok().as_deref()) => {
-                return Ok(format!("slot: not cleared {when} ({SLOT_CLEAR_ENV}=0)"));
-            }
-            None => ("slot: cleared", ""),
-        };
+        if !slot_clear(std::env::var(SLOT_CLEAR_ENV).ok().as_deref()) {
+            return Ok(format!("slot: not cleared {when} ({SLOT_CLEAR_ENV}=0)"));
+        }
         let t = Instant::now();
         let step = crate::fb::CLEAR_WINDOW as u64;
         let windows = clear_pieces(r.size, step, |off, len| {
@@ -2543,7 +2565,7 @@ impl HostMemory {
             )
         })?;
         Ok(format!(
-            "{name} [{:#x}, {:#x}) {when}: zeros through {windows} BAR1 window(s) of {} MiB{kind} in {} ms",
+            "slot: cleared [{:#x}, {:#x}) {when}: zeros through {windows} BAR1 window(s) of {} MiB in {} ms",
             r.base,
             r.end(),
             step / MIB,
@@ -2847,11 +2869,12 @@ impl HostMemory {
     /// address and physically contiguous, no floating fallback, the reply checked.
     /// `slot` n places it n profile sizes lower, `[E - (n+1)S, E - nS)` (P20: one slot
     /// per VM, stacked downward; slot 0 is the range above). `compression`
-    /// [`Mode::Slice`](crate::compslice::Mode) allocates it compressed
-    /// (`NVOS32_ATTR_COMPR_DISABLE_PLC_ANY`, kind 0x09, decision D16b): the grant is read
-    /// back and must pass [`Grant::verdict`](crate::compslice::Grant::verdict), then the
-    /// slice is cleared through its own BAR1 windows ([`Self::clear_slice`]); anything else
-    /// is refused and the reservation freed. Returns the log lines.
+    /// [`Mode::Slice`](crate::compslice::Mode) lets the guest compress in it (decision
+    /// D16b): what the host grants for one compressed page must pass
+    /// [`Grant::verdict`](crate::compslice::Grant::verdict), anything else is refused and
+    /// the reservation freed. The reservation itself is uncompressed in every mode, so the
+    /// CPU sees its bytes as they are. It is cleared through its own BAR1 windows
+    /// ([`Self::clear_slice`]). Returns the log lines.
     pub fn reserve(
         &mut self,
         size: u64,
@@ -2920,15 +2943,9 @@ impl HostMemory {
         p.attr = nvos32_attr::LOCATION.set(sys::NVOS32_ATTR_LOCATION_VIDMEM)
             | nvos32_attr::PHYSICALITY.set(sys::NVOS32_ATTR_PHYSICALITY_CONTIGUOUS)
             | nvos32_attr::PAGE_SIZE.set(sys::NVOS32_ATTR_PAGE_SIZE_HUGE);
-        if compressed {
-            // D16b: kind 0x09, physically based comptags (compslice.rs).
-            p.attr |= crate::compslice::ATTR_COMPR_DISABLE_PLC_ANY
-                << crate::compslice::ATTR_COMPR_SHIFT;
-        }
-        // D16b: `ZBC_SKIP_ZBCREFCOUNT` stays `_NO`, so a compressed slice counts as a ZBC
-        // surface on the host while it lives (compslice.rs `ATTR2_ZBC_SKIP_ZBCREFCOUNT`).
+        // Uncompressed also under D16b: the CPU's windows take the object's kind, and must
+        // read what lies in the memory (compslice.rs, "The CPU's view").
         p.attr2 = v::ATTR2_PAGE_SIZE_HUGE_2MB;
-        debug_assert_eq!(p.attr2 & crate::compslice::ATTR2_ZBC_SKIP_ZBCREFCOUNT, 0);
         p.size = s;
         p.offset = base;
         let h = self.rm.next_handle();
@@ -2963,20 +2980,19 @@ impl HostMemory {
             p.attr,
             p.attr2
         ));
-        let compression = if compressed {
-            let g = self.query_grant(h, base, s, p.attr, p.attr2, p.format);
-            if let Err(why) = g.verdict() {
-                let _ = self.rm.free(h);
-                bail!(
-                    "refused: {}=slice, but the host's grant does not isolate the slice ({why}); {}; freed",
-                    crate::compslice::ENV,
-                    g.describe()
-                );
+        let (compression, compressed_mark) = if compressed {
+            match self.compressed_mark() {
+                Ok((mark, g)) => {
+                    log.push(g.describe());
+                    (Some(g.for_slice(base, s)), Some(mark))
+                }
+                Err(why) => {
+                    let _ = self.rm.free(h);
+                    bail!("refused: {}=slice, but {why}; freed", crate::compslice::ENV);
+                }
             }
-            log.push(g.describe());
-            Some(g)
         } else {
-            None
+            (None, None)
         };
         self.reservation = Some(Reservation {
             handle: h,
@@ -2988,12 +3004,16 @@ impl HostMemory {
             smi_free,
             alloc_ms,
             compression,
+            compressed_mark,
         });
         // D16b (d): the device's own clear, before anything else uses the slot.
         match self.clear_slice("after the allocation") {
             Ok(l) => log.push(l),
             Err(e) => {
                 let _ = self.rm.free(h);
+                if let Some(mark) = compressed_mark {
+                    let _ = self.rm.free(mark);
+                }
                 self.reservation = None;
                 bail!("refused: the slot could not be cleared after the allocation ({e}); freed");
             }
@@ -3914,7 +3934,7 @@ impl TeardownOps for HostMemory {
         }
         // D16b (d): the device's own clear before the pages go back to the host. A refused
         // window does not stop the free: the host's scrub-on-free writes every page anyway
-        // (a compressed one through its kind-0x09 alias, compslice.rs).
+        // (through its compressible alias, which clears the comptags, compslice.rs).
         match self.clear_slice("before the free") {
             Ok(l) => log.push(l),
             Err(e) => log.push(format!(
@@ -3922,6 +3942,9 @@ impl TeardownOps for HostMemory {
             )),
         }
         let t = Instant::now();
+        if let Some(Err(e)) = r.compressed_mark.map(|mark| self.rm.free(mark)) {
+            log.push(format!("ERROR freeing the compressed mark: {e}"));
+        }
         match self.rm.free(r.handle) {
             Ok(()) => {
                 log.push(format!(

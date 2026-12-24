@@ -57,6 +57,9 @@ pub struct Window {
     pub guest_base: u64,
     pub len: u64,
     pub dva: u64,
+    /// The same FB a second time, compressible: how the guest's pages of such a kind are read
+    /// and written (compslice.rs). `None`: the VM does not compress.
+    pub packed: Option<u64>,
     pub ram: Arc<[Ram]>,
 }
 
@@ -74,6 +77,11 @@ pub struct Ram {
 pub type Iova<'a> = &'a dyn Fn(u64, u64) -> Option<u64>;
 
 impl Window {
+    /// The window for FB the guest maps with a compressible kind (`packed`) or without.
+    pub fn view(&self, packed: bool) -> Self {
+        Window { dva: self.packed.filter(|_| packed).unwrap_or(self.dva), ..self.clone() }
+    }
+
     /// The device VA of guest FB `[pa, pa + len)`, when all of it lies in the window.
     pub fn dva(&self, pa: u64, len: u64) -> Option<u64> {
         let off = pa.checked_sub(self.guest_base)?;
@@ -354,9 +362,11 @@ fn run_dva(w: &Window, fb: &FakeFb, iova: Iova, run: Target, off: u64, len: u64)
 }
 
 /// The operations of a copy of `src` to `dst` (the rows' pieces, equal total length), or
-/// why it stays on the CPU. Nothing reaches the host for a refused plan.
+/// why it stays on the CPU. Nothing reaches the host for a refused plan. `ws` and `wd` are the
+/// window as the source and the destination use it ([`Window::view`]).
 pub fn plan_copy(
-    w: &Window,
+    ws: &Window,
+    wd: &Window,
     fb: &FakeFb,
     iova: Iova,
     src: &[(Target, usize)],
@@ -367,8 +377,8 @@ pub fn plan_copy(
     let mut ops = Vec::new();
     while si < s.len() && di < d.len() {
         let n = (s[si].1 - so).min(d[di].1 - doff).min(MAX_OP_BYTES);
-        let src = run_dva(w, fb, iova, s[si].0, so, n)?;
-        let dst = run_dva(w, fb, iova, d[di].0, doff, n)?;
+        let src = run_dva(ws, fb, iova, s[si].0, so, n)?;
+        let dst = run_dva(wd, fb, iova, d[di].0, doff, n)?;
         ops.push(Op::Copy { src, dst, len: n });
         so += n;
         doff += n;
@@ -502,7 +512,7 @@ const USERD: u64 = 0x7000;
 const PUSHBUF: u64 = 0x8000;
 const PUSHBUF_PAGES: u64 = 8;
 /// The PD0 pages of the window: 2 MiB PTEs, 512 MiB each. The FB takes the first, up to 16 GiB,
-/// the RAM the rest.
+/// with compression as many again (up to 8 GiB of FB), the RAM the rest.
 const PD0_WINDOW: u64 = 0x10000;
 const PD0_PAGES: u64 = 48;
 const PD0_FB_PAGES: u64 = 32;
@@ -530,6 +540,13 @@ fn pde_vid(pa: u64) -> u64 {
 
 fn pte_vid(pa: u64) -> u64 {
     1 | ((pa >> 12) << 8) | (KIND_GENERIC << 56)
+}
+
+/// A 2 MiB page of a compressible kind with the comptag line of its first 64 KiB, as the host RM
+/// writes one (compslice.rs).
+fn pte_packed(pa: u64) -> u64 {
+    use crate::compslice as c;
+    1 | (pa >> 12) << 8 | u64::from(c::comptag_line(pa)) << 36 | u64::from(c::KIND_COMPRESSED) << 56
 }
 
 /// Coherent system memory, not kept in the card's L2.
@@ -576,7 +593,8 @@ unsafe impl Send for DeviceCe {}
 impl DeviceCe {
     /// Build the engine: its page tables and ring in the private pages below the
     /// invalidator's, mapping the guest's usable FB `[guest.0, usable_end)` (host VRAM
-    /// `[host.0, ...)`) at [`WINDOW_VA`]; `reservation` is the host handle of the VRAM.
+    /// `[host.0, ...)`) at [`WINDOW_VA`], and once more compressible when the VM may compress
+    /// (`compression`); `reservation` is the host handle of the VRAM.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         hm: &mut HostMemory,
@@ -587,6 +605,7 @@ impl DeviceCe {
         reservation: u32,
         gpfifo_class: u32,
         copy_class: u32,
+        compression: bool,
     ) -> Result<(Self, Vec<String>), String> {
         let (g0, g1) = guest;
         let (h0, h1) = host;
@@ -632,21 +651,23 @@ impl DeviceCe {
             );
         }
         let first_pd1 = WINDOW_VA >> 29;
-        for off in (0..len).step_by(2 << 20) {
-            let (pd0, slot) = (off >> 29, (off >> 21) & 0xFF);
-            if slot == 0 {
-                w64(
-                    fb,
-                    at + PD1 + 8 * (first_pd1 + pd0),
-                    pde_vid(to_host(at + PD0_WINDOW + 0x1000 * pd0)),
-                );
+        // Behind the FB's PD0 pages the same again for the compressible view.
+        let fb_pd0 = len.div_ceil(512 << 20);
+        let packed = (compression && 2 * fb_pd0 <= PD0_FB_PAGES).then_some(fb_pd0);
+        let views = [(0, pte_vid as fn(u64) -> u64)].into_iter().chain(packed.map(|at| (at, pte_packed as _)));
+        for (view, pte) in views {
+            for off in (0..len).step_by(2 << 20) {
+                let (pd0, slot) = (view + (off >> 29), (off >> 21) & 0xFF);
+                if slot == 0 {
+                    w64(
+                        fb,
+                        at + PD1 + 8 * (first_pd1 + pd0),
+                        pde_vid(to_host(at + PD0_WINDOW + 0x1000 * pd0)),
+                    );
+                }
+                // The 2 MiB page: the dual PDE's low qword is a PTE.
+                w64(fb, at + PD0_WINDOW + 0x1000 * pd0 + 16 * slot, pte(h0 + off));
             }
-            // The 2 MiB page: the dual PDE's low qword is a PTE.
-            w64(
-                fb,
-                at + PD0_WINDOW + 0x1000 * pd0 + 16 * slot,
-                pte_vid(h0 + off),
-            );
         }
         fb.flush();
 
@@ -766,6 +787,7 @@ impl DeviceCe {
             guest_base: g0,
             len,
             dva: WINDOW_VA,
+            packed: packed.map(|at| WINDOW_VA + (at << 29)),
             ram: Arc::new([]),
         };
         let notes = vec![format!(
@@ -800,7 +822,7 @@ impl DeviceCe {
     /// Map the guest's RAM, `(host IOVA, bytes)`, once: whole 2 MiB pages, as far as the tables
     /// reach. The rest stays with the CPU.
     pub fn map_ram(&mut self, fb: &mut FakeFb, pieces: &[(u64, u64)]) -> String {
-        let first = self.window.len.div_ceil(512 << 20);
+        let first = self.window.len.div_ceil(512 << 20) * if self.window.packed.is_some() { 2 } else { 1 };
         let (ram, slots) = ram_window(pieces, first);
         let to_host = |g: u64| self.at_host + (g - self.at);
         for (slot, iova) in &slots {
@@ -993,7 +1015,22 @@ mod tests {
     }
 
     fn window(ram: &[Ram]) -> Window {
-        Window { guest_base: 0, len: 96 << 20, dva: WINDOW_VA, ram: ram.into() }
+        Window { guest_base: 0, len: 96 << 20, dva: WINDOW_VA, packed: None, ram: ram.into() }
+    }
+
+    /// The compressible view is the same memory at another device VA, by PTEs like the host's own:
+    /// kind 0x09 and the comptag line of the page itself.
+    #[test]
+    fn the_compressible_view_maps_the_same_memory() {
+        let w = Window { packed: Some(WINDOW_VA + (512 << 20)), ..window(&[]) };
+        assert_eq!(w.view(false), w);
+        assert_eq!(w.view(true).dva(0x20_0000, 64), Some(WINDOW_VA + (512 << 20) + 0x20_0000));
+        assert_eq!(w.view(true).dva(96 << 20, 1), None, "the same end");
+        assert_eq!(window(&[]).view(true), window(&[]), "no compression, one view");
+        let (pa, pte) = (0x1_4a60_0000u64, pte_packed(0x1_4a60_0000));
+        assert_eq!((pte & 0xFF, pte >> 56), (1, 0x09));
+        assert_eq!((pte >> 8 & 0xF_FFFF_FFFF >> 8) << 12, pa);
+        assert_eq!((pte >> 36 & 0xF_FFFF) as u32, crate::compslice::comptag_line(pa));
     }
 
     fn remap() -> Remap {
@@ -1020,8 +1057,8 @@ mod tests {
         let e = plan_fill(&w, &fb, &iova, &crossing, 4, remap()).unwrap_err();
         assert!(e.contains("outside the device CE window"), "{e}");
         let inside = [(Target::Fb(0x10000), 0x10000usize)];
-        assert!(plan_copy(&w, &fb, &iova, &crossing, &[(Target::Fb(0x10000), 0x20000)]).is_err());
-        assert!(plan_copy(&w, &fb, &iova, &inside, &[(Target::Sys(0x4000_0000), 0x10000)]).is_err());
+        assert!(plan_copy(&w, &w, &fb, &iova, &crossing, &[(Target::Fb(0x10000), 0x20000)]).is_err());
+        assert!(plan_copy(&w, &w, &fb, &iova, &inside, &[(Target::Sys(0x4000_0000), 0x10000)]).is_err());
         assert!(plan_fill(&w, &fb, &iova, &[(Target::Sys(0x4000_0000), 0x10000)], 4, remap()).is_err());
     }
 
@@ -1048,7 +1085,7 @@ mod tests {
         let iova = |a: u64, _: u64| Some(0x7000_0000_0000 + a);
         let ram = [(Target::Sys(0x3000), 0x1000usize), (Target::Sys(0x4000), 0x1000), (Target::Sys(0x8000), 0x2000)];
         let vram = [(Target::Fb(0x10_0000), 0x4000usize)];
-        let ops = plan_copy(&w, &fb, &iova, &vram, &ram).unwrap();
+        let ops = plan_copy(&w, &w, &fb, &iova, &vram, &ram).unwrap();
         let at = WINDOW_VA + 0x10_0000;
         assert_eq!(
             ops,
@@ -1057,8 +1094,8 @@ mod tests {
                 Op::Copy { src: at + 0x2000, dst: 0x9_0000_8000, len: 0x2000 },
             ]
         );
-        assert!(plan_copy(&w, &fb, &iova, &[(Target::Sys((4 << 20) - 0x1000), 0x4000)], &vram).is_err(), "over the end");
-        assert!(plan_copy(&w, &fb, &|_, _| None, &ram, &vram).is_err(), "not registered");
+        assert!(plan_copy(&w, &w, &fb, &iova, &[(Target::Sys((4 << 20) - 0x1000), 0x4000)], &vram).is_err(), "over the end");
+        assert!(plan_copy(&w, &w, &fb, &|_, _| None, &ram, &vram).is_err(), "not registered");
     }
 
     /// Pieces are merged where contiguous, a copy is split where either side breaks, a fill
@@ -1088,7 +1125,7 @@ mod tests {
             (Target::Fb(0x500_0000), 0x3000),
         ];
         assert_eq!(
-            plan_copy(&w, &fb, &iova, &src, &dst).unwrap(),
+            plan_copy(&w, &w, &fb, &iova, &src, &dst).unwrap(),
             vec![
                 Op::Copy {
                     src: WINDOW_VA + 0x200_0000,

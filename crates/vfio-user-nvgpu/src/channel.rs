@@ -339,6 +339,8 @@ static L2_CONTROL_HITS: [std::sync::atomic::AtomicU64; L2_CONTROLS.len()] =
 static L2_REGISTER_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Software CE transfers that wrote guest RAM from the CPU.
 static CE_SYS_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Transfers from or to compressed memory the CPU did, on its raw words.
+pub static CE_RAW_PACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The guest controls counted as L2 cache maintenance: the kernel driver's internal ones
 /// (ctrl2080internal.h) and the public flushes (ctrl2080fb.h, ctrl0041.h, ctrl0080dma.h).
@@ -4479,6 +4481,22 @@ impl Registry {
             // loop never waits for it). The guest's semaphore follows as on the CPU path; a
             // failed or refused device CE leaves the transfer to the CPU, never an RC.
             let mut on_device = None;
+            // Memory the guest maps compressible: only the engine reads and writes it as such,
+            // however short the transfer. The CPU would take the raw words. A surface is of one
+            // kind, so the first and the last byte say it; when they differ the CPU's way stays.
+            let last = lines.saturating_sub(1);
+            let ends = |phys: bool, base: u64, pitch: u32, len: u64| {
+                if phys || !mem.fb.ce_packed() {
+                    return (false, false);
+                }
+                let end = row_at(base, pitch, last).and_then(|a| a.checked_add(len.max(1) - 1));
+                let at = |a: u64| mem.fb.packed_at(Some(mem.sys), root, a);
+                (at(base), end.is_some_and(at))
+            };
+            let from = if reads_src { ends(src_phys, src, c.pitch_in, src_bytes_per_line) } else { (false, false) };
+            let to = ends(dst_phys, dst, c.pitch_out, bytes_per_line);
+            let (from_packed, to_packed) = (from.0 && from.1, to.0 && to.1);
+            let packed = from_packed || to_packed;
             if let Some(w) = c.device_wait.take().filter(|w| w.key == key) {
                 let polled = w
                     .engine
@@ -4517,12 +4535,13 @@ impl Registry {
                 // the host engine as the guest set it; a remap copy stays on the CPU.
                 && shape.is_none_or(|s| !s.reads_source())
                 && !(general && DEVCE_NO_WRITE_BAD.load(std::sync::atomic::Ordering::Relaxed))
-                && (bytes >= crate::devce::MIN_BYTES || (!remap && bytes >= DEVCE_VRAM_READ_MIN))
+                && !(general && to_packed)
+                && (bytes >= crate::devce::MIN_BYTES || packed || (!remap && bytes >= DEVCE_VRAM_READ_MIN))
             {
                 if let Some(engine) = mem.fb.device_ce() {
                     let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
                     // Not planned for nothing: a transfer of this size waits for its turn.
-                    if bytes >= crate::devce::MIN_BYTES && e.busy(mem.fb) {
+                    if (bytes >= crate::devce::MIN_BYTES || packed) && e.busy(mem.fb) {
                         return Ok(CeOutcome::OnDevice(crate::note!(
                             "ce {what} of {bytes} bytes waits for the device CE (busy) [host]"
                         )));
@@ -4567,6 +4586,7 @@ impl Registry {
                                         && to.iter().any(|&(t, n)| matches!(t, Target::Fb(pa) if !mem.fb.window_ready(pa, n)))
                                 };
                                 if !remap
+                                    && !packed
                                     && bytes < crate::devce::MIN_BYTES
                                     && !from.iter().any(|(t, _)| matches!(t, Target::Fb(_)))
                                     && !cold(&to)
@@ -4583,7 +4603,7 @@ impl Registry {
                                         components: c.remap_components & !(3 << 20),
                                     };
                                     crate::devce::plan_fill(
-                                        &w,
+                                        &w.view(to_packed),
                                         mem.fb,
                                         &|a, n| mem.sys.host_iova(a, n),
                                         &to,
@@ -4591,7 +4611,7 @@ impl Registry {
                                         r,
                                     )?
                                 } else {
-                                    crate::devce::plan_copy(&w, mem.fb, &|a, n| mem.sys.host_iova(a, n), &from, &to)?
+                                    crate::devce::plan_copy(&w.view(from_packed), &w.view(to_packed), mem.fb, &|a, n| mem.sys.host_iova(a, n), &from, &to)?
                                 };
                                 // The written FB ranges, merged where contiguous.
                                 let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -4653,6 +4673,9 @@ impl Registry {
                         }
                     }
                 }
+            }
+            if (from.0 || from.1 || to.0 || to.1) && on_device.is_none() && c.progress.is_none() {
+                CE_RAW_PACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let (mut line, mut offset) = match c.progress.take() {
                 // Done on the device CE: nothing left for the CPU.
@@ -5915,6 +5938,8 @@ mod tests {
         /// Whether a done push writes its bytes (off for the timing test's 1 GiB).
         execute: bool,
         inline: std::time::Duration,
+        /// Every operation handed over.
+        seen: Vec<crate::devce::Op>,
     }
 
     impl TestEngine {
@@ -5928,6 +5953,7 @@ mod tests {
                     guest_base: 0,
                     len,
                     dva: 1 << 32,
+                    packed: None,
                     ram: std::sync::Arc::new([]),
                 },
                 delay,
@@ -5939,6 +5965,7 @@ mod tests {
                 off: None,
                 execute: true,
                 inline: std::time::Duration::ZERO,
+                seen: Vec::new(),
             }))
         }
     }
@@ -5956,6 +5983,7 @@ mod tests {
         fn start(&mut self, _fb: &mut FakeFb, _seq: u32, ops: &[crate::devce::Op]) -> Result<(), String> {
             self.polls = 0;
             self.submitted += 1;
+            self.seen.extend(ops);
             self.ops = ops.to_vec();
             Ok(())
         }
@@ -5975,7 +6003,10 @@ mod tests {
             if !self.execute {
                 return true;
             }
-            let pa = |dva: u64| self.window.guest_base + (dva - self.window.dva);
+            let pa = |dva: u64| {
+                let view = self.window.packed.filter(|p| dva >= *p).unwrap_or(self.window.dva);
+                self.window.guest_base + (dva - view)
+            };
             for op in ops {
                 match op {
                     Op::Fill {
@@ -6071,6 +6102,55 @@ mod tests {
             0xAABB_CCDD
         );
         std::fs::remove_file(path).ok();
+    }
+
+    /// What the guest maps with a generic compressible kind goes through the engine's
+    /// compressible view, however short it is; everything else as before.
+    #[test]
+    fn transfers_of_compressed_memory_use_the_compressible_view() {
+        use crate::devce::Op;
+        const PACKED: u64 = 2 << 32;
+        // A 2 MiB page of `kind` at VA 0x20_0000, FB 0x40_0000.
+        let run = |kind: u64, packed: Option<u64>, pb: &[u32]| {
+            let mut pb = pb.to_vec();
+            pb.extend(inc(0, 0x20, &[0]));
+            let (mut fb, sys, path, mut reg) = software_fixture(&format!("devce-packed-{kind:x}-{}", packed.is_some()), &pb);
+            reg.software_fb_range = Some((0, 64 << 20));
+            fb.write_u64(0x13000 + 16, kind << 56 | (0x40_0000 >> 12) << 8 | 1);
+            fb.write(0x40_0100, &[0x5A; 64]);
+            let engine = TestEngine::shared(48 << 20, 2, false);
+            engine.lock().unwrap().window.packed = packed;
+            fb.set_device_ce(Some(engine.clone()));
+            doorbell_until_done(&mut fb, &sys, &mut reg);
+            assert_eq!(sys.read_u32(0x4000_1004), Some(1));
+            std::fs::remove_file(path).ok();
+            let seen = engine.lock().unwrap().seen.clone();
+            (seen, fb)
+        };
+        // 64 bytes of a constant to a virtual address.
+        let mut fill = physical_fill(0x20_0040, 16);
+        *fill.last_mut().unwrap() = 0x0400_058e;
+        for (kind, packed, want) in [
+            (0x09, Some(PACKED), Some(PACKED + 0x40_0040)),
+            (0x08, Some(PACKED), Some(PACKED + 0x40_0040)),
+            (0x06, Some(PACKED), None),
+            (0x0E, Some(PACKED), None),
+            (0x09, None, None),
+        ] {
+            let (seen, fb) = run(kind, packed, &fill);
+            let dst: Vec<u64> = seen.iter().map(|o| match *o { Op::Fill { dst, .. } | Op::Copy { dst, .. } => dst }).collect();
+            assert_eq!(dst, Vec::from_iter(want), "kind {kind:#x}");
+            assert_eq!(fb.read_u64(0x40_0040), Some(0xAABB_CCDD_AABB_CCDD));
+        }
+        // 64 bytes from there to an uncompressed page: each side in its own view.
+        let mut copy = inc(0, 0, &[TURING_DMA_COPY_A]);
+        copy.extend(inc(0, 0x400, &[0, 0x20_0100, 0, 0x1000_3000]));
+        copy.extend(inc(0, 0x418, &[64]));
+        copy.extend(inc(0, 0x240, &[0, 0x1000_9004, 1]));
+        copy.extend(inc(0, 0x300, &[0x18e]));
+        let (seen, fb) = run(0x09, Some(PACKED), &copy);
+        assert_eq!(seen, [Op::Copy { src: PACKED + 0x40_0100, dst: (1 << 32) + 0x10_3000, len: 64 }]);
+        assert_eq!(fb.read_u64(0x10_3000), Some(0x5A5A_5A5A_5A5A_5A5A));
     }
 
     /// A push whose channel never looks again (freed, switched off) ends with the engine's word.

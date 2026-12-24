@@ -7499,7 +7499,7 @@ impl Mirror {
         self.device_ce_tried = true;
         self.set_l2_drop(fb);
         let mut h = self.hm.lock().unwrap();
-        let Some((host_base, host_end)) = h.reservation().map(|r| (r.base, r.end())) else {
+        let Some((host_base, host_end, compression)) = h.reservation().map(|r| (r.base, r.end(), r.compression.is_some())) else {
             return;
         };
         let built = crate::devce::DeviceCe::new(
@@ -7511,6 +7511,7 @@ impl Mirror {
             self.reservation,
             crate::board::host_class_of(self.chip.channel.gpfifo),
             crate::board::host_class_of(self.chip.channel.copy),
+            compression,
         );
         // The BAR1 pool's replicas are read back in whole pages (bar1pool.rs).
         let reader = fb.bar1_pool().map(|_| {

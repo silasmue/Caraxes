@@ -694,6 +694,8 @@ pub struct ExecTlb {
 #[derive(Default)]
 struct RootTlb {
     units: PageMap<TlbUnit>,
+    /// Per unit the 64 KiB pages walked that are of a compressible kind ([`packed`]).
+    packed: PageMap<u32>,
     /// The table pages its walks read.
     pages: PageSet,
 }
@@ -748,9 +750,20 @@ impl ExecTlb {
         true
     }
 
+    /// Whether the page of `va` is of a compressible kind, when it is cached.
+    fn packed(&self, root: u64, va: u64) -> Option<bool> {
+        let r = self.roots.get(&root)?;
+        let cached = match r.units.get(&(va >> 21))? {
+            TlbUnit::Whole(_) => true,
+            TlbUnit::Pages(p) => p[(va >> 12 & 0x1FF) as usize].is_some(),
+        };
+        cached.then(|| r.packed.get(&(va >> 21)).is_some_and(|m| m >> (va >> 16 & 0x1F) & 1 == 1))
+    }
+
     /// Keep what a walk through the table pages `tables` found: the whole unit of `from`, or
-    /// the target of each 4 KiB page from `from` on.
-    fn insert(&mut self, root: u64, from: u64, found: Result<Target, &[Target]>, tables: &[Target]) {
+    /// the target of each 4 KiB page from `from` on. `(walked, packed)`: the unit's 64 KiB pages
+    /// it saw, and those of a compressible kind.
+    fn insert(&mut self, root: u64, from: u64, found: Result<Target, &[Target]>, (walked, packed): (u32, u32), tables: &[Target]) {
         let need = if found.is_ok() { 1 } else { 512 };
         if self.slots + need > EXEC_TLB_MAX {
             self.flush();
@@ -760,6 +773,10 @@ impl ExecTlb {
             Target::Fb(pa) => Some(pa >> 12),
             _ => None,
         }));
+        if packed != 0 || r.packed.contains_key(&(from >> 21)) {
+            let m = r.packed.entry(from >> 21).or_insert(0);
+            *m = *m & !walked | packed;
+        }
         let old = match found {
             Ok(t) => r.units.insert(from >> 21, TlbUnit::Whole(t)).map_or(0, |u| u.slots()),
             Err(ts) => {
@@ -792,6 +809,12 @@ impl TlbUnit {
             TlbUnit::Pages(_) => 512,
         }
     }
+}
+
+/// Whether a Turing PTE maps video memory with a generic compressible kind (0x08, 0x09), the
+/// kinds drivers move compressed surfaces with.
+fn packed(pte: u64) -> bool {
+    pte & 7 == 1 && matches!(pte >> 56, 0x08 | 0x09)
 }
 
 /// `[from, to)` of a 2 MiB page at `t`. Guest RAM goes page by page: it need not be one mapping
@@ -1532,6 +1555,10 @@ pub struct FakeFb {
     pub bar_tlb_stats: Cell<(u64, u64, u64)>,
     /// The software executor's translations ([`ExecTlb`], [`Self::translate_pages`]).
     exec_tlb: RefCell<ExecTlb>,
+    /// BAR pages of a compressible kind the guest's CPU looked up: it sees them raw.
+    bar_packed: Cell<u64>,
+    /// The device CE has a compressible window ([`crate::devce::Window::packed`]).
+    ce_packed: bool,
     /// Watched dwords: `pa -> last value written or read`, kept current by `note_write`
     /// (every guest write to VRAM passes it), so that a hot reader such as the token-less
     /// doorbell scan (channel.rs `Registry::pending`, USERD GPPut of every channel) costs a
@@ -1594,6 +1621,8 @@ impl FakeFb {
             records_revoked: Cell::new(0),
             bar_tlb_stats: Cell::new((0, 0, 0)),
             exec_tlb: RefCell::new(ExecTlb::default()),
+            bar_packed: Cell::new(0),
+            ce_packed: false,
             watched: RefCell::default(),
             watched_pages: RefCell::default(),
             pool: RefCell::new(None),
@@ -1712,6 +1741,16 @@ impl FakeFb {
         self.device_ce.clone()
     }
 
+    /// Whether that engine reads and writes compressed memory as such.
+    pub fn ce_packed(&self) -> bool {
+        self.ce_packed
+    }
+
+    /// The BAR pages of a compressible kind the guest's CPU looked up.
+    pub fn bar_packed(&self) -> u64 {
+        self.bar_packed.get()
+    }
+
     /// Whether the CPU can store `len` bytes at FB address `pa` without mapping a window first
     /// ([`FbStore::window_ready`]).
     pub fn window_ready(&self, pa: u64, len: usize) -> bool {
@@ -1733,6 +1772,7 @@ impl FakeFb {
 
     /// Hand the software CE a device-owned copy engine (`None`: CPU only again).
     pub fn set_device_ce(&mut self, engine: Option<crate::devce::SharedEngine>) {
+        self.ce_packed = engine.as_ref().is_some_and(|e| e.lock().unwrap_or_else(|e| e.into_inner()).window().packed.is_some());
         self.device_ce = engine;
     }
 
@@ -3027,6 +3067,8 @@ impl FakeFb {
             // target of the unit's one 2 MiB page.
             let mut bases: Vec<Target> = Vec::new();
             let mut whole = None;
+            // Its 64 KiB pages walked, and those of a compressible kind.
+            let mut kinds = (0u32, 0u32);
             let mut tables: Vec<Target> = Vec::new();
             let page0 = a & !0xFFF;
             match dirs {
@@ -3035,6 +3077,7 @@ impl FakeFb {
                     // A 2 MiB page: the low qword is a PTE.
                     tables.extend(dt);
                     self.observe_pte(lo);
+                    kinds = (!0, if packed(lo) { !0 } else { 0 });
                     whole = Some(Self::decode_pte(lo, 0));
                 }
                 Ok((lo, hi, dt)) => {
@@ -3050,10 +3093,13 @@ impl FakeFb {
                     let big_ptes = big.and_then(|t| run(t, bfirst, (blast - bfirst + 1) as usize));
                     for p in (page0..run_end).step_by(0x1000) {
                         let i = ((p >> 12) & 0x1FF) - first;
+                        let bit = 1u32 << (p >> 16 & 0x1F);
+                        kinds.0 |= bit;
                         if let Some(pte) = small_ptes.as_ref().map(|s| s[i as usize]) {
                             let t = Self::decode_pte(pte, 0);
                             if !matches!(t, Target::Unmapped { .. }) || big.is_none() {
                                 self.observe_pte(pte);
+                                kinds.1 |= if packed(pte) { bit } else { 0 };
                                 bases.push(t);
                                 continue;
                             }
@@ -3062,6 +3108,7 @@ impl FakeFb {
                         match big_ptes.as_ref().map(|b| b[bi as usize]) {
                             Some(pte) => {
                                 self.observe_pte(pte);
+                                kinds.1 |= if packed(pte) { bit } else { 0 };
                                 bases.push(Self::decode_pte(pte, p & 0xF000));
                             }
                             None => bases.push(Target::Unmapped { level: 0 }),
@@ -3086,10 +3133,19 @@ impl FakeFb {
                 None => Err(bases.as_slice()),
             };
             if cacheable {
-                self.exec_tlb.borrow_mut().insert(rk, a, found, &tables);
+                self.exec_tlb.borrow_mut().insert(rk, a, found, kinds, &tables);
             }
         }
         out
+    }
+
+    /// Whether the guest maps `va` with a generic compressible kind ([`packed`]).
+    pub fn packed_at(&self, sys: Option<&GuestMemory>, root: Target, va: u64) -> bool {
+        if self.mmu_v3 {
+            return false;
+        }
+        let cached = self.exec_tlb.borrow().packed(Self::watch_key(root), va);
+        cached.unwrap_or_else(|| packed(self.walk_in(sys, root, va).1))
     }
 
     /// An MMU invalidate or a `MEM_OP` TLB invalidate of page directory `root` (`None`: all):
@@ -3179,7 +3235,10 @@ impl FakeFb {
             return (Target::Unmapped { level: 1 }, pages);
         };
         at(&mut pages, pd0);
-        let (t, _) = self.walk_in(None, Target::Fb(root), va);
+        let (t, pte) = self.walk_in(None, Target::Fb(root), va);
+        if packed(pte) {
+            self.bar_packed.set(self.bar_packed.get() + 1);
+        }
         // The last level: the small and big tables the dual PDE names.
         let idx0 = (va >> 21) & 0xFF;
         if let (Some(lo), Some(hi)) = (
@@ -3961,6 +4020,37 @@ mod tests {
             fb.translate_pages(None, Target::Fb(root), 0x40_0000, 0x3000),
             vec![(Target::Unmapped { level: 0 }, 0x1000); 3]
         );
+    }
+
+    /// Whether a page is of a compressible kind: the walk and the executor TLB say the same, page
+    /// by page, and a rewritten entry counts at once.
+    #[test]
+    fn compressible_pages_are_told_apart_walked_and_cached() {
+        let mut fb = FakeFb::new(64 << 20);
+        let root = 0x10000u64;
+        let vid = |addr: u64| ((addr >> 12) << 8) | 0b010;
+        let pte = |pa: u64, kind: u64| kind << 56 | ((pa >> 12) << 8) | 1;
+        fb.write_u64(root, vid(0x11000));
+        fb.write_u64(0x11000, vid(0x12000));
+        fb.write_u64(0x12000, vid(0x13000));
+        fb.write_u64(0x13000, pte(0x40_0000, 0x09)); // unit 0: one 2 MiB page
+        fb.write_u64(0x13000 + 16 + 8, vid(0x14000)); // unit 1: 4 KiB pages, 64 KiB each kind
+        for (i, kind) in [0x06u64, 0x08, 0x0E].into_iter().enumerate() {
+            for k in 0..16 {
+                let page = 16 * i as u64 + k;
+                fb.write_u64(0x14000 + 8 * page, pte(0x60_0000 + (page << 12), kind));
+            }
+        }
+        let r = Target::Fb(root);
+        let at = |fb: &FakeFb| [0x0, 0x1F_FFFF, 0x20_0000, 0x21_0000, 0x21_FFFF, 0x22_0000, 0x23_0000].map(|va| fb.packed_at(None, r, va));
+        let want = [true, true, false, true, true, false, false];
+        assert_eq!(at(&fb), want, "walked");
+        fb.translate_pages(None, r, 0, 0x23_0000);
+        let misses = fb.exec_tlb_stats().1;
+        assert_eq!(at(&fb), want, "cached");
+        assert_eq!(fb.exec_tlb_stats().1, misses);
+        fb.write_u64(0x14000 + 8 * 16, pte(0x61_0000, 0x06));
+        assert!(!fb.packed_at(None, r, 0x21_0000), "after the write");
     }
 
     /// The executor TLB (`ExecTlb`, execution.md §9.7): a unit translated again reads no
