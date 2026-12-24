@@ -24,6 +24,14 @@ binary with `CAP_SYS_ADMIN`. Tested on 2026-12-23: RTX 2070, driver 620, Linux g
   Until 2026-12-24 the reactor's scan could put an old PUT back when the device moved it at that moment. That
   ended one of three full test runs. With the moment made 20 us longer 3 of 3 runs hung, and with the
   corrected scan none of 3 (772,000 faults).
+- A packet the card wrote before nvidia-uvm unmapped the page is dropped: the device keeps for a second which
+  leaves its walks lost, and compares the packet's time. The guest would otherwise see an access to freed memory
+  and cancel it, with a wrong Xid 31.
+- nvidia-uvm replays once more before it cancels, to see whether the access is still there. The device then gives
+  back only what is still not mapped.
+- The guest waits for every step, so no thread of the device may wait for a CPU: a ring that runs takes new faults
+  itself, a small change of the tables is applied by the thread that planned it, and the threads of the device
+  and the vCPUs ask for time slices of 100 us (`sched_runtime` of sched(7), no privilege needed).
 - What the GPU uses is in the card's memory, as natively: 512 MiB of managed memory took 512 MiB of it and ran
   at the speed of `cudaMalloc` memory (321 to 364 GB/s against 322).
 

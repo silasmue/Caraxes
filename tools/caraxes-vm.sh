@@ -284,7 +284,11 @@ up() {
     # hotplug_size only keeps address space free. Without it the PCI window takes everything above
     # the RAM, and nvidia-uvm finds no room for its page structures of the VRAM: every CUDA program
     # then registers the card twice (docs/vfio/managed-memory.md).
-    "$LEA_CH" --api-socket "$W/ch.sock" \
+    # A vCPU that wakes for an interrupt runs at once also on a busy host: a short time slice, for
+    # which no privilege is needed (sched(7), sched_runtime of SCHED_OTHER).
+    local slice=(chrt --other --sched-runtime 100000 0)
+    "${slice[@]}" true 2>/dev/null || slice=()
+    "${slice[@]}" "$LEA_CH" --api-socket "$W/ch.sock" \
         --cpus boot="${CARAXES_CPUS:-8}" --memory size="${CARAXES_MEM:-4G}",shared=on,hotplug_size=64G \
         --kernel "$KERNEL" "${initrd[@]}" \
         --cmdline "$cmdline" \
