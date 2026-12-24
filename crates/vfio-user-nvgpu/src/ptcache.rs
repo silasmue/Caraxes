@@ -34,6 +34,53 @@ use crate::pagemap::{PageMap, PageSet};
 /// One present leaf: `(va, target, size, kind)`.
 pub type Leaf = (u64, Target, u64, u8);
 
+/// A table page's copy, line by line: a table of 64 KiB pages has four of the 64 lines, and
+/// nvidia-uvm links and unlinks one whenever a 2 MiB block is split or whole again.
+struct TablePage {
+    words: Box<[u64; 512]>,
+    /// The lines of eight words that were read.
+    have: u64,
+}
+
+impl TablePage {
+    fn empty() -> Self {
+        TablePage { words: Box::new([0; 512]), have: 0 }
+    }
+
+    /// The lines that hold words `[off, off + n)`; `n` is at least one.
+    fn lines(off: usize, n: usize) -> u64 {
+        let (first, last) = (off / 8, (off + n - 1) / 8);
+        (u64::MAX >> (63 - (last - first))) << first
+    }
+
+    /// The words to read before `[off, off + n)` is known: the first and how many.
+    fn missing(&self, off: usize, n: usize) -> Option<(usize, usize)> {
+        Self::span(Self::lines(off, n) & !self.have)
+    }
+
+    /// The words from the first of `lines` to the last.
+    fn span(lines: u64) -> Option<(usize, usize)> {
+        (lines != 0).then(|| {
+            let (first, last) = (lines.trailing_zeros() as usize, 63 - lines.leading_zeros() as usize);
+            (8 * first, 8 * (last - first + 1))
+        })
+    }
+
+    /// `words` were read from word `first` on; a line that was there stays as it is.
+    fn fill(&mut self, first: usize, words: &[u64]) {
+        for (i, line) in words.chunks_exact(8).enumerate().map(|(i, l)| (first / 8 + i, l)) {
+            if self.have & 1 << i == 0 {
+                self.words[8 * i..8 * i + 8].copy_from_slice(line);
+                self.have |= 1 << i;
+            }
+        }
+    }
+
+    fn get(&self, off: usize, n: usize) -> Option<&[u64]> {
+        self.missing(off, n).is_none().then(|| &self.words[off..off + n])
+    }
+}
+
 /// A 2 MiB unit: one PD0 entry.
 pub const UNIT: u64 = 2 << 20;
 
@@ -609,10 +656,10 @@ pub struct WalkCache {
     pub truncated: bool,
     reads: usize,
     /// Write-through copies of the watched VRAM table pages: filled by the first read of a
-    /// page and patched with every guest write to it (`note_write`), so an update reads the
-    /// store (an uncached BAR1 read, about 0.8 ms per 4 KiB page) only for pages it has not
-    /// seen. `CARAXES_SHADOW_REREAD=1` drops a dirty page's copy instead (re-read from VRAM).
-    raw: PageMap<Box<[u64; 512]>>,
+    /// line and patched with every guest write to it (`note_write`), so an update reads the
+    /// store (over the bus, about 0.4 us a line) only for what it has not seen.
+    /// `CARAXES_SHADOW_REREAD=1` drops a dirty page's copy instead (re-read from VRAM).
+    raw: PageMap<TablePage>,
     pub reread: bool,
     /// Pages that entered `uses` and whether one left it, during the running update.
     added: Vec<u64>,
@@ -737,7 +784,7 @@ impl WalkCache {
         }
         if let Some(r) = self.raw.get_mut(&page) {
             let base = page << 12;
-            let bytes: &mut [u8; 4096] = bytemuck_bytes(r);
+            let bytes: &mut [u8; 4096] = bytemuck_bytes(&mut r.words);
             let lo = pa.max(base);
             let hi = (pa + data.len() as u64).min(base + 4096);
             if lo < hi {
@@ -888,7 +935,7 @@ impl WalkCache {
         let word = |t: Option<Target>, i: u64| match t {
             Some(Target::Fb(pa)) => {
                 let page = self.raw.get(&(pa >> 12));
-                page.and_then(|p| p.get(((pa & 0xFFF) / 8 + i) as usize)).copied().unwrap_or(NO_COPY)
+                page.and_then(|p| p.get(((pa & 0xFFF) / 8 + i) as usize, 1)).map_or(NO_COPY, |w| w[0])
             }
             Some(_) => SYS_TABLE,
             None => NO_TABLE,
@@ -973,14 +1020,13 @@ impl WalkCache {
                     self.reads += 1;
                     return r.block(t, n);
                 }
-                if !self.raw.contains_key(&page) {
+                let missing = self.raw.get(&page).map_or(TablePage::span(TablePage::lines(off, n)), |c| c.missing(off, n));
+                if let Some((first, words)) = missing {
                     self.reads += 1;
-                    let b = r.block(Target::Fb(page << 12), 512)?;
-                    let mut a = Box::new([0u64; 512]);
-                    a.copy_from_slice(&b);
-                    self.raw.insert(page, a);
+                    let b = r.block(Target::Fb((page << 12) + 8 * first as u64), words)?;
+                    self.raw.entry(page).or_insert_with(TablePage::empty).fill(first, &b);
                 }
-                Some(self.raw[&page][off..off + n].to_vec())
+                self.raw.get(&page)?.get(off, n).map(<[u64]>::to_vec)
             }
             Target::Sys(_) => {
                 self.reads += 1;
@@ -1809,6 +1855,24 @@ mod tests {
         c.update(&m, false);
         assert!(c.update(&m, true).removed.is_empty());
         assert_eq!(merge_ranges(vec![(5, 7), (1, 3), (3, 4), (6, 9)]), vec![(1, 4), (5, 9)]);
+    }
+
+    #[test]
+    fn a_table_page_is_read_a_line_at_a_time_and_once() {
+        let mut p = TablePage::empty();
+        assert_eq!(TablePage::lines(0, 512), u64::MAX);
+        assert_eq!(TablePage::lines(32, 32), 0xF0);
+        assert_eq!(TablePage::lines(7, 2), 0b11);
+        assert_eq!((p.missing(32, 32), p.get(32, 1)), (Some((32, 32)), None));
+        p.fill(32, &[7; 32]);
+        assert_eq!((p.missing(32, 32), p.get(63, 1)), (None, Some(&[7u64][..])));
+        assert_eq!(p.missing(33, 2), None);
+        assert_eq!(p.missing(24, 48), Some((24, 48)), "the lines around it");
+        // What a write patched since is newer than what the bus brings.
+        p.words[40] = 9;
+        p.fill(24, &[1; 48]);
+        assert_eq!((p.get(40, 1), p.get(24, 1), p.get(71, 1)), (Some(&[9u64][..]), Some(&[1u64][..]), Some(&[1u64][..])));
+        assert_eq!((p.missing(0, 512), p.have), (Some((0, 512)), 0x1F8));
     }
 
     /// A table in guest sysmem cannot be watched: every update re-reads it and follows
