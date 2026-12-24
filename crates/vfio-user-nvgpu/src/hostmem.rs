@@ -2175,6 +2175,14 @@ impl HostMemory {
         self.cacheable_maps.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 
+    /// Guest RAM is about to be mapped GPU cacheable by page tables of ours. The host RM evicts
+    /// the L2 at such a map (`kmemsysNeedInvalidateGpuCacheOnMap_GV100`) and does not see this
+    /// one: without the evict the card could read a line from the page's last use.
+    pub fn before_own_cacheable_map(&self) -> Status {
+        self.cacheable_maps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        evict_twice(&mut (0, 0), || self.flush_gpu_cache(crate::hostabi::L2Flush::Invalidate)).err().unwrap_or(sys::NV_OK)
+    }
+
     /// `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` on the device's own subdevice: the whole cache,
     /// system-memory aperture, write-back or invalidate (which the host RM promotes to
     /// write-back plus invalidate, kern_mem_sys_gm200.c:83-112). NON_PRIVILEGED (hostabi.rs

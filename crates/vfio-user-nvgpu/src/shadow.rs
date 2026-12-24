@@ -440,6 +440,9 @@ pub trait ShadowHost: crate::zcull::Host + owntables::Host {
     fn gather(&mut self, pages: &[(u32, u64)], cached: bool) -> Result<u32, String>;
     /// Free a gather descriptor.
     fn free_gather(&mut self, handle: u32) -> u32;
+    /// Page tables of ours are about to map guest RAM GPU cacheable (hostmem.rs
+    /// `before_own_cacheable_map`): evict the L2; its status.
+    fn before_own_cacheable_map(&self) -> u32;
     /// `NV0080_CTRL_CMD_DMA_GET_PTE_INFO` of `va` in the VA space `vas` (read-only; the
     /// D16b audit, compslice.rs).
     fn pte_info(&self, vas: u32, va: u64) -> Result<[PteBlock; 5], u32>;
@@ -491,6 +494,9 @@ impl ShadowHost for HostMemory {
     }
     fn free_gather(&mut self, handle: u32) -> u32 {
         HostMemory::free_gather(self, handle)
+    }
+    fn before_own_cacheable_map(&self) -> u32 {
+        HostMemory::before_own_cacheable_map(self)
     }
     fn pte_info(&self, vas: u32, va: u64) -> Result<[PteBlock; 5], u32> {
         HostMemory::pte_info(self, vas, va)
@@ -1717,6 +1723,9 @@ pub struct ShadowVas {
     bulk_on: bool,
     /// A deferred map or unmap was made since the last invalidate of the VAS.
     tlb_owed: bool,
+    /// The L2 was evicted in this [`Self::apply`]. One evict does for all its maps: the guest
+    /// writes a page for a new use only once the apply that took its old mapping away is done.
+    l2_evicted: bool,
     /// Nobody reads the notes of [`Self::apply`]: its summary line is left out. The guest waits
     /// for the plan, and the line took more than half of a small one (memory-free note).
     pub quiet: bool,
@@ -2027,6 +2036,7 @@ impl ShadowVas {
             defer_tlb: false,
             bulk_on: true,
             tlb_owed: false,
+            l2_evicted: false,
             quiet: false,
             pool: BTreeMap::new(),
             pool_on: true,
@@ -3138,6 +3148,7 @@ impl ShadowVas {
     ) -> (bool, Vec<String>) {
         let t0 = Instant::now();
         let calls0 = self.calls;
+        self.l2_evicted = false;
         let exclude = &plan.exclude;
         let mut notes = Vec::new();
         let mut logged = 0usize;
@@ -3937,11 +3948,20 @@ impl ShadowVas {
     /// the switch is on (the VAS then owes an invalidate).
     fn rm_map<H: ShadowHost>(&mut self, h: &mut H, h_dma: u32, m: &ToMap, len: u64) -> u32 {
         let t0 = Instant::now();
+        let mut cached = m.cached;
+        if cached && self.own.is_some() && !self.l2_evicted {
+            let st = h.before_own_cacheable_map();
+            self.l2_evicted = st == sys::NV_OK;
+            if !self.l2_evicted {
+                crate::guest_log!("ERROR: the L2 evict before a cacheable map failed twice (status {st:#x}): va {:#x} is mapped uncached", m.va);
+                cached = false;
+            }
+        }
         let st = match &mut self.own {
             Some(own) => match h.backing(m.h_mem, m.off, len, m.snoop) {
                 Some(b) => {
                     let kind = m.map_kind.unwrap_or(KIND_GENERIC);
-                    own.map(h, m.va, len, m.leaf.size, b, owntables::Attr { kind, cached: m.cached, prot: m.leaf.prot }).err().unwrap_or(sys::NV_OK)
+                    own.map(h, m.va, len, m.leaf.size, b, owntables::Attr { kind, cached, prot: m.leaf.prot }).err().unwrap_or(sys::NV_OK)
                 }
                 None => sys::NV_ERR_INVALID_ADDRESS as u32,
             },
@@ -3958,7 +3978,7 @@ impl ShadowVas {
                 m.cached,
             ),
         };
-        if m.cached && st == sys::NV_OK {
+        if cached && st == sys::NV_OK {
             self.stats.cached_maps += 1;
             self.stats.cached_bytes += len;
             for (total, n) in CACHEABLE_MAPS.iter().zip([1, len / m.leaf.size, len]) {
@@ -4815,6 +4835,9 @@ mod tests {
             let mut b = [PteBlock::default(); 5];
             b[1] = f(off + (va - mva), *kind);
             Ok(b)
+        }
+        fn before_own_cacheable_map(&self) -> u32 {
+            unreachable!("the host RM maps")
         }
         fn free_gather(&mut self, handle: u32) -> u32 {
             self.seen.borrow_mut().push(Seen { call: Call::GatherFree, va: handle as u64, len: 0, defer: false });
@@ -7032,6 +7055,9 @@ mod tests {
         fn pte_info(&self, _vas: u32, _va: u64) -> Result<[PteBlock; 5], u32> {
             Err(compslice::NV_ERR_TEST_ONLY_CODE_NOT_ENABLED)
         }
+        fn before_own_cacheable_map(&self) -> u32 {
+            unreachable!("the host RM maps")
+        }
         fn free_gather(&mut self, handle: u32) -> u32 {
             assert!(self.pages.borrow().values().all(|m| m.1 != handle), "gather freed while mapped");
             assert!(self.gathers.remove(&handle).is_some());
@@ -7149,6 +7175,9 @@ mod tests {
         card: owntables::tests::Card,
         freed: Vec<u32>,
         returned: usize,
+        /// L2 evicts before cacheable maps, and what they return.
+        evicts: std::cell::Cell<u32>,
+        evict_status: u32,
     }
 
     impl crate::zcull::Host for TableHost {
@@ -7211,6 +7240,10 @@ mod tests {
         fn free_gather(&mut self, _: u32) -> u32 {
             unreachable!()
         }
+        fn before_own_cacheable_map(&self) -> u32 {
+            self.evicts.set(self.evicts.get() + 1);
+            self.evict_status
+        }
         fn pte_info(&self, _: u32, _: u64) -> Result<[PteBlock; 5], u32> {
             unreachable!()
         }
@@ -7220,6 +7253,45 @@ mod tests {
         let t = owntables::tests::tables(&mut h.card);
         let root = t.root();
         (ShadowVas::with_own_tables(0x77, MapBudget::new(1 << 20), t), root)
+    }
+
+    /// The host RM evicts the L2 when it maps guest RAM cacheable. Our own tables do it too:
+    /// once for a sync that has such a page, never for others, and a page is mapped uncached
+    /// when the card refuses.
+    #[test]
+    fn own_page_tables_evict_the_l2_before_cacheable_maps() {
+        const VA: u64 = 0x5FC0_0000;
+        let plan = |pages: &[(u64, bool)]| {
+            let want = pages.iter().map(|&(i, cached)| ToMap {
+                va: VA + (i << 12),
+                leaf: Leaf { target: Target::Sys(RAM_PA + (i << 16)), size: 0x1000, kind: 6, cached, prot: 0 },
+                h_mem: 7,
+                off: i << 16,
+                snoop: true,
+                map_kind: Some(6),
+                cached,
+            });
+            let mut p = Plan::default();
+            p.units.push((VA, want.collect()));
+            p
+        };
+        for refuses in [false, true] {
+            let mut h = TableHost { evict_status: if refuses { sys::NV_ERR_GENERIC as u32 } else { sys::NV_OK }, ..Default::default() };
+            let (mut s, root) = own_shadow(&mut h);
+            let host = Mutex::new(h);
+            let evicts = || host.lock().unwrap().evicts.get();
+            let volatile = |i: u64| match host.lock().unwrap().card.vram.walk(root, VA + (i << 12)) {
+                owntables::tests::Hit::Page(pte, 0x1000) => pte & (1 << 3) != 0,
+                _ => panic!("page {i} is not mapped"),
+            };
+            s.apply(&host, &plan(&[(0, false)]), &[]);
+            assert_eq!(evicts(), 0);
+            s.apply(&host, &plan(&[(0, false), (1, true), (3, true)]), &[]);
+            assert_eq!(evicts(), if refuses { 2 } else { 1 });
+            assert_eq!([0, 1, 3].map(volatile), [true, refuses, refuses]);
+            s.apply(&host, &plan(&[(0, false), (1, true), (3, true), (5, true)]), &[]);
+            assert_eq!(evicts(), if refuses { 3 } else { 2 });
+        }
     }
 
     /// Random guest changes on page tables of ours: after every sync the GPU's walk finds each

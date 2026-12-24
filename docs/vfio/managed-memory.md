@@ -55,6 +55,10 @@ guest out of memory at 6 GiB of RAM and passed at 9 GiB.
 - The day before the two took 230 to 330 ms. What helped: small copy commands at a third of their cost, table pages
   read a line at a time, one update of the tables for invalidates in a row.
 - The first round of a program is slower.
+- Handing the card the next copy before the last one is done does not help. Copies that nvidia-uvm marks as
+  pipelined went into a queue of eight, and about half of all copies (25,638 of 54,306) found another one running.
+  The median of twelve changed passes stayed at 193 to 221 ms, against 197 to 223 ms without (two guests each, in
+  turn). The queue was not kept.
 
 Where a pass of the second row goes (213 ms with time marks in the device, 171 without; mean of 11 passes with
 1,061 replays, 849 invalidates and 2,279 copies each):
