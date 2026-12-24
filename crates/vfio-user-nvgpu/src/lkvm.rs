@@ -32,6 +32,10 @@ pub const UNBIND: libc::c_ulong = 0x4CE1;
 /// A store goes into the ring. Whether the vCPU waits until it is applied is for the
 /// sub-region's flag to say.
 const POST: u8 = 4;
+/// A load is answered from the registers.
+const READ: u8 = 1;
+/// A store changes the register.
+const STORE: u8 = 2;
 /// A load is answered from the registers, and it signals the eventfd.
 const READ_NOTE: u8 = 1 | 16;
 /// The longest wait of a vCPU for one store. The device's thread is there within microseconds
@@ -111,7 +115,12 @@ impl Window {
         Ok(w)
     }
 
-    /// A window that leaves every access to the VMM so far.
+    /// Open and set up a window of `size` bytes (at most [`REGS_MAX`]) that leaves every access
+    /// to the VMM until [`Self::answer`].
+    pub fn open_closed(name: &'static str, size: u64) -> Result<Arc<Self>, String> {
+        Self::open_shut(name, size, None)
+    }
+
     fn open_shut(name: &'static str, size: u64, wake: Option<File>) -> Result<Arc<Self>, String> {
         let node = std::fs::OpenOptions::new()
             .read(true)
@@ -205,7 +214,37 @@ impl Window {
         self.set_policy(READ_NOTE);
     }
 
-    /// Loads go to the VMM again.
+    /// From here on KVM answers loads of the registers `loads` with their value and takes stores
+    /// to `stores`; a register in both changes with its stores. All else stays with the VMM.
+    pub fn answer(&self, loads: &[(u64, u32)], stores: &[u64]) {
+        assert!(self.size <= REGS_MAX);
+        for &(at, v) in loads {
+            self.set(at, v);
+        }
+        let of = |at: u64| match (loads.iter().any(|l| l.0 == at), stores.contains(&at)) {
+            (true, true) => READ | STORE | POST,
+            (true, false) => READ,
+            _ => POST,
+        };
+        for at in loads.iter().map(|l| l.0).chain(stores.iter().copied()) {
+            // SAFETY: inside the policy page (`set` and the size bound it).
+            unsafe { &*self.map.add(POLICY + self.register(at)).cast::<AtomicU8>() }.store(of(at), Ordering::Release);
+        }
+    }
+
+    /// The index of the register at `at`.
+    fn register(&self, at: u64) -> usize {
+        assert!(at % 4 == 0 && at < self.size.min(REGS_MAX));
+        at as usize / 4
+    }
+
+    /// What a load of the register at `at` returns from here on. What was stored before is
+    /// visible to a guest that sees `v`.
+    pub fn set(&self, at: u64, v: u32) {
+        self.word(REGS + 4 * self.register(at)).store(v, Ordering::Release);
+    }
+
+    /// Loads, and the stores of [`Self::answer`], go to the VMM again.
     pub fn hide(&self) {
         self.set_policy(0);
     }
@@ -364,6 +403,7 @@ pub(crate) mod tests {
             "#define LKVM_RING 4096",
             "#define LKVM_WAIT_MAX_US 10000",
             "	LKVM_READ = 1,",
+            "	LKVM_STORE = 2,",
             "	LKVM_POST = 4,",
             "	LKVM_NOTE = 16,",
             "	__u64 reads, writes, waits, timeouts, full, wakes;",
@@ -394,6 +434,19 @@ pub(crate) mod tests {
         assert_eq!(u64::from_ne_bytes(count), 3, "each load signals");
         w.hide();
         assert_eq!((load(&w, 0), w.loads()), (None, 3));
+    }
+
+    #[test]
+    fn single_registers_are_answered() {
+        let w = window(0x1000);
+        let policy = |at: u64| unsafe { &*w.map.add(POLICY + at as usize / 4).cast::<AtomicU8>() }.load(Ordering::Acquire);
+        w.answer(&[(0x94, 5), (0xC80, 7)], &[0xC00, 0x94]);
+        assert_eq!((load(&w, 0x94 / 4), load(&w, 0xC80 / 4), load(&w, 0xC00 / 4)), (Some(5), Some(7), None));
+        assert_eq!((policy(0x94), policy(0xC80), policy(0xC00), policy(0xC04)), (READ | STORE | POST, READ, POST, 0));
+        w.set(0xC80, 8);
+        assert_eq!(load(&w, 0xC80 / 4), Some(8));
+        w.hide();
+        assert_eq!((load(&w, 0xC80 / 4), policy(0xC00)), (None, 0));
     }
 
     #[test]

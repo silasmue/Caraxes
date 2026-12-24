@@ -67,6 +67,8 @@ pub struct Device {
     host_control: Option<crate::host_control::Service>,
     /// The guest's BAR2 writes KVM takes (lkvm.rs).
     bar2_window: Option<Arc<crate::lkvm::Window>>,
+    /// The page of the GSP queues' registers in BAR0 and the writes there that KVM takes.
+    gsp_window: Option<(u64, Arc<crate::lkvm::Window>)>,
     cfg: ConfigSpace,
     /// The configuration space as the device came up, for a new client ([`Device::client_gone`]).
     cfg_reset: ConfigSpace,
@@ -467,6 +469,8 @@ pub struct Routes {
     pub tree_window: Option<Arc<crate::lkvm::Window>>,
     /// The BAR2 writes KVM takes; the device lock's holder applies them.
     pub bar2_window: Option<Arc<crate::lkvm::Window>>,
+    /// The writes to the GSP queues' registers that KVM takes.
+    pub gsp_window: Option<Arc<crate::lkvm::Window>>,
 }
 
 /// Apply the stores to the interrupt tree waiting in `w`, each as its trapped write.
@@ -678,6 +682,14 @@ impl SharedDevice {
         self.routes.bar2_window.as_ref().is_some_and(|w| w.pending())
     }
 
+    /// The guest made the writes to the GSP queues' registers that KVM took before the access
+    /// served now.
+    fn gsp_writes_first(&self) {
+        if self.routes.gsp_window.as_ref().is_some_and(|w| w.pending()) {
+            self.lock("GSP queue writes before an access").take_gsp_writes(false);
+        }
+    }
+
     /// A trapped write of the usermode doorbell, posted.
     fn post_doorbell(&self, region: u32, offset: u64, data: &[u8]) -> bool {
         if region != VFIO_PCI_BAR0_REGION_INDEX || Some(offset) != self.doorbell {
@@ -813,6 +825,7 @@ impl ServerBackend for SharedDevice {
     fn region_read(&mut self, region: u32, offset: u64, data: &mut [u8]) -> std::io::Result<()> {
         self.require_live()?;
         self.reject_remote_access(region, offset, data.len(), false)?;
+        self.gsp_writes_first();
         let t0 = crate::profile::on().then(std::time::Instant::now);
         if self.routes.read(region, offset, data) {
             if let Some(t0) = t0 {
@@ -854,6 +867,7 @@ impl ServerBackend for SharedDevice {
     fn region_write(&mut self, region: u32, offset: u64, data: &[u8]) -> std::io::Result<()> {
         self.require_live()?;
         self.reject_remote_access(region, offset, data.len(), true)?;
+        self.gsp_writes_first();
         if self.post_doorbell(region, offset, data) {
             return Ok(());
         }
@@ -1136,6 +1150,7 @@ impl Device {
         Device {
             host_control: bar0.boot().and_then(|b| b.host_control()),
             bar2_window: None,
+            gsp_window: None,
             cfg_reset: cfg.clone(),
             cfg,
             bar0,
@@ -2380,6 +2395,35 @@ impl Device {
     /// The guest's BAR2 writes go through `w` (lkvm.rs), a window on all of the region.
     pub fn set_bar2_window(&mut self, w: Arc<crate::lkvm::Window>) {
         self.bar2_window = Some(w);
+    }
+
+    /// The BAR0 offset of the boot model's command queue head.
+    pub fn gsp_queue_head(&mut self) -> Option<u64> {
+        self.bar0.boot_mut().and_then(|b| b.cmd_head_register())
+    }
+
+    /// The guest's writes to the GSP queues' registers go through `w` (lkvm.rs), a window on the
+    /// page at BAR0 `page`.
+    pub fn set_gsp_window(&mut self, page: u64, w: Arc<crate::lkvm::Window>) {
+        if let Some(b) = self.bar0.boot_mut() {
+            b.set_gsp_window(w.clone());
+            self.gsp_window = Some((page, w));
+        }
+    }
+
+    /// Apply the writes to the GSP queues' registers KVM took, in the guest's order, each as its
+    /// trapped write: a command is served here. `own`: the window's own thread asks.
+    pub fn take_gsp_writes(&mut self, own: bool) -> usize {
+        let Some((page, w)) = self.gsp_window.as_ref().filter(|(_, w)| w.pending()).cloned() else {
+            return 0;
+        };
+        if own {
+            self.ring_posted_first();
+        }
+        w.drain(crate::lkvm::RING as usize, own, |offset, data| {
+            // A session that ended refuses it, as it does a trapped one.
+            let _ = self.region_write(VFIO_PCI_BAR0_REGION_INDEX, page + offset, data);
+        })
     }
 
     /// Apply the BAR2 writes KVM took, in the guest's order, each as its trapped write. They
@@ -4404,6 +4448,40 @@ mod tests {
         assert!(put(&w, 0, &[1]));
         let d = crate::dlock::lock(&device, "test: BAR2");
         assert_eq!((w.pending(), d.trace.writes(3)), (false, 3));
+    }
+
+    /// A write to the GSP queues' registers that KVM took reaches the model before an access
+    /// that came through the VMM, whichever it is.
+    #[test]
+    fn gsp_writes_kvm_took_come_before_a_trapped_access() {
+        use crate::lkvm::tests::{put, window};
+        let f = crate::fixture::rtx2070();
+        let boot = crate::boot::BootModel::new(f.chip, crate::fb::FbLayout::plain(4 << 30), f.identity(4 << 30));
+        let mut device = Device::new(
+            rtx2070_device().cfg.clone(),
+            Bar0::new(f.chip, Vec::new(), None).with_boot_model(boot),
+            Trace::new(None).unwrap(),
+        );
+        assert_eq!(device.gsp_queue_head(), Some(0x11_0C00));
+        let w = Arc::new(window(0x1000));
+        device.set_gsp_window(0x11_0000, w.clone());
+        let device = Arc::new(Mutex::new(device));
+        let routes = Routes { gsp_window: Some(w.clone()), ..Routes::default() };
+        let mut shared = SharedDevice::with_gate(device.clone(), routes, Arc::default());
+        let writes = || device.lock().unwrap().trace.writes(0);
+        for v in 1..3u32 {
+            assert!(put(&w, 0xC00, &v.to_le_bytes()));
+        }
+        // PMC_BOOT_0.
+        shared.region_read(0, 0, &mut [0; 4]).unwrap();
+        assert_eq!((w.pending(), writes()), (false, 2));
+        assert!(put(&w, 0xC84, &1u32.to_le_bytes()));
+        shared.region_write(0, 0x11_0040, &[0; 4]).unwrap();
+        assert_eq!((w.pending(), writes()), (false, 4));
+        // The window's own thread.
+        assert!(put(&w, 0xC84, &2u32.to_le_bytes()));
+        assert_eq!(device.lock().unwrap().take_gsp_writes(true), 1);
+        assert_eq!((w.pending(), writes()), (false, 5));
     }
 
     /// Exact-mode re-arm eventfds account every coalesced guest write for the Windows

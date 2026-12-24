@@ -2016,14 +2016,12 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     // Stores KVM takes instead of the VMM (lkvm.rs): the interrupt tree's, which the guest
     // waits for, and BAR2's, posted. With the local IRQ page the VMM owns the tree; with the
     // BAR2 memfd the guest's writes do not trap, only its flush reads, which KVM answers then.
-    let (mut tree_window, mut bar2_window, mut flush_window) = (None, None, None);
+    // The GSP queues' registers are KVM's while the queues are linked: the driver makes four
+    // accesses to them for every message to the GSP.
+    let (mut tree_window, mut bar2_window, mut flush_window, mut gsp_window) = (None, None, None, None);
     if lkvm::requested().map_err(anyhow::Error::msg)? {
-        let mut offer = |name, index: u32, offset: u64, size: u64, posted_writes: bool, loads: Option<std::fs::File>| {
-            let w = match loads {
-                Some(wake) => lkvm::Window::open_loads(name, size, wake),
-                None => lkvm::Window::open(name, size),
-            }
-            .map_err(anyhow::Error::msg)?;
+        let mut offer = |name: &str, index: u32, offset: u64, posted_writes: bool, w: Result<Arc<lkvm::Window>, String>| {
+            let w = w.map_err(anyhow::Error::msg)?;
             let (fd, size) = w.node().context("no node")?;
             server
                 .add_ioregionfd(index, vfio_user::IoRegionFdSubRegion { offset, size, posted_writes, fd })
@@ -2036,11 +2034,12 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         };
         if let Some(p) = intr_page.as_ref().filter(|_| !local_irq) {
             let page = vfio_user_nvgpu::intr_page::PAGE;
-            tree_window = Some(offer("interrupt tree", VFIO_PCI_BAR0_REGION_INDEX, p.tree_base(), page, false, None)?);
+            let w = lkvm::Window::open("interrupt tree", page);
+            tree_window = Some(offer("interrupt tree", VFIO_PCI_BAR0_REGION_INDEX, p.tree_base(), false, w)?);
         }
         if a.boot_model && bar2_region.is_none() {
             let size = region_size(&a.board_data, 3);
-            let w = offer("BAR2", 3, 0, size, true, None)?;
+            let w = offer("BAR2", 3, 0, true, lkvm::Window::open("BAR2", size))?;
             device.set_bar2_window(w.clone());
             bar2_window = Some(w);
         }
@@ -2049,15 +2048,24 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         if let (true, Some(wake), Some(c)) = (trapped, &flush_wake, device.bar2_flush_clock()) {
             let wake = wake.try_clone().context("flush wake eventfd")?;
             let page = vfio_user_nvgpu::intr_page::PAGE;
-            let w = offer("BAR2 flush page", 3, page_at, page, true, Some(wake))?;
+            let w = offer("BAR2 flush page", 3, page_at, true, lkvm::Window::open_loads("BAR2 flush page", page, wake))?;
             c.count_loads_of(w.clone());
             device.serve_flush_through(page_at, w.clone());
             flush_window = Some(w);
+        }
+        // With the head's eventfd, or a host that drives the GSP, these registers stay trapped.
+        if let Some(head) = device.gsp_queue_head().filter(|_| rpc_head.is_none()) {
+            let size = vfio_user_nvgpu::intr_page::PAGE;
+            let page = head & !(size - 1);
+            let w = offer("GSP queues", VFIO_PCI_BAR0_REGION_INDEX, page, true, lkvm::Window::open_closed("GSP queues", size))?;
+            device.set_gsp_window(page, w.clone());
+            gsp_window = Some(w);
         }
     }
     let routes = Routes {
         tree_window: tree_window.clone(),
         bar2_window: bar2_window.clone(),
+        gsp_window: gsp_window.clone(),
         terminal_fault: Some(device.terminal_fault_handle()),
         intr_page: intr_page.clone(),
         rearm: intr_page.as_ref().and_then(|_| {
@@ -2429,6 +2437,18 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             });
         })
     }).transpose().context("spawn the BAR2 window")?;
+    let gsp_writes = gsp_window.clone().map(|w| {
+        let d = device.clone();
+        let stop = soak_stop.clone();
+        std::thread::Builder::new().name("lkvm-gsp".into()).spawn(move || {
+            let _ = vfio_user_nvgpu::poll::wake_promptly(std::time::Duration::from_micros(100));
+            // The driver waits for the answer to most messages and sends the next soon after.
+            w.serve(std::time::Duration::from_micros(60), &stop, || match w.pending() {
+                true => vfio_user_nvgpu::dlock::lock(&d, "GSP queue writes KVM took").take_gsp_writes(true),
+                false => 0,
+            });
+        })
+    }).transpose().context("spawn the GSP queues' window")?;
     // Private USERD needs progress even before display initialization or in a headless
     // guest. The host sees guest submissions only after the shadow mapping barrier.
     let userd_poll = if std::env::var("CARAXES_SHADOW_USERD").as_deref() == Ok("1") {
@@ -2620,7 +2640,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     if let Some(w) = &flush_window {
         eprintln!("vfio-user-nvgpu: {}", w.summary());
     }
-    for (w, t) in [(tree_window, tree_writes), (bar2_window, bar2_writes)] {
+    for (w, t) in [(tree_window, tree_writes), (bar2_window, bar2_writes), (gsp_window, gsp_writes)] {
         if let (Some(w), Some(t)) = (w, t) {
             w.wake();
             let _ = t.join();
