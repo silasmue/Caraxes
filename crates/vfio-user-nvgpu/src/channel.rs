@@ -755,6 +755,13 @@ impl Channel {
             .map(|(handle, (class, params))| (handle, *class, params.as_slice()))
     }
 
+    /// Whether its transfer is on the card's copy engine and the slice clock looks after it: the
+    /// clock waits without the device lock and goes on here once the card is done
+    /// ([`ce_work_pending`]). Nobody else has to look, and a look reads over the bus.
+    fn clock_continues(&self) -> bool {
+        self.ce.device_wait.is_some() && SLICE_CLOCK.get().is_some()
+    }
+
     fn bound_class(&self, binding: u32) -> u32 {
         u16::try_from(binding)
             .ok()
@@ -2944,6 +2951,7 @@ impl Registry {
             .channels
             .iter()
             .filter(|(c, ch)| **c != chid && ch.resume.is_some() && ch.acquire_wait.is_none() && !off.contains(c))
+            .filter(|(_, ch)| !ch.clock_continues())
             .map(|(c, _)| *c)
             .collect();
         for c in blocked {
@@ -2976,6 +2984,11 @@ impl Registry {
                 }
             }
         }
+    }
+
+    /// [`Channel::clock_continues`] of channel `chid`.
+    pub fn clock_continues(&self, chid: u32) -> bool {
+        self.channels.get(&chid).is_some_and(Channel::clock_continues)
     }
 
     /// Whether channel `chid` waits for a semaphore that is not released yet.

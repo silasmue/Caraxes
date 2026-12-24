@@ -853,7 +853,7 @@ impl BootModel {
         // scheduling flags; ctrl.rs `replay_held`).
         if !self.ctrl.dstate.rc.held.is_empty() {
             let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
-            goe_notes.extend(self.ctrl.replay_held(&mut gm));
+            goe_notes.extend(self.ctrl.replay_held_beside_clock(&mut gm));
         }
         goe_notes
     }

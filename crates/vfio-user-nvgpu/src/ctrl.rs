@@ -897,7 +897,21 @@ impl Dispatcher {
     /// they are enabled again. Called on the RC event path (boot.rs), which has guest
     /// memory at hand.
     pub fn replay_held(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
-        if self.dstate.rc.held.is_empty() {
+        self.replay_held_but(gm, |_, _| false)
+    }
+
+    /// [`Self::replay_held`] for everyone but the slice clock: what the clock continues stays
+    /// held for it.
+    pub fn replay_held_beside_clock(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
+        self.replay_held_but(gm, crate::channel::Registry::clock_continues)
+    }
+
+    fn replay_held_but(
+        &mut self,
+        gm: &mut crate::channel::GpuMem,
+        not: impl Fn(&crate::channel::Registry, u32) -> bool,
+    ) -> Vec<String> {
+        if self.dstate.rc.held.iter().all(|c| not(&self.channels, *c)) {
             return Vec::new();
         }
         let off = self.dstate.rc.disabled_chids(&self.channels);
@@ -906,7 +920,12 @@ impl Dispatcher {
         // guest's invalidates name the walked root again.
         let (run, keep): (Vec<u32>, Vec<u32>) = held
             .into_iter()
-            .partition(|c| !off.contains(c) && !self.channels.still_waits(gm, *c) && self.root_held(*c).is_none());
+            .partition(|c| {
+                !off.contains(c)
+                    && !not(&self.channels, *c)
+                    && !self.channels.still_waits(gm, *c)
+                    && self.root_held(*c).is_none()
+            });
         self.dstate.rc.held = keep.into_iter().collect();
         let mut notes = Vec::new();
         for chid in run {
