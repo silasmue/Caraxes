@@ -796,10 +796,7 @@ struct GfxpCleanup<'a> {
 
 impl GfxpCleanupHost for GfxpCleanup<'_> {
     fn idle(&mut self, channel: u32) -> u32 {
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER
-            | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8)
-            | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let mut p = vec![0u8; IDLE_PARAMS_SIZE];
         p[..4].copy_from_slice(&1u32.to_le_bytes());
         p[4..8].copy_from_slice(&channel.to_le_bytes());
@@ -2325,6 +2322,10 @@ pub struct HostChannel {
     /// The fault module's name for the channel (uvmhost.rs): it lets go of it before the RM frees
     /// it.
     uvm: Option<u32>,
+    /// The guest had it stopped through that module.
+    uvm_stopped: bool,
+    /// `doorbells` when the host last found it idle ([`Mirror::group_is_idle`]).
+    idle_at: Option<u64>,
 }
 
 impl HostChannel {
@@ -2353,6 +2354,18 @@ impl HostChannel {
         self.set_context_ready(prior.0);
     }
 }
+
+/// `NV0080 FIFO_IDLE_CHANNELS` (nvos.h): the pushbuffer, the FIFO's cache and all engines of a
+/// channel.
+const IDLE_FLAGS: u32 = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER
+    | sys::NVOS30_FLAGS_IDLE_CACHE1
+    | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES)
+    << 8)
+    | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+/// How long all channels of a VA space may take to be found idle ([`Mirror::group_is_idle`]).
+const IDLE_ASK: Duration = Duration::from_millis(2);
+/// After such a question the host is asked for single channels.
+const IDLE_AGAIN: Duration = Duration::from_millis(100);
 
 /// Counters for the exit summary.
 #[derive(Default, Debug, Clone)]
@@ -2709,6 +2722,8 @@ pub struct Mirror {
     /// By guest ChID.
     channels: BTreeMap<u32, HostChannel>,
     userd_cursor: u32,
+    /// When [`Self::group_is_idle`] last asked the host.
+    idle_asked: Option<Instant>,
     /// This mirror's id among the USERD poller's watch list (`publish_userd_watch`).
     watch_id: u64,
     capture_deferred: bool,
@@ -2934,6 +2949,7 @@ impl Mirror {
             tsgs: BTreeMap::new(),
             channels: BTreeMap::new(),
             userd_cursor: 0,
+            idle_asked: None,
             watch_id: crate::ptcache::fresh_generation(),
             capture_deferred: std::env::var("CARAXES_DEFERRED_API_CAPTURE").as_deref() == Ok("1"),
             doorbell: None,
@@ -5163,6 +5179,8 @@ impl Mirror {
                 context_ready: false,
                 sched_off: Default::default(),
                 cleanup_quarantined: false,
+                uvm_stopped: false,
+                idle_at: None,
                 rc_page: built.rc_page,
                 gr_capture,
                 gr_capture_incomplete: None,
@@ -5465,7 +5483,7 @@ impl Mirror {
                 }
                 if let Some(id) = built.uvm.take() {
                     drop(h);
-                    self.uvm_end(pb.root, id);
+                    self.uvm_end(pb.root, id, false);
                     self.uvm_forget(pb.root, id);
                     h = self.hm.lock().unwrap();
                 }
@@ -5522,6 +5540,8 @@ impl Mirror {
                 context_ready: pb.submit,
                 sched_off: Default::default(),
                 cleanup_quarantined: false,
+                uvm_stopped: false,
+                idle_at: None,
                 rc_page: built.rc_page,
                 gr_capture,
                 gr_capture_incomplete: None,
@@ -5788,8 +5808,7 @@ impl Mirror {
         if hc.with_userd(|u| u.next.is_some()) != Some(false) {
             return Err("needs a private USERD and no migration in flight".into());
         }
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let (st, idle_note) = self.idle_host_channels(&[(chid, host_channel)], flags, 100_000);
         if st != sys::NV_OK {
             return Err(idle_note);
@@ -5880,8 +5899,7 @@ impl Mirror {
             return Err("management takeover of a shared TSG is not implemented".into());
         }
         // nvos.h: idle the pushbuffer, FIFO cache and all engines of this channel.
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let (status, idle_note) = self.idle_channels(reg, &[(ch.h_client, ch.h_object)], flags, 100_000)
             .ok_or("management idle has no host target")?;
         if status != sys::NV_OK { return Err(idle_note); }
@@ -6123,11 +6141,7 @@ impl Mirror {
             ));
         };
         let requested = reg.preemption(guest).and_then(|r| r.compute);
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER
-            | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES)
-            << 8)
-            | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let mut idle_note = None;
         let a = {
             let host = LockedHost(&self.hm);
@@ -6454,8 +6468,7 @@ impl Mirror {
         // `FIFO_IDLE_CHANNELS` deschedules the target and waits for its pending engine work,
         // unlike GPGet (which proves only that PBDMA fetched the entries). Match management
         // takeover's bounded wait and require a successful completion before freeing RM state.
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let (status, idle_note) = self.idle_channels(reg, &[(client, object)], flags, 100_000)
             .ok_or("deferred target idle has no host target")?;
         if status != sys::NV_OK {
@@ -7119,6 +7132,8 @@ impl Mirror {
                         context_ready: true,
                         sched_off: Default::default(),
                         cleanup_quarantined: false,
+                        uvm_stopped: false,
+                        idle_at: None,
                         rc_page,
                         gr_capture: None,
                         gr_capture_incomplete: None,
@@ -7804,27 +7819,48 @@ impl Mirror {
             ));
         }
         let mut p = params.to_vec();
-        if cmd == v::CMD_CHANNEL_STOP && kind == "channel" && !step.is_zero() {
+        let uvm = self
+            .channels
+            .iter()
+            .find(|(_, hc)| cmd == v::CMD_CHANNEL_STOP && hc.handle == handle)
+            .and_then(|(chid, hc)| Some((*chid, hc.shadow_root?, hc.uvm?)));
+        if cmd == v::CMD_CHANNEL_STOP && kind == "channel" && !step.is_zero()
+            && !uvm.is_some_and(|(_, root, _)| self.uvm_waits(root))
+        {
             // STOP_CHANNEL without bImmediate waits for idle up to the driver's own timeout,
             // and then takes the channel off: both waits happen here.
-            if params.first() == Some(&0) {
-                let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
-                    | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
-                crate::limits::in_steps(
-                    crate::limits::PREEMPT_LIMIT,
-                    step,
-                    |t| {
-                        let t0 = Instant::now();
-                        let st = self.idle_host_channels(&[(0, handle)], flags, t.as_micros() as u32).0;
-                        (st, t0.elapsed())
-                    },
-                    std::thread::sleep,
-                );
+            let wait = params.first() == Some(&0);
+            if let Some(key) = self.channels.values().find(|hc| hc.handle == handle).map(|hc| hc.tsg) {
+                if !self.group_is_idle(key) {
+                    if wait {
+                        crate::limits::in_steps(
+                            crate::limits::PREEMPT_LIMIT,
+                            step,
+                            |t| {
+                                let t0 = Instant::now();
+                                let st = self.idle_host_channels(&[(0, handle)], IDLE_FLAGS, t.as_micros() as u32).0;
+                                (st, t0.elapsed())
+                            },
+                            std::thread::sleep,
+                        );
+                    }
+                    if let Some(t) = self.tsgs.get(&key) {
+                        self.preempt_host_tsg(t.handle, crate::limits::PREEMPT_LIMIT, step);
+                    }
+                }
+            }
+            if wait {
                 p[0] = 1;
             }
-            if let Some(t) = self.channels.values().find(|hc| hc.handle == handle).and_then(|hc| self.tsgs.get(&hc.tsg)) {
-                self.preempt_host_tsg(t.handle, crate::limits::PREEMPT_LIMIT, step);
+        }
+        // The fault module stops it for good, and once: the channel's free need not again.
+        if let Some((chid, root, id)) = uvm {
+            self.uvm_stop(root, id);
+            if let Some(hc) = self.channels.get_mut(&chid) {
+                hc.uvm_stopped = true;
+                hc.quarantine_cleanup();
             }
+            return Some((sys::NV_OK, format!("chid {chid}: host channel {handle:#x} stopped for good [host]")));
         }
         let st = self.hm.lock().unwrap().control(handle, cmd, &mut p);
         Some((
@@ -7834,6 +7870,41 @@ impl Mirror {
                 status_name(st)
             ),
         ))
+    }
+
+    /// Whether no channel of the group has work: seen since its last doorbell, or asked now. A
+    /// program that ends stops its channels one by one, so all of its VA space are asked at once.
+    fn group_is_idle(&mut self, key: TsgKey) -> bool {
+        let idle = |m: &Self| {
+            m.channels.iter().filter(|(_, hc)| hc.tsg == key && !hc.uvm_stopped).all(|(chid, hc)| {
+                hc.idle_at == Some(hc.doorbells) && !m.held_rings.contains_key(chid)
+            })
+        };
+        if idle(self) {
+            return true;
+        }
+        if self.idle_asked.is_some_and(|t| t.elapsed() < IDLE_AGAIN) {
+            return false;
+        }
+        let Some(root) = self.channels.values().find(|hc| hc.tsg == key).and_then(|hc| hc.shadow_root) else {
+            return false;
+        };
+        let all: Vec<(u32, u32)> = self
+            .channels
+            .iter()
+            .filter(|(_, hc)| hc.shadow_root == Some(root) && !hc.cleanup_quarantined)
+            .map(|(chid, hc)| (*chid, hc.handle))
+            .collect();
+        self.idle_asked = Some(Instant::now());
+        if self.idle_host_channels(&all, IDLE_FLAGS, IDLE_ASK.as_micros() as u32).0 != sys::NV_OK {
+            return false;
+        }
+        for (chid, _) in all {
+            if let Some(hc) = self.channels.get_mut(&chid) {
+                hc.idle_at = Some(hc.doorbells);
+            }
+        }
+        idle(self)
     }
 
     /// Take host TSG `tsg` off its engine within `limit`, in host calls of at most `step`; the
@@ -8288,11 +8359,7 @@ impl Mirror {
             .map(|(c, hc)| (*c, hc.handle))
             .collect();
         if !hosted.is_empty() {
-            let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER
-                | sys::NVOS30_FLAGS_IDLE_CACHE1
-                | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES)
-                << 8)
-                | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+            let flags = IDLE_FLAGS;
             let (status, note) = self.idle_host_channels(&hosted, flags, 100_000);
             notes.push(note);
             if status != sys::NV_OK {
@@ -8396,7 +8463,7 @@ impl Mirror {
             self.publish_userd_watch();
             let faults = hc.shadow_root.zip(hc.uvm.take());
             if let Some((root, id)) = faults {
-                self.uvm_end(root, id);
+                self.uvm_end(root, id, hc.uvm_stopped);
             }
             let r = {
                 let mut h = self.hm.lock().unwrap();
@@ -12048,6 +12115,8 @@ mod tests {
             context_ready: true,
             sched_off: Default::default(),
             cleanup_quarantined: false,
+            uvm_stopped: false,
+            idle_at: None,
             rc_page: None,
             gr_capture: None,
             gr_capture_incomplete: None,

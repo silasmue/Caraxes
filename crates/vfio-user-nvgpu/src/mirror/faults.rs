@@ -187,13 +187,30 @@ impl Mirror {
         self.has_uvm() && reg.vas_faults(key)
     }
 
-    /// Take host channel `id` of `root` off the card for good, before the RM frees it.
-    pub(super) fn uvm_end(&mut self, root: u64, id: u32) {
+    /// Take host channel `id` of `root` off the card for good.
+    pub(super) fn uvm_stop(&mut self, root: u64, id: u32) {
         if let Some(r) = self.uvm_roots.get_mut(&root) {
             r.open.retain(|o| o.fault.channel != id);
         }
-        self.worker.submit(Job::Space(root, Box::new(move |hm, sv| sv.map_or(Vec::new(), |sv| sv.uvm_end(hm, id)))));
+        self.worker.submit(Job::Space(root, Box::new(move |hm, sv| sv.map_or(Vec::new(), |sv| sv.uvm_stop(hm, id)))));
         self.worker.wait_root(root);
+    }
+
+    /// Whether an access of a channel on `root` waits for its page. Its group does not leave the
+    /// engine before it has one, and the device serves no fault while it waits for that.
+    pub(super) fn uvm_waits(&self, root: u64) -> bool {
+        self.uvm_roots.get(&root).is_some_and(|r| r.session.stats().open > 0)
+    }
+
+    /// Let go of host channel `id` of `root`, before the RM frees it. `stopped`: the guest has
+    /// stopped it ([`Self::uvm_stop`]).
+    pub(super) fn uvm_end(&mut self, root: u64, id: u32, stopped: bool) {
+        if !stopped {
+            self.uvm_stop(root, id);
+        }
+        if let Some(Err(e)) = self.uvm_roots.get(&root).map(|r| r.session.release(id)) {
+            eprintln!("vfio-user-nvgpu: ERROR uvm: channel {id}: {e}");
+        }
     }
 
     /// The context buffers of the freed channel `id`.

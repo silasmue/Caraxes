@@ -2072,9 +2072,9 @@ impl ShadowVas {
         }
     }
 
-    /// Stop channel `id` for good and let go of it, so that the RM can free it. While an access of
-    /// the VA space waits for a page, nothing may fault until the channel is off the card.
-    pub fn uvm_end(&mut self, hm: &std::sync::Mutex<HostMemory>, id: u32) -> Vec<String> {
+    /// Stop channel `id` for good. While an access of the VA space waits for a page, nothing may
+    /// fault until the channel is off the card.
+    pub fn uvm_stop(&mut self, hm: &std::sync::Mutex<HostMemory>, id: u32) -> Vec<String> {
         let (Some(u), Some(own)) = (&mut self.uvm, &mut self.own) else { return Vec::new() };
         let mut notes = Vec::new();
         let t0 = Instant::now();
@@ -2086,7 +2086,7 @@ impl ShadowVas {
                 notes.push(format!("ERROR uvm: channel {id}: {e}; it stops with {open} access(es) waiting [host]"));
             }
         }
-        if let Err(e) = u.session.stop(id).and_then(|()| u.session.release(id)) {
+        if let Err(e) = u.session.stop(id) {
             notes.push(format!("ERROR uvm: channel {id}: {e} [host]"));
         }
         if flood {
