@@ -948,7 +948,7 @@ impl WalkCache {
     }
 
     /// [`Self::va_words`] as text (diagnostic): `PD3[i]=..` down to the dual PD0 entry and
-    /// the PTEs; `?` where the cache holds no copy.
+    /// the PTEs; a question mark where the cache holds no copy.
     pub fn describe_va(&self, va: u64) -> String {
         let w = self.va_words(va);
         let mut out = Vec::new();

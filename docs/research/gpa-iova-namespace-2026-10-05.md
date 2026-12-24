@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de> -->
 # Guest GPA and host IOVA separation
 
 The first Windows run after the host reboot (C170) reported Code 43 before GSP

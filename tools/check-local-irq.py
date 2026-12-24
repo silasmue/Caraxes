@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 """Link the real Caraxes backend with the paired VMM IRQ owner, without a VM."""
 
 import argparse

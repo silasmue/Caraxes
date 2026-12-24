@@ -298,14 +298,15 @@ shell_syntax() {
     return "$rc"
 }
 
-# Check SPDX identifiers: GPL-2.0-only in guest-module/, MIT elsewhere.
+# Check SPDX identifiers: GPL-2.0-only for kernel modules (guest-module/, host-module/ and the
+# timing module of the CUDA suite), MIT elsewhere.
 licence_headers() {
     local rc=0 f want got
     # Files that cannot carry a comment, or must not: the licence texts
     # themselves, single-token data files read by scripts, cargo- and
     # nix-generated lockfiles, a generated cscope index and a kbuild artifact.
     local -A exempt=(
-        [LICENSE]=1 [guest-module/LICENSE]=1
+        [LICENSE]=1 [guest-module/LICENSE]=1 [host-module/LICENSE]=1
         [LICENSES/MIT.txt]=1 [LICENSES/GPL-2.0-only.txt]=1
         [CH_VERSION]=1 [DRIVER_VERSION]=1
         [Cargo.lock]=1 [crates/vhost-user-nvrm/fuzz/Cargo.lock]=1 [flake.lock]=1
@@ -320,6 +321,8 @@ licence_headers() {
         case "$f" in *.png|*.jpg|*.ppm|*.bin|*.img|*.ico) continue ;; esac
         # JSON has no comment syntax.
         case "$f" in *.json) continue ;; esac
+        # Lists of kernel functions that suite.sh hands to the module as they are.
+        case "$f" in tools/cuda-suite/ktimes/*.txt) continue ;; esac
         # Lab captures (caraxes/reference/<chip>/): the checksum list and the
         # machine-written XML and CSV dumps are verified by their sums and
         # must stay byte-identical to what the capture kit wrote.
@@ -329,7 +332,7 @@ licence_headers() {
               | grep -oE '^[[:space:]]*(#|//|/\*|\*|<!--|;)?[[:space:]]*SPDX-License-Identifier: [A-Za-z0-9.+-]*' \
               | head -1 | grep -oE '[A-Za-z0-9.+-]*$')
         if [[ -z $got ]]; then echo "no SPDX-License-Identifier: $f"; rc=1; continue; fi
-        case "$f" in guest-module/*) want=GPL-2.0-only ;; *) want=MIT ;; esac
+        case "$f" in guest-module/*|host-module/*|tools/cuda-suite/ktimes/ktimes.c) want=GPL-2.0-only ;; *) want=MIT ;; esac
         if [[ $got != "$want" ]]; then echo "wrong licence: $f has $got, expected $want"; rc=1; fi
     # The fuzz corpus is binary inputs -- no SPDX header is possible, the
     # way the .png/.bin cases above are skipped for their content.

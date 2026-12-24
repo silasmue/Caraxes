@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! One address on the card per GPU cacheable guest page (`CARAXES_SYSMEM_GPU_CACHE=1`,
 //! docs/vfio/mapping.md §2).
 //!

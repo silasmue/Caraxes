@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 /* ktimes: times of named kernel functions in the calls of one program, as lines in the trace buffer. Diagnosis in a guest. */
 #include <linux/module.h>
