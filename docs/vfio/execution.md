@@ -601,6 +601,7 @@ clock's per-tick work takes the display engine's lock and never D.
   doorbell that submits it waits at most 40 us, and only for 256 KiB or less, then the slice clock
   watches the push's semaphore through a mapping of its own and takes D once it is done. Before, every
   look at a push held D for up to 300 us, and an invalidate of the guest waited for a whole fill.
+  Nobody but the clock looks at such a channel: a doorbell of another one and the held replay leave it alone.
 - What a run touches is checked and reported as ranges, not page by page: one contiguous VRAM
   range is one piece of a CE transfer, and the walk cache, the BAR1 pool and the BAR2 area are
   asked once per range (`fb.rs` `pages_in`).
