@@ -313,6 +313,9 @@ guest's tables. So no other page needs to trap.
      Counted: `... spared (the guest's flush is seen, ...)`. Tests:
      `a_guest_whose_flush_is_seen_is_compared_once_per_bound`,
      `every_doorbell_compares_without_a_seen_flush_or_with_the_ring_behind_bar2`.
+   - Since 2026-12-24 the same holds for a message to the GSP: with the flush seen and none owed, all
+     pages are compared at most once per 10 ms (`Bar2Area::spares_message`). A compare of some 130 pages
+     took 20 us of the 35 us of a message.
    The sets are cached per channel (channel, root, walk and table generations, set-B stamp) and
    the live generation. A set is made again from the live pages, not from the VAS's leaves: the
    walk keeps each 2 MiB unit's FB and guest-RAM span, and only a unit whose span holds a live

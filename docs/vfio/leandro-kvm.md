@@ -12,6 +12,10 @@ windows.
 - **BAR2 flush reads** (module version 3), with the memfd, so for Linux. The guest reads this page after it
   changed page tables, 5.5 times for a 64 MiB block allocated and freed. A read costs about 2 us instead of
   25 to 30.
+- **The GSP queues' registers**, while the queues are linked. For every message to the GSP the driver stores two
+  of them and reads two, each once a trap. The stores are posted, the reads answered from memory. A message takes
+  35 us instead of 141 (median of the 383 messages of an empty CUDA program); `cuInit` went from 25 to 14 ms.
+  Drivers with the 615 transport and later. Not with `CARAXES_RPC_IOEVENTFD=1`.
 - **Not the interrupt tree.** The device offers a window for it, but its page is mapped into the
   guest already, so Cloud Hypervisor refuses the window ("overlaps a mapped area").
 

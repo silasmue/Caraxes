@@ -1169,6 +1169,8 @@ pub struct Bar2Stats {
     /// Doorbells without a compare: the guest's flush is seen and the last compare of the
     /// rung channels' pages is younger than [`DOORBELL_RECHECK`].
     pub doorbells_spared: u64,
+    /// Messages to the GSP without a compare ([`Bar2Area::spares_message`]).
+    pub messages_spared: u64,
     pub doorbell_syncs: u64,
     pub doorbell_compared: u64,
     pub doorbell_dirty: u64,
@@ -1376,6 +1378,8 @@ pub struct Bar2Area {
     /// Reads that look like the RM's flush, and whether the guest used a trapped page for
     /// anything else ([`Self::note_trapped_access`]).
     flush_reads: u32,
+    /// When all live pages were last compared ([`Self::spares_message`]).
+    full_at: Option<Instant>,
     trap_misused: bool,
     /// The drift check's round robin: the last FB page key checked, and when.
     drift_cursor: u64,
@@ -1422,6 +1426,7 @@ impl Bar2Area {
                 })
             }),
             flush_reads: 0,
+            full_at: None,
             trap_misused: false,
             private: Vec::new(),
             drift_cursor: 0,
@@ -1735,6 +1740,16 @@ impl Bar2Area {
         self.flush_reads >= FLUSH_READS
     }
 
+    /// Whether a message to the GSP can go without a sync: the guest's flush is seen and none is
+    /// owed, and all pages were compared within [`DOORBELL_RECHECK`].
+    pub fn spares_message(&mut self) -> bool {
+        let spared = self.flush_is_seen()
+            && !self.flush_pending()
+            && self.full_at.is_some_and(|t| t.elapsed() < DOORBELL_RECHECK);
+        self.stats.messages_spared += u64::from(spared);
+        spared
+    }
+
     /// Count a doorbell the rule spared the compare ([`Bar2Stats::doorbells_spared`]).
     pub fn note_doorbell_spared(&mut self) {
         self.stats.doorbells_spared += 1;
@@ -1788,6 +1803,9 @@ impl Bar2Area {
         self.stats.syncs += 1;
         self.stats.compared += scan.compared as u64;
         let kind = if only.is_some() { "BAR2 table sync" } else { "BAR2 full sync" };
+        if only.is_none() {
+            self.full_at = Some(t0);
+        }
         crate::dlock::work(kind, "scan and write-back".into(), t0.elapsed());
         let t1 = std::time::Instant::now();
         if let Some(root) = root {
@@ -2187,12 +2205,13 @@ impl Bar2Area {
             format!("{} ({} us)", s.by_point[x as usize], s.point_ns[x as usize] / 1000)
         };
         format!(
-            "full syncs by point: {} flush read(s), {} FB flush(es) ({} NV_UFLUSH_FB_FLUSH write(s)), {} MMU invalidate(s), {} GSP queue head(s), {} BAR2 bind(s), {} doorbell(s) with a flush owed, {} by the clock; MMU invalidates: {} table sync(s) of {} live table page(s) ({} us; walks' live lists {} reused, {} listed), {} of them with a flush owed left to the next engine start; channel doorbells: {} set(s) computed (at most {} live page(s), at most {} live table page(s) left to the invalidate), {} checked, {} with nothing observable behind the memfd, {} with memory the device cannot name (all live pages), {} spared (the guest's flush is seen, compared less than 10 ms before), {} partial sync(s) ({} page compare(s), {} dirty page(s), {} us total, {} us max)",
+            "full syncs by point: {} flush read(s), {} FB flush(es) ({} NV_UFLUSH_FB_FLUSH write(s)), {} MMU invalidate(s), {} GSP queue head(s) ({} more spared), {} BAR2 bind(s), {} doorbell(s) with a flush owed, {} by the clock; MMU invalidates: {} table sync(s) of {} live table page(s) ({} us; walks' live lists {} reused, {} listed), {} of them with a flush owed left to the next engine start; channel doorbells: {} set(s) computed (at most {} live page(s), at most {} live table page(s) left to the invalidate), {} checked, {} with nothing observable behind the memfd, {} with memory the device cannot name (all live pages), {} spared (the guest's flush is seen, compared less than 10 ms before), {} partial sync(s) ({} page compare(s), {} dirty page(s), {} us total, {} us max)",
             p(Point::FlushRead),
             p(Point::FbFlush),
             s.fb_flushes,
             p(Point::MmuInvalidate),
             p(Point::GspQueueHead),
+            s.messages_spared,
             p(Point::Bar2Bind),
             p(Point::Doorbell),
             p(Point::Clock),

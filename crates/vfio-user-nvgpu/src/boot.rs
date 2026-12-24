@@ -2498,7 +2498,11 @@ impl BootModel {
                         // An RPC may name memory the guest filled through BAR2, and on a
                         // GSP system the runlist submits are RPCs (bar2area.rs
                         // `Point::GspQueueHead`).
-                        self.flush_point(mem, crate::bar2area::Point::GspQueueHead);
+                        if self.fb.bar2_area_mut().is_some_and(|a| a.spares_message()) {
+                            crate::bar1pool::sync_untracked_paced(&mut self.fb);
+                        } else {
+                            self.flush_point(mem, crate::bar2area::Point::GspQueueHead);
+                        }
                         self.doorbells += 1;
                         self.libos_args_pa = Some(pa);
                         notes.push(format!(
@@ -6415,6 +6419,23 @@ pub(crate) mod tests {
         assert_eq!(vram_u64(&b, x), 0x22);
         assert!(!b.fb.bar2_flush_pending());
         assert_eq!(point(&b, Point::GspQueueHead), 1);
+        // Once the guest's flush is seen, a message soon after a full sync needs none, unless a
+        // flush says there is something.
+        for _ in 1..crate::bar2area::FLUSH_READS {
+            b.bar_access(&mem, 3, 0x1f000, &mut d, false);
+        }
+        b.write32(head, 0, &mem).unwrap();
+        guest.store_word(2, 0, 0x23);
+        b.write32(head, 0, &mem).unwrap();
+        assert_eq!((vram_u64(&b, x), point(&b, Point::GspQueueHead)), (0x22, 2));
+        assert_eq!(b.fb.bar2_area().unwrap().stats().messages_spared, 1);
+        b.bar_access(&mem, 3, 0x1f000, &mut d, false);
+        b.write32(head, 0, &mem).unwrap();
+        assert_eq!((vram_u64(&b, x), point(&b, Point::GspQueueHead)), (0x23, 3));
+        guest.store_word(2, 0, 0x24);
+        std::thread::sleep(crate::bar2area::DOORBELL_RECHECK);
+        b.write32(head, 0, &mem).unwrap();
+        assert_eq!((vram_u64(&b, x), point(&b, Point::GspQueueHead)), (0x24, 4));
         guest.store_word(2, 0, 0x33);
         let v = b.bar2_block;
         b.write32(r.bar2_block, v, &mem).unwrap();
