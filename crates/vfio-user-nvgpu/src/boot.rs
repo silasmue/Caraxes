@@ -1275,6 +1275,18 @@ impl BootModel {
         }
     }
 
+    /// A new GSP-RM hands out empty page directories for BAR1 and BAR2: what the previous
+    /// driver left there points to page tables it has freed. nova-core takes a valid entry as
+    /// its own (Linux 7.4 nova-core/mm/vmm.rs), so its BAR1 mappings after a re-probe would
+    /// go through those.
+    fn clear_bar_roots(&mut self) {
+        for bar in [1, 3] {
+            if let Some(root) = self.bar_root(bar) {
+                self.fb.write(root, &[0; 0x1000]);
+            }
+        }
+    }
+
     /// The work of a flush point (bar2area.rs `Point`: a flush, the MMU invalidate, the GSP
     /// command-queue doorbell, a doorbell or the clock settling an owed flush): the BAR2
     /// memfd sync, then the BAR1 pool's untracked pages. It settles an owed flush.
@@ -2492,6 +2504,7 @@ impl BootModel {
                             }
                             Err(e) => notes.push(format!("wpr meta: {e}")),
                         }
+                        self.clear_bar_roots();
                         notes.extend(self.gsp_started(mem));
                     }
                     Some(BootEvent::CmdQueueDoorbell { libos_args_pa: pa }) => {
@@ -4942,6 +4955,25 @@ pub(crate) mod tests {
         assert_eq!(status(1).0, rpc::EV_GSP_INIT_DONE);
         let _ = std::fs::remove_file(path);
         first
+    }
+
+    /// The page directories of BAR1 and BAR2 are empty once a new GSP has started, whatever the
+    /// previous driver mapped there.
+    #[test]
+    fn a_new_gsp_finds_empty_bar_roots() {
+        let f = crate::fixture::rtx2070();
+        let mut b = BootModel::new(f.chip, crate::fb::FbLayout::plain(1 << 30), f.identity(1 << 30));
+        b.clear_bar_roots(); // no boot yet, no roots
+        b.wpr = Some(WprLayout { non_wpr_heap_offset: 0x3000_0000, ..Default::default() });
+        for root in [0x3000_0000u64, 0x3000_1000] {
+            assert!(b.fb.write(root + 0xFF8, &[0x55; 8]));
+        }
+        b.clear_bar_roots();
+        for root in [0x3000_0000u64, 0x3000_1000] {
+            let mut entry = [0xFF; 8];
+            assert!(b.fb.read(root + 0xFF8, &mut entry));
+            assert_eq!(entry, [0; 8]);
+        }
     }
 
     /// nouveau's order (Linux 7.2.7 r570 path): GSP_SET_SYSTEM_INFO and SET_REGISTRY are

@@ -215,7 +215,7 @@ fn cstr(b: &[u8], off: usize, max: usize) -> String {
 }
 
 /// What the guest computed for its framebuffer, read from `GspFwWprMeta`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct WprLayout {
     pub fb_size: u64,
     pub gsp_fw_rsvd_start: u64,
