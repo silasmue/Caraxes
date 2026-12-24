@@ -2970,7 +2970,8 @@ impl Registry {
 
     /// [`Self::doorbell_except`] for a dispatcher with shadow VA spaces
     /// (docs/research/shadow-fault-race-2026-09-28.md). A `MEM_OP` TLB invalidate that names
-    /// one of the `hold` roots (or every root) stops its channel right after the method;
+    /// one of the `hold` roots (or every root) stops its channel before the next method that is
+    /// not another invalidate;
     /// `on_invalidates` then gets every invalidate run so far (the dispatcher plans the
     /// shadows it names), and only when the worker applied them do the stopped channels
     /// continue: here, or on the slice clock when that takes longer
@@ -3289,8 +3290,8 @@ impl Registry {
 
     /// Execute one pushbuffer segment. Returns the notes and where it stopped: at its end,
     /// at a host semaphore acquire that blocked (the entry is then resumed at that method),
-    /// or right after a `MEM_OP` TLB invalidate of a `hold` root (resumed after it,
-    /// [`Self::doorbell_holding`]).
+    /// or after a `MEM_OP` TLB invalidate of a `hold` root and those that follow it directly
+    /// (resumed after them, [`Self::doorbell_holding`]).
     #[allow(clippy::too_many_arguments)]
     fn segment(
         ch: &mut Channel,
@@ -3316,6 +3317,9 @@ impl Registry {
             .collect();
         let skip_to = ch.resume.take().unwrap_or(0);
         let mut notes = Vec::new();
+        // An invalidate of a held root ran: the push stops before the next method that is not
+        // part of another plain invalidate, so that one shadow update answers them all.
+        let mut held = false;
         let mut i = 0usize;
         while i < w.len() {
             let hdr = w[i];
@@ -3376,6 +3380,10 @@ impl Registry {
             for (pos, a, data) in methods {
                 if pos < skip_to {
                     continue;
+                }
+                if held && !plain_invalidate(&ch.host.mem_op, a, data) {
+                    ch.resume = Some(pos);
+                    return Ok((notes, Stop::HeldAtInvalidate));
                 }
                 ch.methods_done += 1;
                 let invalidates_before = ch.tlb_invalidates.len();
@@ -3506,19 +3514,19 @@ impl Registry {
                 // A TLB invalidate of a held shadow root (nvidia-uvm's page-table update
                 // of a CUDA VA space ends in one): the rest of the push, above all the
                 // semaphore release UVM waits for, runs only after the dispatcher applied
-                // the shadow ([`Self::doorbell_holding`]). Resumed after this method.
-                if a < 0x100
+                // the shadow ([`Self::doorbell_holding`]). Resumed after the invalidates.
+                held |= a < 0x100
                     && ch.tlb_invalidates.len() > invalidates_before
                     && hold.is_some_and(|h| {
                         ch.tlb_invalidates[invalidates_before..]
                             .iter()
                             .any(|pdb| crate::untrapped::memop_holds(*pdb, h))
-                    })
-                {
-                    ch.resume = Some(pos + 1);
-                    return Ok((notes, Stop::HeldAtInvalidate));
-                }
+                    });
             }
+        }
+        if held {
+            ch.resume = Some(w.len());
+            return Ok((notes, Stop::HeldAtInvalidate));
         }
         Ok((notes, Stop::End))
     }
@@ -4928,7 +4936,7 @@ enum Stop {
     End,
     /// At a host semaphore acquire not yet satisfied (resumed at that method).
     Blocked,
-    /// Right after a `MEM_OP` TLB invalidate of a held shadow root (resumed after it,
+    /// After the `MEM_OP` TLB invalidates of a held shadow root (resumed after them,
     /// [`Registry::doorbell_holding`]), or after a fault operation ([`Registry::fault_stops`]).
     HeldAtInvalidate,
 }
@@ -4940,6 +4948,17 @@ pub type OnInvalidates<'a> =
     dyn FnMut(&Registry, &mut GpuMem, &[Option<Target>]) -> (Vec<String>, Option<ShadowWait>) + 'a;
 /// The shadow worker's jobs a stopped channel waits for.
 pub type ShadowWait = std::sync::Arc<crate::invgate::Waiter>;
+
+/// Whether host method `a` belongs to a TLB invalidate that asks for nothing else: the operands
+/// `MEM_OP_A` to `C`, or a `MEM_OP_D` that invalidates and replays or cancels no fault.
+fn plain_invalidate(operands: &[u32; 3], a: u32, data: u32) -> bool {
+    let [x, y, z] = *operands;
+    match a {
+        0x28 | 0x2C | 0x30 => true,
+        0x34 => matches!(data >> 27, 9 | 0xA) && crate::uvm::fault_op(x, y, z, data).is_none(),
+        _ => false,
+    }
+}
 
 /// The notes one pushbuffer segment leaves: a segment may hold two million methods.
 const MAX_SEGMENT_NOTES: usize = 4096;
@@ -5537,6 +5556,38 @@ mod tests {
         assert_eq!((sys.read_u32(0x4000_1000), sys.read_u32(0x4000_1010)), (Some(1), Some(2)));
         assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 1);
         assert!(reg.blocked_software_channels().is_empty());
+    }
+
+    /// Invalidates that follow each other directly are answered by one shadow update, before
+    /// anything after them runs: a release, a membar, or the end of the push.
+    #[test]
+    fn held_invalidates_in_a_row_stop_a_push_once() {
+        let (a, all) = (Some(Target::Fb(0x1_0000)), None);
+        let row = || [memop_invalidate(Some(0x1_0000)), memop_invalidate(None), memop_invalidate(Some(0x1_0000))].concat();
+        for (tag, then) in [("release", vec![]), ("membar", inc(0, 0x28, &[0, 0, 0, 5 << 27])), ("end", vec![])] {
+            let mut pb = row();
+            pb.extend(then);
+            if tag != "end" {
+                pb.extend(release(0x1000_9000, 1));
+            }
+            let (seen, notes, fb, sys, reg) = doorbell_seen(&format!("memop-row-{tag}"), &pb, Some([0x1_0000u64].into()));
+            assert_eq!(seen, vec![(vec![a, all, a], Some(0), Some(0), 0)], "{tag}");
+            assert_eq!(notes.matches("stopped after a TLB invalidate").count(), 1, "{notes}");
+            assert_eq!(sys.read_u32(0x4000_1000), Some(u32::from(tag != "end")), "{tag}");
+            assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 1);
+            assert!(reg.blocked_software_channels().is_empty());
+        }
+    }
+
+    /// A replay in the row is no plain invalidate: it runs after the shadow update.
+    #[test]
+    fn a_replay_after_a_held_invalidate_waits_for_the_shadow() {
+        let mut pb = memop_invalidate(Some(0x1_0000));
+        // MEM_OP_C REPLAY 4:2 START, no page directory named.
+        pb.extend(inc(0, 0x28, &[0, 0, 1 << 2 | 1, 9 << 27]));
+        let (seen, _, _, _, reg) = doorbell_seen("memop-replay", &pb, Some([0x1_0000u64].into()));
+        assert_eq!(seen, vec![(vec![Some(Target::Fb(0x1_0000))], Some(0), Some(0), 0)]);
+        assert_eq!(reg.fault_ops.len(), 1);
     }
 
     /// A physical FB-to-FB copy of `len` bytes from `src` to `dst` (CeState only).
