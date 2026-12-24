@@ -5199,7 +5199,7 @@ pub(crate) mod tests {
         use std::io::Write;
         const RUN: &str = "../../caraxes/runs/guest-driver-2026-09-24/615.71.09/unlinked";
         let read = |f: &str| std::fs::read(format!("{RUN}/{f}")).unwrap();
-        let path = std::env::temp_dir().join(format!("nvgpu-boot615-{tag}-{}", std::process::id()));
+        let path = crate::msgq::tests::own_path(&format!("nvgpu-boot615-{tag}"));
         let mut f = std::fs::File::options()
             .read(true)
             .write(true)

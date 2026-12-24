@@ -948,10 +948,18 @@ pub(crate) mod tests {
     use std::fs::File;
     use std::io::Write;
 
+    /// A path of its own for every call. Two tests on one path take each other's pages away: the
+    /// second `truncate` ends the first one's mapping (SIGBUS, or zeros where its data was).
+    pub(crate) fn own_path(name: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("{name}-{}-{n}", std::process::id()))
+    }
+
     /// A guest-memory stand-in: one file mapped at `base`, page table for a
     /// 0x81000-byte queue buffer whose pages follow the table contiguously.
     pub(crate) fn queue_fixture(tag: &str) -> (GuestMemory, Vec<u64>, u64, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("nvgpu-msgq-{tag}-{}", std::process::id()));
+        let path = own_path(&format!("nvgpu-msgq-{tag}"));
         let mut f = File::options()
             .read(true)
             .write(true)

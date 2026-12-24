@@ -274,7 +274,7 @@ fn dma_channel_initial_offset_does_not_apply_to_cursor_pio() {
 }
 
 fn tempfile_4k() -> std::fs::File {
-    let path = std::env::temp_dir().join(format!("caraxes-disp-{}", std::process::id()));
+    let path = crate::msgq::tests::own_path("caraxes-disp");
     let f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -825,7 +825,11 @@ fn scan_line_never_runs_ahead_of_the_exact_display_page() {
             disp.write32(en, engine::LAST_DATA, &mem, &mut fb).unwrap();
         }
         assert_eq!(disp.eng().irq().dispatch(), 0);
-        // The head's last tick lies two and a half periods back: the clock is late.
+        // The head's last tick lies two and a half periods back: the clock is late. The clock
+        // starts with the process and must have come that far.
+        while engine::now_ns() < 50_000_000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         {
             let mut e = disp.eng();
             let period = e.heads[0].period_ns;

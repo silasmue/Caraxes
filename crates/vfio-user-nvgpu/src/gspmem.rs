@@ -993,7 +993,7 @@ mod tests {
     use super::*;
 
     fn guest(tag: &str) -> (GuestMemory, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("nvgpu-gspmem-{tag}-{}", std::process::id()));
+        let path = crate::msgq::tests::own_path(&format!("nvgpu-gspmem-{tag}"));
         let f = std::fs::File::options()
             .read(true)
             .write(true)

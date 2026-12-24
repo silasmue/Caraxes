@@ -737,7 +737,7 @@ mod tests {
         let mut data = window[0x6FD64..0x6FD64 + 0x420].to_vec();
         data[0x390 + 0x2C..][..4].copy_from_slice(&cmd.to_le_bytes());
         data[0x3E0 + 0x20..][..4].copy_from_slice(&frts_4k.to_le_bytes());
-        let path = std::env::temp_dir().join(format!("nvgpu-fwsec-{tag}-{}", std::process::id()));
+        let path = crate::msgq::tests::own_path(&format!("nvgpu-fwsec-{tag}"));
         let mut f = std::fs::File::options()
             .read(true)
             .write(true)

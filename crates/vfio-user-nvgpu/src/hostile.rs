@@ -127,7 +127,7 @@ pub(crate) fn beside(mut write: impl FnMut() + Send, device: impl FnOnce()) {
 
 /// A file of `size` bytes with no name, as the VMM's guest RAM.
 pub(crate) fn ram_file(tag: &str, size: u64) -> std::fs::File {
-    let path = std::env::temp_dir().join(format!("nvgpu-hostile-{tag}-{}", std::process::id()));
+    let path = crate::msgq::tests::own_path(&format!("nvgpu-hostile-{tag}"));
     let f = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     f.set_len(size).unwrap();
