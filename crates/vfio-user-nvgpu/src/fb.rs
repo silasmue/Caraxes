@@ -1497,6 +1497,8 @@ pub struct FakeFb {
     /// the comptag safety check (execution.md §7): every vidmem PTE must be kind 0x06/0x00
     /// with comptagline 0 before any mirrored execution. `(kind, comptagline) -> count`.
     pte_kinds: RefCell<std::collections::BTreeMap<(u8, u32), u64>>,
+    /// The same per kind alone, complete: the map above stops at 64 different lines.
+    pte_kind_totals: RefCell<std::collections::BTreeMap<u8, u64>>,
     /// The cached walk of every guest root the shadow mirrors (ptcache.rs), keyed by the
     /// root's FB address (a sysmem root with bit 63): a guest write to one of its table
     /// pages marks that page dirty, and the next update re-reads only the dirty pages.
@@ -1580,6 +1582,7 @@ impl FakeFb {
             bounds: None,
             outside: Outside::default(),
             pte_kinds: RefCell::new(std::collections::BTreeMap::new()),
+            pte_kind_totals: RefCell::default(),
             walks: RefCell::new(std::collections::BTreeMap::new()),
             uncompared: RefCell::default(),
             live_tables: RefCell::default(),
@@ -2422,6 +2425,7 @@ impl FakeFb {
             return; // not a valid vidmem PTE
         }
         let key = ((pte >> 56) as u8, ((pte >> 36) & 0xF_FFFF) as u32);
+        *self.pte_kind_totals.borrow_mut().entry(key.0).or_insert(0) += 1;
         let mut m = self.pte_kinds.borrow_mut();
         if m.len() < 64 || m.contains_key(&key) {
             *m.entry(key).or_insert(0) += 1;
@@ -2436,6 +2440,11 @@ impl FakeFb {
             .iter()
             .map(|(&(k, c), &n)| (k, c, n))
             .collect()
+    }
+
+    /// The vidmem PTEs walked per kind.
+    pub fn pte_kind_totals(&self) -> Vec<(u8, u64)> {
+        self.pte_kind_totals.borrow().iter().map(|(&k, &n)| (k, n)).collect()
     }
 
     /// Put a write filter in front of the store (dma-routes.md §4; none today).

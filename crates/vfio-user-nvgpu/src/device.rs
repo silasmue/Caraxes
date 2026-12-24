@@ -2775,7 +2775,8 @@ impl Device {
                 // (compression.rs).
                 let view = crate::compression::GuestView::of(b.layout(), b.chip().data());
                 s.push_str(&format!(
-                    "vidmem PTE kinds walked (kind:comptagline x count): {}{}\n",
+                    "vidmem PTEs walked per kind: {}\nvidmem PTE kinds walked (kind:comptagline x count, the first 64): {}{}\n",
+                    b.fb.pte_kind_totals().iter().map(|(k, n)| format!("{k:#04x} x{n}")).collect::<Vec<_>>().join(", "),
                     kinds
                         .iter()
                         .map(|(k, c, n)| format!("{k:#04x}:{c:#x}x{n}"))
