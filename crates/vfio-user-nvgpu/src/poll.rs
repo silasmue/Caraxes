@@ -134,11 +134,6 @@ impl Wait {
         }
     }
 
-    /// How long ago the last event was.
-    fn rest(&self) -> Option<Duration> {
-        self.last_event.map(|t| t.elapsed())
-    }
-
     /// `epoll_wait` returned events at `at`.
     pub fn saw_events(&mut self, at: Instant) {
         self.last_event = Some(at);
@@ -735,7 +730,7 @@ impl Reactor {
                     }
                 }
                 // A hook with short waits needs its thread soon after each, also on a busy host.
-                if hook.as_ref().is_some_and(|h| h.short_block(Duration::ZERO).is_some()) {
+                if hook.as_ref().is_some_and(|h| h.short_blocks()) {
                     if let Err(e) = wake_promptly(SHORT_SLICE) {
                         eprintln!("vfio-user-nvgpu: doorbell {name}: no short time slice: {e}");
                     }
@@ -757,8 +752,12 @@ pub trait Hook: Send {
     fn poll(&mut self, blocked: bool) -> bool;
     /// The longest blocking wait in milliseconds while the hook runs.
     fn max_block_ms(&self) -> i32;
-    /// The blocking wait `rest` after the last event, when it must be shorter than that.
-    fn short_block(&self, _rest: Duration) -> Option<Duration> {
+    /// Whether it ever needs a shorter one, down to some microseconds.
+    fn short_blocks(&self) -> bool {
+        false
+    }
+    /// The next blocking wait, when it must be shorter.
+    fn short_block(&self) -> Option<Duration> {
         None
     }
     /// The word a guest's store changes, and its idle value: a spinning reactor that found
@@ -806,7 +805,7 @@ where
             bump(&st.blocking_waits, 1);
             if let Some(h) = hook.as_ref() {
                 timeout = h.max_block_ms().max(1);
-                short = wait.rest().and_then(|r| h.short_block(r));
+                short = h.short_block();
             }
         }
         let (fd, at, len) = (ep.as_raw_fd(), events.as_mut_ptr(), events.len() as i32);

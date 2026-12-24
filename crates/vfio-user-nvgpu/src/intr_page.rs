@@ -1768,6 +1768,8 @@ pub struct PageHook {
     flush: Option<Arc<crate::bar2area::DeferredFlush>>,
     iterations: u32,
     last_tick: Instant,
+    /// The last doorbell taken from the usermode page.
+    rung: Option<Instant>,
 }
 
 impl PageHook {
@@ -1795,6 +1797,7 @@ impl PageHook {
                 flush: None,
                 iterations: 0,
                 last_tick: Instant::now(),
+                rung: None,
             },
             writer,
         ))
@@ -1891,7 +1894,10 @@ impl crate::poll::Hook for PageHook {
             work |= crate::inv_page::poll(p, d.as_ref(), woken);
         }
         if let Some((p, d)) = &self.um {
-            work |= crate::um_page::poll(p, d.as_ref());
+            if crate::um_page::poll(p, d.as_ref()) {
+                self.rung = Some(Instant::now());
+                work = true;
+            }
         }
         if let Some((p, d)) = &self.kicks {
             // The driver locks the device before sampling any guest PUT. Relaxed, only for
@@ -1924,9 +1930,13 @@ impl crate::poll::Hook for PageHook {
         }
     }
 
-    fn short_block(&self, rest: Duration) -> Option<Duration> {
-        let shared = self.um.is_some() && rest < crate::um_page::STAY_NEAR;
-        shared.then_some(crate::um_page::NEAR)
+    fn short_blocks(&self) -> bool {
+        self.um.is_some()
+    }
+
+    fn short_block(&self) -> Option<Duration> {
+        let near = self.rung.is_some_and(|t| t.elapsed() < crate::um_page::STAY_NEAR);
+        near.then_some(crate::um_page::NEAR)
     }
 
     fn watched(&self) -> Option<(&AtomicU32, u32)> {
@@ -2822,19 +2832,24 @@ mod tests {
         assert_eq!(shared.direct_scans.load(Ordering::Relaxed), 4 * ROUNDS);
     }
 
-    /// With the doorbell in memory nothing wakes the reactor: it stays near for a while.
+    /// With the doorbell in memory nothing wakes the reactor: it stays near for a while after
+    /// one, and after nothing else.
     #[test]
-    fn a_reactor_with_the_doorbell_page_sleeps_briefly_after_work() {
+    fn a_reactor_with_the_doorbell_page_sleeps_briefly_after_a_doorbell() {
         use crate::poll::Hook;
         use crate::um_page::{Layout, UmPage, NEAR, STAY_NEAR};
         let (p, _shared, _msi, _wake) = page(Config::default());
         let hook = PageHook::new(p.clone()).unwrap().0;
-        assert_eq!(hook.short_block(Duration::ZERO), None);
+        assert!(!hook.short_blocks());
         let layout = Layout::of(&crate::fixture::rtx2070().chip.data().registers).unwrap();
         let um = UmPage::create(&p, layout, Instant::now()).unwrap();
-        let hook = hook.with_usermode(um, Arc::new(|_| 0));
-        assert_eq!(hook.short_block(Duration::from_millis(3)), Some(NEAR));
-        assert_eq!(hook.short_block(STAY_NEAR), None);
+        let mut hook = hook.with_usermode(um, Arc::new(|_| 0));
+        assert!(hook.short_blocks());
+        assert_eq!(hook.short_block(), None);
+        hook.rung = Some(Instant::now());
+        assert_eq!(hook.short_block(), Some(NEAR));
+        hook.rung = Instant::now().checked_sub(STAY_NEAR);
+        assert_eq!(hook.short_block(), None);
     }
 
     /// The relaxed wait (`CARAXES_CLOCK_KICKS=1`): long only while the display clock paces
