@@ -6527,6 +6527,13 @@ impl Mirror {
         Some(vector)
     }
 
+    /// A push of the guest's nvidia-uvm runs, and most end in an invalidate.
+    pub fn expect_invalidate(&mut self) {
+        if self.has_uvm() {
+            self.worker.nudge();
+        }
+    }
+
     /// Whether the registry's channel `chid` is one the mirror takes: a child of a
     /// guest TSG whose VA space has a known root inside the reservation.
     pub fn eligible(&self, reg: &Registry, chid: u32) -> Result<(u64, (u32, u32)), String> {
@@ -8939,6 +8946,8 @@ enum Job {
     /// A ZCULL lease request for a host GR context on root's shadow VAS (zcull.rs), in
     /// order with root's plans: the worker knows what the shadow maps.
     Zcull(u64, crate::zcull::Op),
+    /// Nothing: a plan follows shortly, and waking takes as long as applying it.
+    Nudge,
 }
 
 /// A host RM call the worker runs ([`Job::Call`]): its trace lines.
@@ -8954,6 +8963,7 @@ impl Job {
             Job::Create(r, _) | Job::Free(r) | Job::Coverage(r, _, _, _) | Job::Call(r, _, _)
             | Job::Zcull(r, _) | Job::Space(r, _) => *r,
             Job::Apply(plan, _) => plan.root,
+            Job::Nudge => 0,
         }
     }
 }
@@ -9064,6 +9074,8 @@ struct ShadowWorker {
     /// the cached walks ([`Ghost`]); the ones below the oldest job in flight are dropped at
     /// the next submit (a root's jobs may finish before older jobs of other roots).
     ghosts: std::collections::VecDeque<(u64, u64, Ghost)>,
+    /// The last [`Self::nudge`].
+    nudged: Instant,
 }
 
 impl ShadowWorker {
@@ -9080,6 +9092,8 @@ impl ShadowWorker {
         let thread = std::thread::Builder::new()
             .name("shadow-worker".into())
             .spawn(move || {
+                // Someone usually waits for it.
+                let _ = crate::poll::wake_promptly(std::time::Duration::from_micros(100));
                 let mut spaces: BTreeMap<u64, crate::shadow::ShadowVas> = BTreeMap::new();
                 // Shadow VASes being torn down, a bounded step at a time whenever no job
                 // waits: a teardown never delays a plan (the doorbell barrier waits only
@@ -9152,9 +9166,14 @@ impl ShadowWorker {
                         }
                         continue;
                     };
+                    if matches!(job, Job::Nudge) {
+                        worked = Instant::now();
+                        continue;
+                    }
                     // A VM that keeps the host driver busy waits here (limits.rs).
                     crate::limits::host_time().pause();
                     let lines: Vec<String> = match job {
+                        Job::Nudge => continue,
                         Job::Create(root, sv) => {
                             spaces.insert(root, *sv);
                             Vec::new()
@@ -9257,6 +9276,18 @@ impl ShadowWorker {
             notes,
             thread,
             ghosts: Default::default(),
+            nudged: Instant::now(),
+        }
+    }
+
+    /// Have the thread awake for a plan that follows shortly.
+    fn nudge(&mut self) {
+        if self.nudged.elapsed() < crate::invgate::SPIN / 2 {
+            return;
+        }
+        self.nudged = Instant::now();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send((0, Job::Nudge));
         }
     }
 

@@ -2379,6 +2379,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     let uvm_faults = uvm.clone().map(|m| {
         let (d, stop) = (device.clone(), soak_stop.clone());
         std::thread::Builder::new().name("uvm-faults".into()).spawn(move || {
+            let _ = vfio_user_nvgpu::poll::wake_promptly(std::time::Duration::from_micros(100));
             let mut again = None;
             while !stop.load(std::sync::atomic::Ordering::Acquire) {
                 let woken = m.wait(again.unwrap_or(std::time::Duration::from_secs(1))).then(std::time::Instant::now);
@@ -2386,7 +2387,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 // the rings of a repair follow each other closely.
                 let mut dev = None;
                 while let Some(t) = woken.filter(|_| m.waiting()) {
-                    dev = vfio_user_nvgpu::dlock::try_lock(&d, "page faults");
+                    if !vfio_user_nvgpu::um_page::RINGING.load(std::sync::atomic::Ordering::Acquire) {
+                        dev = vfio_user_nvgpu::dlock::try_lock(&d, "page faults");
+                    }
                     if dev.is_some() || t.elapsed() > vfio_user_nvgpu::uvmhost::TAKEN {
                         break;
                     }

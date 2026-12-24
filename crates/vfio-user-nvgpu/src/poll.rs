@@ -388,6 +388,29 @@ pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Keep the other threads of this process off `cpu`, which the calling thread is pinned to and
+/// does not leave: one that is woken there waits for a tick or longer. New threads take the
+/// mask of the one that starts them.
+fn leave_cpu(cpu: usize) -> std::io::Result<usize> {
+    // SAFETY: as in `allowed_cpus`.
+    let me = unsafe { libc::gettid() };
+    let mut moved = 0;
+    for t in std::fs::read_dir("/proc/self/task")? {
+        let Some(tid) = t?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()).filter(|t| *t != me) else { continue };
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: a zeroed cpu_set_t is a valid empty set, and `cpu` came out of one.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(tid, size, &mut set) < 0 || libc::CPU_COUNT(&set) < 2 {
+                continue; // it is gone, or pinned itself
+            }
+            libc::CPU_CLR(cpu, &mut set);
+            moved += usize::from(libc::sched_setaffinity(tid, size, &set) == 0);
+        }
+    }
+    Ok(moved)
+}
+
 /// Let the calling thread run soon after its timer expires on a busy host, without a
 /// privilege: no timer slack (50 us by default), and a scheduler time slice of `slice`. The
 /// fair scheduler (EEVDF, Linux 6.12) runs the thread with the earliest deadline, and a
@@ -566,9 +589,10 @@ fn auto_pin(candidates: &[usize], socket: Option<&Path>) -> Result<usize, String
     let busy = vcpus.as_ref().map(|v| v.1.clone()).unwrap_or_default();
     let cpu = choose_cpu(candidates, &busy, &idle).ok_or("no candidate core")?;
     pin_current_thread(cpu).map_err(|e| format!("sched_setaffinity CPU {cpu}: {e}"))?;
+    let left = leave_cpu(cpu).map_err(|e| format!("the other threads stay on CPU {cpu}: {e}"))?;
     let idle_of = idle.iter().find(|x| x.0 == cpu).map_or(0.0, |x| x.1);
     eprintln!(
-        "vfio-user-nvgpu: doorbell poll: reader pinned to CPU {cpu} (auto: {:.0} % idle over 1 s; not CPU 0; VMM vCPU threads {})",
+        "vfio-user-nvgpu: doorbell poll: reader pinned to CPU {cpu}, {left} other thread(s) off it (auto: {:.0} % idle over 1 s; not CPU 0; VMM vCPU threads {})",
         idle_of * 100.0,
         match &vcpus {
             Some((pid, c)) => format!("of pid {pid} on CPU(s) {c:?} at the sample, avoided"),

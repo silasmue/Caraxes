@@ -479,6 +479,10 @@ impl Ask {
     }
 }
 
+/// Whether a doorbell the guest wrote is being served: the thread for page faults does not go
+/// before it (main.rs).
+pub static RINGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Returns the number of channels rung.
 pub type Driver = dyn Fn(Ask) -> usize + Send + Sync;
 
@@ -488,7 +492,9 @@ pub type Driver = dyn Fn(Ask) -> usize + Send + Sync;
 pub fn poll(page: &UmPage, driver: &dyn Fn(Ask) -> usize) -> bool {
     let now = Instant::now();
     if let Some(v) = page.take_doorbell() {
+        RINGING.store(true, Ordering::Release);
         let rung = driver(Ask::Ring(v)) as u64;
+        RINGING.store(false, Ordering::Release);
         let done = Instant::now();
         let us = done.saturating_duration_since(now).as_micros() as u64;
         let s = &page.stats;
