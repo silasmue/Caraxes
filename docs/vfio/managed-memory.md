@@ -56,6 +56,16 @@ guest out of memory at 6 GiB of RAM and passed at 9 GiB.
   read a line at a time, one update of the tables for invalidates in a row.
 - The first round of a program is slower.
 
+Where a pass of the second row goes (213 ms with time marks in the device, 171 without; mean of 11 passes with
+1,061 replays, 849 invalidates and 2,279 copies each):
+
+| | |
+|---|---|
+| copies between RAM and card, 260 MB | 52 ms, 33 of it in pieces above 256 KiB at 10 GB/s |
+| the device's software: rings, copy commands, invalidates, tables | 69 ms |
+| the guest's fault handler | about 45 ms |
+| the card between a replay and the next fault, and the report of it | about 40 ms |
+
 **Start and end of a CUDA program** (`bench-cu init`, median of 50, in turn with native):
 
 | | guest | natively |

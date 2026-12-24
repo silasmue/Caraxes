@@ -43,4 +43,5 @@ six runs), host load 1.3 to 2.8, no new host Xid. Medians. The programs are in
   second were handed on at once. Both are fixed; the other rows were not measured again.
 - Allocating and freeing without a pause (512 MiB per round) is as fast as natively: 8.5 and 10.4 ms per round,
   natively 8.2 and 10.3. Both wait for the card to clear what was freed.
-- Missing: Windows.
+- `7517db42` passed the gate on Linux, nouveau with NVK and nova, with the trapped doorbell and with the doorbell
+  page. Missing: Windows.
