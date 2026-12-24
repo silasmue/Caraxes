@@ -195,25 +195,26 @@ def where():
     m = Managed(n)
     m.cpu[:] = 1
 
-    def rate(a):
-        best = 1e9
-        for _ in range(12):
+    def rate(a):  # the desktop shares the card: long enough to find it alone
+        n, best, end = 0, 1e9, time.perf_counter() + 0.3
+        while time.perf_counter() < end:
             t = time.perf_counter()
             a += 1
             sync()
             best = min(best, time.perf_counter() - t)
-        return 2 * a.nbytes / best / 1e9
+            n += 1
+        return 2 * a.nbytes / best / 1e9, n
 
-    plain = rate(base)
+    plain, _ = rate(base)
     free = rt.memGetInfo()[0]
     m.gpu += 1  # by faults
     sync()
     taken = (free - rt.memGetInfo()[0]) >> 20
-    faults = rate(m.gpu)
-    check("managed", m.cpu, 14)  # moves it back to the CPU
+    faults, n = rate(m.gpu)
+    check("managed", m.cpu, 2 + n)  # moves it back to the CPU
     rt.memPrefetchAsync(m.ptr, m.bytes, 0, 0)
     sync()
-    fetched = rate(m.gpu)
+    fetched, _ = rate(m.gpu)
     print(f"where: cudaMalloc {plain:.0f} GB/s, managed after faults {faults:.0f}, after a prefetch {fetched:.0f}; "
           f"{taken} MiB of the card's memory taken for {m.bytes >> 20} MiB")
     if min(faults, fetched) < 0.9 * plain or taken < 0.9 * (m.bytes >> 20):
