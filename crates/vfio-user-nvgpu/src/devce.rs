@@ -182,6 +182,8 @@ struct Running {
     since: Instant,
     /// The guest channel it is for, and the FB ranges it writes.
     chid: u32,
+    /// That channel is gone, nobody asks for the push.
+    gone: bool,
     ranges: Vec<(u64, u64)>,
 }
 
@@ -191,9 +193,17 @@ impl Pushes {
         self.running.as_ref().is_some_and(|r| r.seq == seq)
     }
 
-    /// The channel of push `seq` has looked, or is gone.
+    /// The channel of push `seq` has looked.
     fn asked(&mut self, seq: u32) {
         self.unasked.retain(|u| u.0 != seq);
+    }
+
+    /// The channel of push `seq` is gone.
+    fn gone(&mut self, seq: u32) {
+        self.asked(seq);
+        if let Some(r) = self.running.as_mut().filter(|r| r.seq == seq) {
+            r.gone = true;
+        }
     }
 
     fn report_forgotten(&mut self) {
@@ -244,7 +254,7 @@ pub trait Engine {
         self.start(fb, seq, ops)?;
         let p = self.pushes();
         p.last = seq;
-        p.running = Some(Running { seq, since: Instant::now(), chid, ranges });
+        p.running = Some(Running { seq, since: Instant::now(), chid, gone: false, ranges });
         Ok(seq)
     }
 
@@ -265,7 +275,9 @@ pub trait Engine {
         if done {
             p.done = seq;
             p.busy += r.since.elapsed();
-            p.unasked.push((seq, r.chid, Instant::now()));
+            if !r.gone {
+                p.unasked.push((seq, r.chid, Instant::now()));
+            }
             p.report_forgotten();
         } else {
             let why = self.stuck(fb, seq);
@@ -294,8 +306,10 @@ pub trait Engine {
         while self.pushes().runs(seq) && !semaphore_at(seq) && t.elapsed() < TIMEOUT {
             std::thread::sleep(Duration::from_micros(20));
         }
-        self.pushes().asked(seq);
-        eprintln!("vfio-user-nvgpu: device CE: the channel of push {seq} was freed before it looked at the end, {} us waited", t.elapsed().as_micros());
+        self.pushes().gone(seq);
+        if t.elapsed() > Duration::from_millis(10) {
+            eprintln!("vfio-user-nvgpu: device CE: the channel of push {seq} was freed while it ran, {} us waited", t.elapsed().as_micros());
+        }
     }
 }
 
