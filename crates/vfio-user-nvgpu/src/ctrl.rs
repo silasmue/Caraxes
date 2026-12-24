@@ -1100,6 +1100,7 @@ impl Dispatcher {
                     text: text.clone(),
                 });
                 self.dstate.rc.record(Some(event.chid), xid, text.clone());
+                crate::guest_log!("{text}");
                 self.dstate.rc.held.remove(&event.chid);
                 notes.push(format!("{text}; completion withheld, guest RC queued"));
             } else if event.nonstall {

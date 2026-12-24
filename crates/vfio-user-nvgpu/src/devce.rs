@@ -18,7 +18,8 @@
 //! [`INLINE`]. For any other the `ce-slices` clock of main.rs watches the push's semaphore
 //! ([`wait_done`]) without the device lock and then continues the channel through the held
 //! replay, so the guest's invalidates and doorbells do not wait for a fill. A push not done in
-//! [`TIMEOUT`] disables the engine for good: the transfer is redone on the CPU.
+//! [`TIMEOUT`] disables the engine for good: the transfer is redone on the CPU. A push ends with
+//! its semaphore ([`Pushes`]), not with a look of the channel it is for: that channel may be gone.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -124,13 +125,18 @@ fn running() -> std::sync::MutexGuard<'static, Option<(Page, u32)>> {
 /// [`LOOK`]. The pauses grow with the wait, so the end is seen within a sixteenth of it.
 pub fn wait_done(other: impl Fn() -> bool) {
     // The lock is held for one read only: `DeviceCe::free` unmaps the page under it.
-    wait_for(other, || {
-        running().as_ref().is_none_or(|(page, seq)| {
-            let mut now = [0u8; 4];
-            page.read(page.offset, &mut now);
-            u32::from_le_bytes(now) == *seq
-        })
-    })
+    wait_for(other, || running().as_ref().is_none_or(|(page, seq)| semaphore(page) == *seq))
+}
+
+fn semaphore(page: &Page) -> u32 {
+    let mut now = [0u8; 4];
+    page.read(page.offset, &mut now);
+    u32::from_le_bytes(now)
+}
+
+/// Whether the semaphore says push `seq` is done, or nothing can be read.
+fn semaphore_at(seq: u32) -> bool {
+    running().as_ref().is_none_or(|(page, _)| semaphore(page) == seq)
 }
 
 fn wait_for(other: impl Fn() -> bool, done: impl Fn() -> bool) {
@@ -157,18 +163,139 @@ pub enum Poll {
     Failed(String),
 }
 
-/// A host engine that runs device-CE pushes ([`DeviceCe`]; a test double in the tests).
+/// The push on the engine, and the last one that is done.
+#[derive(Default)]
+pub struct Pushes {
+    last: u32,
+    done: u32,
+    running: Option<Running>,
+    /// Done, and its channel has not looked yet: the push, the channel, since when.
+    unasked: Vec<(u32, u32, Instant)>,
+    busy: Duration,
+}
+
+/// A channel that exists and may run looks at its push every millisecond.
+const FORGOTTEN: Duration = Duration::from_millis(500);
+
+struct Running {
+    seq: u32,
+    since: Instant,
+    /// The guest channel it is for, and the FB ranges it writes.
+    chid: u32,
+    ranges: Vec<(u64, u64)>,
+}
+
+impl Pushes {
+    /// Whether push `seq` still runs, as far as anybody has looked.
+    fn runs(&self, seq: u32) -> bool {
+        self.running.as_ref().is_some_and(|r| r.seq == seq)
+    }
+
+    /// The channel of push `seq` has looked, or is gone.
+    fn asked(&mut self, seq: u32) {
+        self.unasked.retain(|u| u.0 != seq);
+    }
+
+    fn report_forgotten(&mut self) {
+        self.unasked.retain(|&(seq, chid, since)| {
+            let young = since.elapsed() < FORGOTTEN;
+            if !young {
+                eprintln!("vfio-user-nvgpu: device CE: push {seq} is done, but chid {chid} has not asked for {} ms", since.elapsed().as_millis());
+            }
+            young
+        });
+    }
+}
+
+/// A host engine that runs device-CE pushes ([`DeviceCe`]; a test double in the tests). One push
+/// at a time; whoever looks next ends it once it is done.
 pub trait Engine {
     fn window(&self) -> Window;
-    /// Submit `ops`; the push's sequence number. Refused while another push runs, after a
-    /// failure, or once freed.
-    fn submit(&mut self, fb: &mut FakeFb, ops: &[Op]) -> Result<u32, String>;
-    fn poll(&mut self, fb: &mut FakeFb, seq: u32) -> Poll;
+    fn pushes(&mut self) -> &mut Pushes;
+    /// Hand push `seq` with `ops` to the engine.
+    fn start(&mut self, fb: &mut FakeFb, seq: u32, ops: &[Op]) -> Result<(), String>;
+    /// Whether the engine has done push `seq`, the running one.
+    fn finished(&mut self, fb: &mut FakeFb, seq: u32) -> bool;
     /// Why the engine is off for good (a failed push, freed), if it is.
     fn off(&self) -> Option<String>;
+    fn turn_off(&mut self, why: String);
+    /// What the log says about push `seq`, not done in time.
+    fn stuck(&mut self, _fb: &mut FakeFb, seq: u32) -> String {
+        format!("push {seq} not done in {} s", self.timeout().as_secs())
+    }
+    fn timeout(&self) -> Duration {
+        TIMEOUT
+    }
     /// How long to wait at once for a push of `bytes`.
     fn inline(&self, _bytes: u64) -> Duration {
         Duration::ZERO
+    }
+
+    /// Submit `ops` for channel `chid`, which write the FB `ranges`; the push's sequence number.
+    /// Refused while another push runs, after a failure, or once freed.
+    fn submit(&mut self, fb: &mut FakeFb, ops: &[Op], chid: u32, ranges: Vec<(u64, u64)>) -> Result<u32, String> {
+        if self.busy(fb) {
+            return Err("device CE busy".into());
+        }
+        if let Some(why) = self.off() {
+            return Err(format!("device CE off: {why}"));
+        }
+        let seq = self.pushes().last.wrapping_add(1).max(1);
+        self.start(fb, seq, ops)?;
+        let p = self.pushes();
+        p.last = seq;
+        p.running = Some(Running { seq, since: Instant::now(), chid, ranges });
+        Ok(seq)
+    }
+
+    /// Whether a push still runs: one that is done, or was not in time, ends here.
+    fn busy(&mut self, fb: &mut FakeFb) -> bool {
+        let Some(seq) = self.pushes().running.as_ref().map(|r| r.seq) else {
+            return false;
+        };
+        let done = self.finished(fb, seq);
+        let limit = self.timeout();
+        let p = self.pushes();
+        let Some(r) = p.running.take_if(|r| done || r.since.elapsed() >= limit) else {
+            return true;
+        };
+        for &(pa, len) in &r.ranges {
+            fb.note_range_changed(pa, len);
+        }
+        if done {
+            p.done = seq;
+            p.busy += r.since.elapsed();
+            p.unasked.push((seq, r.chid, Instant::now()));
+            p.report_forgotten();
+        } else {
+            let why = self.stuck(fb, seq);
+            eprintln!("vfio-user-nvgpu: device CE: {why}");
+            self.turn_off(why);
+        }
+        false
+    }
+
+    fn poll(&mut self, fb: &mut FakeFb, seq: u32) -> Poll {
+        self.busy(fb);
+        let p = self.pushes();
+        p.asked(seq);
+        if p.runs(seq) {
+            Poll::Pending
+        } else if p.done != 0 && p.done.wrapping_sub(seq) as i32 >= 0 {
+            Poll::Done
+        } else {
+            Poll::Failed(self.off().unwrap_or_else(|| format!("device CE push {seq} is not running")))
+        }
+    }
+
+    /// The channel push `seq` is for goes away: wait until the engine no longer writes for it.
+    fn drain(&mut self, seq: u32) {
+        let t = Instant::now();
+        while self.pushes().runs(seq) && !semaphore_at(seq) && t.elapsed() < TIMEOUT {
+            std::thread::sleep(Duration::from_micros(20));
+        }
+        self.pushes().asked(seq);
+        eprintln!("vfio-user-nvgpu: device CE: the channel of push {seq} was freed before it looked at the end, {} us waited", t.elapsed().as_micros());
     }
 }
 
@@ -421,13 +548,11 @@ pub struct DeviceCe {
     token: u32,
     doorbell: Option<(u32, CpuMap)>,
     gp_put: u32,
-    seq: u32,
-    running: Option<(u32, Instant)>,
+    state: Pushes,
     off: Option<String>,
     pub pushes: u64,
     pub ops: u64,
     pub bytes: u64,
-    pub busy_us: u128,
 }
 
 // SAFETY: the doorbell mapping is an MMIO pointer the device only uses under its own lock
@@ -648,13 +773,11 @@ impl DeviceCe {
                 token,
                 doorbell: Some(doorbell),
                 gp_put: 0,
-                seq: 0,
-                running: None,
+                state: Pushes::default(),
                 off: None,
                 pushes: 0,
                 ops: 0,
                 bytes: 0,
-                busy_us: 0,
             },
             notes,
         ))
@@ -704,7 +827,7 @@ impl DeviceCe {
             self.pushes,
             self.ops,
             self.bytes >> 20,
-            self.busy_us / 1000,
+            self.state.busy.as_millis(),
             if r.is_empty() {
                 "all NV_OK".into()
             } else {
@@ -720,7 +843,7 @@ impl DeviceCe {
             self.pushes,
             self.ops,
             self.bytes >> 20,
-            self.busy_us / 1000,
+            self.state.busy.as_millis(),
             self.off
                 .as_ref()
                 .map_or(String::new(), |w| format!("; off: {w}"))
@@ -733,18 +856,15 @@ impl Engine for DeviceCe {
         self.window.clone()
     }
 
-    fn submit(&mut self, fb: &mut FakeFb, ops: &[Op]) -> Result<u32, String> {
-        if let Some(why) = &self.off {
-            return Err(format!("device CE off: {why}"));
-        }
-        if self.running.is_some() {
-            return Err("device CE busy".into());
-        }
+    fn pushes(&mut self) -> &mut Pushes {
+        &mut self.state
+    }
+
+    fn start(&mut self, fb: &mut FakeFb, seq: u32, ops: &[Op]) -> Result<(), String> {
         if ops.is_empty() || ops.len() > MAX_OPS {
             return Err(format!("{} operations (1..={MAX_OPS})", ops.len()));
         }
-        self.seq = self.seq.wrapping_add(1).max(1);
-        let words = push_words(ops, self.copy_class, SEMAPHORE_VA, self.seq);
+        let words = push_words(ops, self.copy_class, SEMAPHORE_VA, seq);
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         if bytes.len() as u64 > PUSHBUF_PAGES * 0x1000 || !fb.write(self.at + PUSHBUF, &bytes) {
             return Err("device CE push does not fit its pushbuffer".into());
@@ -760,11 +880,10 @@ impl Engine for DeviceCe {
         let Some((_, map)) = self.doorbell.as_ref() else {
             return Err("device CE freed".into());
         };
-        if let Some((_, seq)) = running().as_mut() {
-            *seq = self.seq;
+        if let Some((_, watched)) = running().as_mut() {
+            *watched = seq;
         }
         map.write_u32(DOORBELL_OFFSET, self.token);
-        self.running = Some((self.seq, Instant::now()));
         self.pushes += 1;
         self.ops += ops.len() as u64;
         self.bytes += ops
@@ -780,43 +899,33 @@ impl Engine for DeviceCe {
                 }
             })
             .sum::<u64>();
-        Ok(self.seq)
+        Ok(())
     }
 
-    fn poll(&mut self, fb: &mut FakeFb, seq: u32) -> Poll {
-        let Some((running, since)) = self.running else {
-            return Poll::Failed(format!("device CE push {seq} is not running"));
-        };
-        if running != seq {
-            return Poll::Failed(format!("device CE runs push {running}, not {seq}"));
-        }
+    fn finished(&mut self, fb: &mut FakeFb, seq: u32) -> bool {
         let mut sem = [0u8; 4];
         fb.read(self.at + SEMAPHORE, &mut sem);
-        if u32::from_le_bytes(sem) == seq {
-            self.running = None;
-            self.busy_us += since.elapsed().as_micros();
-            return Poll::Done;
-        }
-        if since.elapsed() < TIMEOUT {
-            return Poll::Pending;
-        }
+        u32::from_le_bytes(sem) == seq
+    }
+
+    fn stuck(&mut self, fb: &mut FakeFb, seq: u32) -> String {
         let mut get = [0u8; 4];
         fb.read(self.at + USERD + USERD_GP_GET, &mut get);
-        let why = format!(
+        format!(
             "push {seq} not done in {} s (GPGet {} GPPut {}, host chid {}); the software CE stays on the CPU",
             TIMEOUT.as_secs(),
             u32::from_le_bytes(get),
             self.gp_put,
             self.token & 0xFFF
-        );
-        self.running = None;
-        self.off = Some(why.clone());
-        eprintln!("vfio-user-nvgpu: device CE: {why}");
-        Poll::Failed(why)
+        )
     }
 
     fn off(&self) -> Option<String> {
         self.off.clone()
+    }
+
+    fn turn_off(&mut self, why: String) {
+        self.off = Some(why);
     }
 
     fn inline(&self, bytes: u64) -> Duration {

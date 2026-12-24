@@ -210,6 +210,7 @@ fn host_semaphores(raw: &[u8]) -> Vec<HostSemaphore> {
 /// Copy-engine method state (`clc5b5.h`).
 #[derive(Clone, Debug, Default)]
 struct CeState {
+    chid: u32,
     sem_upper: u32,
     sem_lower: u32,
     sem_payload: u32,
@@ -233,14 +234,13 @@ struct CeState {
     wrote_sys: bool,
 }
 
-/// The device-CE push a LAUNCH_DMA waits for, and the FB ranges it writes.
+/// The device-CE push a LAUNCH_DMA waits for.
 #[derive(Clone)]
 struct DeviceWait {
     key: CeKey,
     seq: u32,
     /// How long to wait for it at once.
     inline: std::time::Duration,
-    ranges: Vec<(u64, u64)>,
     engine: crate::devce::SharedEngine,
     /// A remap with NO_WRITE components: the FB address of its first element and the bytes
     /// it must hold afterwards (its old bytes with the written components replaced), checked
@@ -255,12 +255,7 @@ static DEVCE_NO_WRITE_BAD: std::sync::atomic::AtomicBool =
 
 impl std::fmt::Debug for DeviceWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "DeviceWait {{ push {}, {} range(s) }}",
-            self.seq,
-            self.ranges.len()
-        )
+        write!(f, "DeviceWait {{ push {} }}", self.seq)
     }
 }
 
@@ -1782,6 +1777,10 @@ impl Registry {
                 pool.release(c.chid);
             }
         }
+        // Its memory may be somebody else's as soon as the channel is gone.
+        for w in self.channels.values().filter(|c| owned(c)).filter_map(|c| c.ce.device_wait.as_ref()) {
+            w.engine.lock().unwrap_or_else(|e| e.into_inner()).drain(w.seq);
+        }
         self.channels.retain(|_, c| !owned(c));
     }
 
@@ -2270,7 +2269,7 @@ impl Registry {
                     rung_at: None,
                     resume: None,
                     objects: [0; 8],
-                    ce: CeState::default(),
+                    ce: CeState { chid, ..Default::default() },
                     compute: ComputeState::default(),
                     host: HostState::default(),
                     strict_reports: [StrictReportState::default(); 8],
@@ -4361,9 +4360,6 @@ impl Registry {
                     .poll(mem.fb, w.seq);
                 match polled {
                     crate::devce::Poll::Done => {
-                        for &(pa, len) in &w.ranges {
-                            mem.fb.note_range_changed(pa, len);
-                        }
                         if let Some((pa, want)) = &w.check {
                             let mut got = vec![0u8; want.len()];
                             if !mem.read(Target::Fb(*pa), &mut got) || &got != want {
@@ -4398,6 +4394,12 @@ impl Registry {
             {
                 if let Some(engine) = mem.fb.device_ce() {
                     let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
+                    // Not planned for nothing: a transfer of this size waits for its turn.
+                    if bytes >= crate::devce::MIN_BYTES && e.busy(mem.fb) {
+                        return Ok(CeOutcome::OnDevice(format!(
+                            "ce {what} of {bytes} bytes waits for the device CE (busy) [host]"
+                        )));
+                    }
                     if e.off().is_none() {
                         let w = e.window();
                         #[allow(clippy::type_complexity)]
@@ -4492,7 +4494,7 @@ impl Registry {
                         if let Some((ops, ranges)) =
                             plan.ok().filter(|_| !general || check.is_some())
                         {
-                            match e.submit(mem.fb, &ops) {
+                            match e.submit(mem.fb, &ops, c.chid, ranges) {
                                 Ok(seq) => {
                                     let inline = e.inline(bytes);
                                     drop(e);
@@ -4500,7 +4502,6 @@ impl Registry {
                                         key,
                                         seq,
                                         inline,
-                                        ranges,
                                         engine,
                                         check,
                                     });
@@ -5716,8 +5717,8 @@ mod tests {
         delay: u32,
         fail: bool,
         polls: u32,
-        seq: u32,
-        running: Option<(u32, Vec<crate::devce::Op>)>,
+        ops: Vec<crate::devce::Op>,
+        pushes: crate::devce::Pushes,
         submitted: usize,
         off: Option<String>,
         /// Whether a done push writes its bytes (off for the timing test's 1 GiB).
@@ -5741,8 +5742,8 @@ mod tests {
                 delay,
                 fail,
                 polls: 0,
-                seq: 0,
-                running: None,
+                ops: Vec::new(),
+                pushes: Default::default(),
                 submitted: 0,
                 off: None,
                 execute: true,
@@ -5758,34 +5759,30 @@ mod tests {
         fn inline(&self, _: u64) -> std::time::Duration {
             self.inline
         }
-        fn submit(&mut self, _fb: &mut FakeFb, ops: &[crate::devce::Op]) -> Result<u32, String> {
-            if let Some(w) = &self.off {
-                return Err(w.clone());
-            }
-            if self.running.is_some() {
-                return Err("device CE busy".into());
-            }
-            self.seq += 1;
+        fn pushes(&mut self) -> &mut crate::devce::Pushes {
+            &mut self.pushes
+        }
+        fn start(&mut self, _fb: &mut FakeFb, _seq: u32, ops: &[crate::devce::Op]) -> Result<(), String> {
             self.polls = 0;
             self.submitted += 1;
-            self.running = Some((self.seq, ops.to_vec()));
-            Ok(self.seq)
+            self.ops = ops.to_vec();
+            Ok(())
         }
-        fn poll(&mut self, fb: &mut FakeFb, seq: u32) -> crate::devce::Poll {
-            use crate::devce::{Op, Poll};
-            if self.fail {
-                self.running = None;
-                self.off = Some("push timed out (test)".into());
-                return Poll::Failed("push timed out (test)".into());
-            }
+        fn turn_off(&mut self, why: String) {
+            self.off = Some(why);
+        }
+        fn timeout(&self) -> std::time::Duration {
+            if self.fail { std::time::Duration::ZERO } else { crate::devce::TIMEOUT }
+        }
+        fn finished(&mut self, fb: &mut FakeFb, _seq: u32) -> bool {
+            use crate::devce::Op;
             self.polls += 1;
-            if self.polls < self.delay {
-                return Poll::Pending;
+            if self.fail || self.polls < self.delay {
+                return false;
             }
-            let (s, ops) = self.running.take().expect("a push runs");
-            assert_eq!(s, seq);
+            let ops = std::mem::take(&mut self.ops);
             if !self.execute {
-                return Poll::Done;
+                return true;
             }
             let pa = |dva: u64| self.window.guest_base + (dva - self.window.dva);
             for op in ops {
@@ -5832,7 +5829,7 @@ mod tests {
                     }
                 }
             }
-            Poll::Done
+            true
         }
         fn off(&self) -> Option<String> {
             self.off.clone()
@@ -5882,6 +5879,29 @@ mod tests {
             fb.read_u64(0x30_0000 + (1 << 20) - 8).unwrap() as u32,
             0xAABB_CCDD
         );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A push whose channel never looks again (freed, switched off) ends with the engine's word.
+    /// Before, the engine stayed busy and every later large copy of the guest waited for good.
+    #[test]
+    fn a_push_nobody_asks_for_does_not_hold_the_next() {
+        use crate::devce::{Engine, Op, Poll};
+        let mut pb = physical_fill(0x30_0000, 1 << 18);
+        pb.extend(inc(0, 0x20, &[0]));
+        let (mut fb, sys, path, mut reg) = software_fixture("devce-orphan", &pb);
+        reg.software_fb_range = Some((0, 64 << 20));
+        let engine = TestEngine::shared(48 << 20, 3, false);
+        fb.set_device_ce(Some(engine.clone()));
+        let (from, to) = (1 << 32 | 0x50_0000, 1 << 32 | 0x60_0000);
+        fb.write(0x50_0000, &[0x5A; 64]);
+        let orphan = engine.lock().unwrap().submit(&mut fb, &[Op::Copy { src: from, dst: to, len: 64 }], 5, vec![(0x60_0000, 64)]).unwrap();
+        doorbell_until_done(&mut fb, &sys, &mut reg);
+        assert_eq!(sys.read_u32(0x4000_1004), Some(1), "the next one is done");
+        assert_eq!(engine.lock().unwrap().submitted, 2);
+        assert_eq!(fb.read_u64(0x60_0000), Some(0x5A5A_5A5A_5A5A_5A5A));
+        // Its channel comes back after all.
+        assert_eq!(engine.lock().unwrap().poll(&mut fb, orphan), Poll::Done);
         std::fs::remove_file(path).ok();
     }
 
