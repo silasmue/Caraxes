@@ -412,7 +412,9 @@ pub struct Scan {
 #[derive(Default)]
 pub struct RemapTable {
     va: BTreeMap<u64, u64>,
-    live: HashMap<u64, Live>,
+    live: crate::pagemap::PageMap<Live>,
+    /// The most BAR2 pages any one page had so far.
+    most_aliases: usize,
     /// Bumped whenever a page enters or leaves `live` ([`Self::generation`]).
     generation: u64,
     /// Membership only: rebuilt at most once per generation for full scans. Default's
@@ -490,6 +492,7 @@ impl RemapTable {
     }
 
     /// The most BAR2 pages any one page has.
+    #[cfg(test)]
     pub fn max_aliases(&self) -> usize {
         self.live.values().map(|l| l.vas.len()).max().unwrap_or(0)
     }
@@ -531,6 +534,7 @@ impl RemapTable {
                     mem.store_page(va, &l.snap);
                     l.vas.push(va);
                     l.vas.sort_unstable();
+                    self.most_aliases = self.most_aliases.max(l.vas.len());
                 }
                 None => {
                     let snap = load(n);
@@ -542,6 +546,7 @@ impl RemapTable {
                             snap,
                         },
                     );
+                    self.most_aliases = self.most_aliases.max(1);
                     self.generation += 1;
                     ch.loaded = true;
                 }
@@ -1816,7 +1821,7 @@ impl Bar2Area {
         self.check_drift(store, tr, t0);
         crate::dlock::work(kind, "drift sample".into(), t2.elapsed());
         self.stats.max_live = self.stats.max_live.max(self.remap.live_pages() as u64);
-        self.stats.max_aliases = self.stats.max_aliases.max(self.remap.max_aliases() as u64);
+        self.stats.max_aliases = self.stats.max_aliases.max(self.remap.most_aliases as u64);
         let ns = t0.elapsed().as_nanos() as u64;
         self.stats.sync_ns += ns;
         self.stats.sync_ns_max = self.stats.sync_ns_max.max(ns);

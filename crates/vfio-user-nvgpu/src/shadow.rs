@@ -2274,11 +2274,10 @@ impl ShadowVas {
     /// Free the pooled region objects that overlap an excluded (set-B) range: the host RM
     /// builds its own buffers there.
     fn purge_pool<H: ShadowHost>(&mut self, h: &mut H, exclude: &[(u64, u64)]) {
-        let hit: Vec<u64> = self
-            .pool
-            .keys()
-            .copied()
-            .filter(|rv| exclude.iter().any(|(lo, hi)| *rv < *hi && rv + REGION > *lo))
+        let hit: Vec<u64> = exclude
+            .iter()
+            .filter(|(lo, hi)| lo < hi)
+            .flat_map(|(lo, hi)| self.pool.range((lo + 1).saturating_sub(REGION)..*hi).map(|(rv, _)| *rv))
             .collect();
         for rv in hit {
             if let Some(hd) = self.pool.remove(&rv).and_then(|r| r.handle) {

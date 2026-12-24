@@ -261,6 +261,8 @@ pub struct RemapTable {
     len: u64,
     /// Guest FB page address `X` -> area offset `g`.
     fwd: BTreeMap<u64, u64>,
+    /// The same as `fwd`, for the lookup every VRAM access makes.
+    at: crate::pagemap::PageMap<u64>,
     /// Area offset `g` -> guest FB page address `X`.
     slots: BTreeMap<u64, u64>,
 }
@@ -271,6 +273,7 @@ impl RemapTable {
             pool0,
             len,
             fwd: BTreeMap::new(),
+            at: Default::default(),
             slots: BTreeMap::new(),
         }
     }
@@ -295,14 +298,14 @@ impl RemapTable {
 
     /// Where the device finds guest FB address `pa`.
     pub fn translate(&self, pa: u64) -> u64 {
-        match self.fwd.get(&(pa & !(PAGE - 1))) {
+        match self.at.get(&(pa & !(PAGE - 1))) {
             Some(g) => self.pool0 + g + (pa & (PAGE - 1)),
             None => pa,
         }
     }
 
     pub fn is_remapped(&self, pa: u64) -> bool {
-        self.fwd.contains_key(&(pa & !(PAGE - 1)))
+        self.at.contains_key(&(pa & !(PAGE - 1)))
     }
 
     /// The guest page area page `g` holds, if any.
@@ -318,7 +321,11 @@ impl RemapTable {
     /// Whether `[pa, pa + len)` has a remapped page.
     pub fn any_in(&self, pa: u64, len: u64) -> bool {
         let lo = pa & !(PAGE - 1);
-        self.fwd.range(lo..pa.saturating_add(len)).next().is_some()
+        let end = pa.saturating_add(len);
+        if end <= lo.saturating_add(PAGE) {
+            return end > lo && self.at.contains_key(&lo);
+        }
+        self.fwd.range(lo..end).next().is_some()
     }
 
     /// Check that `X` may move to area page `g` now; `usable` is the guest's usable FB.
@@ -365,7 +372,7 @@ impl RemapTable {
 
     /// The area page that holds FB page `x` now, if any.
     pub fn slot_of(&self, x: u64) -> Option<u64> {
-        self.fwd.get(&(x & !(PAGE - 1))).copied()
+        self.at.get(&(x & !(PAGE - 1))).copied()
     }
 
     /// Record that `X` lives at area page `g` (after [`Self::check`] and the copy).
@@ -373,6 +380,7 @@ impl RemapTable {
         self.check(g, x, usable)?;
         self.slots.insert(g, x);
         self.fwd.insert(x, g);
+        self.at.insert(x, g);
         Ok(())
     }
 
@@ -380,6 +388,7 @@ impl RemapTable {
     pub fn release(&mut self, g: u64) -> Option<u64> {
         let x = self.slots.remove(&g)?;
         self.fwd.remove(&x);
+        self.at.remove(&x);
         Some(x)
     }
 
