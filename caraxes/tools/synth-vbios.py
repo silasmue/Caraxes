@@ -17,6 +17,10 @@ Usage:
   synth-vbios.py --ext-sig 0x4E56 --appid 0x85 ROM_IN IMAGE_OUT
                                          the image both OpenRM and nova-core accept
                                          (docs/caraxes/nova-guest.md)
+  synth-vbios.py --blank 0x1f02 --ext-sig 0x4E56 --appid 0x85 IMAGE_OUT
+                                         the same without a capture: the base image is made
+                                         here too, so the result holds nothing of a card and
+                                         can be passed on (tools/nova-check.sh)
   synth-vbios.py --desc v3 ROM_IN IMAGE_OUT
                                          the costume ladder's Ampere/Ada image
                                          (docs/caraxes/costume-ladder.md): the FWSEC
@@ -722,8 +726,31 @@ def build_ext_image(table_rel, appid, device_id, desc_version=2, ext_sig=PCI_EXP
     return img, img_meta, appid
 
 
+def blank_rom(device_id):
+    """A base image without a card's: one block with the ROM header, the PCIR, an NPDE that says
+    'not last', and a BIT whose only token names the falcon ucode table of the image behind it."""
+    rom = bytearray(PCI_ROM_IMAGE_BLOCK_SIZE)
+    pcir, npde, bit, data = 0x40, 0x60, 0x80, 0xA0
+    struct.pack_into("<HBB", rom, 0, PCI_EXP_ROM_SIGNATURE, 1, 0xCB)     # one block; entry: RETF
+    struct.pack_into("<H", rom, OFFSETOF_PCI_EXP_ROM_PCI_DATA_STRUCT_PTR, pcir)
+    struct.pack_into("<IHHHHB3sHHBBH", rom, pcir, PCI_DATA_STRUCT_SIGNATURE, 0x10DE, device_id, 0,
+                     0x18, 0, bytes([0x00, 0x00, 0x03]), 1, 0, CODE_TYPE_VBIOS_BASE, 0, 0)
+    struct.pack_into("<IHHHBB", rom, npde, NV_PCI_DATA_EXT_SIG, NV_PCI_DATA_EXT_REV_11,
+                     EXT_NPDE_LEN, 1, 0, 0)
+    struct.pack_into("<HIHBBBB", rom, bit, BIT_HEADER_ID, BIT_HEADER_SIGNATURE, 0x100, 12, 6, 1, 0)
+    rom[bit + 11] = -sum(rom[bit:bit + 12]) & 0xFF
+    struct.pack_into("<BBHH", rom, bit + 12, BIT_TOKEN_FALCON_DATA, 2, 4, data)
+    struct.pack_into("<I", rom, data, len(rom) + align_up(EXT_HDR_END, 0x10))
+    rom[-1] = -sum(rom) & 0xFF
+    return bytes(rom)
+
+
 def generate(rom_in, out_path, appid, desc_version=2, ext_sig=PCI_EXP_ROM_SIGNATURE_NV2):
-    rom = open(rom_in, "rb").read()
+    """`rom_in`: the file of a capture, or the bytes of a base image."""
+    if isinstance(rom_in, bytes):
+        rom, rom_in = rom_in, "a blank base image"
+    else:
+        rom = open(rom_in, "rb").read()
     print("== input %s: %d bytes ==" % (rom_in, len(rom)))
     if u16(rom, 0) not in VALID_ROM_SIGS:
         raise SystemExit("input does not start with a PCI ROM signature")
@@ -799,6 +826,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("paths", nargs="+", help="ROM_IN IMAGE_OUT, or IMAGE with --verify")
     ap.add_argument("--verify", action="store_true", help="run the driver oracle on IMAGE only")
+    ap.add_argument("--blank", type=lambda s: int(s, 0), metavar="DEVICE_ID",
+                    help="no ROM_IN: make the base image too, for this PCI device id")
     ap.add_argument("--appid", type=lambda s: int(s, 0), default=APPID_FIRMWARE_SEC_LIC,
                     help="FWSEC application id: 0x05 (default, any fuse), 0x85 (prod), 0x45 (debug)")
     ap.add_argument("--debug-fuse", action="store_true",
@@ -822,9 +851,10 @@ def main():
             data = open(a.paths[0], "rb").read()
             verify(data, a.debug_fuse, a.frts_offset)
         else:
-            if len(a.paths) != 2:
-                ap.error("generation takes ROM_IN IMAGE_OUT")
-            out = generate(a.paths[0], a.paths[1], a.appid, 3 if a.desc == "v3" else 2, a.ext_sig)
+            if len(a.paths) != (1 if a.blank else 2):
+                ap.error("generation takes ROM_IN IMAGE_OUT, or IMAGE_OUT with --blank")
+            rom_in = blank_rom(a.blank) if a.blank else a.paths[0]
+            out = generate(rom_in, a.paths[-1], a.appid, 3 if a.desc == "v3" else 2, a.ext_sig)
             print()
             verify(out, a.debug_fuse, a.frts_offset)
     except DriverError as e:
