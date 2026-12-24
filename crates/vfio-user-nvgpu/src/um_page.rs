@@ -490,12 +490,17 @@ pub type Driver = dyn Fn(Ask) -> usize + Send + Sync;
 /// ring its hint, the follow-up scan when due, and the watchdog's scan. Returns whether a
 /// doorbell was served (work).
 pub fn poll(page: &UmPage, driver: &dyn Fn(Ask) -> usize) -> bool {
-    let now = Instant::now();
+    poll_by(page, driver, Instant::now)
+}
+
+/// [`poll`] by the clock `time`.
+fn poll_by(page: &UmPage, driver: &dyn Fn(Ask) -> usize, time: impl Fn() -> Instant) -> bool {
+    let now = time();
     if let Some(v) = page.take_doorbell() {
         RINGING.store(true, Ordering::Release);
         let rung = driver(Ask::Ring(v)) as u64;
         RINGING.store(false, Ordering::Release);
-        let done = Instant::now();
+        let done = time();
         let us = done.saturating_duration_since(now).as_micros() as u64;
         let s = &page.stats;
         s.scans.fetch_add(1, Ordering::Relaxed);
@@ -525,7 +530,7 @@ pub fn poll(page: &UmPage, driver: &dyn Fn(Ask) -> usize) -> bool {
         page.stats.follow_up_rung.fetch_add(rung, Ordering::Relaxed);
         // The scan itself is no time looked away: one that made a doorbell wait would call for
         // the next one at once, and so on.
-        page.follow_up.lock().unwrap_or_else(|p| p.into_inner()).1 = Instant::now();
+        page.follow_up.lock().unwrap_or_else(|p| p.into_inner()).1 = time();
         return rung > 0;
     }
     if page.watchdog_due(now) {
@@ -669,48 +674,48 @@ mod tests {
             calls.lock().unwrap().push(v);
             2usize
         };
-        // The reactor looks all the time, whatever the test's thread does.
-        let watching = || p.follow_up.lock().unwrap().1 = Instant::now() + Duration::from_secs(1);
-        assert!(!poll(&p, &driver));
-        watching();
+        // A clock of its own: on a busy host more than FOLLOW_UP passes between two lines.
+        let now = std::cell::Cell::new(Instant::now());
+        let later = |d: Duration| now.set(now.get() + d);
+        let look = || poll_by(&p, &driver, || now.get());
+        assert!(!look());
         p.write(0xBB_0090, &5u32.to_le_bytes());
         p.write(0xBB_0090, &7u32.to_le_bytes());
-        assert!(poll(&p, &driver));
+        assert!(look());
         assert_eq!(calls.lock().unwrap().as_slice(), &[Ask::Ring(7)]);
         assert_eq!(p.read32(0xBB_0090), SENTINEL);
         let due = p.follow_up.lock().unwrap().0;
-        watching();
         // The same value again is seen: the take left the sentinel.
         p.write(0xBB_0090, &7u32.to_le_bytes());
-        assert!(poll(&p, &driver));
+        assert!(look());
         assert_eq!(calls.lock().unwrap().len(), 2);
         assert_eq!(p.stats.doorbells.load(Ordering::Relaxed), 2);
         assert_eq!(p.stats.rung.load(Ordering::Relaxed), 4);
         // The follow-up scan: FOLLOW_UP after the first doorbell, however many follow; soon
         // after one that waited while the reactor looked away.
         assert_eq!(p.follow_up.lock().unwrap().0, due);
-        p.follow_up.lock().unwrap().1 = Instant::now() - LOOKED_AWAY;
+        later(LOOKED_AWAY);
         p.write(0xBB_0090, &7u32.to_le_bytes());
-        assert!(poll(&p, &driver));
+        assert!(look());
         assert!(p.follow_up.lock().unwrap().0 < due);
         calls.lock().unwrap().pop();
-        std::thread::sleep(FOLLOW_UP + Duration::from_micros(50));
-        assert!(poll(&p, &driver));
+        later(FOLLOW_UP);
+        assert!(look());
         assert_eq!(calls.lock().unwrap().as_slice(), &[Ask::Ring(7), Ask::Ring(7), Ask::Again(7), Ask::Scan]);
         assert_eq!(p.stats.follow_up_rung.load(Ordering::Relaxed), 2);
-        poll(&p, &driver);
+        look();
         assert_eq!(calls.lock().unwrap().len(), 4);
         // The last doorbell is rung once more AGAIN later, only once.
         p.write(0xBB_0090, &9u32.to_le_bytes());
-        assert!(poll(&p, &driver));
-        std::thread::sleep(AGAIN);
-        poll(&p, &driver);
-        poll(&p, &driver);
+        assert!(look());
+        later(AGAIN);
+        look();
+        look();
         assert_eq!(calls.lock().unwrap()[4..], [Ask::Ring(9), Ask::Again(9)]);
         // The watchdog: a scan after its period with nothing taken; a channel it finds
         // pending is a doorbell nobody saw.
-        *p.last_watchdog.lock().unwrap() = Instant::now() - WATCHDOG;
-        assert!(poll(&p, &driver));
+        *p.last_watchdog.lock().unwrap() = now.get() - WATCHDOG;
+        assert!(look());
         assert_eq!(calls.lock().unwrap().last(), Some(&Ask::Watchdog));
         assert_eq!(p.stats.watchdog_rung.load(Ordering::Relaxed), 2);
         assert!(p
