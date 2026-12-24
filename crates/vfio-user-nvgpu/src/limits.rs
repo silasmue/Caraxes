@@ -254,9 +254,10 @@ impl NoteRing {
 // ---- interrupts --------------------------------------------------------------------------
 
 /// Raises of one guest vector per second (seen: 280 in the mean over twelve minutes of a
-/// Windows desktop with 3D load). The host's non-stall events are engine-wide, so another
-/// client's work raises this guest's vectors too.
-pub const RAISES_PER_SECOND: u32 = 10_000;
+/// Windows desktop with 3D load, 50,000 while a CUDA program launches and waits blocked: at
+/// 10,000 every wait beyond the burst took 100 us). The host's non-stall events are
+/// engine-wide, so another client's work raises this guest's vectors too.
+pub const RAISES_PER_SECOND: u32 = 100_000;
 /// Raises that pass at once after a quiet time.
 pub const RAISE_BURST: u32 = 1_000;
 

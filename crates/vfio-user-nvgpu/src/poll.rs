@@ -370,12 +370,19 @@ pub fn allowed_cpus() -> std::io::Result<Vec<usize>> {
 
 /// Pin the calling thread to `cpu`.
 pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
-    // SAFETY: as in `allowed_cpus`; `cpu` is checked against CPU_SETSIZE.
+    run_on(&[cpu])
+}
+
+/// Let the calling thread run on `cpus` only.
+fn run_on(cpus: &[usize]) -> std::io::Result<()> {
+    // SAFETY: as in `allowed_cpus`; every CPU is checked against CPU_SETSIZE.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    if cpu >= libc::CPU_SETSIZE as usize {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    for &cpu in cpus {
+        if cpu >= libc::CPU_SETSIZE as usize {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        unsafe { libc::CPU_SET(cpu, &mut set) };
     }
-    unsafe { libc::CPU_SET(cpu, &mut set) };
     // SAFETY: pid 0 is the calling thread.
     if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) } < 0 {
         return Err(std::io::Error::last_os_error());
@@ -404,6 +411,19 @@ fn leave_cpu(cpu: usize) -> std::io::Result<usize> {
         }
     }
     Ok(moved)
+}
+
+/// The CPUs left for the other threads by the readers that pinned themselves; `None` before one did.
+static ELSEWHERE: std::sync::Mutex<Option<Vec<usize>>> = std::sync::Mutex::new(None);
+
+/// For a thread that a pinned reader may have started: it has the reader's mask, one CPU that
+/// the reader does not leave. Run on the others instead.
+pub fn run_elsewhere() -> std::io::Result<()> {
+    let cpus = ELSEWHERE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    match cpus {
+        Some(c) if !c.is_empty() => run_on(&c),
+        _ => Ok(()),
+    }
 }
 
 /// Let the calling thread run soon after its timer expires on a busy host, without a
@@ -583,7 +603,9 @@ fn auto_pin(candidates: &[usize], socket: Option<&Path>) -> Result<usize, String
     let idle = idle_fractions(&before, &after);
     let busy = vcpus.as_ref().map(|v| v.1.clone()).unwrap_or_default();
     let cpu = choose_cpu(candidates, &busy, &idle).ok_or("no candidate core")?;
+    let allowed = allowed_cpus().map_err(|e| format!("sched_getaffinity: {e}"))?;
     pin_current_thread(cpu).map_err(|e| format!("sched_setaffinity CPU {cpu}: {e}"))?;
+    ELSEWHERE.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(allowed).retain(|c| *c != cpu);
     let left = leave_cpu(cpu).map_err(|e| format!("the other threads stay on CPU {cpu}: {e}"))?;
     let idle_of = idle.iter().find(|x| x.0 == cpu).map_or(0.0, |x| x.1);
     eprintln!(
@@ -880,6 +902,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread that a pinned one starts leaves its CPU.
+    #[test]
+    fn a_thread_started_by_a_pinned_one_runs_elsewhere() {
+        let all = allowed_cpus().unwrap();
+        if all.len() < 2 {
+            return;
+        }
+        std::thread::spawn(move || {
+            pin_current_thread(all[0]).unwrap();
+            ELSEWHERE.lock().unwrap().get_or_insert(all.clone()).retain(|c| *c != all[0]);
+            let late = std::thread::spawn(|| {
+                let before = allowed_cpus().unwrap();
+                run_elsewhere().unwrap();
+                (before, allowed_cpus().unwrap())
+            });
+            assert_eq!(late.join().unwrap(), (vec![all[0]], all[1..].to_vec()));
+        })
+        .join()
+        .unwrap();
+    }
 
     /// A thread gets its slice and timer slack without a privilege and keeps its nice value;
     /// another policy is refused, not changed.

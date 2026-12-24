@@ -9212,6 +9212,7 @@ impl ShadowWorker {
             .name("shadow-worker".into())
             .spawn(move || {
                 // Someone usually waits for it.
+                let _ = crate::poll::run_elsewhere();
                 let _ = crate::poll::wake_promptly(std::time::Duration::from_micros(100));
                 // Shadow VASes being torn down, a bounded step at a time whenever no job
                 // waits: a teardown never delays a plan (the doorbell barrier waits only
@@ -9582,6 +9583,10 @@ impl Drop for Mirror {
 fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, generation: u64, stop: Arc<AtomicBool>) {
     use crate::profile::backend_markers::{self, Ids, Kind};
     use std::os::fd::AsRawFd;
+    // The thread that rings builds the mirror and starts this one: off its CPU, or a completion
+    // waits there for its time slice, 80 to 130 us.
+    let _ = crate::poll::run_elsewhere();
+    let _ = crate::poll::wake_promptly(std::time::Duration::from_micros(100));
     let mut fds: Vec<libc::pollfd> = events
         .iter()
         .map(|(e, _)| libc::pollfd {
