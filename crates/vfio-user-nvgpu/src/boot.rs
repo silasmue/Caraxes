@@ -1239,6 +1239,7 @@ impl BootModel {
         if let Some(p) = self.ctrl.channels.preemption_summary() {
             s.push(p);
         }
+        s.extend(self.fb.store_summary());
         if let Some(z) = self.ctrl.channels.zcull_summary() {
             s.push(z);
         }
@@ -1839,6 +1840,7 @@ impl BootModel {
         }
         self.fb.carry_bar1_pool(&fresh.fb);
         self.fb.carry_bar2_area(&mut fresh.fb);
+        self.fb.carry_store(&mut fresh.fb);
         fresh.host_control = host_control;
         fresh.set_rpc_diagnostics(self.ctrl.rpc_diagnostics);
         fresh.ctrl.channels.tokens = tokens;
@@ -1862,6 +1864,7 @@ impl BootModel {
     /// nothing runs on the slot. Returns the log line of the slot's clear, with one.
     pub fn wipe_for_next_client(&mut self) -> Result<Option<String>, String> {
         self.fb.wipe_bar2_area();
+        self.fb.wipe_store();
         let Some((hm, _)) = &self.exec else {
             return Ok(None);
         };

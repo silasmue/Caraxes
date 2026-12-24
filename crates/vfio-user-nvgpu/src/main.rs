@@ -52,7 +52,7 @@ vfio-user-nvgpu --socket <path> [--trace <file>] [--board-data <name|file>] [--c
                 [--reserve-vram [--reserve-slot <n>]] [--register-guest-ram | --identity-dma-table] [--dma-ranges <file>]
                 [--host-exec] [--profile <size>] [--name-format <legacy|transport>] [--display]
                 [--guest-abi <570|580|595|610|615|620>] [--bar0-registers <file|none>]
-                [--persist <file>]
+                [--persist <file>] [--fb-slice <device>]
 vfio-user-nvgpu --print-name [--board-data <name|file>] [--board <name>] [--fb-mib <n> | --profile <size>]
                 [--name-format <legacy|transport>]
 vfio-user-nvgpu --selftest <socket> [--board-data <name|file>] [--chip <chip>] [--config <dump>]
@@ -74,6 +74,8 @@ vfio-user-nvgpu --selftest <socket> [--board-data <name|file>] [--chip <chip>] [
   --vbios-version  VBIOS version NN.NN.NN.NN.NN of the static info (default: the board's, 90.06.3D.00.76)
   --boot-model  attach the boot model (falcons, GFW/fuse/FB-size/WPR2 registers, GSP message queues)
   --fb-mib   framebuffer size the guest is told, in MiB (default: LEA_VRAM_PROFILE_MIB or 4096)
+  --fb-slice  keep the framebuffer in a slice of the VRAM of a host that runs nova: /dev/nova-slice
+             (docs/vfio/nova-host.md; with --boot-model, not with --host-rm)
   --profile  the same as --fb-mib, as a size: 4G, 4GiB, 1333M, 1333MiB or MiB (a vGPU type such as
              4Q is refused: resolve it with nvrm-client --bin vgpuprofile first)
   --board    the personality in the guest name (default: the board's, RTX 2070, giving Leandro VFIO RTX 2070-4G)
@@ -142,6 +144,7 @@ struct Args {
     vbios: Option<PathBuf>,
     boot_model: bool,
     fb_mib: u64,
+    fb_slice: Option<PathBuf>,
     board: String,
     host_rm: bool,
     display: bool,
@@ -478,6 +481,7 @@ fn parse_args() -> Result<Args> {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(4096),
+        fb_slice: None,
         board: board_data.name.clone(),
         host_rm: false,
         display: false,
@@ -521,6 +525,7 @@ fn parse_args() -> Result<Args> {
             "--boot-model" => a.boot_model = true,
             "--board" => a.board = value()?,
             "--host-rm" => a.host_rm = true,
+            "--fb-slice" => a.fb_slice = Some(value()?.into()),
             "--display" => a.display = true,
             "--reserve-vram" => a.reserve_vram = true,
             "--reserve-slot" => {
@@ -604,6 +609,9 @@ fn parse_args() -> Result<Args> {
     }
     if a.reserve_vram && !a.boot_model {
         bail!("--reserve-vram needs --boot-model (the FB layout lives in the boot model)");
+    }
+    if a.fb_slice.is_some() && (!a.boot_model || a.host_rm || a.reserve_vram) {
+        bail!("--fb-slice needs --boot-model and excludes --host-rm and --reserve-vram (nova-core has no channels yet)");
     }
     if a.host_exec && !a.register_guest_ram {
         bail!("--host-exec needs registered guest RAM, not --identity-dma-table (the guest's addresses must be the host's before anything runs on the physical GPU)");
@@ -1449,6 +1457,15 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         );
         eprintln!("vfio-user-nvgpu: guest name {:?}", static_identity.gpu_name);
         let mut model = BootModel::new(chip, layout, static_identity);
+        if let Some(path) = &a.fb_slice {
+            let (store, info) = vfio_user_nvgpu::novaslice::SliceStore::open(path, fb_bytes)
+                .with_context(|| format!("take {} MiB of VRAM from {}", a.fb_mib, path.display()))?;
+            eprintln!(
+                "vfio-user-nvgpu: framebuffer in a VRAM slice of {} ({} MiB of {} MiB free; free BAR1 {} MiB, chunks of {} KiB)",
+                path.display(), a.fb_mib, info.vram_free >> 20, info.bar1_free >> 20, info.chunk_size >> 10
+            );
+            model.fb = std::mem::take(&mut model.fb).with_store(Box::new(store));
+        }
         if a.host_rm {
             let host = HostRmClient::open().context("open the host RM (decision D10)")?;
             eprintln!("vfio-user-nvgpu: host RM open (unprivileged client, device 0, subdevice 0)");

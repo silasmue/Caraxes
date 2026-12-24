@@ -325,6 +325,17 @@ pub trait FbStore: Send {
     fn window_ready(&self, _pa: u64, _len: usize) -> bool {
         true
     }
+    /// Whether the store outlives a device reset (memory that was allocated once, novaslice.rs);
+    /// the others start anew with the model.
+    fn outlives_reset(&self) -> bool {
+        false
+    }
+    /// Zero everything a guest has stored, for the next client.
+    fn wipe(&mut self) {}
+    /// The store's line of the exit summary.
+    fn summary(&self) -> Option<String> {
+        None
+    }
     /// Release mappings which depend on the host RM client before that client is freed.
     /// Keeps accumulated counters available for the exit summary. Idempotent.
     fn shutdown(&mut self) {}
@@ -2592,6 +2603,23 @@ impl FakeFb {
     }
 
     /// Replace the backing store (E5b part 2: the reserved VRAM).
+    /// After a device reset: a store that outlives it moves on to the new model's FB.
+    pub fn carry_store(&mut self, fresh: &mut FakeFb) {
+        if self.store.outlives_reset() {
+            std::mem::swap(&mut self.store, &mut fresh.store);
+        }
+    }
+
+    /// [`FbStore::wipe`].
+    pub fn wipe_store(&mut self) {
+        self.store.wipe();
+    }
+
+    /// [`FbStore::summary`].
+    pub fn store_summary(&self) -> Option<String> {
+        self.store.summary()
+    }
+
     pub fn with_store(mut self, store: Box<dyn FbStore>) -> Self {
         self.store = store;
         self
