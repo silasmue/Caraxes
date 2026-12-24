@@ -509,6 +509,12 @@ fn bytemuck_bytes(a: &mut [u64; 512]) -> &mut [u8; 4096] {
     unsafe { &mut *(a as *mut [u64; 512] as *mut [u8; 4096]) }
 }
 
+/// [`WalkCache::va_words`]: no table there, no copy of it, a table in guest sysmem. No entry
+/// the hardware takes has these values.
+pub const NO_TABLE: u64 = u64::MAX;
+pub const NO_COPY: u64 = u64::MAX - 1;
+pub const SYS_TABLE: u64 = u64::MAX - 2;
+
 /// Leaves a unit lost: `[lo, hi)` covers them, the last went at `at` ns (CLOCK_MONOTONIC).
 #[derive(Debug, Clone, Copy)]
 struct Lost {
@@ -524,7 +530,9 @@ fn lost_leaves(old: &[Leaf], new: &[Leaf]) -> Option<(u64, u64)> {
     }
     // A unit has its big pages before its small ones.
     let mut new: Vec<(u64, u64)> = new.iter().map(|l| (l.0, l.0 + l.2)).collect();
-    new.sort_unstable();
+    if !new.is_sorted() {
+        new.sort_unstable();
+    }
     let maps = |va| new[..new.partition_point(|n| n.0 <= va)].last().is_some_and(|n| va < n.1);
     old.iter().filter(|l| !maps(l.0)).map(|l| (l.0, l.0 + l.2)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
@@ -653,6 +661,21 @@ pub fn merge_ranges(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+/// The FB ranges of the leaves of `old` that `new` does not map at the same place. Both are in
+/// the order of [`WalkCache::build_unit`]: the big pages, then the small ones, by VA.
+fn removed_leaves(old: &[Leaf], new: &[Leaf], out: &mut Vec<(u64, u64)>) {
+    let key = |l: &Leaf| (std::cmp::Reverse(l.2), l.0);
+    let mut n = 0;
+    for l in old {
+        while new.get(n).is_some_and(|m| key(m) < key(l)) {
+            n += 1;
+        }
+        if new.get(n).is_none_or(|m| key(m) != key(l) || m.1 != l.1) {
+            out.extend(fb_range(l));
+        }
+    }
 }
 
 impl WalkCache {
@@ -845,39 +868,61 @@ impl WalkCache {
         dir.chain(unit).min()
     }
 
-    /// The raw cached entries along `va`, root first (diagnostic): `PD3[i]=..` down to the
-    /// dual PD0 entry and the 64 KiB and 4 KiB PTEs; `?` where the cache holds no copy.
-    pub fn describe_va(&self, va: u64) -> String {
-        let mut out = Vec::new();
-        let mut unit = None;
+    /// The raw cached entries along `va`: `PD3`, `PD2`, `PD1`, the two halves of `PD0`, the
+    /// 64 KiB and the 4 KiB PTE; [`NO_TABLE`], [`NO_COPY`] and [`SYS_TABLE`] where there is none.
+    pub fn va_words(&self, va: u64) -> [u64; 7] {
+        let mut out = [NO_TABLE; 7];
         for level in (0..=3u8).rev() {
             let base = if level == 3 { 0 } else { va & !(table_span(level) - 1) };
             let Some(d) = self.dirs.get(&(level, base)) else {
-                out.push(format!("PD{level}: no table"));
-                break;
+                return out;
             };
             let i = ((va - base) / entry_span(level)) as usize;
             if level > 0 {
-                out.push(format!("PD{level}[{i}]={:#x}", d.entries[i]));
+                out[3 - level as usize] = d.entries[i];
             } else {
-                let (lo, hi) = (d.entries[2 * i], d.entries[2 * i + 1]);
-                out.push(format!("PD0[{i}]={lo:#x}/{hi:#x}"));
-                unit = Some((lo, hi));
+                (out[3], out[4]) = (d.entries[2 * i], d.entries[2 * i + 1]);
             }
         }
         let word = |t: Option<Target>, i: u64| match t {
-            Some(Target::Fb(pa)) => match self.raw.get(&(pa >> 12)) {
-                Some(page) => page
-                    .get(((pa & 0xFFF) / 8 + i) as usize)
-                    .map_or("?".into(), |w| format!("{w:#x}")),
-                None => "?".into(),
-            },
-            Some(_) => "? (sysmem table)".into(),
-            None => "no table".into(),
+            Some(Target::Fb(pa)) => {
+                let page = self.raw.get(&(pa >> 12));
+                page.and_then(|p| p.get(((pa & 0xFFF) / 8 + i) as usize)).copied().unwrap_or(NO_COPY)
+            }
+            Some(_) => SYS_TABLE,
+            None => NO_TABLE,
         };
-        if let Some((lo, hi)) = unit.filter(|(lo, _)| lo & 1 == 0) {
-            out.push(format!("PTE64K={}", word(big_table(lo), (va >> 16) & 31)));
-            out.push(format!("PTE4K={}", word(next_table(hi), (va >> 12) & 511)));
+        if out[3] & 1 == 0 {
+            out[5] = word(big_table(out[3]), (va >> 16) & 31);
+            out[6] = word(next_table(out[4]), (va >> 12) & 511);
+        }
+        out
+    }
+
+    /// [`Self::va_words`] as text (diagnostic): `PD3[i]=..` down to the dual PD0 entry and
+    /// the PTEs; `?` where the cache holds no copy.
+    pub fn describe_va(&self, va: u64) -> String {
+        let w = self.va_words(va);
+        let mut out = Vec::new();
+        for level in (0..=3u8).rev() {
+            let i = va % table_span(level) / entry_span(level);
+            match (level, w[3 - level as usize]) {
+                (_, NO_TABLE) => {
+                    out.push(format!("PD{level}: no table"));
+                    return out.join(" ");
+                }
+                (0, lo) => out.push(format!("PD0[{i}]={lo:#x}/{:#x}", w[4])),
+                (_, e) => out.push(format!("PD{level}[{i}]={e:#x}")),
+            }
+        }
+        let word = |w| match w {
+            NO_TABLE => "no table".to_string(),
+            NO_COPY => "?".into(),
+            SYS_TABLE => "? (sysmem table)".into(),
+            w => format!("{w:#x}"),
+        };
+        if w[3] & 1 == 0 {
+            out.push(format!("PTE64K={} PTE4K={}", word(w[5]), word(w[6])));
         }
         out.join(" ")
     }
@@ -982,7 +1027,8 @@ impl WalkCache {
         self.removed.clear();
         self.left.clear();
         let dirty_pages = self.dirty.len();
-        let mut changed = BTreeSet::new();
+        // Put in order at the end; the walk names most of them in order.
+        let mut changed = Vec::new();
         let full = full || !self.built || self.wants_rewalk();
         let sys_nodes = if full { 0 } else { self.sys_uses.len() };
         self.sparse_touched = false;
@@ -1034,23 +1080,25 @@ impl WalkCache {
                 })
                 .collect();
             dirs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            let mut rebuilt = BTreeSet::new();
+            let mut rebuilt = Vec::new();
             for (level, va) in dirs {
                 self.refresh_dir(r, level, va, &mut changed, &mut rebuilt);
             }
+            rebuilt.sort_unstable();
             for u in work {
                 if let Use::Unit(va) = u {
-                    if rebuilt.contains(&va) {
+                    if rebuilt.binary_search(&va).is_ok() {
                         continue;
                     }
                     if let Some(unit) = self.units.get(&va) {
                         let (lo, hi) = (unit.lo, unit.hi);
                         self.rebuild_unit(r, va, lo, hi, &mut changed);
-                        rebuilt.insert(va);
                     }
                 }
             }
         }
+        changed.sort_unstable();
+        changed.dedup();
         self.note_lost();
         self.sys_tables = !self.sys_uses.is_empty();
         if full || !changed.is_empty() {
@@ -1063,7 +1111,6 @@ impl WalkCache {
             self.sparse_generation = fresh_generation();
         }
         let uses = &self.uses;
-        self.raw.retain(|p, _| uses.contains_key(p));
         let mut added = std::mem::take(&mut self.added);
         added.sort_unstable();
         added.dedup();
@@ -1074,23 +1121,32 @@ impl WalkCache {
             let was: std::collections::HashSet<u64> = self.left.iter().copied().collect();
             new.extend(added.iter().copied().filter(|p| !was.contains(p)));
         }
-        // A dropped leaf that a changed unit maps again (a rebuilt unit, a re-walked
-        // directory) is still in the walk: only the rest is gone from it.
+        // A dropped leaf that a changed unit maps again (a re-walked directory) is still in the
+        // walk: only the rest is gone from it.
         let mut removed = std::mem::take(&mut self.removed);
         if !removed.is_empty() {
-            let kept: std::collections::HashSet<(u64, u64)> = changed
-                .iter()
-                .flat_map(|va| self.unit_leaves(*va).iter().filter_map(fb_range))
-                .collect();
-            removed.retain(|r| !kept.contains(r));
+            removed.sort_unstable();
+            removed.dedup();
+            let mut kept = vec![false; removed.len()];
+            for r in changed.iter().flat_map(|va| self.unit_leaves(*va)).filter_map(fb_range) {
+                if let Ok(i) = removed.binary_search(&r) {
+                    kept[i] = true;
+                }
+            }
+            let mut kept = kept.into_iter();
+            removed.retain(|_| kept.next() == Some(false));
         }
         let mut left = std::mem::take(&mut self.left);
         left.retain(|p| !uses.contains_key(p));
         left.sort_unstable();
         left.dedup();
+        for p in &left {
+            self.raw.remove(p);
+        }
+        debug_assert!(self.raw.keys().all(|p| uses.contains_key(p)));
         Update {
             full,
-            changed: changed.into_iter().collect(),
+            changed,
             reads: self.reads,
             dirty_pages,
             added,
@@ -1109,7 +1165,7 @@ impl WalkCache {
         level: u8,
         va: u64,
         at: Target,
-        changed: &mut BTreeSet<u64>,
+        changed: &mut Vec<u64>,
     ) {
         if self.dirs.len() >= self.max_dirs() {
             self.truncated = true;
@@ -1144,7 +1200,7 @@ impl WalkCache {
         va: u64,
         entries: &[u64],
         only: Option<usize>,
-        changed: &mut BTreeSet<u64>,
+        changed: &mut Vec<u64>,
     ) {
         if level == 0 {
             for i in 0..256usize {
@@ -1153,7 +1209,9 @@ impl WalkCache {
                 }
                 let uva = va + i as u64 * UNIT;
                 let (lo, hi) = (entries[2 * i], entries[2 * i + 1]);
-                self.build_unit(r, uva, lo, hi, changed);
+                if self.build_unit(r, uva, lo, hi) {
+                    changed.push(uva);
+                }
             }
             return;
         }
@@ -1168,18 +1226,11 @@ impl WalkCache {
         }
     }
 
-    /// Build the unit at `va` from its PD0 dual entry.
-    fn build_unit(
-        &mut self,
-        r: &dyn TableReader,
-        va: u64,
-        lo: u64,
-        hi: u64,
-        changed: &mut BTreeSet<u64>,
-    ) {
+    /// Build the unit at `va` from its PD0 dual entry. Answers whether it has leaves.
+    fn build_unit(&mut self, r: &dyn TableReader, va: u64, lo: u64, hi: u64) -> bool {
         if self.units.len() >= self.max_units() {
             self.truncated |= lo & 1 == 1 || big_table(lo).is_some() || next_table(hi).is_some();
-            return;
+            return false;
         }
         let mut leaves = Vec::new();
         let mut pages = Vec::new();
@@ -1197,7 +1248,7 @@ impl WalkCache {
             let bt = big_table(lo);
             let st = next_table(hi);
             if bt.is_none() && st.is_none() {
-                return;
+                return false;
             }
             let mut small = None;
             let big = bt.and_then(|t| {
@@ -1264,9 +1315,7 @@ impl WalkCache {
             }
             s.insert(Use::Unit(va));
         }
-        if !leaves.is_empty() {
-            changed.insert(va);
-        }
+        let mapped = !leaves.is_empty();
         self.leaves += leaves.len();
         self.runs += sparse_runs.len();
         self.malformed += bad;
@@ -1301,29 +1350,32 @@ impl WalkCache {
             }
             self.census.sub(&u.census);
         }
+        mapped
     }
 
-    fn drop_unit(&mut self, va: u64, changed: &mut BTreeSet<u64>) {
+    /// Take the unit at `va` out of the tree and of every count.
+    fn take_unit(&mut self, va: u64) -> Option<Unit> {
         self.sys_uses.remove(&Use::Unit(va));
-        if let Some(u) = self.units.remove(&va) {
-            for p in &u.pages {
-                self.drop_use(*p, Use::Unit(va));
-            }
+        let u = self.units.remove(&va)?;
+        for p in &u.pages {
+            self.drop_use(*p, Use::Unit(va));
+        }
+        self.leaves -= u.leaves.len();
+        self.runs -= u.sparse_runs.len();
+        self.malformed -= u.bad;
+        for (total, n) in self.sparse.ptes.iter_mut().zip(u.sparse) {
+            *total -= n as usize;
+        }
+        self.sparse_touched |= !u.sparse_runs.is_empty();
+        self.census.sub(&u.census);
+        Some(u)
+    }
+
+    fn drop_unit(&mut self, va: u64, changed: &mut Vec<u64>) {
+        if let Some(u) = self.take_unit(va).filter(|u| !u.leaves.is_empty()) {
             self.removed.extend(u.leaves.iter().filter_map(fb_range));
-            if !u.leaves.is_empty() {
-                changed.insert(va);
-            }
-            self.leaves -= u.leaves.len();
-            self.runs -= u.sparse_runs.len();
-            self.malformed -= u.bad;
-            for (total, n) in self.sparse.ptes.iter_mut().zip(u.sparse) {
-                *total -= n as usize;
-            }
-            self.sparse_touched |= !u.sparse_runs.is_empty();
-            self.census.sub(&u.census);
-            if !u.leaves.is_empty() {
-                self.gone.push((va, u.leaves));
-            }
+            changed.push(va);
+            self.gone.push((va, u.leaves));
         }
     }
 
@@ -1357,30 +1409,36 @@ impl WalkCache {
         va: u64,
         lo: u64,
         hi: u64,
-        changed: &mut BTreeSet<u64>,
+        changed: &mut Vec<u64>,
     ) {
-        let old: Vec<Leaf> = self.unit_leaves(va).to_vec();
-        let old_sparse = self.units.get(&va).map(|u| u.sparse_runs.clone()).unwrap_or_default();
         let touched = self.sparse_touched;
-        let old_cached: Vec<u64> = self.unit_cached_sys(va).to_vec();
-        let old_protected: Vec<(u64, u8)> = self.unit_protected(va).to_vec();
-        let mut scratch = BTreeSet::new();
-        self.drop_unit(va, &mut scratch);
-        self.build_unit(r, va, lo, hi, &mut scratch);
-        if self.unit_leaves(va) != old.as_slice()
-            || self.unit_cached_sys(va) != old_cached.as_slice()
-            || self.unit_protected(va) != old_protected.as_slice()
-        {
-            changed.insert(va);
-        }
+        let old = self.take_unit(va);
+        self.build_unit(r, va, lo, hi);
+        let new = self.units.get(&va);
         // The same sparse runs as before: nothing for the shadow to list again.
-        if self.units.get(&va).map_or(&[][..], |u| &u.sparse_runs) == old_sparse.as_slice() {
+        if old.as_ref().map_or(&[][..], |u| &u.sparse_runs) == new.map_or(&[][..], |u| &u.sparse_runs) {
             self.sparse_touched = touched;
+        }
+        let Some(old) = old else {
+            if new.is_some_and(|u| !u.leaves.is_empty()) {
+                changed.push(va);
+            }
+            return;
+        };
+        let leaves = new.map_or(&[][..], |u| &u.leaves);
+        if leaves != old.leaves.as_slice() {
+            removed_leaves(&old.leaves, leaves, &mut self.removed);
+            self.gone.push((va, old.leaves));
+            changed.push(va);
+        } else if new.map_or(&[][..], |u| &u.cached_sys) != old.cached_sys.as_slice()
+            || new.map_or(&[][..], |u| &u.protected) != old.protected.as_slice()
+        {
+            changed.push(va);
         }
     }
 
     /// Drop the directory `(level, va)` and everything under it.
-    fn drop_subtree(&mut self, level: u8, va: u64, changed: &mut BTreeSet<u64>) {
+    fn drop_subtree(&mut self, level: u8, va: u64, changed: &mut Vec<u64>) {
         let end = va.saturating_add(table_span(level));
         for l in (0..=level).rev() {
             let keys: Vec<(u8, u64)> = self
@@ -1415,30 +1473,27 @@ impl WalkCache {
         r: &dyn TableReader,
         level: u8,
         va: u64,
-        changed: &mut BTreeSet<u64>,
-        rebuilt: &mut BTreeSet<u64>,
+        changed: &mut Vec<u64>,
+        rebuilt: &mut Vec<u64>,
     ) {
         let Some(d) = self.dirs.get(&(level, va)) else {
             return; // dropped with a parent that changed
         };
         let at = d.at;
-        let old = d.entries.clone();
         let Some(new) = self.read(r, at, entries_of(level)) else {
             return;
         };
-        if new == old {
+        let Some(d) = self.dirs.get_mut(&(level, va)).filter(|d| d.entries != new) else {
             return;
-        }
+        };
         let bad = new.iter().filter(|e| malformed_pde(level, **e)).count();
         let sparse = sparse_entries(level, &new);
-        if let Some(d) = self.dirs.get_mut(&(level, va)) {
-            self.malformed = self.malformed - d.bad + bad;
-            self.sparse.dirs = self.sparse.dirs - d.sparse + sparse;
-            self.sparse_touched |= d.sparse > 0 || sparse > 0;
-            d.entries = new.clone();
-            d.bad = bad;
-            d.sparse = sparse;
-        }
+        self.malformed = self.malformed - d.bad + bad;
+        self.sparse.dirs = self.sparse.dirs - d.sparse + sparse;
+        self.sparse_touched |= d.sparse > 0 || sparse > 0;
+        d.bad = bad;
+        d.sparse = sparse;
+        let old = std::mem::replace(&mut d.entries, new.clone());
         if level == 0 {
             for i in 0..256usize {
                 if new[2 * i] == old[2 * i] && new[2 * i + 1] == old[2 * i + 1] {
@@ -1446,7 +1501,7 @@ impl WalkCache {
                 }
                 let uva = va + i as u64 * UNIT;
                 self.rebuild_unit(r, uva, new[2 * i], new[2 * i + 1], changed);
-                rebuilt.insert(uva);
+                rebuilt.push(uva);
             }
             return;
         }

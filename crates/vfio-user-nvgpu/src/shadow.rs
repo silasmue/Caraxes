@@ -788,6 +788,18 @@ struct Work<'a> {
     full: bool,
 }
 
+/// Whether `units` (ascending) holds `unit`.
+fn holds_unit(units: &[(u64, Vec<ToMap>)], unit: u64) -> bool {
+    units.binary_search_by_key(&unit, |u| u.0).is_ok()
+}
+
+/// Put `m` into `want` (ascending by VA) unless it has a leaf there.
+fn also_want(want: &mut std::borrow::Cow<[ToMap]>, m: ToMap) {
+    if let Err(i) = want.binary_search_by_key(&m.va, |w| w.va) {
+        want.to_mut().insert(i, m);
+    }
+}
+
 /// What one sync did about sparse ranges, for its note.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 struct SparseSync {
@@ -1264,7 +1276,7 @@ pub struct ShadowFront {
     /// fault at VA 0) the raw entries along VA 0 at the last plan (ptcache.rs `Sparse`,
     /// `describe_va`).
     sparse_noted: crate::ptcache::Sparse,
-    va0: String,
+    va0: Option<[u64; 7]>,
     /// The walk's sparse stamp at the last plan, the ranges the last plan that named them
     /// gave the shadow, and the bytes of the guest's ranges left out of them.
     sparse_gen: u64,
@@ -1323,7 +1335,7 @@ impl ShadowFront {
             malformed: 0,
             truncated: false,
             sparse_noted: crate::ptcache::Sparse::default(),
-            va0: String::new(),
+            va0: None,
             sparse_gen: 0,
             sparse_sent: Vec::new(),
             sparse_left_out: 0,
@@ -1432,8 +1444,8 @@ impl ShadowFront {
         }
         // Sparse entries read as zero on the card: their ranges go to the shadow when the
         // walk's stamp, set B or the verdict on the root changed (a wrong root mirrors none).
-        let (sparse, lowest, va0, sparse_gen) = fb
-            .with_walk(root, |c| (c.sparse(), c.sparse_lowest(), c.describe_va(0), c.sparse_generation()))
+        let (sparse, va0, sparse_gen) = fb
+            .with_walk(root, |c| (c.sparse(), c.va_words(0), c.sparse_generation()))
             .unwrap_or_default();
         let mut sparse_plan = None;
         if sparse_gen != self.sparse_gen || exclude_changed || verdict_changed {
@@ -1455,6 +1467,7 @@ impl ShadowFront {
         let sparse_note = ((now == 0) != (before == 0) || (now != 0 && (now >= 2 * before || 2 * now <= before)))
             .then(|| {
                 self.sparse_noted = sparse;
+                let lowest = fb.with_walk(root, |c| c.sparse_lowest()).flatten();
                 format!(
                     "shadow: root {:#x}: {} sparse table entries ({} directory, {} of 64 KiB, {} of 4 KiB), lowest VA {}; {} [diagnostic]",
                     self.root,
@@ -1478,9 +1491,10 @@ impl ShadowFront {
                     },
                 )
             });
-        let va0_note = (va0 != self.va0).then(|| {
-            self.va0 = va0.clone();
-            format!("shadow: root {:#x}: VA 0 is now {va0} [diagnostic]", self.root)
+        let va0_note = (Some(va0) != self.va0).then(|| {
+            self.va0 = Some(va0);
+            let now = fb.with_walk(root, |c| c.describe_va(0)).unwrap_or_default();
+            format!("shadow: root {:#x}: VA 0 is now {now} [diagnostic]", self.root)
         });
         // Diagnostic: the leaves by page size, aperture and the guest's volatile and
         // read-only bits, noted when a class of bytes appears, vanishes, doubles or halves.
@@ -2474,14 +2488,14 @@ impl ShadowVas {
     /// sync still has the unit before it (`pending`: its plan maps what it wants).
     fn map_again<'a>(
         leaves: Vec<ToMap>,
-        pending: &BTreeSet<u64>,
+        pending: &[(u64, Vec<ToMap>)],
         work: &mut std::collections::VecDeque<Work<'a>>,
     ) {
         let mut by: BTreeMap<u64, Vec<ToMap>> = BTreeMap::new();
         for m in leaves {
             by.entry(m.va & !(REGION - 1)).or_default().push(m);
         }
-        for (unit, want) in by.into_iter().filter(|(u, _)| !pending.contains(u)) {
+        for (unit, want) in by.into_iter().filter(|(u, _)| !holds_unit(pending, *u)) {
             work.push_back(Work {
                 unit,
                 want: std::borrow::Cow::Owned(want),
@@ -2972,7 +2986,10 @@ impl ShadowVas {
     /// refuse them. Returns the leaves unmapped, and the ones to map again.
     fn empty_blocks<H: ShadowHost>(&mut self, h: &mut H, plan: &Plan) -> (usize, Vec<ToMap>) {
         let (mut n, mut again) = (0, Vec::new());
-        let empty: BTreeSet<u64> = plan.units.iter().filter(|(_, w)| w.is_empty()).map(|(u, _)| *u).collect();
+        let units = |lo: u64, end: u64| {
+            let at = |va| plan.units.partition_point(|(u, _)| *u < va);
+            &plan.units[at(lo)..at(end)]
+        };
         let blocks: Vec<(u64, u64)> =
             self.run_objs.iter().filter(|(lo, o)| o.is_block(**lo)).map(|(lo, o)| (*lo, o.end)).collect();
         for (lo, end) in blocks {
@@ -2983,10 +3000,14 @@ impl ShadowVas {
                 again.extend(lost);
                 continue;
             }
-            if empty.range(lo..end).next().is_none() {
+            let planned = units(lo, end);
+            if !planned.iter().any(|(_, w)| w.is_empty()) {
                 continue;
             }
-            let goes = |va: &u64| empty.contains(&(va & !(REGION - 1)));
+            let goes = |va: &u64| {
+                let i = planned.binary_search_by_key(&(va & !(REGION - 1)), |u| u.0);
+                i.is_ok_and(|i| planned[i].1.is_empty())
+            };
             let (gone, kept): (Vec<u64>, Vec<u64>) = self.mapped.range(lo..end).map(|(va, _)| *va).partition(goes);
             n += gone.len();
             if kept.is_empty() {
@@ -3026,7 +3047,8 @@ impl ShadowVas {
     /// ([`Self::block_unit`]): one virtual object over all of them (a [`RunObj`]) and one map
     /// per piece that is contiguous in the backing. What the host refuses is left to the units
     /// one by one. A leaf the guest later maps into a hole of a block goes into the block's
-    /// object ([`Self::by_container`]). Returns the maps made and their leaves.
+    /// object ([`Self::by_container`]). Returns the maps made and their leaves; the blocks
+    /// mapped whole go to `filled`.
     fn fill_blocks<H: ShadowHost>(
         &mut self,
         h: &mut H,
@@ -3034,6 +3056,7 @@ impl ShadowVas {
         audit_left: &mut usize,
         notes: &mut Vec<String>,
         descs: &[(u32, u64, u64)],
+        filled: &mut Vec<(u64, u64)>,
     ) -> (usize, usize) {
         let (mut n_map, mut n_leaves) = (0, 0);
         let mut i = 0;
@@ -3072,7 +3095,7 @@ impl ShadowVas {
                 self.fence_back_range(h, lo, hi);
                 continue;
             };
-            let mut made = 0;
+            let (mut made, pieces) = (0, runs.len());
             for r in runs {
                 let piece = &items[r];
                 let (p0, len) = (piece[0], piece.len() as u64 * size);
@@ -3089,6 +3112,9 @@ impl ShadowVas {
                 self.free_virtual(h, hd);
                 self.fence_back_range(h, lo, hi);
                 continue;
+            }
+            if made == pieces {
+                filled.push((lo, hi));
             }
             self.run_objs.insert(lo, RunObj { end: hi, handle: hd, runs: made });
             self.stats.blocks += 1;
@@ -3150,16 +3176,18 @@ impl ShadowVas {
                 full: true,
             })
             .collect();
-        let mut pending: BTreeSet<u64> = plan.units.iter().map(|(u, _)| *u).collect();
+        // The plan's units not taken up yet: they come first and in order.
+        let mut pending = plan.units.as_slice();
         if !self.sparse.is_empty() || self.sparse_todo {
             let planned: BTreeMap<u64, &[ToMap]> = plan.units.iter().map(|(u, w)| (*u, w.as_slice())).collect();
             // The objects this sync can change: all of them when the guest's sparse ranges
             // changed, else the ones in the plan's units.
             let check: BTreeSet<u64> = match plan.sparse {
                 Some(_) => self.sparse.keys().copied().collect(),
-                None => pending
+                None => plan
+                    .units
                     .iter()
-                    .flat_map(|u| {
+                    .flat_map(|(u, _)| {
                         let before = self.sparse.range(..*u).next_back().filter(|(_, o)| o.end > *u);
                         before.into_iter().chain(self.sparse.range(*u..*u + REGION)).map(|(lo, _)| *lo)
                     })
@@ -3181,14 +3209,14 @@ impl ShadowVas {
                     n_unmap += lost.len();
                     sp.freed += 1;
                     let again: Vec<ToMap> =
-                        lost.into_iter().filter(|m| !pending.contains(&(m.va & !(REGION - 1)))).collect();
+                        lost.into_iter().filter(|m| !holds_unit(pending, m.va & !(REGION - 1))).collect();
                     if !again.is_empty() || overlaps(&self.sparse_want, lo, end) {
                         sp.cut += 1;
                         sp.cut_leaves += again.len() as u64;
                         self.sparse_stats.cut += 1;
                         self.sparse_stats.cut_leaves += again.len() as u64;
                     }
-                    Self::map_again(again, &pending, &mut work);
+                    Self::map_again(again, pending, &mut work);
                     self.sparse_todo = true;
                 }
                 // A region object in the way of a missing piece, in a unit the plan leaves
@@ -3202,7 +3230,7 @@ impl ShadowVas {
                     let objs = before.into_iter().chain(self.run_objs.range(a..b));
                     let units: BTreeSet<u64> =
                         regions.chain(objs.map(|(lo, _)| a.max(*lo) & !(REGION - 1))).collect();
-                    for unit in units.into_iter().filter(|u| !pending.contains(u)) {
+                    for unit in units.into_iter().filter(|u| !holds_unit(pending, *u)) {
                         work.push_back(Work {
                             unit,
                             want: std::borrow::Cow::Owned(Vec::new()),
@@ -3216,39 +3244,54 @@ impl ShadowVas {
             let mut h = hm.lock().unwrap();
             let (n, again) = self.empty_blocks(&mut *h, plan);
             n_unmap += n;
-            Self::map_again(again, &pending, &mut work);
+            Self::map_again(again, pending, &mut work);
         }
+        let mut filled = Vec::new();
         if self.blocks_on && self.coalesce && plan.units.len() > 1 {
             let mut h = hm.lock().unwrap();
-            let (m, l) = self.fill_blocks(&mut *h, plan, &mut audit_left, &mut notes, descs);
+            let (m, l) = self.fill_blocks(&mut *h, plan, &mut audit_left, &mut notes, descs, &mut filled);
             n_map += m;
             n_leaves += l;
         }
-        while let Some(Work { unit: u, want: want_v, full }) = work.pop_front() {
+        while let Some(Work { unit: u, mut want, full }) = work.pop_front() {
             if full {
-                pending.remove(&u);
+                pending = &pending[1..];
+                // Mapped whole with its block, and still there.
+                let done = filled.iter().any(|(lo, hi)| (*lo..*hi).contains(&u));
+                if done && self.mapped.contains_key(&u) {
+                    continue;
+                }
             }
-            let mut want: BTreeMap<u64, ToMap> = want_v.iter().map(|m| (m.va, *m)).collect();
+            if !want.is_sorted_by(|a, b| a.va < b.va) {
+                let by: BTreeMap<u64, ToMap> = want.iter().map(|m| (m.va, *m)).collect();
+                want = by.into_values().collect();
+            }
             // A failed leaf is retried once the guest changes it.
-            let failed_u: Vec<u64> = match full {
+            let failed_u: Vec<u64> = match full && !self.failed.is_empty() {
                 true => self.failed.range(u..u + REGION).map(|(v, _)| *v).collect(),
                 false => Vec::new(),
             };
             for v in failed_u {
-                if want.get(&v).map(|m| m.leaf) != self.failed.get(&v).copied() {
+                let now = want.binary_search_by_key(&v, |m| m.va).ok().map(|i| want[i].leaf);
+                if now != self.failed.get(&v).copied() {
                     self.failed.remove(&v);
                 }
             }
-            // A leaf whose kind override changed (a D16b policy change) is mapped again.
-            let unmap: Vec<u64> = self
-                .mapped
-                .range(u..u + REGION)
-                .filter(|(va, m)| {
-                    full && want.get(va).map(|w| (w.leaf, w.map_kind)) != Some((m.leaf, m.map_kind))
-                })
-                .map(|(va, _)| *va)
-                .collect();
-            let need = want.values().next().map(|m| class_of(m.leaf.size));
+            // What the mirror holds beside what is wanted. A leaf whose kind override changed
+            // (a D16b policy change) is mapped again.
+            let mut unmap: Vec<u64> = Vec::new();
+            let mut there = 0;
+            let mut wanted = want.iter().peekable();
+            for (va, m) in self.mapped.range(u..u + REGION) {
+                while wanted.next_if(|w| w.va < *va).is_some() {}
+                match wanted.next_if(|w| w.va == *va) {
+                    Some(w) if !full || (w.leaf, w.map_kind) == (m.leaf, m.map_kind) => there += 1,
+                    _ if full => unmap.push(*va),
+                    _ => {}
+                }
+            }
+            let todo_any = there < want.len();
+            let need = want.first().map(|m| class_of(m.leaf.size));
             let stale = full && self.regions.get(&u).is_some_and(|reg| Some(reg.class) != need);
             // The region holds sparse VA, is about to or did: no region object in it.
             let sparse_here = (!self.sparse.is_empty() || !self.sparse_want.is_empty() || !self.sparse_units.is_empty())
@@ -3262,9 +3305,6 @@ impl ShadowVas {
                 true => self.run_objs_over_sparse(u),
                 false => Vec::new(),
             };
-            let todo_any = want
-                .values()
-                .any(|m| !self.mapped.contains_key(&m.va) || unmap.contains(&m.va));
             if unmap.is_empty() && !stale && !convert && over_sparse.is_empty() && !todo_any {
                 continue;
             }
@@ -3282,7 +3322,7 @@ impl ShadowVas {
             let unmap_failed0 = self.stats.unmap_failed;
             n_unmap += unmap.len();
             self.unmap_leaves(&mut *h, &unmap);
-            Self::map_again(std::mem::take(&mut self.lost), &pending, &mut work);
+            Self::map_again(std::mem::take(&mut self.lost), pending, &mut work);
             // A sparse range arrived in a region that has a region object: the object is
             // freed with the leaves still mapped in it, and they are mapped again below in
             // per-leaf objects. They are unmapped from here until then; the time is counted.
@@ -3300,7 +3340,7 @@ impl ShadowVas {
                 }
                 self.free_region_whole(&mut *h, u, hd);
                 for m in kept {
-                    want.entry(m.va).or_insert(m);
+                    also_want(&mut want, m);
                 }
             }
             // A run object over VA the guest turned sparse: the object goes with what is
@@ -3314,9 +3354,9 @@ impl ShadowVas {
                 // A block's leaves in other units are mapped again there.
                 let (mine, others): (Vec<ToMap>, Vec<ToMap>) =
                     kept.into_iter().partition(|m| m.va & !(REGION - 1) == u);
-                Self::map_again(others, &pending, &mut work);
+                Self::map_again(others, pending, &mut work);
                 for m in mine {
-                    want.entry(m.va).or_insert(m);
+                    also_want(&mut want, m);
                 }
             }
             if stale {
@@ -3346,9 +3386,13 @@ impl ShadowVas {
                 }
             }
             // Map what is wanted and not mirrored (a refused split may have taken more down).
+            let mut held = self.mapped.range(u..u + REGION).map(|(va, _)| *va).peekable();
             let mut todo: Vec<ToMap> = want
-                .values()
-                .filter(|m| !self.mapped.contains_key(&m.va) && self.failed.get(&m.va) != Some(&m.leaf))
+                .iter()
+                .filter(|m| {
+                    while held.next_if(|va| *va < m.va).is_some() {}
+                    held.peek() != Some(&m.va) && self.failed.get(&m.va) != Some(&m.leaf)
+                })
                 .copied()
                 .collect();
             let made = if self.gather_on && exhausted.is_none() {
@@ -3460,7 +3504,7 @@ impl ShadowVas {
                         }
                         let (mine, others): (Vec<ToMap>, Vec<ToMap>) =
                             lost.into_iter().partition(|m| m.va & !(REGION - 1) == u);
-                        Self::map_again(others, &pending, &mut work);
+                        Self::map_again(others, pending, &mut work);
                         again = Some(mine);
                         break 'runs;
                     }
@@ -3753,11 +3797,11 @@ impl ShadowVas {
             }
             if let Some(mine) = again {
                 for m in mine {
-                    want.entry(m.va).or_insert(m);
+                    also_want(&mut want, m);
                 }
                 work.push_back(Work {
                     unit: u,
-                    want: std::borrow::Cow::Owned(want.into_values().collect()),
+                    want,
                     full: false,
                 });
             }
