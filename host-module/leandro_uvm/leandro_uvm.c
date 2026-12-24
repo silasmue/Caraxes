@@ -24,6 +24,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/hashtable.h>
+#include <linux/hash.h>
 #include <linux/jiffies.h>
 #include <linux/kprobes.h>
 #include <linux/list.h>
@@ -59,6 +60,7 @@
 #define TIMEOUT_MS	10000
 #define TIMEOUT_MAX_MS	60000
 #define VA_LIMIT	(1ULL << 40)
+#define REPAIRED_BITS	9
 
 struct session;
 
@@ -112,6 +114,9 @@ struct session {
 	struct fault fault[LUVM_FAULTS_MAX];
 	u16 fifo[LUVM_FAULTS_MAX];	/* the ones not read yet; each is in it once */
 	u32 head, tail;
+	struct {
+		u64 key, until;		/* the GPU's clock at the repair */
+	} repaired[1 << REPAIRED_BITS];	/* by the key's hash, the last one stays */
 	struct luvm_stats stats;
 };
 
@@ -151,6 +156,11 @@ static void note_fault(struct channel *c, const uvm_fault_buffer_entry_t *e, boo
 	WRITE_ONCE(c->last, jiffies);
 	if (c->stopped) {
 		s->stats.late++;
+		goto out;
+	}
+	i = hash_64(key, REPAIRED_BITS);
+	if (s->repaired[i].key == key && e->timestamp < s->repaired[i].until) {
+		s->stats.repeats++;
 		goto out;
 	}
 	for (i = 0; i < LUVM_FAULTS_MAX; i++) {
@@ -314,6 +324,8 @@ static void forget_faults(struct session *s, struct channel *c)
 			s->stats.open--;
 		}
 	}
+	/* Its id may be given to another channel. */
+	memset(s->repaired, 0, sizeof(s->repaired));
 	for (i = tail; i != s->head; i++) {
 		u16 slot = s->fifo[i % LUVM_FAULTS_MAX];
 
@@ -735,7 +747,8 @@ static int release(struct session *s, u32 id)
 	return 0;
 }
 
-static int ack(struct session *s, u32 id)
+/* With `until`, fault `id` was repaired before that time of the GPU's clock. */
+static int ack(struct session *s, u32 id, u64 until)
 {
 	u32 slot = id & 0xFF;
 	unsigned long flags;
@@ -743,6 +756,12 @@ static int ack(struct session *s, u32 id)
 
 	raw_spin_lock_irqsave(&s->flock, flags);
 	if (s->key[slot] && s->fault[slot].f.id == id && s->fault[slot].read) {
+		if (until) {
+			u32 i = hash_64(s->key[slot], REPAIRED_BITS);
+
+			s->repaired[i].key = s->key[slot];
+			s->repaired[i].until = until;
+		}
 		s->key[slot] = 0;
 		s->stats.open--;
 		r = 0;
@@ -802,6 +821,7 @@ static long luvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct session *s = file->private_data;
 	void __user *user = (void __user *)arg;
 	size_t size = _IOC_SIZE(cmd);
+	struct luvm_repaired repaired;
 	void *a;
 	u32 id;
 	long r;
@@ -811,7 +831,13 @@ static long luvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		r = may_use(s);
 		if (r)
 			return r;
-		return get_user(id, (u32 __user *)user) ? -EFAULT : ack(s, id);
+		return get_user(id, (u32 __user *)user) ? -EFAULT : ack(s, id, 0);
+	}
+	if (cmd == LUVM_REPAIRED) {
+		r = may_use(s);
+		if (r)
+			return r;
+		return copy_from_user(&repaired, user, sizeof(repaired)) ? -EFAULT : ack(s, repaired.id, repaired.gpu_ns);
 	}
 	switch (cmd) {
 	case LUVM_ATTACH:

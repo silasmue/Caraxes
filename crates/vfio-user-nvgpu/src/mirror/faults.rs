@@ -31,9 +31,33 @@ const CANCELS: usize = 64;
 pub(super) struct Root {
     session: Arc<Session>,
     open: Vec<Open>,
-    /// Repairs without the guest, by page: how many since this generation of the walk.
-    synced: BTreeMap<u64, (u64, u32)>,
+    /// Repairs without the guest, by page.
+    synced: BTreeMap<u64, Repairs>,
     ending: Option<Ending>,
+}
+
+/// The repairs of one page that the guest had mapped all along.
+#[derive(Default)]
+struct Repairs {
+    /// Of the guest's tables.
+    generation: u64,
+    count: u32,
+    /// The GPU's clock at the last.
+    last: u64,
+}
+
+impl Repairs {
+    /// One more, for an access at `fault`: how many did not help. The host may read hundreds of
+    /// packets of one burst, each long after the page is there: only an access after the last
+    /// repair says anything about it.
+    fn again(&mut self, generation: u64, fault: u64, now: u64) -> u32 {
+        if self.generation != generation {
+            *self = Repairs { generation, ..Repairs::default() };
+        }
+        self.count += u32::from(fault >= self.last);
+        self.last = now;
+        self.count
+    }
 }
 
 /// A root whose programs are dead.
@@ -155,6 +179,22 @@ impl Mirror {
         self.worker.submit(Job::Space(root, Box::new(move |hm, sv| sv.map_or(Vec::new(), |sv| sv.uvm_forget(hm, id)))));
     }
 
+    /// The faults `ids` are repaired once the root's jobs so far are done. By `clock` what the
+    /// host still reads of older accesses there is told from a new one.
+    fn uvm_repaired(&mut self, root: u64, ids: Vec<u32>, clock: crate::gpuclock::GpuClock) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(session) = self.uvm_roots.get(&root).map(|r| r.session.clone()) else { return };
+        self.worker.submit(Job::Space(
+            root,
+            Box::new(move |_, _| {
+                let now = if clock.is_physical() { clock.now_ns() } else { 0 };
+                ids.into_iter().filter_map(|id| session.repaired(id, now).err()).map(|e| format!("ERROR uvm: {e} [host]")).collect()
+            }),
+        ));
+    }
+
     /// Once the root's jobs so far are done, let `ids` be new faults again.
     fn uvm_ack(&mut self, root: u64, ids: Vec<u32>) {
         if ids.is_empty() {
@@ -209,7 +249,7 @@ impl Mirror {
                     out.dead.push(no_page(root, ch.chid, &f));
                     continue;
                 }
-                match (self.uvm_verdict(gm, root, &f), instance) {
+                match (self.uvm_verdict(reg, gm, root, &f), instance) {
                     (Verdict::Synced, _) => {
                         self.uvm_stats.synced += 1;
                         repaired.push(f.id);
@@ -235,12 +275,12 @@ impl Mirror {
                     }),
                 }
             }
-            self.uvm_ack(root, repaired);
+            self.uvm_repaired(root, repaired, reg.gpu_clock());
         }
         out
     }
 
-    fn uvm_verdict(&mut self, gm: &GpuMem, root: u64, f: &Fault) -> Verdict {
+    fn uvm_verdict(&mut self, reg: &Registry, gm: &GpuMem, root: u64, f: &Fault) -> Verdict {
         if f.kind >= KIND_FATAL || f.flags & F_PHYSICAL != 0 {
             return Verdict::Dead("no mapping can repair it");
         }
@@ -263,9 +303,7 @@ impl Mirror {
         if r.synced.len() > 4096 {
             r.synced.clear();
         }
-        let n = r.synced.entry(f.va).or_insert((generation, 0));
-        *n = if n.0 == generation { (generation, n.1 + 1) } else { (generation, 1) };
-        if n.1 > STUCK {
+        if r.synced.entry(f.va).or_default().again(generation, f.gpu_ns, reg.gpu_now_ns()) > STUCK {
             return Verdict::Dead("the page is mapped, and the access faults all the same");
         }
         Verdict::Synced
@@ -300,7 +338,7 @@ impl Mirror {
             for mut o in hit {
                 let ch = reg.channel(o.chid);
                 let instance = ch.and_then(|c| c.structures.first().map(|(t, _)| *t));
-                match (self.uvm_verdict(gm, root, &o.fault), ch, instance) {
+                match (self.uvm_verdict(reg, gm, root, &o.fault), ch, instance) {
                     // On the card the access comes back at once, before the replay is done.
                     (Verdict::Guest, Some(ch), Some(instance)) => {
                         out.give.push(guest_fault(&o.fault, ch, instance));
@@ -322,7 +360,7 @@ impl Mirror {
                     }
                 }
             }
-            self.uvm_ack(root, repaired);
+            self.uvm_repaired(root, repaired, reg.gpu_clock());
         }
         out
     }
@@ -451,6 +489,22 @@ enum Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-12-24: under load the host read one burst of packets for 2 ms, a new fault each time
+    /// the last one was repaired, and a program with nothing wrong was ended.
+    #[test]
+    fn old_packets_of_a_repaired_page_do_not_end_its_channel() {
+        let mut r = Repairs::default();
+        for i in 0..1000 {
+            assert_eq!(r.again(1, 5_000, 10_000 + 15_000 * i), 1);
+        }
+        // An access that faults after every repair is stuck.
+        let from = 20_000_000;
+        let n = (0..u64::from(STUCK)).map(|i| r.again(1, from + 15_000 * i + 5_000, from + 15_000 * (i + 1))).last();
+        assert_eq!(n, Some(STUCK + 1));
+        // A change of the guest's tables gives it another chance.
+        assert_eq!(r.again(2, from * 2, from * 2 + 1), 1);
+    }
 
     #[test]
     fn a_restricted_page_lets_reads_through() {

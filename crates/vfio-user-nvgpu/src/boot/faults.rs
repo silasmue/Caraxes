@@ -132,7 +132,9 @@ impl BootModel {
         // The guest knows first: what its programs compute from here on is worth nothing.
         let mirror = self.ctrl.mirror.as_mut().expect("seen above");
         for d in dead {
-            notes.push(format!("{}{} [guest channel]", d.text, if d.cancel.is_some() { "; cancelled on the card" } else { "" }));
+            let line = format!("{}{} [guest channel]", d.text, if d.cancel.is_some() { "; cancelled on the card" } else { "" });
+            crate::guest_log!("{line}");
+            notes.push(line);
             mirror.uvm_kill(&d);
         }
         let (ending, open) = (mirror.uvm_ending(), mirror.uvm_open() > 0);

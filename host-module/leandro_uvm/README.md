@@ -51,7 +51,7 @@ A driver or kernel update needs a new build. nvidia.ko cannot be unloaded while 
 4. `LUVM_ATTACH` (needs `CAP_SYS_ADMIN`), then `LUVM_RETAIN` for each channel.
 5. `LUVM_PTES` for each context buffer; write them into the tables, invalidate the TLB.
 6. `LUVM_BIND` with the VAs, below 2^40. Then `GPFIFO_SCHEDULE` and work.
-7. For each fault from `read()`: map the page, invalidate the TLB, `LUVM_ACK`.
+7. For each fault from `read()`: map the page, invalidate the TLB, `LUVM_REPAIRED`.
 8. `LUVM_STOP`, `LUVM_RELEASE`, and only then free the channel and the tables. The release returns at
    once: the module gives the RM the instance block back when no packet of the channel can be left (20 ms
    without one), for all released channels together. Closing the file waits for that.
@@ -90,8 +90,9 @@ the engine waits: map the page and send `CLEAR_FAULTED` with `clear_faulted_toke
 channel. Faults of the graphics front end, such as an inline write, go to the RM, which ends the
 channel (Xid 31).
 
-After `LUVM_ACK` a packet that was already under way can report the same page once more. Acknowledge
-it again.
+After `LUVM_ACK` a packet that was already under way can report the same page once more. The card
+writes such packets in bursts of hundreds and nvidia-uvm reads them up to milliseconds later, so say
+`LUVM_REPAIRED` with the GPU's clock instead: packets of older accesses are then only counted.
 
 ## Risks
 

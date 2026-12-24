@@ -107,6 +107,13 @@ struct Bind {
 }
 
 #[repr(C)]
+struct Repaired {
+    id: u32,
+    pad: u32,
+    gpu_ns: u64,
+}
+
+#[repr(C)]
 struct Stop {
     channel: u32,
     immediate: u32,
@@ -167,6 +174,7 @@ const STOP: u64 = ioc(1, 0xF4, size_of::<Stop>());
 const RELEASE: u64 = ioc(1, 0xF5, 4);
 const ACK: u64 = ioc(1, 0xF6, 4);
 const STATS: u64 = ioc(2, 0xF7, size_of::<Stats>());
+const REPAIRED: u64 = ioc(1, 0xF8, size_of::<Repaired>());
 
 pub const UVM_INITIALIZE: u64 = 0x3000_0001;
 /// Without it nvidia-uvm would answer a fault at any address of this process from its memory.
@@ -345,7 +353,13 @@ impl Session {
         }
     }
 
-    /// Fault `id` is repaired: another access there is a new fault.
+    /// Fault `id` was repaired before `gpu_ns` of the GPU's clock: what older accesses there still
+    /// report is not a new fault, an access after it is.
+    pub fn repaired(&self, id: u32, gpu_ns: u64) -> Result<(), String> {
+        ioctl(&self.f, REPAIRED, &mut Repaired { id, pad: 0, gpu_ns }).map_err(|e| format!("LUVM_REPAIRED: {e}"))
+    }
+
+    /// Fault `id` is not to be repaired: another access there is a new fault.
     pub fn ack(&self, id: u32) -> Result<(), String> {
         ioctl(&self.f, ACK, &mut { id }).map_err(|e| format!("LUVM_ACK: {e}"))
     }

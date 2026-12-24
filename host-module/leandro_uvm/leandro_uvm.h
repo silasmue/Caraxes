@@ -107,10 +107,16 @@ struct luvm_stop {
 	__u32 immediate;	/* 0: wait for it to become idle first, up to the RM's timeout */
 };
 
+struct luvm_repaired {
+	__u32 id;
+	__u32 pad;
+	__u64 gpu_ns;		/* the GPU's clock once the page was mapped and the TLB invalidated */
+};
+
 /* What became of a session. */
 struct luvm_stats {
 	__u64 faults;		/* reported, or waiting for read() */
-	__u64 repeats;		/* packets for a fault that was open already */
+	__u64 repeats;		/* packets for a fault that was open already, or repaired since */
 	__u64 dropped;		/* packets lost to a full table; the access faults again */
 	__u64 late;		/* packets of stopped channels */
 	__u64 missed;		/* packets the probes missed, all clients together */
@@ -138,7 +144,9 @@ struct luvm_stats {
 
 /*
  * read() returns whole records, each fault once. poll() and the eventfd announce them. A fault is
- * open until LUVM_ACK takes its id; packets for the same channel and page only count until then.
+ * open until LUVM_ACK or LUVM_REPAIRED takes its id; packets for the same channel and page only
+ * count until then. After LUVM_REPAIRED that also holds for those of accesses before `gpu_ns`: the
+ * card writes them in bursts, and nvidia-uvm reads them long after.
  */
 struct luvm_fault {
 	__u32 id;
@@ -164,5 +172,6 @@ struct luvm_fault {
 #define LUVM_RELEASE	_IOW('L', 0xF5, __u32)	/* a channel; stops it if that has not been done */
 #define LUVM_ACK	_IOW('L', 0xF6, __u32)	/* a fault: repaired, or not to be repaired */
 #define LUVM_STATS	_IOR('L', 0xF7, struct luvm_stats)
+#define LUVM_REPAIRED	_IOW('L', 0xF8, struct luvm_repaired)
 
 #endif
