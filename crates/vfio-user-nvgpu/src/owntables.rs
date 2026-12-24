@@ -1001,7 +1001,8 @@ impl Helper {
         self.put = (self.put + 1) % RING;
         fence();
         self.w.post(at::USERD + 0x8C, &self.put.to_le_bytes());
-        self.w.flush();
+        // No read-back: the class is Turing's (devce.rs `in_order`).
+        fence();
         self.bell.write_u32(DOORBELL, self.token);
         let t0 = Instant::now();
         loop {

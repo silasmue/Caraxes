@@ -328,6 +328,15 @@ pub trait FbStore: Send {
     }
     /// Drain any write-combining buffers to real VRAM (VRAM store only; no-op otherwise).
     fn flush(&self) {}
+    /// Whether [`Self::flush`] has something to wait for.
+    fn owes(&self) -> bool {
+        false
+    }
+    /// Put the stores so far before the next ones, without waiting until they have arrived.
+    /// `owed`: what [`Self::owes`] said before the stores this is about.
+    fn order(&self, _owed: bool) {
+        self.flush()
+    }
     /// Whether a store of `len` bytes at `pa` finds its window mapped: mapping one takes the
     /// host RM a fraction of a millisecond.
     fn window_ready(&self, _pa: u64, _len: usize) -> bool {
@@ -1523,6 +1532,20 @@ impl FbStore for VramStore {
         self.posted.set(false);
     }
 
+    fn owes(&self) -> bool {
+        self.dirty.get()
+    }
+
+    fn order(&self, owed: bool) {
+        // SAFETY: SSE is part of x86-64, and sfence has no operands.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::arch::x86_64::_mm_sfence()
+        }
+        self.posted.set(false);
+        self.dirty.set(owed);
+    }
+
     fn shutdown(&mut self) {
         // The LRU windows carry RM_UNMAP_MEMORY cookies. They must go while the root
         // client and reservation still exist; dropping them with the rest of the device
@@ -2600,6 +2623,17 @@ impl FakeFb {
     /// guest wrote (before a host doorbell or TLB invalidate).
     pub fn flush(&self) {
         self.store.flush();
+    }
+
+    /// [`FbStore::owes`].
+    pub fn owes(&self) -> bool {
+        self.store.owes()
+    }
+
+    /// [`FbStore::order`]: enough before the doorbell of a card that sees the CPU's stores to
+    /// VRAM in their order (devce.rs `in_order`).
+    pub fn order(&self, owed: bool) {
+        self.store.order(owed)
     }
 
     /// Release store mappings before the host RM reservation and client are freed.
@@ -4856,9 +4890,21 @@ mod tests {
         s.post(base + 0x2000, &3u32.to_le_bytes());
         s.flush();
         assert_eq!(flushes.load(Relaxed), 2, "a new store is drained again");
+        // Ordered stores need no read-back of their own, but never cover an earlier store.
+        assert!(!s.owes());
+        s.post(base + 0x2000, &4u32.to_le_bytes());
+        s.order(false);
+        s.flush();
+        assert_eq!(flushes.load(Relaxed), 2, "ordered: nothing left to wait for");
+        s.write(base + 0x3000, &5u32.to_le_bytes());
+        let owed = s.owes();
+        s.post(base + 0x2000, &6u32.to_le_bytes());
+        s.order(owed);
+        s.flush();
+        assert_eq!(flushes.load(Relaxed), 3, "the store before them is still drained");
         crate::launch::set_fast_here(false);
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 3, "switch off: every flush runs");
+        assert_eq!(flushes.load(Relaxed), 4, "switch off: every flush runs");
     }
 
     #[test]

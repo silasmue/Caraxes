@@ -566,6 +566,15 @@ fn as_bytes<T>(p: &mut T) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(p as *mut T as *mut u8, std::mem::size_of::<T>()) }
 }
 
+/// Whether a card with this channel class needs no read of VRAM between the CPU's stores to VRAM
+/// and the doorbell behind them. The stores and the doorbell are posted writes to one card and
+/// stay in order. NVIDIA's drivers read VRAM back before a doorbell only when the GPPut is in
+/// system memory (nvidia-uvm, `uvm_hal_turing_host_write_gpu_put`) and on Hopper and Blackwell
+/// (`kbusFlushPcieForBar0Doorbell`). Only Turing is tried here.
+pub fn in_order(gpfifo_class: u32) -> bool {
+    gpfifo_class == 0xC46F
+}
+
 /// The device's own host copy engine.
 pub struct DeviceCe {
     /// The private pages, in guest FB coordinates (the store's) and host VRAM (the GMMU's).
@@ -579,6 +588,8 @@ pub struct DeviceCe {
     token: u32,
     doorbell: Option<(u32, CpuMap)>,
     gp_put: u32,
+    /// The card has a push's words when it reads the GPPut behind them ([`in_order`]).
+    in_order: bool,
     state: Pushes,
     off: Option<String>,
     pub pushes: u64,
@@ -809,6 +820,7 @@ impl DeviceCe {
                 token,
                 doorbell: Some(doorbell),
                 gp_put: 0,
+                in_order: in_order(gpfifo_class),
                 state: Pushes::default(),
                 off: None,
                 pushes: 0,
@@ -900,6 +912,7 @@ impl Engine for DeviceCe {
         if ops.is_empty() || ops.len() > MAX_OPS {
             return Err(format!("{} operations (1..={MAX_OPS})", ops.len()));
         }
+        let owed = fb.owes();
         let words = push_words(ops, self.copy_class, SEMAPHORE_VA, seq);
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         if bytes.len() as u64 > PUSHBUF_PAGES * 0x1000 || !fb.post(self.at + PUSHBUF, &bytes) {
@@ -911,8 +924,15 @@ impl Engine for DeviceCe {
         fb.post(self.at + GPFIFO + 8 * idx, &e0.to_le_bytes());
         fb.post(self.at + GPFIFO + 8 * idx + 4, &e1.to_le_bytes());
         self.gp_put = (self.gp_put + 1) % GPFIFO_ENTRIES;
+        if self.in_order {
+            fb.order(true);
+        }
         fb.post(self.at + USERD + USERD_GP_PUT, &self.gp_put.to_le_bytes());
-        fb.flush();
+        if self.in_order {
+            fb.order(owed);
+        } else {
+            fb.flush();
+        }
         let Some((_, map)) = self.doorbell.as_ref() else {
             return Err("device CE freed".into());
         };
