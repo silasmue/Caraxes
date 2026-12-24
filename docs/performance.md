@@ -93,11 +93,25 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
 | Unigine Heaven 4.0, 1080p High, tessellation normal, windowed, fps | - | - | - | 163.1, 160.3 (2026-12-22) | |
 | Unigine Superposition, 1080p Medium, points | - | - | - | 12103, 11958 (90.5, 89.4 fps; min 40.8, 31.6; 2026-12-22) | |
 | 3DMark Fire Strike (DX11), graphics score | 23186 (published median) | - | - | 17859 (2026-12-22) | [g] |
-| 3DMark Time Spy (DX12), graphics score | 9300 (published median) | - | - | 7317 (2026-12-23) | [g] |
-| 3DMark Steel Nomad (DX12), score | 2094 (published median) | - | - | 2092 (2026-12-22, other work on the host) | [g] |
+| 3DMark Time Spy (DX12), graphics score | 9300 (published median) | - | - | 7317 (2026-12-23); 7658 (2026-12-24, all switches[^tdm]) | [g] |
+| 3DMark Steel Nomad (DX12), score | 2094 (published median) | - | - | 1791, 1746 (2026-12-24, all switches[^tdm]); 1823 with 5.5 GiB | [g] |
 | 3DMark Steel Nomad Light (DX12), score | - | - | - | 6998 (2026-12-23) | |
 | 3DMark Time Spy Extreme (DX12), graphics score | - | - | - | 2394 (2026-12-22, other work on the host); two of five runs hung ([known issue 11](vfio/known-issues.md)) | |
 
+- Steel Nomad fills the VM's 5 GiB. One run of 2026-12-22 gave 2092 while other work ran on
+  the host; no later run came near it (1585 to 1775 on 2026-12-23) and its cause is not known,
+  so it does not count. During the runs of 2026-12-24 the card drew 160 to 167 W of its 175 W
+  limit at about 1650 MHz.
+- Two Windows VMs at once, Superposition 1080p Medium, 2.5 GiB each, 2026-12-24, one run each:
+
+  | time slice (`CARAXES_GR_SLICE_MIN_US`) | alone, fps | together, fps | sum / alone |
+  |---|---|---|---|
+  | 0 (the host driver's 1024 us) | 90.8 | 42.6 + 42.5 | 94 % |
+  | 2000 | - | 44.4 + 44.5 | - |
+  | 4000 | 91.8 | 46.3 + 46.6 | 101 % |
+
+  The two runs of a pair start and end a few seconds apart, which raises the sum by an
+  estimated 2 to 3 %.
 - glmark2 `build` on the same binary this morning: 4501 to 4756, and 432 once
   (`caraxes/runs/gate-2026-09-30/stack/RESULT.md`).
 - v1 SotTR at texture and shadow 1, LOD 2: 67.2 fps (2026-08-21) and 48.0 (2026-09-19) [e].
@@ -249,6 +263,8 @@ caraxes/runs/bench-2026-09-30/run.sh all        OUTDIR   # all of the above, one
 - llama.cpp with Qwen 7B (`-ngl 20`): the model is not staged in the guests.
 - Two or more GPU VMs at once ([known issue 4](vfio/known-issues.md)).
 
+[^tdm]: `CARAXES_SYSMEM_GPU_CACHE=1`, `CARAXES_COMPRESSION=slice`, both host modules and the
+    paths that need them; one run each. The cache is off by default.
 [^v1]: The v1 615 image carries 610's GL user space and no NVENC or NVDEC libraries; they
     need restaging to 615 ([v1 615 image](vfio/v1-615-image.md)). Today's glmark2 off-screen
     attempt failed on it (`R/v1-gl/`).
