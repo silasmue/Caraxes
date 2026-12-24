@@ -742,6 +742,22 @@ impl Channel {
         self.resume.is_some() && self.fetched.is_some_and(|(at, _)| at == self.gp_get)
     }
 
+    /// Whether GPPut `gp_put` says that there is something to ring for.
+    fn behind(&self, gp_put: u32) -> bool {
+        if self.mirrored {
+            gp_put != self.gp_put_seen
+        } else {
+            self.gp_get != gp_put % self.gpfifo_entries.max(1)
+        }
+    }
+
+    /// Whether it stopped at something whose end continues it: a transfer on the card, a
+    /// semaphore, the shadow worker, a fault operation.
+    fn continued(&self) -> bool {
+        !self.mirrored
+            && (self.clock_continues() || self.acquire_wait.is_some() || self.shadow_wait.is_some() || self.fault_wait)
+    }
+
     /// Stopped after a TLB invalidate until the shadow worker applied its roots.
     pub fn waits_for_shadow(&self) -> bool {
         self.shadow_wait.is_some()
@@ -1727,14 +1743,39 @@ impl Registry {
     /// (ctrl.rs `doorbell_pending`) never creates a host mirror for it. One FB-store or
     /// guest-RAM read per call.
     pub fn pending(&self, mem: &GpuMem, chid: u32) -> bool {
-        let Some((ch, gp_put)) = self.gp_put_of(mem, chid) else {
-            return false;
-        };
-        if ch.mirrored {
-            gp_put != ch.gp_put_seen
-        } else {
-            ch.gp_get != gp_put % ch.gpfifo_entries.max(1)
+        self.gp_put_of(mem, chid).is_some_and(|(ch, gp_put)| ch.behind(gp_put))
+    }
+
+    /// Those of `chids` that are [`Self::pending`], for one look at all of them.
+    pub fn pending_of(&self, mem: &GpuMem, chids: impl Iterator<Item = u32>) -> Vec<u32> {
+        let (mut chs, mut puts, mut found) = (Vec::new(), Vec::new(), Vec::new());
+        for ch in chids.filter_map(|c| self.channels.get(&c)) {
+            match ch.userd {
+                Some(Target::Fb(pa)) => {
+                    chs.push(ch);
+                    puts.push(pa + USERD_GP_PUT);
+                }
+                _ if self.pending(mem, ch.chid) => found.push(ch.chid),
+                _ => {}
+            }
         }
+        for (ch, put) in chs.iter().zip(mem.fb.watched_dwords(&puts)) {
+            if put.is_some_and(|p| ch.behind(p)) {
+                found.push(ch.chid);
+            }
+        }
+        found
+    }
+
+    /// The channels rung within `age` that have a doorbell unrung. One that stopped half way and
+    /// that somebody continues when it can go on has none.
+    pub fn pending_within(&self, mem: &GpuMem, age: std::time::Duration, skip: &[u32]) -> Vec<u32> {
+        self.pending_of(mem, self.rung_within(age).filter(|c| !skip.contains(c) && !self.channels[c].continued()))
+    }
+
+    /// Whether the device ran a channel itself within `age`.
+    pub fn ran_within(&self, age: std::time::Duration) -> bool {
+        self.channels.values().any(|c| !c.mirrored && c.rung_at.is_some_and(|t| t.elapsed() < age))
     }
 
     /// `chid` was rung without a look at its GPPut (early.rs): the next scan rings it once more,
@@ -3185,9 +3226,12 @@ impl Registry {
         let entries = ch.gpfifo_entries.max(1);
         let mut guard = 0u32;
         let mut held = false;
-        let known = std::mem::take(&mut ch.gp_put_fresh) || ch.stopped_in_push();
-        let mut gp_put = known.then_some(ch.gp_put_seen);
-        let mut looked = false;
+        let stopped = ch.stopped_in_push();
+        let fresh = std::mem::take(&mut ch.gp_put_fresh);
+        let mut gp_put = (fresh || stopped).then_some(ch.gp_put_seen);
+        // What the guest publishes from here on has a doorbell of its own. While a push is
+        // stopped, doorbells go by without a look ([`Self::note_rung`]).
+        let mut looked = fresh && !stopped;
         while guard < entries {
             if !looked && gp_put.is_none_or(|p| ch.gp_get == p % entries) {
                 let Some(p) = mem.read_u32(userd_at(USERD_GP_PUT)) else {
@@ -4351,6 +4395,68 @@ impl Registry {
         Ok(None)
     }
 
+    /// A copy of a few bytes and nothing else, as nvidia-uvm writes page tables: an entry per
+    /// LAUNCH_DMA, thousands for one repaired range. `None`: not one of those.
+    fn small_copy(
+        c: &mut CeState,
+        mem: &mut GpuMem,
+        root: Target,
+        v: u32,
+        fb_range: Option<(u64, u64)>,
+    ) -> Result<Option<CeOutcome>, String> {
+        // DATA_TRANSFER_TYPE, the layouts and the address types; no FLUSH_ENABLE, semaphore,
+        // interrupt, MULTI_LINE, REMAP or anything of the general way.
+        const PLAIN: u32 = 3 | 1 << 7 | 1 << 8 | 1 << 12 | 1 << 13;
+        let n = c.line_length_in as usize;
+        if v & !PLAIN != 0
+            || !matches!(v & 3, 1 | 2)
+            || !(1..=CE_SMALL).contains(&n)
+            || c.progress.is_some()
+            || c.device_wait.is_some()
+            || mem.fb.ce_packed()
+        {
+            return Ok(None);
+        }
+        let src = ((c.offset_in.0 as u64) << 32) | c.offset_in.1 as u64;
+        let dst = ((c.offset_out.0 as u64) << 32) | c.offset_out.1 as u64;
+        let _spent = crate::dlock::Spend::new(crate::dlock::Part::Copy);
+        let place = |mem: &GpuMem, phys: bool, mode: u32, at: u64| -> Result<Option<Target>, String> {
+            let t = match (phys, mode) {
+                (false, _) => match mem.fb.translate_within_page(Some(mem.sys), root, at, n as u64) {
+                    Some(t) => t,
+                    None => return Ok(None),
+                },
+                (true, 0) => Target::Fb(at),
+                (true, 1 | 2) => Target::Sys(at),
+                _ => return Err(format!("CE physical mode/kind {mode:#x} not implemented")),
+            };
+            ce_reachable(mem, t, n as u64, fb_range)?;
+            Ok(Some(t))
+        };
+        let (Some(from), Some(to)) = (
+            place(mem, v & (1 << 12) != 0, c.src_phys, src)?,
+            place(mem, v & (1 << 13) != 0, c.dst_phys, dst)?,
+        ) else {
+            return Ok(None);
+        };
+        let failed = |mem: &GpuMem| mem.fb.vram_stats().map_or(0, |s| s.failed);
+        let before = failed(mem);
+        let mut b = [0u8; CE_SMALL];
+        if !mem.read(from, &mut b[..n]) || failed(mem) != before {
+            return Err(format!("CE read {from:?}+{n:#x} failed"));
+        }
+        if !mem.post(to, &b[..n]) || failed(mem) != before {
+            return Err(format!("CE write {to:?}+{n:#x} failed"));
+        }
+        c.wrote_sys |= matches!(to, Target::Sys(_));
+        // Guest RAM behind the card's L2: the lines go now, for nothing after it may.
+        if std::mem::take(&mut c.wrote_sys) {
+            CE_SYS_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            mem.fb.drop_l2_guest_ram();
+        }
+        Ok(Some(CeOutcome::Done(crate::note!("ce memcopy {n} bytes -> {dst:#x} [guest]"))))
+    }
+
     /// Execute the bounded linear/constant-remap subset before publishing completion.
     /// Unsupported shapes and inaccessible memory leave GPGet and semaphores unchanged. A
     /// transfer runs for at most `budget` per call: a longer one returns
@@ -4367,6 +4473,9 @@ impl Registry {
         fb_range: Option<(u64, u64)>,
         budget: std::time::Duration,
     ) -> Result<CeOutcome, String> {
+        if let Some(done) = Self::small_copy(c, mem, root, v, fb_range)? {
+            return Ok(done);
+        }
         let transfer = v & 3;
         let sem = (v >> 3) & 3;
         let interrupt = (v >> 5) & 3;
@@ -4909,6 +5018,8 @@ const DEVCE_COLD_MIN: u64 = 4 << 10;
 /// A copy's chunk between two slice checks: 64 KiB take 6.5 ms at the 10 MB/s of VRAM reads
 /// through the BAR1 windows (run P29), so a slice ends within about 11 ms.
 const CE_COPY_CHUNK: usize = 64 << 10;
+/// The most [`Registry::small_copy`] takes.
+const CE_SMALL: usize = 256;
 /// Every kind of transfer takes this much in its first chunk.
 const CE_ONE_CHUNK: u64 = 8 << 10;
 /// Transfers up to this size are validated whole before their first write.
@@ -4957,22 +5068,29 @@ fn ce_pieces(
         return Err("CE page-table read failed while resolving the address".into());
     }
     for &(target, n) in &pieces {
-        let ok = match target {
-            // The device's private pages (fb.rs `FbLayout::private_ranges`: the owned-GFXP
-            // slots, the device CE's and the invalidator's pages) are no VM backing.
-            Target::Fb(pa) => pa.checked_add(n as u64).is_some_and(|end| {
-                end <= mem.fb.size()
-                    && fb_range.is_none_or(|(lo, hi)| pa >= lo && end <= hi)
-                    && !mem.fb.private_overlaps(pa, n as u64)
-            }),
-            Target::Sys(pa) => mem.sys.covers(pa, n as u64),
-            _ => false,
-        };
-        if !ok {
-            return Err(format!("CE range {target:?}+{n:#x} outside VM backing"));
-        }
+        ce_reachable(mem, target, n as u64, fb_range)?;
     }
     Ok(pieces)
+}
+
+/// Whether the software CE may touch `n` bytes at `target`: memory of the guest's.
+fn ce_reachable(mem: &GpuMem, target: Target, n: u64, fb_range: Option<(u64, u64)>) -> Result<(), String> {
+    let ok = match target {
+        // The device's private pages (fb.rs `FbLayout::private_ranges`: the owned-GFXP
+        // slots, the device CE's and the invalidator's pages) are no VM backing.
+        Target::Fb(pa) => pa.checked_add(n).is_some_and(|end| {
+            end <= mem.fb.size()
+                && fb_range.is_none_or(|(lo, hi)| pa >= lo && end <= hi)
+                && !mem.fb.private_overlaps(pa, n)
+        }),
+        Target::Sys(pa) => mem.sys.covers(pa, n),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("CE range {target:?}+{n:#x} outside VM backing"))
+    }
 }
 
 fn ce_read(mem: &GpuMem, pieces: &[(Target, usize)], data: &mut [u8]) -> Result<(), String> {
@@ -6260,6 +6378,37 @@ mod tests {
                 assert_eq!(got == [0x5A; 64], private, "{what} at {va:#x}: {log}");
                 std::fs::remove_file(path).ok();
             }
+        }
+    }
+
+    /// The short way for a few bytes stores what the general one does, and refuses what it does.
+    #[test]
+    fn a_small_copy_stores_its_bytes_and_no_others() {
+        let push = |len: u32| {
+            let mut pb = inc(0, 0, &[TURING_DMA_COPY_A]);
+            pb.extend(inc(0, 0x264, &[0]));
+            pb.extend(inc(0, 0x400, &[0, 0x1000_9200, 0, 0x30_0010]));
+            pb.extend(inc(0, 0x418, &[len]));
+            pb.extend(inc(0, 0x300, &[0x182 | 1 << 13]));
+            pb
+        };
+        let data: Vec<u8> = (0..300u32).map(|i| i as u8 | 1).collect();
+        for (len, private) in [(1usize, false), (8, false), (255, false), (256, false), (257, false), (8, true), (257, true)] {
+            let (mut fb, sys, path, mut reg) = software_fixture("ce-small", &push(len as u32));
+            reg.software_fb_range = Some((0, 64 << 20));
+            assert!(sys.write(0x4000_1200, &data));
+            fb.write(0x30_0000, &[0xEE; 0x200]);
+            if private {
+                fb.set_private(vec![(0x30_0000, 0x30_1000)]);
+            }
+            let log = reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9).join("\n");
+            let mut got = [0u8; 0x200];
+            assert!(fb.read(0x30_0000, &mut got));
+            let end = 0x10 + if private { 0 } else { len };
+            assert_eq!(got[0x10..end], data[..end - 0x10], "{len}: {log}");
+            assert!(got[..0x10].iter().chain(&got[end..]).all(|b| *b == 0xEE), "{len}: {log}");
+            assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, u32::from(!private), "{log}");
+            std::fs::remove_file(path).ok();
         }
     }
 
@@ -7869,6 +8018,27 @@ mod tests {
         // Nothing advanced since: a second scan (the watchdog's) rings nothing.
         let notes = d.doorbell_pending(&mut mem);
         assert!(notes[0].ends_with("pending []"), "{notes:#?}");
+        // Beside a ring only the channels rung lately count, and none that stopped where
+        // somebody continues it.
+        let long = std::time::Duration::from_secs(3600);
+        d.channels.scanned = true;
+        let publish = |mem: &mut GpuMem, n: u32| {
+            for userd in [0x20_0000u64, 0x20_1000] {
+                mem.fb.write(userd + USERD_GP_PUT, &n.to_le_bytes());
+            }
+        };
+        publish(&mut mem, 2);
+        assert!(!d.channels.ran_within(long));
+        d.doorbell(&mut mem, 9);
+        assert!(d.channels.pending_within(&mem, long, &[]).is_empty());
+        assert!(d.channels.ran_within(long));
+        d.doorbell(&mut mem, 10);
+        publish(&mut mem, 3);
+        assert_eq!(d.channels.pending_within(&mem, long, &[]), [9, 10]);
+        assert_eq!(d.channels.pending_within(&mem, long, &[9]), [10]);
+        assert!(d.channels.pending_within(&mem, std::time::Duration::ZERO, &[]).is_empty());
+        d.channels.channel_mut(9).unwrap().fault_wait = true;
+        assert_eq!(d.channels.pending_within(&mem, long, &[]), [10]);
         let _ = std::fs::remove_file(&path);
     }
 

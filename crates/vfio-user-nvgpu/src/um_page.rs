@@ -68,6 +68,10 @@ pub const FOLLOW_UP: Duration = Duration::from_millis(1);
 /// and this long after a doorbell taken when it had not looked for [`LOOKED_AWAY`].
 pub const FOLLOW_UP_SOON: Duration = Duration::from_micros(50);
 pub const LOOKED_AWAY: Duration = Duration::from_micros(3);
+/// Once the reactor has served a doorbell itself, it looks at once at the channels rung this
+/// lately, and again as long as it finds one, at most this often. The scan finds the others.
+pub const BESIDE: Duration = Duration::from_millis(2);
+pub const BESIDE_ROUNDS: usize = 4;
 /// The guest stores GPPut through a write-combined mapping of the card and then the doorbell to
 /// memory. No exit orders the two, so the reactor can see the doorbell before GPPut is on the
 /// card, which then finds nothing to do. So the last doorbell is rung once more this much later.
@@ -223,6 +227,8 @@ pub struct Stats {
     pub watchdog_rung: AtomicU64,
     /// Follow-up scans after a doorbell, and channels they found pending (a doorbell write
     /// the hint did not name).
+    /// Channels rung right after another one, whose doorbells were written over ([`BESIDE`]).
+    pub beside: AtomicU64,
     pub follow_ups: AtomicU64,
     pub follow_up_rung: AtomicU64,
     /// Guest stores to TIME_0/1 (overwritten) and of the sentinel to the doorbell.
@@ -438,7 +444,7 @@ impl UmPage {
         }
         let scans = l(&s.scans);
         format!(
-            "usermode page: BAR0 [{:#x}, {:#x}); {} clock publish(es); {} doorbell word(s) taken, {} ring(s) of the hinted channel ({} rung), ring mean {} us, max {} us; follow-up scans: {} ({} channel(s) a hint did not name); watchdog: {} scan(s), {} channel(s) found pending without a doorbell seen; inconsistencies: {}\n",
+            "usermode page: BAR0 [{:#x}, {:#x}); {} clock publish(es); {} doorbell word(s) taken, {} ring(s) of the hinted channel ({} rung), ring mean {} us, max {} us; {} more channel(s) rung beside them; follow-up scans: {} ({} channel(s) a hint did not name); watchdog: {} scan(s), {} channel(s) found pending without a doorbell seen; inconsistencies: {}\n",
             self.layout.base,
             self.layout.base + PAGE,
             l(&s.publishes),
@@ -447,6 +453,7 @@ impl UmPage {
             l(&s.rung),
             l(&s.scan_us_sum).checked_div(scans).unwrap_or(0),
             l(&s.scan_us_max),
+            l(&s.beside),
             l(&s.follow_ups),
             l(&s.follow_up_rung),
             l(&s.watchdog_scans),

@@ -239,6 +239,16 @@ impl Window {
         }
     }
 
+    /// The dwords at `offs`: loads right behind each other, of which the CPU has several under
+    /// way at a time.
+    pub fn read_dwords(&self, offs: &[u64], out: &mut [u32]) {
+        assert!(offs.iter().all(|&o| o % 4 == 0 && self.covers(o, 4)));
+        for (o, d) in offs.iter().zip(out) {
+            // SAFETY: bounds and alignment checked above; volatile as in read.
+            *d = unsafe { std::ptr::read_volatile(self.ptr.add((o - self.offset) as usize) as *const u32) };
+        }
+    }
+
     /// The stores of [`Self::write`] at `at` bytes into the window, without its read-back.
     fn store(&self, at: usize, data: &[u8]) {
         assert!(at <= self.len && data.len() <= self.len - at);

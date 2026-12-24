@@ -297,6 +297,14 @@ pub fn marked_runs(mask: &[bool]) -> impl Iterator<Item = (usize, usize)> + '_ {
 pub trait FbStore: Send {
     /// Fill `buf` from FB address `pa`.
     fn read(&self, pa: u64, buf: &mut [u8]);
+    /// The dwords at the FB addresses `pas`, in no order.
+    fn read_dwords(&self, pas: &[u64], out: &mut [u32]) {
+        for (pa, d) in pas.iter().zip(out) {
+            let mut b = [0u8; 4];
+            self.read(*pa, &mut b);
+            *d = u32::from_le_bytes(b);
+        }
+    }
     /// Store `data` at FB address `pa`.
     fn write(&mut self, pa: u64, data: &[u8]);
     /// [`Self::write`], in VRAM only after the next [`Self::flush`]; reads through the store see
@@ -499,6 +507,14 @@ pub trait WindowBacking: Send {
     }
     fn flush(&self) {}
     fn read(&self, off: u64, buf: &mut [u8]);
+    /// The dwords at `offs`, in no order.
+    fn read_dwords(&self, offs: &[u64], out: &mut [u32]) {
+        for (off, d) in offs.iter().zip(out) {
+            let mut b = [0u8; 4];
+            self.read(*off, &mut b);
+            *d = u32::from_le_bytes(b);
+        }
+    }
     fn write(&self, off: u64, data: &[u8]);
     /// [`Self::write`] that may stay in the CPU's write-combining buffers until a flush.
     fn post(&self, off: u64, data: &[u8]) {
@@ -521,6 +537,9 @@ impl WindowBacking for crate::hostmem::Window {
     }
     fn read(&self, off: u64, buf: &mut [u8]) {
         crate::hostmem::Window::read(self, off, buf)
+    }
+    fn read_dwords(&self, offs: &[u64], out: &mut [u32]) {
+        crate::hostmem::Window::read_dwords(self, offs, out)
     }
     fn write(&self, off: u64, data: &[u8]) {
         crate::hostmem::Window::write(self, off, data)
@@ -759,6 +778,16 @@ impl ExecTlb {
         }
         self.hits += ((to - 1) >> 12) - (from >> 12) + 1;
         true
+    }
+
+    /// Where `va` is, when its page is cached and maps memory.
+    fn page(&mut self, root: u64, va: u64) -> Option<Target> {
+        let t = match self.roots.get(&root)?.units.get(&(va >> 21))? {
+            TlbUnit::Whole(t) => offset(*t, va & 0x1F_FFFF),
+            TlbUnit::Pages(p) => offset(p[(va >> 12 & 0x1FF) as usize]?, va & 0xFFF),
+        };
+        matches!(t, Target::Fb(_) | Target::Sys(_)).then(|| self.hits += 1)?;
+        Some(t)
     }
 
     /// Whether the page of `va` is of a compressible kind, when it is cached.
@@ -1380,6 +1409,36 @@ impl FbStore for VramStore {
         });
     }
 
+    fn read_dwords(&self, pas: &[u64], out: &mut [u32]) {
+        let offs: Vec<u64> = pas.iter().map(|pa| pa.wrapping_sub(self.base)).collect();
+        let holds = |w: &dyn WindowBacking| {
+            offs.iter().all(|&o| o >= w.offset() && o + 4 <= w.offset() + w.len() as u64)
+        };
+        // The BAR1 pool's window has every page the guest's CPU maps, so the rings too.
+        let Some(w) = self.pinned.iter().find(|w| holds(&***w)) else {
+            for (pa, d) in pas.iter().zip(out) {
+                let mut b = [0u8; 4];
+                self.read(*pa, &mut b);
+                *d = u32::from_le_bytes(b);
+            }
+            return;
+        };
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let why = READ_WHY.with(|w| w.get());
+            READ_COUNT[why].fetch_add(1, Relaxed);
+            READ_BYTES[why].fetch_add(4 * pas.len() as u64, Relaxed);
+            let mut st = self.stats.borrow_mut();
+            st.reads += 1;
+            st.pinned += 1;
+            st.bytes_read += 4 * pas.len() as u64;
+        }
+        if self.posted.replace(false) {
+            self.fence();
+        }
+        w.read_dwords(&offs, out);
+    }
+
     fn write(&mut self, pa: u64, data: &[u8]) {
         {
             let mut st = self.stats.borrow_mut();
@@ -1937,6 +1996,35 @@ impl FakeFb {
         self.watched.borrow_mut().insert(pa, v);
         self.watched_pages.borrow_mut().insert(pa >> 12);
         Some(v)
+    }
+
+    /// [`Self::watched_dword`] of several places. Those in the BAR1 pool are read side by side:
+    /// a read of the card is a bus round trip, and the bus carries many at a time.
+    pub fn watched_dwords(&self, pas: &[u64]) -> Vec<Option<u32>> {
+        let mut out = vec![None; pas.len()];
+        let (mut at, mut of) = (Vec::with_capacity(pas.len()), Vec::with_capacity(pas.len()));
+        {
+            let pool = self.pool.borrow();
+            let table = pool.as_ref().filter(|p| !p.has_replicas()).map(|p| &p.table);
+            for (i, &pa) in pas.iter().enumerate() {
+                if let Some(t) = table.filter(|t| t.is_remapped(pa) && self.backing(pa) == Backing::Store) {
+                    at.push(t.translate(pa));
+                    of.push(i);
+                }
+            }
+        }
+        if !at.is_empty() {
+            let _why = ReadWhy::Data.scope();
+            let mut read = vec![0u32; at.len()];
+            self.store.read_dwords(&at, &mut read);
+            for (i, v) in of.iter().zip(read) {
+                out[*i] = Some(v);
+            }
+        }
+        for (v, &pa) in out.iter_mut().zip(pas).filter(|(v, _)| v.is_none()) {
+            *v = self.watched_dword(pa);
+        }
+        out
     }
 
     /// Forget the watch on `pa` (the next `watched_dword` reads the store again).
@@ -3021,6 +3109,20 @@ impl FakeFb {
             }
         }
         (Target::Unmapped { level: 0 }, 0)
+    }
+
+    /// Where `len` bytes at `va` are when they lie in one 4 KiB page whose translation is cached.
+    pub fn translate_within_page(&self, sys: Option<&GuestMemory>, root: Target, va: u64, len: u64) -> Option<Target> {
+        if self.mmu_v3 || len == 0 || (va & 0xFFF) + len > 0x1000 {
+            return None;
+        }
+        if let Some(t) = self.exec_tlb.borrow_mut().page(Self::watch_key(root), va) {
+            return Some(t);
+        }
+        match self.translate_pages(sys, root, va, len)[..] {
+            [(t @ (Target::Fb(_) | Target::Sys(_)), _)] => Some(t),
+            _ => None,
+        }
     }
 
     /// [`Self::walk_in`] for every 4 KiB page of `[va, va + len)`: `(target, bytes)` pieces, a

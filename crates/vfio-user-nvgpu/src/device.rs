@@ -1391,6 +1391,33 @@ impl Device {
         self.bar0.boot_mut().map_or(Vec::new(), |b| b.early_others_pending(&self.mem, slots))
     }
 
+    /// Ring the channels rung within `age` whose last doorbell was lost.
+    pub fn ring_recent(&mut self, age: std::time::Duration) -> usize {
+        let Some(boot) = self.bar0.boot_mut() else { return 0 };
+        let lost = boot.pending_within(&self.mem, age);
+        if !lost.is_empty() {
+            self.ring_lost(&lost);
+        }
+        lost.len()
+    }
+
+    /// After a ring: doorbells that were written meanwhile and over each other. nvidia-uvm
+    /// rings two or three channels within a few microseconds, and waits for all of them.
+    pub fn ring_beside(&mut self) -> usize {
+        use crate::um_page::{BESIDE, BESIDE_ROUNDS};
+        if !self.bar0.boot().is_some_and(|b| b.ran_within(BESIDE)) {
+            return 0;
+        }
+        let mut rung = 0;
+        for _ in 0..BESIDE_ROUNDS {
+            match self.ring_recent(BESIDE) {
+                0 => break,
+                n => rung += n,
+            }
+        }
+        rung
+    }
+
     /// Ring the channels `chids`, whose doorbells were lost.
     pub fn ring_lost(&mut self, chids: &[u32]) {
         self.ring_posted_first();

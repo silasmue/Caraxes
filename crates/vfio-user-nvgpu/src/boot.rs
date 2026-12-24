@@ -1737,7 +1737,7 @@ impl BootModel {
             .filter_map(|s| reg.tokens.as_ref()?.chid(crate::tokens::TokenPool::token(*s)))
             .collect();
         let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
-        reg.rung_within(crate::um_page::IN_USE).filter(|c| !skip.contains(c) && reg.pending(&gm, *c)).collect()
+        reg.pending_within(&gm, crate::um_page::IN_USE, &skip)
     }
 
     /// `n` early rings of slot `slot` since its last full ring.
@@ -2975,6 +2975,17 @@ impl BootModel {
             fb: &mut self.fb,
             sys: mem,
         })
+    }
+
+    /// The channels rung within `age` that have a doorbell unrung.
+    pub fn pending_within(&mut self, mem: &GuestMemory, age: std::time::Duration) -> Vec<u32> {
+        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+        self.ctrl.channels.pending_within(&gm, age, &[])
+    }
+
+    /// Whether the device ran a channel itself within `age`.
+    pub fn ran_within(&self, age: std::time::Duration) -> bool {
+        self.ctrl.channels.ran_within(age)
     }
 
     /// A token-less doorbell from the ioeventfd path (device.rs): ring every channel with

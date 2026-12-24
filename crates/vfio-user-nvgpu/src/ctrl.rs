@@ -493,11 +493,7 @@ impl Dispatcher {
     /// The channels with GPFIFO entries published since their last doorbell, which the
     /// token-less doorbell rings ([`Self::doorbell_pending`]).
     pub fn pending_channels(&self, gm: &crate::channel::GpuMem) -> Vec<u32> {
-        let chids: Vec<u32> = self.channels.channels().map(|c| c.chid).collect();
-        chids
-            .into_iter()
-            .filter(|c| self.channels.pending(gm, *c))
-            .collect()
+        self.channels.pending_of(gm, self.channels.channels().map(|c| c.chid))
     }
 
     /// A doorbell write: a channel the mirror takes runs on the physical GPU (created

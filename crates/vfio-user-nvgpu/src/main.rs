@@ -2091,6 +2091,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         let h = match &um {
             Some(u) => {
                 let d = device.clone();
+                let page = u.clone();
                 let early = Mutex::new(vfio_user_nvgpu::early::ByToken::new(early_slots));
                 h.with_usermode(
                     u.clone(),
@@ -2117,7 +2118,13 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                             return rung;
                         }
                         early.settle(&mut dev);
-                        let rung = dev.doorbell_from_page(hint);
+                        let rung = match ask {
+                            Ask::Scan => dev.ring_recent(vfio_user_nvgpu::um_page::IN_USE),
+                            _ => dev.doorbell_from_page(hint),
+                        };
+                        if hint.is_some() {
+                            page.stats.beside.fetch_add(dev.ring_beside() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
                         early.renew(&mut dev, before, hint);
                         drop(dev);
                         vfio_user_nvgpu::launch::end();

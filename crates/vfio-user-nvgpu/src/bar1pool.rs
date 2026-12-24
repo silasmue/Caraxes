@@ -3967,6 +3967,7 @@ mod tests {
         let x = BASE + 0x10_0000;
         fb.write(x, &[1, 2, 3, 4]);
         assert_eq!(fb.watched_dword(x), Some(0x0403_0201));
+        assert_eq!(fb.watched_dwords(&[x + 4, x]), [Some(0), Some(0x0403_0201)]);
         // Nothing mapped yet: the first poll walks every unit and moves nothing.
         assert!(poll(&mut fb, &mut NoGpu));
         assert_eq!(stats(&fb).units_walked, 2);
@@ -3988,6 +3989,7 @@ mod tests {
         fb.read(x, &mut b);
         assert_eq!(b, [9, 9, 9, 9]);
         assert_eq!(fb.watched_dword(x), Some(0x0909_0909));
+        assert_eq!(fb.watched_dwords(&[u64::MAX - 3, x]), [None, Some(0x0909_0909)]);
         // A device write of X (BAR2, PRAMIN, the software executor) lands in the pool page.
         fb.write(x + 8, &[5; 4]);
         fb.read(p + 8, &mut b);
@@ -4033,6 +4035,7 @@ mod tests {
         fb.read(x + 0x10, &mut b);
         assert_eq!(u32::from_le_bytes(b), 0xAABB_CCDD);
         assert_eq!(fb.watched_dword(x), Some(0x0909_0909));
+        assert_eq!(fb.watched_dwords(&[u64::MAX - 3, x]), [None, Some(0x0909_0909)]);
         // Mapped again at another area page: the page moves to that one.
         fb.write_u64(pt + 8 * 9, pte(x));
         assert!(poll(&mut fb, &mut NoGpu));
