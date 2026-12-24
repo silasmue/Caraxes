@@ -39,6 +39,11 @@ for n in 5 10 30 60 130; do in_group mem$n && r churn$n 120 '.' "$bench" churn $
 for x in 1x64x20 1x64x220 8x64x4 8x64x29 64x1x5 64x1x25; do in_group m$x && r m$x 100 '.' "$S/memlat" ${x//x/ }; done
 in_group ml64only && r ml64 60 "." "$S/memlat" 8 64 40
 in_group memlat && for i in 1 2 3; do r ml1.$i 60 '.' "$S/memlat" 64 1 10; r ml16.$i 60 '.' "$S/memlat" 16 16 10; r ml64.$i 60 '.' "$S/memlat" 8 64 20; done
+# Does the GPU read old bytes of host memory? Several at once: their pages wander between the processes.
+in_group stale-control && for i in {1..20}; do VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json r stale-control$i 30 STALE "$S/bin/vk-stale-read" 0 $i; done
+in_group stale && for i in 1 2 3; do
+  for j in 1 2 3; do VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json "$S/bin/vk-stale-read" "${STALE_S:-15}" $((i * 10 + j)) > "$O/stale.$j" 2>&1 & done
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json r stale$i 60 STALE "$S/bin/vk-stale-read" "${STALE_S:-15}" $((i * 10)); sleep 1.5; cat "$O"/stale.[123] | sed 's/^/    /' | cut -c1-230; done
 if in_group torch; then
   NVTORCH_CONV=1 r torch5 120 'stage' "$PY" $P/torchprobe.py 5
   for i in 1 2 3; do NVRL_PIN=1 r rl.$i 120 'mean10|transfers' "$PY" $P/rlprobe.py; done

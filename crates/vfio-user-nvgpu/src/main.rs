@@ -1272,6 +1272,13 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             "vfio-user-nvgpu: host memory client open; privilege: {}",
             hm.privilege().describe()
         );
+        if vfio_user_nvgpu::shadow::sys_cache_enabled() {
+            let l2 = hm.l2_writes_through();
+            if l2 != Ok(true) {
+                vfio_user_nvgpu::shadow::refuse_sys_cache();
+                eprintln!("vfio-user-nvgpu: ERROR: CARAXES_SYSMEM_GPU_CACHE stays off: the card does not say that its L2 writes through ({l2:x?})");
+            }
+        }
         let hm = Arc::new(Mutex::new(hm));
         spawn_signal_thread(hm.clone(), signal_host_control.clone())?;
         Some(hm)

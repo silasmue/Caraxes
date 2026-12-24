@@ -198,3 +198,25 @@ The table asks what a write-back L2 would do. This card's L2 is write-through (a
   - the device opens a second RM client on a second `/dev/nvidiactl` file and duplicates each guest-RAM descriptor into it (`NV_ESC_RM_DUP_OBJECT`; same process, so no share policy that another VM's device could use). A duplicate shares the memory descriptor and its reference count [RM6 src/kernel/mem_mgr/mem.c `memCopyConstruct_IMPL`; `osdescCanCopy_IMPL` is true on Unix], so pins and IOVAs last as long as the duplicate;
   - a second process inherits only that file. RM frees a client when its file is closed for the last time [arch/nvalloc/unix/src/osapi.c `RmFreeUnusedClients`], so the duplicates outlive the device. It blocks on the device's pidfd (no polling), which reports after the device's files are closed and its channels gone, evicts once and exits;
   - it must be outside the device's cgroup, or a kill of the whole group takes both.
+
+## Addendum, 24 December 2026: page tables of our own, and a test that looks at the data
+
+**Page tables of our own had no protection.** With `LEA_OWN_TABLES=1` the host RM does not see our maps, so it does not evict, and the device did not count them, so it skipped its own evicts too. Fixed (e99183ed): one evict before the first cacheable map of every shadow update; if it is refused, the page is mapped uncached.
+
+**Only on a card that writes through.** At the start the device asks the card (`FB_GET_GPU_CACHE_INFO`). An L2 that is off or writes back, as the integrated chips have, keeps the switch off, with an error in the log. That closes the two rows left open above: no line is newer than memory, so none can reach foreign pages after a device died.
+
+**What is left are old lines that are read.** Every cacheable map evicts first, the RM's and ours. A dead device fills no lines, and the next one evicts before it can hit any. An uncached map does not look into the L2. This is what a native driver has: on this chip it evicts at the map, not at the unmap.
+
+**The test** (`tools/graphics/vk-stale-read.c`, groups `stale` and `stale-control` of the CUDA suite). The CPU writes a pattern of its own per round into coherent host memory, the GPU copies it twice, the CPU checks every word. Two of three rounds rewrite the memory in place, one frees it and allocates another size, in four processes at once.
+
+| Run, driver 620.85.02 (Linux guest, new paths, cache on) | Result |
+|---|---|
+| 12 processes, 15 s each (lw62) | 2,881 rounds, 1.7 GiB, 0 wrong words |
+| the same in a new VM, started right after VM and device of another were killed (SIGKILL) in the middle of this test (lw63) | 3,249 rounds, 1.9 GiB, 0 wrong words |
+| control: rewritten between two reads without the barrier, cache on | old words in 3 of 20 runs |
+| control, native | old words in 8 of 20 runs |
+| control, cache off | none in 2 runs |
+
+The control shows that lines do stay in the L2 in the guest, so the test can see an old one. No host Xid in any run.
+
+**Open before it can be the default:** the gate on all four guests with the cache on, and the user's decision.

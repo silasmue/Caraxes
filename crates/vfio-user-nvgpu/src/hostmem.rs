@@ -1025,6 +1025,12 @@ fn retire_ram_descriptors<E>(
     Ok(log)
 }
 
+/// `{powerState, writeMode, bypassMode, rcmState}` (ctrl2080fb.h:826) of an L2 that is on and
+/// writes through.
+fn l2_info_writes_through(p: &[u8; 16]) -> bool {
+    p[..8].iter().all(|&b| b == 0)
+}
+
 /// Write the card's L2 back, then invalidate it, each with its own status. One invalidate would
 /// do both, but the host RM then returns the invalidate's status alone and hides a write-back
 /// that timed out (kern_mem_sys_gm200.c:92-112).
@@ -1108,6 +1114,17 @@ mod ram_retirement_tests {
         assert_eq!(r, Err((2, 0x51)));
         assert_eq!(calls, vec![1, 2]);
         assert_eq!(ds.iter().map(|d| d.handle).collect::<Vec<_>>(), vec![2, 3]);
+    }
+
+    /// Only an L2 that is on and writes through may hold guest RAM.
+    #[test]
+    fn only_a_write_through_l2_keeps_guest_ram() {
+        let info = |power: u8, write: u8| {
+            let mut p = [0u8; 16];
+            (p[0], p[4], p[8]) = (power, write, 1);
+            l2_info_writes_through(&p)
+        };
+        assert_eq!([info(0, 0), info(0, 1), info(1, 0)], [true, false, false]);
     }
 
     /// CARAXES_SYSMEM_GPU_CACHE: a refused evict is tried once more, and a second refusal
@@ -2181,6 +2198,17 @@ impl HostMemory {
     pub fn before_own_cacheable_map(&self) -> Status {
         self.cacheable_maps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         evict_twice(&mut (0, 0), || self.flush_gpu_cache(crate::hostabi::L2Flush::Invalidate)).err().unwrap_or(sys::NV_OK)
+    }
+
+    /// Whether the card's L2 writes through (`NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO`): on, and
+    /// `writeMode` 0. The discrete chips do, the integrated ones write back
+    /// (g_kern_mem_sys_nvoc.c `l2WriteMode`).
+    pub fn l2_writes_through(&self) -> Result<bool, Status> {
+        let mut p = [0u8; 16];
+        match self.control(self.subdevice, crate::ver::common::CMD_FB_GET_GPU_CACHE_INFO, &mut p) {
+            sys::NV_OK => Ok(l2_info_writes_through(&p)),
+            st => Err(st),
+        }
     }
 
     /// `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` on the device's own subdevice: the whole cache,

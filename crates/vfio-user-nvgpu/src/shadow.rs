@@ -1221,9 +1221,19 @@ impl Plan {
     }
 }
 
-/// `CARAXES_SYSMEM_GPU_CACHE=1` (settings.rs; off by default).
+/// The card does not write its L2 through ([`refuse_sys_cache`]).
+static SYS_CACHE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `CARAXES_SYSMEM_GPU_CACHE=1` (settings.rs; off by default), on a card whose L2 writes through.
 pub fn sys_cache_enabled() -> bool {
-    std::env::var("CARAXES_SYSMEM_GPU_CACHE").as_deref() == Ok("1")
+    std::env::var("CARAXES_SYSMEM_GPU_CACHE").as_deref() == Ok("1") && !SYS_CACHE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// No guest RAM is mapped GPU cacheable in this process. A write-back L2 keeps lines that are
+/// not in memory yet: after a device that died they could reach pages that belong to somebody
+/// else by then (docs/research/l2-cache-sysmem-2026-10-13.md).
+pub fn refuse_sys_cache() {
+    SYS_CACHE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether scattered GPU cacheable leaves are gathered too (cachehome.rs); 0: one RM

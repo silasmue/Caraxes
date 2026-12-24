@@ -3,13 +3,14 @@
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 set -euo pipefail
 if [[ $# -ne 1 ]]; then
-    echo 'usage: build.sh /absolute/output/{vk-unit-timing,vk-draw-timing}' >&2
+    echo 'usage: build.sh /absolute/output/{vk-unit-timing,vk-draw-timing,vk-stale-read}' >&2
     exit 2
 fi
 out=$1
 [[ $out = /* ]] || { echo 'output path must be absolute' >&2; exit 2; }
 case $(basename -- "$out") in
     vk-draw-timing) program=vk-draw-timing target=vulkan1.3 shaders='draw.vert draw.frag' ;;
+    vk-stale-read) program=vk-stale-read target=vulkan1.2 shaders='stream.comp' ;;
     *) program=vk-unit-timing target=vulkan1.2 shaders='alu.comp stream.comp' ;;
 esac
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
