@@ -30,7 +30,7 @@ six runs), host load 1.3 to 2.8, no new host Xid. Medians. The programs are in
 | allocate / free 16 MiB, us | 63 / 51 | 65 / 64 | 97 / 80 % |
 | allocate / free 64 MiB, us | 70 / 85 | 98 / 114 | 72 / 74 % |
 | launch, us per launch | 5.9 | 7.4 | 80 % |
-| launch with a blocking wait, p50, us | 17.6 | 28.5 (12.5 to 52) | 62 % |
+| launch with a blocking wait, mean of 6,000, us (device `7517db42`, native after the guest) | 19.8 (17.8 to 21.9) | 21.5 (17.0 to 30.0) | 92 % |
 | managed memory, 256 MiB, first touch by the GPU, ms | 67 | 94 | 71 % |
 | managed memory, 256 MiB, changed by the CPU, then by the GPU, ms | 78 | 171 | 45 % |
 
@@ -38,4 +38,9 @@ six runs), host load 1.3 to 2.8, no new host Xid. Medians. The programs are in
   slower in the guest.
 - The day before ([suite of 2026-12-23](cuda-suite-2026-12-23.md)) PPO stood at 62 %, freeing 64 MiB took 3.8 ms, and
   managed memory did not work.
-- Missing: Windows, and a launch with a blocking wait that is steady from run to run.
+- The blocking wait took 29 to 33 us with `bd24f044`. The thread that hands completions to the guest had been
+  started by the one that rings and shared its CPU, which that one never leaves, and at most 10,000 completions per
+  second were handed on at once. Both are fixed; the other rows were not measured again.
+- Allocating and freeing without a pause (512 MiB per round) is as fast as natively: 8.5 and 10.4 ms per round,
+  natively 8.2 and 10.3. Both wait for the card to clear what was freed.
+- Missing: Windows.

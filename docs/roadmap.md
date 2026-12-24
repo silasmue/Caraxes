@@ -59,7 +59,7 @@ Beside it, managed memory:
 - So far (Linux, behind switches): own page tables are finished at the invalidate (step 3), a doorbell needs no exit
   but still the polling thread (step 6), and allocations are below their goal (step 7). Training and llama.cpp run at 97 to 100 % of native, PPO at 94 %, a program's start and end at
   100 % ([suite](vfio/cuda-suite-2026-12-24.md)). 64 MiB are allocated and freed in 0.21 ms, 1 MiB in 0.09 ms.
-- Still far from native: blocking waits (62 %) and managed memory that CPU and GPU change in turn (45 %).
+- Still far from native: managed memory that CPU and GPU change in turn (45 %).
 - Nothing of it is a default before Windows has passed the gate.
 - Leandro VirtIO stays the yardstick, and the better choice for many Linux VMs on one card.
 - The [known issues](vfio/known-issues.md#open) stay open beside the steps, in their order there.
