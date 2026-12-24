@@ -319,6 +319,11 @@ pub trait FbStore: Send {
     }
     /// Drain any write-combining buffers to real VRAM (VRAM store only; no-op otherwise).
     fn flush(&self) {}
+    /// Whether a store of `len` bytes at `pa` finds its window mapped: mapping one takes the
+    /// host RM a fraction of a millisecond.
+    fn window_ready(&self, _pa: u64, _len: usize) -> bool {
+        true
+    }
     /// Release mappings which depend on the host RM client before that client is freed.
     /// Keeps accumulated counters available for the exit summary. Idempotent.
     fn shutdown(&mut self) {}
@@ -1304,6 +1309,13 @@ enum Piece {
 }
 
 impl FbStore for VramStore {
+    fn window_ready(&self, pa: u64, len: usize) -> bool {
+        let Some(off) = pa.checked_sub(self.base).filter(|_| pa < self.end) else { return true };
+        let holds = |w: &dyn WindowBacking| off >= w.offset() && off + len as u64 <= w.offset() + w.len() as u64;
+        self.windows.borrow().iter().chain(self.bar2.borrow().iter()).any(|s| holds(&*s.win))
+            || self.pinned.iter().any(|w| holds(&**w))
+    }
+
     fn read(&self, pa: u64, buf: &mut [u8]) {
         {
             use std::sync::atomic::Ordering::Relaxed;
@@ -1694,6 +1706,12 @@ impl FakeFb {
     /// The device-owned host copy engine for the software CE's large transfers (devce.rs).
     pub fn device_ce(&self) -> Option<crate::devce::SharedEngine> {
         self.device_ce.clone()
+    }
+
+    /// Whether the CPU can store `len` bytes at FB address `pa` without mapping a window first
+    /// ([`FbStore::window_ready`]).
+    pub fn window_ready(&self, pa: u64, len: usize) -> bool {
+        self.store.window_ready(pa, len)
     }
 
     /// The software CE wrote guest RAM from the CPU: the card's L2 drops the lines it holds

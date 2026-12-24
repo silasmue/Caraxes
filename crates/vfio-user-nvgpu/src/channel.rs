@@ -662,6 +662,9 @@ pub struct Channel {
     /// mirror): the token-less ioeventfd doorbell path rings a channel only when the
     /// guest published GPFIFO entries since ([`Registry::pending`]).
     gp_put_seen: u32,
+    /// The GPFIFO entry the push stopped in, as it was fetched: its place and its bytes. The ring
+    /// may be in VRAM, where a read takes a microsecond.
+    fetched: Option<(u32, [u8; 8])>,
     /// The last full ring, kept with [`Registry::scanned`].
     rung_at: Option<std::time::Instant>,
     /// Resume point after a host semaphore acquire that was not yet satisfied:
@@ -728,6 +731,11 @@ pub struct RingSwitch {
 }
 
 impl Channel {
+    /// Whether the last run stopped in the middle of a push.
+    fn stopped_in_push(&self) -> bool {
+        self.resume.is_some() && self.fetched.is_some_and(|(at, _)| at == self.gp_get)
+    }
+
     /// Stopped after a TLB invalidate until the shadow worker applied its roots.
     pub fn waits_for_shadow(&self) -> bool {
         self.shadow_wait.is_some()
@@ -1606,6 +1614,7 @@ impl Registry {
         if !ch.mirrored {
             ch.gp_get = get;
             ch.gp_put_seen = get;
+            ch.fetched = None;
             ch.resume = None;
         }
         Ok(note)
@@ -1731,6 +1740,11 @@ impl Registry {
             && self.tokens.is_some()
             && self.channels.get(&chid).is_some_and(|ch| ch.mirrored)
         {
+            return;
+        }
+        // A software push stopped half way goes on without a look at GPPut, and looks when it is
+        // through ([`Self::run`]).
+        if self.channels.get(&chid).is_some_and(|ch| !ch.mirrored && ch.stopped_in_push()) {
             return;
         }
         if let Some((_, gp_put)) = self.gp_put_of(mem, chid) {
@@ -2283,6 +2297,7 @@ impl Registry {
                     ) & 3,
                     gp_get: 0,
                     gp_put_seen: 0,
+                    fetched: None,
                     rung_at: None,
                     resume: None,
                     objects: [0; 8],
@@ -3126,28 +3141,44 @@ impl Registry {
             Target::Sys(pa) => Target::Sys(pa + off),
             t => t,
         };
-        let Some(gp_put) = mem.read_u32(userd_at(USERD_GP_PUT)) else {
-            notes.push(format!("chid {chid}: USERD {userd:?} unreadable"));
-            return notes;
-        };
-        // The software idle predicate follows the put actually consumed by this run,
-        // including clock-driven retries that do not pass through note_rung.
-        ch.gp_put_seen = gp_put;
         let entries = ch.gpfifo_entries.max(1);
         let mut guard = 0u32;
         let mut held = false;
-        while ch.gp_get != gp_put % entries && guard < entries {
-            guard += 1;
-            let mut e = [0u8; 8];
-            let entry_va = ch.gpfifo_va.wrapping_add(8 * ch.gp_get as u64);
-            let fetched = {
-                let _spent = crate::dlock::Spend::new(crate::dlock::Part::Fetch);
-                mem.read_va(root, entry_va, &mut e)
-            };
-            if let Err(err) = fetched {
-                notes.push(format!("chid {chid}: gpfifo entry {}: {err}", ch.gp_get));
+        let mut gp_put = ch.stopped_in_push().then_some(ch.gp_put_seen);
+        let mut looked = false;
+        while guard < entries {
+            if !looked && gp_put.is_none_or(|p| ch.gp_get == p % entries) {
+                let Some(p) = mem.read_u32(userd_at(USERD_GP_PUT)) else {
+                    notes.push(format!("chid {chid}: USERD {userd:?} unreadable"));
+                    return notes;
+                };
+                // The software idle predicate follows the put actually consumed by this run,
+                // including clock-driven retries that do not pass through note_rung.
+                ch.gp_put_seen = p;
+                gp_put = Some(p);
+                looked = true;
+            }
+            let gp_put = gp_put.expect("read above");
+            if ch.gp_get == gp_put % entries {
                 break;
             }
+            guard += 1;
+            let e = match ch.fetched.take().filter(|(at, _)| *at == ch.gp_get && ch.resume.is_some()) {
+                Some((_, e)) => e,
+                None => {
+                    let mut e = [0u8; 8];
+                    let entry_va = ch.gpfifo_va.wrapping_add(8 * ch.gp_get as u64);
+                    let fetched = {
+                        let _spent = crate::dlock::Spend::new(crate::dlock::Part::Fetch);
+                        mem.read_va(root, entry_va, &mut e)
+                    };
+                    if let Err(err) = fetched {
+                        notes.push(format!("chid {chid}: gpfifo entry {}: {err}", ch.gp_get));
+                        break;
+                    }
+                    e
+                }
+            };
             let (e0, e1) = (rd32(&e, 0), rd32(&e, 4));
             // GP_ENTRY0 GET 31:2, GP_ENTRY1 GET_HI 7:0, LENGTH 30:10 (dwords), OPCODE 7:0
             // when LENGTH is 0 (clc46f.h:264-282).
@@ -3208,8 +3239,12 @@ impl Registry {
                         notes.extend(seg_notes);
                         match stop {
                             Stop::End => {}
-                            Stop::Blocked => break,
+                            Stop::Blocked => {
+                                ch.fetched = Some((ch.gp_get, e));
+                                break;
+                            }
                             Stop::HeldAtInvalidate => {
+                                ch.fetched = Some((ch.gp_get, e));
                                 held = true;
                                 break;
                             }
@@ -4491,10 +4526,16 @@ impl Registry {
                                 // A small copy goes to the device CE only when it reads VRAM:
                                 // the CPU reads VRAM through the BAR1 windows at about 10 MB/s
                                 // (Windows C81: 63512 CPU copies, 19.9 s), while writes and guest
-                                // RAM reads are fast on the CPU.
+                                // RAM reads are fast on the CPU, unless a page goes where no
+                                // window is mapped: every new block of managed memory.
+                                let cold = |to: &[(Target, usize)]| {
+                                    bytes >= DEVCE_COLD_MIN
+                                        && to.iter().any(|&(t, n)| matches!(t, Target::Fb(pa) if !mem.fb.window_ready(pa, n)))
+                                };
                                 if !remap
                                     && bytes < crate::devce::MIN_BYTES
                                     && !from.iter().any(|(t, _)| matches!(t, Target::Fb(_)))
+                                    && !cold(&to)
                                 {
                                     return Err("a small copy without a VRAM source stays on the CPU".into());
                                 }
@@ -4787,6 +4828,9 @@ pub const RUN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 /// [`crate::devce::MIN_BYTES`] the rest stays on the CPU): at 10 MB/s a CPU read of 1 KiB of
 /// VRAM costs about 100 us, a device CE push and its completion about as much.
 const DEVCE_VRAM_READ_MIN: u64 = 1 << 10;
+/// One that writes VRAM without a window (fb.rs `FbStore::window_ready`) from this size on: a
+/// device CE push takes about 6 us, a window 0.2 ms.
+const DEVCE_COLD_MIN: u64 = 4 << 10;
 /// A copy's chunk between two slice checks: 64 KiB take 6.5 ms at the 10 MB/s of VRAM reads
 /// through the BAR1 windows (run P29), so a slice ends within about 11 ms.
 const CE_COPY_CHUNK: usize = 64 << 10;
