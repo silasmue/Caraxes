@@ -17,6 +17,10 @@ const ENDING: Duration = Duration::from_millis(1);
 /// How soon to look again for a fault the guest does not answer.
 const OPEN: Duration = Duration::from_millis(100);
 
+/// So long after a fault the next one is looked for with every ring: it comes while the pushes
+/// that repair the last one still run, and the thread the host wakes for it would wait for them.
+const BUSY: Duration = Duration::from_millis(1);
+
 /// Fault operations done before others get the device.
 const ROUNDS: usize = 64;
 
@@ -25,18 +29,42 @@ pub(super) struct Port {
     machine: Arc<crate::uvmhost::Machine>,
     page: Option<Arc<crate::inv_page::InvPage>>,
     queue: FaultQueue,
+    /// When the host last had faults for the guest.
+    last: Option<std::time::Instant>,
 }
 
 impl Port {
     pub(super) fn after_reset(self) -> Self {
         Port { queue: FaultQueue::default(), ..self }
     }
+
+    fn busy(&self) -> bool {
+        self.last.is_some_and(|t| t.elapsed() < BUSY)
+    }
+}
+
+/// What the host has reported since the last look goes to the guest.
+fn take_faults(
+    port: &mut Port,
+    mirror: &mut crate::mirror::Mirror,
+    reg: &crate::channel::Registry,
+    gm: &mut crate::channel::GpuMem,
+    notes: &mut Vec<String>,
+    dead: &mut Vec<crate::mirror::faults::Dead>,
+) {
+    let t = mirror.uvm_faults(reg, gm);
+    if !t.give.is_empty() {
+        port.last = Some(std::time::Instant::now());
+    }
+    port.queue.extend(t.give);
+    notes.extend(t.notes);
+    dead.extend(t.dead);
 }
 
 impl BootModel {
     /// The guest's nvidia-uvm serves the page faults of its channels, which `m` reports.
     pub fn set_uvm(&mut self, m: Arc<crate::uvmhost::Machine>) {
-        self.set_uvm_port(Port { machine: m, page: None, queue: FaultQueue::default() });
+        self.set_uvm_port(Port { machine: m, page: None, queue: FaultQueue::default(), last: None });
     }
 
     /// The guest has the fault buffers' pointers in `page`.
@@ -69,14 +97,14 @@ impl BootModel {
 
     /// Do what the guest's nvidia-uvm asked for in the pushes that ran since the last call.
     pub(super) fn uvm_answers(&mut self, mem: &GuestMemory) -> Vec<String> {
-        if self.ctrl.channels.fault_ops.is_empty() {
+        if self.ctrl.channels.fault_ops.is_empty() && !self.uvm.as_ref().is_some_and(Port::busy) {
             return Vec::new();
         }
         self.uvm_service(mem, false).0
     }
 
-    /// The same, and with `host` the faults the card reports. When to come again without a new
-    /// one, if at all.
+    /// The same, and the faults the card reports, with `host` for the thread that waits for
+    /// them. When to come again without a new one, if at all.
     pub fn uvm_service(&mut self, mem: &GuestMemory, host: bool) -> (Vec<String>, Option<Duration>) {
         let (mut notes, mut dead) = (Vec::new(), Vec::new());
         // A push stops at each operation, and goes on when it is done: the next one may follow.
@@ -85,11 +113,17 @@ impl BootModel {
             let (Some(port), Some(mirror)) = (&mut self.uvm, &mut self.ctrl.mirror) else { break };
             let (reg, buffers, vf) = (&self.ctrl.channels, &mut self.ctrl.uvm, &mut self.vf);
             let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+            let replayed = ops.contains(&crate::uvm::FaultOp::Replay);
             for op in ops {
                 let t = mirror.uvm_op(reg, &mut gm, op, port.queue.read(vf, buffers));
                 port.queue.extend(t.give);
                 notes.extend(t.notes);
                 dead.extend(t.dead);
+            }
+            if replayed {
+                // nvidia-uvm looks into its buffer once more when the replay is done, without an
+                // interrupt.
+                take_faults(port, mirror, reg, &mut gm, &mut notes, &mut dead);
             }
             if port.queue.deliver(vf, buffers, &mut gm) > 0 {
                 self.raise_replayable_fault();
@@ -108,11 +142,10 @@ impl BootModel {
         if !reg.fault_ops.is_empty() {
             port.machine.wake();
         }
+        if host || port.busy() {
+            take_faults(port, mirror, reg, &mut gm, &mut notes, &mut dead);
+        }
         if host {
-            let t = mirror.uvm_faults(reg, &mut gm);
-            port.queue.extend(t.give);
-            notes.extend(t.notes);
-            dead.extend(t.dead);
             dead.extend(mirror.uvm_overdue());
             dead.extend(mirror.uvm_pursue());
         }

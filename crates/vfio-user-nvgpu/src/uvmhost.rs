@@ -20,7 +20,8 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use nvrm_abi::sys;
 
@@ -222,12 +223,19 @@ fn refused(what: &str, e: std::io::Error, rm_status: u32) -> String {
     }
 }
 
+/// How soon the thread looks after faults a ring took from it (boot/faults.rs).
+pub const TAKEN: std::time::Duration = std::time::Duration::from_micros(200);
+
 /// What all sessions of the device share: the host's nvidia-uvm with this GPU, which is what turns
 /// the fault buffer on, and the eventfd of new faults.
 pub struct Machine {
     uuid: [u8; 16],
     uvm: File,
     event: OwnedFd,
+    /// Something other than a fault asked for the thread ([`Self::wake`]).
+    asked: AtomicBool,
+    /// Never upgraded: a session is closed where its owner lets go of it.
+    sessions: Mutex<Vec<(i32, Weak<Session>)>>,
 }
 
 impl Machine {
@@ -270,7 +278,7 @@ impl Machine {
             return Err(format!("eventfd: {}", std::io::Error::last_os_error()));
         }
         // SAFETY: `fd` is new and owned by nobody else.
-        Ok(Arc::new(Machine { uuid, uvm, event: unsafe { OwnedFd::from_raw_fd(fd) } }))
+        Ok(Arc::new(Machine { uuid, uvm, event: unsafe { OwnedFd::from_raw_fd(fd) }, asked: AtomicBool::new(false), sessions: Mutex::default() }))
     }
 
     /// Attach the VA space `vas` of `hm`'s client; its page directory is set already.
@@ -287,7 +295,30 @@ impl Machine {
         };
         let r = hm.privilege().with_admin(|| ioctl(&f, ATTACH, &mut a)).map_err(|e| format!("LUVM_ATTACH: {e:#}"))?;
         r.map_err(|e| refused("LUVM_ATTACH", e, a.rm_status))?;
-        Ok(Arc::new(Session { f, _machine: self.clone() }))
+        let session = Arc::new(Session { f, _machine: self.clone() });
+        let mut all = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|(_, s)| s.strong_count() > 0);
+        all.push((session.f.as_raw_fd(), Arc::downgrade(&session)));
+        Ok(session)
+    }
+
+    /// Whether there is something to do after [`Self::wait`]: a fault nobody has read yet, or
+    /// what [`Self::wake`] was for.
+    pub fn waiting(&self) -> bool {
+        if self.asked.load(Ordering::Acquire) {
+            return true;
+        }
+        let all = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = all.iter().filter(|(_, s)| s.strong_count() > 0);
+        let mut p: Vec<_> = open.map(|(fd, _)| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 }).collect();
+        // SAFETY: `p` holds exactly that many pollfds. One closed meanwhile only makes the caller
+        // look for nothing.
+        unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, 0) > 0 }
+    }
+
+    /// Before a look at everything: what is asked for from here on is new.
+    pub fn looking(&self) {
+        self.asked.store(false, Ordering::Release);
     }
 
     /// Sleep until a session has a fault, at most `ms`. Whether there is one.
@@ -307,6 +338,7 @@ impl Machine {
 
     /// Have [`Self::wait`] return, although there may be no new fault.
     pub fn wake(&self) {
+        self.asked.store(true, Ordering::Release);
         let one = 1u64;
         // SAFETY: an 8-byte buffer, as an eventfd takes it.
         unsafe { libc::write(self.event.as_raw_fd(), (&one as *const u64).cast(), 8) };

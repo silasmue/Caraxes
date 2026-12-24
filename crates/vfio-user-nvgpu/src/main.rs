@@ -2381,8 +2381,24 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         std::thread::Builder::new().name("uvm-faults".into()).spawn(move || {
             let mut again = None;
             while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                m.wait(again.unwrap_or(std::time::Duration::from_secs(1)));
-                again = vfio_user_nvgpu::dlock::lock(&d, "page faults").uvm_service();
+                let woken = m.wait(again.unwrap_or(std::time::Duration::from_secs(1))).then(std::time::Instant::now);
+                // A ring that runs just now takes the faults itself. The device is not slept for:
+                // the rings of a repair follow each other closely.
+                let mut dev = None;
+                while let Some(t) = woken.filter(|_| m.waiting()) {
+                    dev = vfio_user_nvgpu::dlock::try_lock(&d, "page faults");
+                    if dev.is_some() || t.elapsed() > vfio_user_nvgpu::uvmhost::TAKEN {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if dev.is_none() && woken.is_some() && !m.waiting() {
+                    again = Some(vfio_user_nvgpu::uvmhost::TAKEN);
+                    continue;
+                }
+                let mut dev = dev.unwrap_or_else(|| vfio_user_nvgpu::dlock::lock(&d, "page faults"));
+                m.looking();
+                again = dev.uvm_service();
             }
         })
     }).transpose().context("spawn the page fault thread")?;
