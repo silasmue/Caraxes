@@ -510,6 +510,15 @@ fn malformed_leaf(&(_, t, size, kind): &Leaf) -> bool {
     kind == 0x07 || kind > 0x0f || pa & (size - 1) != 0
 }
 
+/// The first malformed PTEs of the process in the device log: what the guest had there.
+fn note_malformed(pte: u64, va: u64, size: u64) {
+    static LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+    use std::sync::atomic::Ordering::Relaxed;
+    if LEFT.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
+        crate::guest_log!("page tables: malformed PTE {pte:#x} for va {va:#x}, page size {size:#x}: not mapped");
+    }
+}
+
 /// A write to the page faults (NV_MMU_VER2_PTE_READ_ONLY 6:6).
 pub const PROT_READ_ONLY: u8 = 1;
 /// An atomic access to the page faults (NV_MMU_VER2_PTE_ATOMIC_DISABLE 7:7).
@@ -535,7 +544,10 @@ fn take_leaf(
     protected: &mut Vec<(u64, u8)>,
 ) {
     match leaf(pte, va, size) {
-        Some(l) if malformed_leaf(&l) => *bad += 1,
+        Some(l) if malformed_leaf(&l) => {
+            *bad += 1;
+            note_malformed(pte, va, size);
+        }
         Some(l) => {
             census[Census::slot_of(pte, size)] += 1;
             if matches!(l.1, Target::Sys(_)) && pte & 0x8 == 0 {

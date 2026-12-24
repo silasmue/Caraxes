@@ -138,9 +138,17 @@ const LOG_PER_SYNC: usize = 24;
 const MAX_LEAVES: usize = 4 << 20;
 /// Changed units a front remembers for the report of a fault.
 const RECENT_UNITS: usize = 8192;
-/// Malformed table entries (ptcache.rs) from which a root counts as a wrong one and none of
-/// its leaves is mapped. A driver's tree has none; P17's PD1 installed as the root had hundreds.
+/// Malformed table entries (ptcache.rs) from which a root can count as a wrong one
+/// ([`wrong_root`]); P17's PD1 installed as the root had hundreds.
 const WRONG_ROOT_MALFORMED: usize = 16;
+
+/// A root that is no root: none of its leaves is mapped. It holds more malformed entries than
+/// leaves. A running tree may show some too, for instance a table page the guest has linked and
+/// not written yet: those entries are not followed, and the rest of the tree stays. Until
+/// 2026-12-24 sixteen of them took the whole tree away from channels that ran (host Xid 31).
+fn wrong_root(malformed: usize, leaves: usize) -> bool {
+    malformed >= WRONG_ROOT_MALFORMED && malformed > leaves
+}
 /// Teardown: RM calls per batch, and the pause after each batch.
 pub const TEARDOWN_BATCH: usize = 64;
 pub const TEARDOWN_PAUSE: Duration = Duration::from_millis(2);
@@ -1286,6 +1294,8 @@ pub struct ShadowFront {
     pub skipped: u64,
     /// Malformed entries of the root's tree at the last plan.
     malformed: usize,
+    /// The verdict of [`wrong_root`] at the last plan.
+    wrong_root: bool,
     /// Whether the walk was cut at one of its caps at the last plan.
     truncated: bool,
     /// The census of the tree's sparse entries when last noted, and (diagnostic, the D3D12
@@ -1349,6 +1359,7 @@ impl ShadowFront {
             layout: Layout::default(),
             skipped: 0,
             malformed: 0,
+            wrong_root: false,
             truncated: false,
             sparse_noted: crate::ptcache::Sparse::default(),
             va0: None,
@@ -1432,10 +1443,15 @@ impl ShadowFront {
         let pool_moved = fb.take_pool_rediff(self.root);
         // A wrong root (ptcache.rs, malformed entries): none of its leaves is mapped, and a
         // change of that verdict re-plans every unit.
-        let malformed = fb.with_walk(root, |c| c.malformed()).unwrap_or(0);
-        let wrong_root = malformed >= WRONG_ROOT_MALFORMED;
-        let verdict_changed = wrong_root != (self.malformed >= WRONG_ROOT_MALFORMED);
-        let malformed_note = (malformed != self.malformed).then(|| match malformed {
+        let (malformed, leaves) = fb.with_walk(root, |c| (c.malformed(), c.leaf_count())).unwrap_or((0, 0));
+        let wrong_root = wrong_root(malformed, leaves);
+        let verdict_changed = wrong_root != self.wrong_root;
+        self.wrong_root = wrong_root;
+        if verdict_changed {
+            crate::guest_log!("shadow: root {:#x}: {}: {malformed} malformed table entries, {leaves} leaves", self.root,
+                if wrong_root { "looks wrong, none of its leaves is mapped" } else { "is a root again" });
+        }
+        let malformed_note = (malformed != self.malformed || verdict_changed).then(|| match malformed {
             0 => format!("shadow: root {:#x}: no malformed table entries left [P17]", self.root),
             n => format!(
                 "shadow: root {:#x}: {n} malformed table entries, neither followed nor mapped{} [P17]",
@@ -5082,6 +5098,33 @@ mod tests {
         assert_eq!(plan.want, 3);
         assert_eq!(plan.refused_now, 0);
         assert!(plan.notes.iter().any(|l| l.contains("no malformed table entries left")));
+    }
+
+    /// A running tree keeps its leaves when the guest links a table page full of old words.
+    #[test]
+    fn a_running_tree_keeps_its_leaves_beside_a_table_page_of_old_words() {
+        let mut fb = FakeFb::new(END + (64 << 20));
+        let vid = |a: u64| ((a >> 12) << 8) | 0b010;
+        let pte = |a: u64, kind: u64| ((a >> 12) << 8) | 1 | (kind << 56);
+        let (root, pd2, pd1, pd0, pt) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000, BASE + 0x4000);
+        fb.write_u64(root, vid(pd2));
+        fb.write_u64(pd2, vid(pd1));
+        fb.write_u64(pd1, vid(pd0));
+        fb.write_u64(pd0 + 8, vid(pt));
+        for i in 0..200u64 {
+            fb.write_u64(pt + 8 * i, pte(BASE + 0x10_0000 + i * 0x1000, 0x06));
+        }
+        let mem = GuestMemory::new();
+        let mut front = ShadowFront::new(root);
+        assert_eq!(front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap().want, 200);
+        let old = BASE + 0x5000;
+        for i in 0..100u64 {
+            fb.write_u64(old + 8 * i, pte(BASE + 0x20_0000, 0xff));
+        }
+        fb.write_u64(pd0 + 16 + 8, vid(old));
+        let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        assert_eq!((plan.refused_now, front.live_units.len()), (0, 1), "{:?}", plan.notes);
+        assert!(plan.notes.iter().any(|l| l.contains("100 malformed") && !l.contains("looks wrong")), "{:?}", plan.notes);
     }
 
     #[test]
