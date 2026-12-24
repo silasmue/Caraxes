@@ -1582,7 +1582,7 @@ impl ShadowFront {
                     .unwrap_or_default(),
             );
             plan.walked += leaves.len();
-            let mut want_u: Vec<ToMap> = Vec::new();
+            let mut want_u: Vec<ToMap> = Vec::with_capacity(leaves.len());
             let old: Vec<u64> = self.refused.range(u..u + REGION).map(|(v, _)| *v).collect();
             let mut refused_u: BTreeMap<u64, Leaf> = BTreeMap::new();
             let old_down: Vec<u64> = self.downgraded.range(u..u + REGION).map(|(v, _)| *v).collect();
@@ -3317,17 +3317,25 @@ impl ShadowVas {
             // What the mirror holds beside what is wanted. A leaf whose kind override changed
             // (a D16b policy change) is mapped again.
             let mut unmap: Vec<u64> = Vec::new();
-            let mut there = 0;
+            // What is wanted and not there, as the mirror stands now.
+            let mut todo: Vec<ToMap> = Vec::new();
             let mut wanted = want.iter().peekable();
             for (va, m) in self.mapped.range(u..u + REGION) {
-                while wanted.next_if(|w| w.va < *va).is_some() {}
+                while let Some(w) = wanted.next_if(|w| w.va < *va) {
+                    todo.push(*w);
+                }
                 match wanted.next_if(|w| w.va == *va) {
-                    Some(w) if !full || (w.leaf, w.map_kind) == (m.leaf, m.map_kind) => there += 1,
-                    _ if full => unmap.push(*va),
-                    _ => {}
+                    Some(w) if !full || (w.leaf, w.map_kind) == (m.leaf, m.map_kind) => {}
+                    w => {
+                        todo.extend(w);
+                        if full {
+                            unmap.push(*va);
+                        }
+                    }
                 }
             }
-            let todo_any = there < want.len();
+            todo.extend(wanted);
+            let todo_any = !todo.is_empty();
             let need = want.first().map(|m| class_of(m.leaf.size));
             let stale = full && self.regions.get(&u).is_some_and(|reg| Some(reg.class) != need);
             // The region holds sparse VA, is about to or did: no region object in it.
@@ -3357,6 +3365,8 @@ impl ShadowVas {
                 }
             }
             let unmap_failed0 = self.stats.unmap_failed;
+            let left = self.mapped.len() - unmap.len();
+            let replaced = stale || convert || !over_sparse.is_empty();
             n_unmap += unmap.len();
             self.unmap_leaves(&mut *h, &unmap);
             Self::map_again(std::mem::take(&mut self.lost), pending, &mut work);
@@ -3422,16 +3432,20 @@ impl ShadowVas {
                     }
                 }
             }
-            // Map what is wanted and not mirrored (a refused split may have taken more down).
-            let mut held = self.mapped.range(u..u + REGION).map(|(va, _)| *va).peekable();
-            let mut todo: Vec<ToMap> = want
-                .iter()
-                .filter(|m| {
+            // Map what is wanted and not mirrored: not what it was above when an object went, or
+            // when an unmap was refused or took more down.
+            if replaced || self.stats.unmap_failed != unmap_failed0 || self.mapped.len() != left {
+                let mut held = self.mapped.range(u..u + REGION).map(|(va, _)| *va).peekable();
+                todo.clear();
+                todo.extend(want.iter().filter(|m| {
                     while held.next_if(|va| *va < m.va).is_some() {}
-                    held.peek() != Some(&m.va) && self.failed.get(&m.va) != Some(&m.leaf)
-                })
-                .copied()
-                .collect();
+                    held.peek() != Some(&m.va)
+                }));
+            }
+            debug_assert!(todo.iter().map(|m| m.va).eq(want.iter().map(|m| m.va).filter(|va| !self.mapped.contains_key(va))));
+            if !self.failed.is_empty() {
+                todo.retain(|m| self.failed.get(&m.va) != Some(&m.leaf));
+            }
             let made = if self.gather_on && exhausted.is_none() {
                 self.gather_stretches(&mut *h, &mut todo, !full, &mut notes)
             } else {

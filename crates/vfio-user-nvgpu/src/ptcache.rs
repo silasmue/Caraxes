@@ -593,7 +593,18 @@ fn lost_leaves(old: &[Leaf], new: &[Leaf]) -> Option<(u64, u64)> {
     if !new.is_sorted() {
         new.sort_unstable();
     }
-    let maps = |va| new[..new.partition_point(|n| n.0 <= va)].last().is_some_and(|n| va < n.1);
+    // How many of `new` begin at or before the leaf asked about; it only goes back where the
+    // small pages of `old` begin.
+    let mut n = 0;
+    let mut maps = |va| {
+        if n > 0 && new[n - 1].0 > va {
+            n = 0;
+        }
+        while new.get(n).is_some_and(|l| l.0 <= va) {
+            n += 1;
+        }
+        n > 0 && va < new[n - 1].1
+    };
     old.iter().filter(|l| !maps(l.0)).map(|l| (l.0, l.0 + l.2)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
@@ -1339,7 +1350,11 @@ impl WalkCache {
                 }
                 small = self.read(r, t, 512);
                 if let Some(s) = &small {
+                    leaves.reserve_exact(s.iter().filter(|pte| *pte & 1 == 1).count());
                     for (i, pte) in s.iter().enumerate() {
+                        if *pte == 0 {
+                            continue;
+                        }
                         // A 4 KiB slot under a valid 64 KiB big PTE is hidden.
                         if big.as_ref().is_some_and(|b| b[i >> 4] & 1 == 1) {
                             continue;
@@ -1352,7 +1367,11 @@ impl WalkCache {
                     }
                 }
             }
-            sparse_runs = unit_sparse_runs(va, big.as_deref(), small.as_deref());
+            // What makes a range sparse was counted above.
+            if sparse != [0; 3] {
+                sparse_runs = unit_sparse_runs(va, big.as_deref(), small.as_deref());
+            }
+            debug_assert_eq!(sparse_runs, unit_sparse_runs(va, big.as_deref(), small.as_deref()));
         }
         if self.leaves + self.runs + leaves.len() + sparse_runs.len() > self.max_leaves {
             self.truncated = true;
