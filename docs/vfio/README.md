@@ -22,6 +22,7 @@ source surveys and measured studies, one document per topic, dated where their n
 | [testing.md](testing.md) | The v1 gates against the device: what `sync-tests` copies, the gates of `tools/caraxes-gate.sh`, the verdict rules, the per-test results |
 | [benchmark.md](benchmark.md) | v1, v2 and native on one card (P13): harness, method, the closing series, the findings |
 | [cuda-suite-2026-12-23.md](cuda-suite-2026-12-23.md) | The CUDA suite native, on VirtIO, on VFIO and on VFIO with `leandro_kvm`: latencies, training, llama.cpp, what failed |
+| [cuda-suite-2026-12-24.md](cuda-suite-2026-12-24.md) | The suite against native after own page tables, the doorbell page and managed memory |
 | [workload-gate.md](workload-gate.md) | Real workloads against native: PPO, llama.cpp, a transformer training loop, ResNet-18; the runner and the table |
 
 ## The driver and the GSP

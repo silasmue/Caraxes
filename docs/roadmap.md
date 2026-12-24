@@ -34,7 +34,7 @@ The lines of work carry dragon code names ([naming](naming.md)). The previous ro
 
 ## Next
 
-As of 2026-12-23. The goal is the [target architecture](vfio/target-architecture.md) of Leandro VFIO:
+As of 2026-12-24. The goal is the [target architecture](vfio/target-architecture.md) of Leandro VFIO:
 a data, a control and an interrupt lane, as a real virtual function has them. The steps, in this order:
 
 | Step | What | Done when |
@@ -53,18 +53,14 @@ Beside it, managed memory:
 | Step | What |
 |---|---|
 | U1, done | Bring the replayable-fault proof of concept to 620, as the separate module `leandro_uvm` |
-| U2, done for Linux | Forward the fault to the guest's nvidia-uvm: [managed memory](vfio/managed-memory.md), 1.3 to 4 times the native time |
+| U2, done for Linux | Forward the fault to the guest's nvidia-uvm: [managed memory](vfio/managed-memory.md), 1.4 to 2.2 times the native time |
 | U3, done | Check whether a waiting fault blocks the desktop or other VMs: it does, up to 2 s if the guest never answers |
 
-- Step 3 so far (2026-12-23, Linux only): in one run of the short CUDA tests the guest waits 0.66 to
-  0.73 s for its 2,131 invalidates by default and 0.36 to 0.39 s with own page tables. Writing the
-  tables and dropping the TLB takes 7 us of an invalidate, but the median wait is still above 100 us.
-  The night's changes brought an invalidate to 54 us (one page) and 109 us (32 pages), and 64 MiB to
-  0.17 ms allocated and 0.23 ms freed, with `leandro_kvm`
-  ([memory-free](research/memory-free-2026-12-23.md#the-night-after)).
-- Steps 1 and 2 need the card. The code of steps 2 to 6 can be written and unit-tested without it.
-- The goal for memory, 64 MiB allocated and freed in under 0.5 ms, needs steps 3, 4 and 7. The scrubbing
-  of freed memory is solved ([4.4 ms before, 1.3 now](research/memory-free-2026-12-23.md)).
+- So far (Linux, behind switches): own page tables are finished at the invalidate (step 3), a doorbell needs no exit
+  but still the polling thread (step 6), and allocations are below their goal (step 7). Training and llama.cpp run at 97 to 100 % of native, PPO at 94 %, a program's start and end at
+  100 % ([suite](vfio/cuda-suite-2026-12-24.md)). 64 MiB are allocated and freed in 0.21 ms, 1 MiB in 0.09 ms.
+- Still far from native: blocking waits (62 %) and managed memory that CPU and GPU change in turn (45 %).
+- Nothing of it is a default before Windows has passed the gate.
 - Leandro VirtIO stays the yardstick, and the better choice for many Linux VMs on one card.
 - The [known issues](vfio/known-issues.md#open) stay open beside the steps, in their order there.
 

@@ -41,26 +41,29 @@ The managed-memory tests, repeated illegal accesses, threads and the CUDA, PyTor
 [`leandro_kvm`](leandro-kvm.md) loaded.
 
 **More than the card has:** 3,648 MiB on 1,845 MiB, written, changed three times and read by the GPU, every word
-right, no Xid. A pass took 22 to 24 s (0.16 GB/s) on a host with twice as much work as cores; there is no
-quiet or native value to compare. The guest's RAM has to hold it: 5,632 MiB on 4,911 MiB ended with the guest
-out of memory at 6 GiB of RAM and passed at 9 GiB.
+right, no Xid. A pass takes 3.3 to 3.9 s (1.0 to 1.2 GB/s). There is no native value: on the host the test would
+take the desktop's memory. The guest's RAM has to hold what does not fit: 5,632 MiB on 4,911 MiB ended with the
+guest out of memory at 6 GiB of RAM and passed at 9 GiB.
 
-| 256 MiB | guest | natively |
+| 256 MiB, median, 2026-12-24 | guest | natively |
 |---|---|---|
-| first touch by the GPU | 230 to 290 ms | 72 ms |
-| changed again by the GPU | 305 to 330 ms | 94 to 97 ms |
-| read by the CPU | 200 to 265 ms | 155 to 207 ms |
-| prefetch | 30 ms | 21 ms |
+| first touch by the GPU | 94 ms | 67 ms |
+| changed by the CPU, then by the GPU | 171 ms | 78 ms |
 
-The guest's values are from the second round on; the first round of a program takes 650 to 840 ms.
+- The rest is the wait for the device in every batch of faults. nvidia-uvm writes each page-table entry with a copy
+  command of its own, about 12,000 for one change of 256 MiB, and the device runs each one in software.
+- The day before the two took 230 to 330 ms. What helped: small copy commands at a third of their cost, table pages
+  read a line at a time, one update of the tables for invalidates in a row.
+- The first round of a program is slower.
 
-**Start and end of a CUDA program** (`bench-cu init`, four in a row, the first one cold; 2026-12-24, host load 3 to 6):
+**Start and end of a CUDA program** (`bench-cu init`, median of 50, in turn with native):
 
 | | guest | natively |
 |---|---|---|
-| `cuInit`, first / later | 127 / 29 to 33 ms | 117 / 29 to 30 ms |
-| context created | 158 to 194 ms | 124 to 130 ms (first 190) |
-| context destroyed | 132 to 172 ms | 67 to 78 ms |
+| whole program | 244 ms | 247 ms |
+| `cuInit` | 13 ms | 27 ms |
+| context created | 121 ms | 119 ms |
+| context destroyed | 70 ms | 61 ms |
 
 - Before, a context took 760 to 890 ms to end: `leandro_uvm` let go of its 20 channels one by one, each after
   20 ms of quiet.
