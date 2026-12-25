@@ -110,12 +110,17 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
   |---|---|---|---|---|
   | 0 (the host driver's 1024 us) | 83.0, 83.6 | 92 % | 91 % | 3.4, 5.6 ms |
   | 2000 (default) | 90.3, 87.1, 89.4, 88.8 | 97 % | 96 % | 4.1, 7.0 ms |
-  | 4000 | 91.1, 89.8 | 100 % | 99 % | 6.6, 11.6 ms |
+  | 2000, the desktop first | 87.1 | 94 % | 93 % | 2.4, 4.1 ms |
+  | 4000 | 91.1, 89.8, 90.8 | 99 % | 98 % | 6.5, 11.6 ms |
+  | 4000, the desktop first | 90.2, 88.6 | 97 % | 96 % | 3.4, 5.9 ms |
 
-  Alone: 90.6 fps with 1024 us, 93.0 and 91.4 with 2000; each block against its own. The runs
+  Alone: 90.6 fps with 1024 us, 93.0 and 91.4 with 2000, 92.5 with 4000 and the desktop first;
+  each block against its own. The runs
   of a pair start 1 to 5 s apart, and in that time one VM has the card for itself; "overlap
   only" takes this out by calculation (170 s of scene). On the idle card the probe needs 2.0
   and 4.6 ms. The default is 2000 because a refresh at 144 Hz takes 6.9 ms.
+  "The desktop first" is `CARAXES_GR_INTERLEAVE_LOW=1` (limits.rs `gr_low`): the best of both,
+  off until it is known what the driver does with very many groups.
 - ZCULL bind (`CARAXES_ZCULL_BIND=1`), two runs each in the order off, on, on, off, 2026-12-24:
   Steel Nomad 1718 and 1726 without, 1764 and 1765 with; Time Spy graphics 7314 and 7446
   without, 7449 and 7451 with. No hang. It stays off.

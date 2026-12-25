@@ -283,8 +283,14 @@ values come from 24 Windows runs with 3D load and 83 Linux runs with CUDA and Vu
 - **Switches** (settings.rs): `CARAXES_TSG_SLICE_MAX_US`, `CARAXES_PREEMPT_STEP_MS`,
   `CARAXES_HOST_TIME_SHARE` and `CARAXES_GR_STRIKES`; 0 turns each off.
 - **Off by default, not yet run on a card:** `CARAXES_GR_HANG_MS=N` (a group that has not
-  left the engine for N ms is ended, a legal long computation too) and
-  `CARAXES_GR_INTERLEAVE_LOW=1` (the guest's groups below the desktop's interleave level).
+  left the engine for N ms is ended, a legal long computation too).
+- **Off by default, works with two Windows VMs:** `CARAXES_GR_INTERLEAVE_LOW=1`. The host
+  driver 620 orders the graphics runlist by interleave level: a MEDIUM group, as every group of
+  the desktop, stands in it once per LOW group (ctrla06c.h). With the guest's groups at LOW the
+  desktop waits for one slice at most ([performance](../performance.md)). Open: the runlist
+  holds as many entries as the card has channels and groups (`kfifoGetRunlistEntryCapacity`),
+  two Windows VMs have 36 graphics groups, and what the driver does when the product no longer
+  fits is not in the open source.
 - **Off by default, faults on Turing:** `CARAXES_GR_CILP=1` (compute preemption at
   instruction level on every graphics context). Run once, on an RTX 2070 with a Windows guest
   under Steel Nomad (2026-12-23): the context switch unit read virtual address 0 (host

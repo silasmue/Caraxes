@@ -349,13 +349,13 @@ pub const SLICE_MIN_US: u64 = 400;
 /// the guest asks for none; 0: the host driver's 1024 us. Two busy VMs take turns at the end of
 /// a slice, and each turn waits until the engine is idle. With the
 /// default, 95 of 100 frames of a third client beside two busy VMs take at most 7 ms, one
-/// refresh at 144 Hz (docs/performance.md).
+/// refresh at 144 Hz; with 4000 us it needs [`gr_low`] for that (docs/performance.md).
 pub const GR_SLICE_ENV: &str = "CARAXES_GR_SLICE_MIN_US";
 
 /// [`GR_SLICE_ENV`], for a group that got no slice yet: what to ask the host for.
 pub fn graphics_slice_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| env_number(GR_SLICE_ENV, 2000))
+    *MIN.get_or_init(|| env_number(GR_SLICE_ENV, if gr_low() { 4000 } else { 2000 }))
 }
 
 /// The time slice a host group gets when the guest asks for `us`; `graphics`: it is on the
@@ -667,12 +667,21 @@ pub fn gr_hang() -> Duration {
 }
 
 /// 1: the guest's graphics groups at interleave level LOW, below the desktop's MEDIUM: the
-/// host runs the desktop between two of them.
+/// desktop's groups stand in the runlist before every one of them, so the desktop waits for
+/// one slice at most, not for one of each VM. Any client may ask for LOW (ctrla06c.h).
+///
+/// Off by default: the runlist grows by the desktop's entries times the LOW groups, and what
+/// the driver does when they no longer fit is not known. Run with 36 LOW groups (two Windows
+/// VMs) beside a desktop of eight programs.
 pub const GR_LOW_ENV: &str = "CARAXES_GR_INTERLEAVE_LOW";
 
 pub fn gr_low() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_number(GR_LOW_ENV, 0) != 0)
+    // Host drivers before 620 build the runlist without levels (`_gpuGetSchedulerPolicyGr`).
+    *ON.get_or_init(|| {
+        env_number(GR_LOW_ENV, 0) != 0
+            && matches!(crate::hostabi::current().version, nvrm_sys::DriverVersion::V620 | nvrm_sys::DriverVersion::V621)
+    })
 }
 
 /// 1: every graphics context of the guest switches compute work at instruction level (CILP),
