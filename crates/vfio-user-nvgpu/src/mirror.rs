@@ -10529,7 +10529,7 @@ mod tests {
         }
         assert_eq!(calls.iter().map(|c| c.1).collect::<Vec<_>>(),
             [v::CMD_TSG_SET_TIMESLICE, CMD_GPFIFO_SCHEDULE, CMD_GPFIFO_SCHEDULE]);
-        assert_eq!(calls[0].2, 400u64.to_le_bytes(), "the shortest slice (limits.rs)");
+        assert_eq!(calls[0].2, 2000u64.to_le_bytes(), "the shortest slice (limits.rs)");
         assert_eq!(host.timeslice_applied, Some(latest));
         // Host eviction resets only the physical applied state, not guest policy.
         let mut rebuilt = timeslice_host(&reg, guest);
@@ -10573,7 +10573,7 @@ mod tests {
         assert_eq!(reg.timeslice_desired(guest), Some(old));
         // A live SET beyond the limits: the host group gets the nearest slice, the guest its
         // own value back, from the reply and from the GET.
-        for (us, there) in [(0u64, 400u64), (16_000, 4000), (4001, 4000), (u64::MAX, 4000)] {
+        for (us, there) in [(0u64, 2000u64), (1000, 2000), (2000, 2000), (3000, 3000), (16_000, 4000), (4001, 4000), (u64::MAX, 4000)] {
             let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
                 v::CMD_TSG_SET_TIMESLICE, &us.to_le_bytes(), |_, _, p| {
                     assert_eq!(p, there.to_le_bytes()); sys::NV_OK });
@@ -10585,11 +10585,11 @@ mod tests {
         }
         // A successful live SET accepts the new exact input at a fresh revision.
         let (st, _, _) = control_owned_timeslice(&mut host, &mut reg, guest,
-            v::CMD_TSG_SET_TIMESLICE, &1000u64.to_le_bytes(), |_, _, p| {
-                assert_eq!(p, 1000u64.to_le_bytes()); sys::NV_OK });
+            v::CMD_TSG_SET_TIMESLICE, &3000u64.to_le_bytes(), |_, _, p| {
+                assert_eq!(p, 3000u64.to_le_bytes()); sys::NV_OK });
         assert_eq!(st, sys::NV_OK);
         let accepted = reg.timeslice_desired(guest).unwrap();
-        assert_eq!(accepted.microseconds, 1000);
+        assert_eq!(accepted.microseconds, 3000);
         assert!(accepted.revision > old.revision);
         assert_eq!(host.timeslice_applied, Some(accepted));
         let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,

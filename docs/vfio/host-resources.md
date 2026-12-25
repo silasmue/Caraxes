@@ -260,7 +260,7 @@ values come from 24 Windows runs with 3D load and 83 Linux runs with CUDA and Vu
 | cached page-table leaves over all roots | 8388608 | 90807 | the walk ends as at the limit of one root |
 | event lines kept for the trace | 65536 | 14574 | the oldest go |
 | raises of one interrupt vector | 10000 per second after 1000 at once | 280 per second in the mean | the raise comes later, merged |
-| time slice on the graphics engine | 400 to 4000 us | 400 to 16000 us (host default 1024) | the nearest value; the guest reads its own |
+| time slice on the graphics engine | 2000 to 4000 us (`CARAXES_GR_SLICE_MIN_US`, `CARAXES_TSG_SLICE_MAX_US`) | 400 to 16000 us (host default 1024) | the nearest value; the guest reads its own |
 | time slice on other engines | 400 to 16000 us | 400 to 16000 us | the same |
 | one host wait for a group the guest preempts, stops or frees to leave its engine | 50 ms | | repeated with the driver's lock free in between, 5 s in all |
 | host driver time | 50 % after 10 s at once | 17 % over a run (12.5 s of 72 s) | the guest's next request waits |

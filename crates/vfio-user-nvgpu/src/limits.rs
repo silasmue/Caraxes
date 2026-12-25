@@ -347,13 +347,15 @@ pub const SLICE_MIN_US: u64 = 400;
 
 /// The shortest time slice in us of a guest's channel group on the graphics engine, also where
 /// the guest asks for none; 0: the host driver's 1024 us. Two busy VMs take turns at the end of
-/// a slice, and each turn waits until the engine is idle.
+/// a slice, and each turn waits until the engine is idle. With the
+/// default, 95 of 100 frames of a third client beside two busy VMs take at most 7 ms, one
+/// refresh at 144 Hz (docs/performance.md).
 pub const GR_SLICE_ENV: &str = "CARAXES_GR_SLICE_MIN_US";
 
 /// [`GR_SLICE_ENV`], for a group that got no slice yet: what to ask the host for.
 pub fn graphics_slice_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| env_number(GR_SLICE_ENV, 0))
+    *MIN.get_or_init(|| env_number(GR_SLICE_ENV, 2000))
 }
 
 /// The time slice a host group gets when the guest asks for `us`; `graphics`: it is on the
