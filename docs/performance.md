@@ -102,24 +102,29 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
   the host; no later run came near it (1585 to 1775 on 2026-12-23) and its cause is not known,
   so it does not count. During the runs of 2026-12-24 the card drew 160 to 167 W of its 175 W
   limit at about 1650 MHz.
-- Two Windows VMs at once, Superposition 1080p Medium, 2.5 GiB each, 2026-12-24, one run each:
+- Two Windows VMs at once, Superposition 1080p Medium, 2.5 GiB each, 2026-12-25. The host's
+  latency probe (`tools/graphics/vk-frame-latency.c`, a third client with 2 ms of work per
+  frame at 60 Hz) ran beside them:
 
-  | time slice (`CARAXES_GR_SLICE_MIN_US`) | alone, fps | together, fps | sum / alone |
-  |---|---|---|---|
-  | 0 (the host driver's 1024 us) | 90.8 | 42.6 + 42.5 | 94 % |
-  | 2000 | - | 44.4 + 44.5 | - |
-  | 4000 | 91.8 | 46.3 + 46.6 | 101 % |
+  | time slice (`CARAXES_GR_SLICE_MIN_US`) | together, fps | sum / alone | the same, overlap only | probe p50, p95 |
+  |---|---|---|---|---|
+  | 0 (the host driver's 1024 us) | 83.0, 83.6 | 92 % | 91 % | 3.4, 5.6 ms |
+  | 2000 (default) | 90.3, 87.1, 89.4, 88.8 | 97 % | 96 % | 4.1, 7.0 ms |
+  | 4000 | 91.1, 89.8 | 100 % | 99 % | 6.6, 11.6 ms |
 
-  The two runs of a pair start and end a few seconds apart, which raises the sum by an
-  estimated 2 to 3 %.
-  Repeats with 4000 on the same day gave 93.8 and 90.5 fps together, against 90.6 alone. The
-  price is latency: a compositor-like frame of a third client took 6.5 ms (p95 11.4) beside the
-  two VMs, against 3.4 ms (p95 5.6) with the driver's slice. That is why 4000 is no default.
+  Alone: 90.6 fps with 1024 us, 93.0 and 91.4 with 2000; each block against its own. The runs
+  of a pair start 1 to 5 s apart, and in that time one VM has the card for itself; "overlap
+  only" takes this out by calculation (170 s of scene). On the idle card the probe needs 2.0
+  and 4.6 ms. The default is 2000 because a refresh at 144 Hz takes 6.9 ms.
 - ZCULL bind (`CARAXES_ZCULL_BIND=1`), two runs each in the order off, on, on, off, 2026-12-24:
   Steel Nomad 1718 and 1726 without, 1764 and 1765 with; Time Spy graphics 7314 and 7446
   without, 7449 and 7451 with. No hang. It stays off.
 - Compression per slice, after the fix of 2026-12-24: Time Spy graphics 7466, 7595 and 7568,
   Steel Nomad 1699 and 1802, no host Xid. Other work ran on the host, so this shows no gain.
+  With the GPU cache of guest RAM on, 2026-12-25: Steel Nomad 1816 and 1836 when large software
+  copies go to the copy engine in parts, 1795 and 1811 when the CPU does them (order: with,
+  without, without, with). The runs of one binary differ as much, so this is no gain; what it
+  fixes is that the CPU copied compressed memory raw, twice a run.
 - glmark2 `build` on the same binary this morning: 4501 to 4756, and 432 once
   (`caraxes/runs/gate-2026-09-30/stack/RESULT.md`).
 - v1 SotTR at texture and shadow 1, LOD 2: 67.2 fps (2026-08-21) and 48.0 (2026-09-19) [e].
