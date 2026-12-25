@@ -54,6 +54,11 @@ guest out of memory at 6 GiB of RAM and passed at 9 GiB.
   command of its own, about 12,000 for one change of 256 MiB, and the device runs each one in software.
 - The day before the two took 230 to 330 ms. What helped: small copy commands at a third of their cost, table pages
   read a line at a time, one update of the tables for invalidates in a row.
+- 2026-12-25, on a busier host: 184 ms where the build of the day before took 206 (mean of the medians of eight
+  runs of twelve passes each, in turn). Less work per page-table change, fewer reads over the bus.
+- Letting other channels run while a short copy is on the card made it slower, 202 against 184 ms (four runs against
+  eight). nvidia-uvm waits for nearly every copy, so there is nothing to bring forward, and the end of the copy is
+  seen later. Not kept.
 - The first round of a program is slower.
 - Handing the card the next copy before the last one is done does not help. Copies that nvidia-uvm marks as
   pipelined went into a queue of eight, and about half of all copies (25,638 of 54,306) found another one running.
