@@ -2811,7 +2811,8 @@ impl Device {
                     crate::compression::pte_kinds_verdict(view.as_ref(), &kinds)
                 ));
                 s.push_str(&format!(
-                    "compressed memory seen raw: {} software copies by the CPU, {} page lookups of the guest's CPU through a BAR\n",
+                    "software copies in several pushes of the device CE: {}\ncompressed memory seen raw: {} software copies by the CPU, {} page lookups of the guest's CPU through a BAR\n",
+                    crate::channel::DEVCE_IN_PARTS.load(Ordering::Relaxed),
                     crate::channel::CE_RAW_PACKED.load(Ordering::Relaxed),
                     b.fb.bar_packed()
                 ));

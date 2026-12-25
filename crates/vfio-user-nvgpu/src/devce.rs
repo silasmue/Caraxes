@@ -45,8 +45,11 @@ pub const INLINE_BYTES: u64 = 256 << 10;
 const LOOK: Duration = Duration::from_millis(1);
 /// A push not done in this time disables the engine (a fault or a hang of its channel).
 pub const TIMEOUT: Duration = Duration::from_secs(2);
-/// At most this many copy or fill operations in one push.
-pub const MAX_OPS: usize = 256;
+/// At most this many copy or fill operations in one push. A longer transfer goes in parts
+/// (channel.rs `CeState::device_at`).
+pub const MAX_OPS: usize = 448;
+/// What the plan of a transfer with more pieces than one push takes says first.
+pub const TOO_MANY: &str = "more pieces than one push takes";
 /// The longest single operation (the CE's LINE_LENGTH_IN is 32 bits).
 const MAX_OP_BYTES: u64 = 1 << 30;
 
@@ -334,6 +337,31 @@ fn runs(pieces: &[(Target, usize)]) -> Vec<(Target, u64)> {
     out
 }
 
+/// How many runs (`runs`) the pieces so far make: no plan of them has more operations than
+/// its source and its target have runs together.
+#[derive(Clone, Copy, Default)]
+pub struct RunCount {
+    pub runs: usize,
+    end: Option<(bool, u64)>,
+}
+
+impl RunCount {
+    pub fn add(&mut self, pieces: &[(Target, usize)]) {
+        for &(t, n) in pieces {
+            let (vram, at) = match t {
+                Target::Fb(a) => (true, a),
+                Target::Sys(a) => (false, a),
+                _ => {
+                    (self.runs, self.end) = (self.runs + 1, None);
+                    continue;
+                }
+            };
+            self.runs += usize::from(self.end != Some((vram, at)));
+            self.end = Some((vram, at + n as u64));
+        }
+    }
+}
+
 /// The device VA of `len` bytes at `off` of a run, checked against the window and the store.
 fn run_dva(w: &Window, fb: &FakeFb, iova: Iova, run: Target, off: u64, len: u64) -> Result<u64, String> {
     let pa = match run {
@@ -391,7 +419,7 @@ pub fn plan_copy(
             doff = 0;
         }
         if ops.len() > MAX_OPS {
-            return Err(format!("more than {MAX_OPS} pieces"));
+            return Err(TOO_MANY.into());
         }
     }
     if si != s.len() || di != d.len() {
@@ -428,7 +456,7 @@ pub fn plan_fill(
             });
             done += n;
             if ops.len() > MAX_OPS {
-                return Err(format!("more than {MAX_OPS} pieces"));
+                return Err(TOO_MANY.into());
             }
         }
     }

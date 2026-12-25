@@ -241,6 +241,8 @@ struct CeState {
     progress: Option<CeProgress>,
     /// A transfer running on the device CE (devce.rs): the push it waits for.
     device_wait: Option<DeviceWait>,
+    /// How far a transfer of several pushes is on the device CE.
+    device_at: Option<CeProgress>,
     /// The transfer wrote guest RAM from the CPU, and the card's L2 may still hold the old
     /// bytes ([`FakeFb::drop_l2_guest_ram`]).
     wrote_sys: bool,
@@ -251,6 +253,8 @@ struct CeState {
 struct DeviceWait {
     key: CeKey,
     seq: u32,
+    /// Where the transfer goes on after this push; `None`: it is all of it, or the last.
+    next: Option<(u64, u64)>,
     /// How long to wait for it at once.
     inline: std::time::Duration,
     engine: crate::devce::SharedEngine,
@@ -4413,6 +4417,7 @@ impl Registry {
             || !(1..=CE_SMALL).contains(&n)
             || c.progress.is_some()
             || c.device_wait.is_some()
+            || c.device_at.is_some()
             || mem.fb.ce_packed()
         {
             return Ok(None);
@@ -4610,6 +4615,9 @@ impl Registry {
             let (from_packed, to_packed) = (from.0 && from.1, to.0 && to.1);
             let packed = from_packed || to_packed;
             let mut refused = None;
+            let mut to_cpu = false;
+            // Not yet begun by the CPU.
+            let fresh = c.progress.is_none();
             if let Some(w) = c.device_wait.take().filter(|w| w.key == key) {
                 let polled = w
                     .engine
@@ -4629,7 +4637,10 @@ impl Registry {
                                 ));
                             }
                         }
-                        on_device = Some(w.seq);
+                        match w.next {
+                            Some((line, offset)) => c.device_at = Some(CeProgress { key, line, offset }),
+                            None => on_device = Some(w.seq),
+                        }
                     }
                     crate::devce::Poll::Pending => {
                         let seq = w.seq;
@@ -4640,10 +4651,14 @@ impl Registry {
                     }
                     crate::devce::Poll::Failed(why) => {
                         parts.push(format!("device CE: {why}; this transfer runs on the CPU"));
-                        c.progress = None;
+                        (c.progress, c.device_at) = (None, None);
+                        to_cpu = true;
                     }
                 }
-            } else if c.progress.is_none()
+            }
+            if on_device.is_none()
+                && !to_cpu
+                && c.progress.is_none()
                 // A remap that reads no source (constants and NO_WRITE components) runs on
                 // the host engine as the guest set it; a remap copy stays on the CPU.
                 && shape.is_none_or(|s| !s.reads_source())
@@ -4659,35 +4674,45 @@ impl Registry {
                             "ce {what} of {bytes} bytes waits for the device CE (busy) [host]"
                         )));
                     }
+                    let at = c.device_at.take().filter(|p| p.key == key).map(|p| (p.line, p.offset));
                     if e.off().is_none() {
                         let w = e.window();
+                        let elem = shape.map_or(1, |s| s.dst_elem()) as u64;
+                        // From `at` to the end, or (`part`) as much as one push takes: the
+                        // operations, the FB ranges they write, and where the next push begins.
                         #[allow(clippy::type_complexity)]
-                        let plan =
-                            (|| -> Result<(Vec<crate::devce::Op>, Vec<(u64, u64)>), String> {
+                        let plan_from =
+                            |at: (u64, u64), part: bool| -> Result<(Vec<crate::devce::Op>, Vec<(u64, u64)>, Option<(u64, u64)>), String> {
                                 let (mut from, mut to) = (Vec::new(), Vec::new());
-                                for line in 0..lines {
-                                    let s_at = row_at(src, c.pitch_in, line).ok_or("overflow")?;
-                                    let d_at = row_at(dst, c.pitch_out, line).ok_or("overflow")?;
-                                    if !remap {
-                                        from.extend(ce_pieces(
-                                            mem,
-                                            root,
-                                            src_phys,
-                                            c.src_phys,
-                                            s_at,
-                                            bytes_per_line,
-                                            fb_range,
-                                        )?);
+                                let mut runs = [crate::devce::RunCount::default(); 2];
+                                let mut next = None;
+                                let (mut line, mut offset) = at;
+                                while line < lines {
+                                    let s_at = row_at(src, c.pitch_in, line).and_then(|a| a.checked_add(offset)).ok_or("overflow")?;
+                                    let d_at = row_at(dst, c.pitch_out, line).and_then(|a| a.checked_add(offset)).ok_or("overflow")?;
+                                    let mut n = bytes_per_line - offset;
+                                    if part {
+                                        n = n.min(DEVCE_PART_STEP / elem * elem);
                                     }
-                                    to.extend(ce_pieces(
-                                        mem,
-                                        root,
-                                        dst_phys,
-                                        c.dst_phys,
-                                        d_at,
-                                        bytes_per_line,
-                                        fb_range,
-                                    )?);
+                                    let s = match remap {
+                                        true => Vec::new(),
+                                        false => ce_pieces(mem, root, src_phys, c.src_phys, s_at, n, fb_range)?,
+                                    };
+                                    let d = ce_pieces(mem, root, dst_phys, c.dst_phys, d_at, n, fb_range)?;
+                                    if part {
+                                        runs[0].add(&s);
+                                        runs[1].add(&d);
+                                        if runs[0].runs + runs[1].runs > crate::devce::MAX_OPS && !to.is_empty() {
+                                            next = Some((line, offset));
+                                            break;
+                                        }
+                                    }
+                                    from.extend(s);
+                                    to.extend(d);
+                                    offset += n;
+                                    if offset >= bytes_per_line {
+                                        (line, offset) = (line + 1, 0);
+                                    }
                                 }
                                 // A small copy goes to the device CE only when it reads VRAM:
                                 // the CPU reads VRAM through the BAR1 windows at about 10 MB/s
@@ -4720,7 +4745,7 @@ impl Registry {
                                         mem.fb,
                                         &|a, n| mem.sys.host_iova(a, n),
                                         &to,
-                                        shape.map_or(1, |s| s.dst_elem()) as u64,
+                                        elem,
                                         r,
                                     )?
                                 } else {
@@ -4736,11 +4761,19 @@ impl Registry {
                                         }
                                     }
                                 }
-                                Ok((ops, ranges))
-                            })();
+                                Ok((ops, ranges, next))
+                            };
+                        let plan = match at {
+                            Some(at) => plan_from(at, true),
+                            // A general remap is checked in its first element: one push or none.
+                            None => plan_from((0, 0), false).or_else(|why| match why == crate::devce::TOO_MANY && !general {
+                                true => plan_from((0, 0), true),
+                                false => Err(why),
+                            }),
+                        };
                         // A NO_WRITE remap: the first element's old bytes, to check the result.
                         let check = match (&plan, shape) {
-                            (Ok((_, ranges)), Some(s)) if general => {
+                            (Ok((_, ranges, _)), Some(s)) if general => {
                                 ranges.first().and_then(|&(pa, _)| {
                                     let mut old = vec![0u8; s.dst_elem()];
                                     mem.read(Target::Fb(pa), &mut old).then(|| {
@@ -4758,16 +4791,20 @@ impl Registry {
                             _ => None,
                         };
                         refused = plan.as_ref().err().cloned();
-                        if let Some((ops, ranges)) =
+                        if let Some((ops, ranges, next)) =
                             plan.ok().filter(|_| !general || check.is_some())
                         {
                             match e.submit(mem.fb, &ops, c.chid, ranges) {
                                 Ok(seq) => {
-                                    let inline = e.inline(bytes);
+                                    let inline = e.inline(if next.is_some() || at.is_some() { u64::MAX } else { bytes });
+                                    if at.is_none() && next.is_some() {
+                                        DEVCE_IN_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                     drop(e);
                                     c.device_wait = Some(DeviceWait {
                                         key,
                                         seq,
+                                        next,
                                         inline,
                                         engine,
                                         check,
@@ -4778,6 +4815,7 @@ impl Registry {
                                     )));
                                 }
                                 Err(why) if why.contains("busy") => {
+                                    c.device_at = at.map(|(line, offset)| CeProgress { key, line, offset });
                                     return Ok(CeOutcome::OnDevice(crate::note!(
                                         "ce {what} of {bytes} bytes waits for the device CE (busy) [host]"
                                     )));
@@ -4786,9 +4824,11 @@ impl Registry {
                             }
                         }
                     }
+                    // The CPU goes on where the card stopped.
+                    c.progress = at.map(|(line, offset)| CeProgress { key, line, offset });
                 }
             }
-            if (from.0 || from.1 || to.0 || to.1) && on_device.is_none() && c.progress.is_none() {
+            if (from.0 || from.1 || to.0 || to.1) && on_device.is_none() && fresh {
                 CE_RAW_PACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut first = CE_RAW_FIRST.lock().unwrap_or_else(|e| e.into_inner());
                 if first.len() < 4 {
@@ -4799,6 +4839,7 @@ impl Registry {
                     ));
                 }
             }
+            c.device_at = None;
             let (mut line, mut offset) = match c.progress.take() {
                 // Done on the device CE: nothing left for the CPU.
                 _ if on_device.is_some() => (lines, 0),
@@ -5012,6 +5053,10 @@ pub const RUN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 /// [`crate::devce::MIN_BYTES`] the rest stays on the CPU): at 10 MB/s a CPU read of 1 KiB of
 /// VRAM costs about 100 us, a device CE push and its completion about as much.
 const DEVCE_VRAM_READ_MIN: u64 = 1 << 10;
+/// A transfer in several pushes is planned in steps of this size: at most 17 pages of 4 KiB.
+const DEVCE_PART_STEP: u64 = 64 << 10;
+/// Transfers that took more than one push.
+pub static DEVCE_IN_PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// One that writes VRAM without a window (fb.rs `FbStore::window_ready`) from this size on: a
 /// device CE push takes about 6 us, a window 0.2 ms.
 const DEVCE_COLD_MIN: u64 = 4 << 10;
@@ -6282,6 +6327,79 @@ mod tests {
         let (seen, fb) = run(0x09, Some(PACKED), &copy);
         assert_eq!(seen, [Op::Copy { src: PACKED + 0x40_0100, dst: (1 << 32) + 0x10_3000, len: 64 }]);
         assert_eq!(fb.read_u64(0x10_3000), Some(0x5A5A_5A5A_5A5A_5A5A));
+    }
+
+    /// A 4 MiB copy out of 1024 small pages that lie apart in VRAM, `lines` lines, the target
+    /// physical at 32 MiB with `gap` bytes after each line. Returns the engine and the pages.
+    fn scattered_copy(tag: &str, lines: u32, gap: u32) -> (FakeFb, GuestMemory, std::path::PathBuf, Registry, std::sync::Arc<std::sync::Mutex<TestEngine>>) {
+        let len = (4 << 20) / lines;
+        let mut pb = inc(0, 0, &[TURING_DMA_COPY_A]);
+        pb.extend(inc(0, 0x264, &[0]));
+        pb.extend(inc(0, 0x400, &[0, 0x40_0000, 0, 0x200_0000, len, len + gap, len, lines]));
+        pb.extend(inc(0, 0x240, &[0, 0x1000_9004, 1]));
+        pb.extend(inc(0, 0x300, &[0x238e]));
+        pb.extend(inc(0, 0x20, &[0]));
+        let (mut fb, sys, path, mut reg) = software_fixture(tag, &pb);
+        reg.software_fb_range = Some((0, 64 << 20));
+        for k in 0..1024u64 {
+            let pa = 0x100_0000 + (k ^ 1) * 0x1000;
+            fb.write_u64(0x15000 + 8 * k, (pa >> 12) << 8 | 1);
+            fb.write(pa, &(0..1024u32).flat_map(|w| (k as u32 * 1024 + w).to_le_bytes()).collect::<Vec<_>>());
+        }
+        for t in 0..2u64 {
+            fb.write_u64(0x13000 + 16 * (2 + t) + 8, (0x15 + t) << 8 | 0b010);
+        }
+        let engine = TestEngine::shared(48 << 20, 2, false);
+        fb.set_device_ce(Some(engine.clone()));
+        (fb, sys, path, reg, engine)
+    }
+
+    fn scattered_copy_arrived(fb: &FakeFb, lines: u64, gap: u64) {
+        let len = (4 << 20) / lines;
+        for l in 0..lines {
+            let mut got = vec![0u8; len as usize];
+            assert!(fb.read(0x200_0000 + l * (len + gap), &mut got));
+            for (i, w) in got.chunks(4).enumerate() {
+                assert_eq!(u32::from_le_bytes(w.try_into().unwrap()), (l * len / 4) as u32 + i as u32, "line {l}");
+            }
+        }
+    }
+
+    /// A copy with more pieces than one push takes: several pushes, one semaphore at the end.
+    #[test]
+    fn a_copy_of_many_pieces_takes_several_pushes_of_the_device_ce() {
+        // One target run: 27 steps of 16 pages a push. A target run per line of a page: 14.
+        for (lines, gap, pushes) in [(1, 0, 3), (1024, 0x1000, 5)] {
+            let (mut fb, sys, path, mut reg, engine) = scattered_copy(&format!("devce-parts-{lines}"), lines, gap);
+            doorbell_until_done(&mut fb, &sys, &mut reg);
+            assert_eq!(engine.lock().unwrap().submitted, pushes, "{lines} lines");
+            assert_eq!(engine.lock().unwrap().seen.len(), 1024, "every page once");
+            assert_eq!(sys.read_u32(0x4000_1004), Some(1));
+            scattered_copy_arrived(&fb, lines.into(), gap.into());
+            std::fs::remove_file(path).ok();
+        }
+    }
+
+    /// The engine hangs in the second push, or is off after the first: the CPU ends the copy.
+    #[test]
+    fn a_copy_in_parts_ends_on_the_cpu_when_the_device_ce_stops() {
+        for hang in [true, false] {
+            let (mut fb, sys, path, mut reg, engine) = scattered_copy(&format!("devce-parts-stop-{hang}"), 1, 0);
+            let want = if hang { 2 } else { 1 };
+            while engine.lock().unwrap().submitted < want {
+                reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9);
+                assert_eq!(sys.read_u32(0x4000_1004), Some(0));
+            }
+            match hang {
+                true => engine.lock().unwrap().fail = true,
+                false => engine.lock().unwrap().off = Some("off".into()),
+            }
+            doorbell_until_done(&mut fb, &sys, &mut reg);
+            assert_eq!(engine.lock().unwrap().submitted, want);
+            assert_eq!(sys.read_u32(0x4000_1004), Some(1));
+            scattered_copy_arrived(&fb, 1, 0);
+            std::fs::remove_file(path).ok();
+        }
     }
 
     /// A push whose channel never looks again (freed, switched off) ends with the engine's word.
