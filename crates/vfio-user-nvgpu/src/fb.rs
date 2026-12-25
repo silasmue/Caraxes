@@ -1418,34 +1418,50 @@ impl FbStore for VramStore {
         });
     }
 
+    /// The words of one window are read right behind each other.
     fn read_dwords(&self, pas: &[u64], out: &mut [u32]) {
-        let offs: Vec<u64> = pas.iter().map(|pa| pa.wrapping_sub(self.base)).collect();
-        let holds = |w: &dyn WindowBacking| {
-            offs.iter().all(|&o| o >= w.offset() && o + 4 <= w.offset() + w.len() as u64)
-        };
-        // The BAR1 pool's window has every page the guest's CPU maps, so the rings too.
-        let Some(w) = self.pinned.iter().find(|w| holds(&***w)) else {
-            for (pa, d) in pas.iter().zip(out) {
-                let mut b = [0u8; 4];
-                self.read(*pa, &mut b);
-                *d = u32::from_le_bytes(b);
-            }
-            return;
-        };
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            let why = READ_WHY.with(|w| w.get());
-            READ_COUNT[why].fetch_add(1, Relaxed);
-            READ_BYTES[why].fetch_add(4 * pas.len() as u64, Relaxed);
-            let mut st = self.stats.borrow_mut();
-            st.reads += 1;
-            st.pinned += 1;
-            st.bytes_read += 4 * pas.len() as u64;
-        }
         if self.posted.replace(false) {
             self.fence();
         }
-        w.read_dwords(&offs, out);
+        let mut left: Vec<usize> = (0..pas.len()).collect();
+        let (mut offs, mut words) = (Vec::with_capacity(pas.len()), vec![0u32; pas.len()]);
+        while let Some(&first) = left.first() {
+            let inside = |pa: u64| pa >= self.base && pa.checked_add(4).is_some_and(|e| e <= self.end);
+            let within = |w: &dyn WindowBacking, pa: u64| {
+                let o = pa.wrapping_sub(self.base);
+                inside(pa) && o >= w.offset() && o + 4 <= w.offset() + w.len() as u64
+            };
+            let pinned = self.pinned.iter().find(|w| within(&***w, pas[first]));
+            let mapped = match pinned {
+                None if inside(pas[first]) => self.window_for(pas[first] - self.base),
+                _ => None,
+            };
+            let ws = self.windows.borrow();
+            let Some(w) = pinned.map(|w| &**w).or(mapped.map(|i| &*ws[i].win)).filter(|w| within(*w, pas[first])) else {
+                drop(ws);
+                let mut b = [0u8; 4];
+                self.read(pas[first], &mut b);
+                out[first] = u32::from_le_bytes(b);
+                left.remove(0);
+                continue;
+            };
+            offs.clear();
+            let (here, others): (Vec<usize>, Vec<usize>) = left.iter().partition(|&&i| within(w, pas[i]));
+            offs.extend(here.iter().map(|&i| pas[i] - self.base));
+            w.read_dwords(&offs, &mut words[..here.len()]);
+            for (&i, d) in here.iter().zip(&words) {
+                out[i] = *d;
+            }
+            use std::sync::atomic::Ordering::Relaxed;
+            let why = READ_WHY.with(|w| w.get());
+            READ_COUNT[why].fetch_add(1, Relaxed);
+            READ_BYTES[why].fetch_add(4 * here.len() as u64, Relaxed);
+            let mut st = self.stats.borrow_mut();
+            st.reads += 1;
+            st.pinned += u64::from(pinned.is_some());
+            st.bytes_read += 4 * here.len() as u64;
+            left = others;
+        }
     }
 
     fn write(&mut self, pa: u64, data: &[u8]) {
@@ -1478,7 +1494,7 @@ impl FbStore for VramStore {
         self.dirty.set(true);
         self.posted.set(true);
         self.pieces(pa, data.len(), |w, a, n, done| {
-            let (off, data) = (a - self.base, &data[done..done + n]);
+            let (off, data) = (a.wrapping_sub(self.base), &data[done..done + n]);
             match w {
                 Piece::Window(i) => self.windows.borrow()[i].win.post(off, data),
                 Piece::Pinned(i) => self.pinned[i].post(off, data),
@@ -4905,6 +4921,25 @@ mod tests {
         crate::launch::set_fast_here(false);
         s.flush();
         assert_eq!(flushes.load(Relaxed), 4, "switch off: every flush runs");
+    }
+
+    /// Words in two windows and outside the reservation: as if each had been read alone, with one
+    /// read counted per window.
+    #[test]
+    fn words_of_one_window_are_read_together() {
+        let (base, end) = (0xE900_0000u64, 0xE900_0000u64 + (64 << 20));
+        let src = CountingWindows { flushes: Default::default(), pages: Default::default() };
+        let mut s = VramStore::with_budget(Box::new(src), base, end, 32 << 20, 2);
+        let at = [base + 0x1000, base + (40 << 20), base + 0x2008, 0x10_0000, base + (41 << 20), end - 4];
+        for (i, pa) in at.into_iter().enumerate() {
+            s.post(pa, &(i as u32 + 1).to_le_bytes());
+        }
+        let before = s.stats().reads;
+        let mut got = [0; 6];
+        s.read_dwords(&at, &mut got);
+        assert_eq!(got, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(s.stats().reads - before, 3);
+        s.read_dwords(&[], &mut []);
     }
 
     #[test]
