@@ -130,6 +130,10 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
   copies go to the copy engine in parts, 1795 and 1811 when the CPU does them (order: with,
   without, without, with). The runs of one binary differ as much, so this is no gain; what it
   fixes is that the CPU copied compressed memory raw, twice a run.
+- Compression per slice and ZCULL on one binary, GPU cache on, 2 ms slices, 2026-12-25, Steel
+  Nomad in the order off, compression, both, both, compression, off: 1745 and 1759 without,
+  1799 and 1841 with compression (+4 %), 1818 and 1820 with compression and ZCULL (nothing on
+  top). No line of the host driver, no compressed memory copied raw.
 - glmark2 `build` on the same binary this morning: 4501 to 4756, and 432 once
   (`caraxes/runs/gate-2026-09-30/stack/RESULT.md`).
 - v1 SotTR at texture and shadow 1, LOD 2: 67.2 fps (2026-08-21) and 48.0 (2026-09-19) [e].
