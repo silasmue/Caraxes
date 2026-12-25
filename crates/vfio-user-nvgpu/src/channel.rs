@@ -4823,6 +4823,32 @@ impl Registry {
                                 Err(why) => refused = Some(why),
                             }
                         }
+                        // Compressed memory with a page the guest had in the BAR1 pool a moment
+                        // ago: the page goes home first, then the card takes the transfer.
+                        if refused.is_some() && packed {
+                            let mut ranges = Vec::new();
+                            for line in 0..lines {
+                                let mut add = |phys: bool, how: u32, base: u64, pitch: u32, len: u64| -> Result<(), String> {
+                                    let at = row_at(base, pitch, line).ok_or("overflow")?;
+                                    let pieces = ce_pieces(mem, root, phys, how, at, len, fb_range)?;
+                                    ranges.extend(pieces.iter().filter_map(|&(t, n)| match t {
+                                        Target::Fb(pa) => Some((pa, n as u64)),
+                                        _ => None,
+                                    }));
+                                    Ok(())
+                                };
+                                if reads_src {
+                                    add(src_phys, c.src_phys, src, c.pitch_in, src_bytes_per_line)?;
+                                }
+                                add(dst_phys, c.dst_phys, dst, c.pitch_out, bytes_per_line)?;
+                            }
+                            if crate::bar1pool::send_home(mem.fb, &ranges) {
+                                c.device_at = at.map(|(line, offset)| CeProgress { key, line, offset });
+                                return Ok(CeOutcome::OnDevice(crate::note!(
+                                    "ce {what} of {bytes} bytes waits for pages of the BAR1 pool to go home [host]"
+                                )));
+                            }
+                        }
                     }
                     // The CPU goes on where the card stopped.
                     c.progress = at.map(|(line, offset)| CeProgress { key, line, offset });
@@ -6327,6 +6353,58 @@ mod tests {
         let (seen, fb) = run(0x09, Some(PACKED), &copy);
         assert_eq!(seen, [Op::Copy { src: PACKED + 0x40_0100, dst: (1 << 32) + 0x10_3000, len: 64 }]);
         assert_eq!(fb.read_u64(0x10_3000), Some(0x5A5A_5A5A_5A5A_5A5A));
+    }
+
+    /// A fill of compressed memory with a page in the BAR1 pool: retired, it goes home and the
+    /// engine takes the fill; still mapped by the guest, the CPU does it.
+    #[test]
+    fn a_fill_of_compressed_memory_waits_for_a_retired_pool_page() {
+        use crate::bar1pool::{poll, NoGpu};
+        use crate::devce::Op;
+        const PACKED: u64 = 2 << 32;
+        const X: u64 = 0x40_1000;
+        for retired in [true, false] {
+            // 2 MiB of a constant to VA 0x20_0000, a compressible page at FB 0x40_0000.
+            let mut pb = physical_fill(0x20_0000, 1 << 19);
+            *pb.last_mut().unwrap() = 0x0400_058e;
+            pb.extend(inc(0, 0x20, &[0]));
+            let (mut fb, sys, path, mut reg) = software_fixture(&format!("devce-pool-{retired}"), &pb);
+            reg.software_fb_range = Some((0, 64 << 20));
+            fb.write_u64(0x13000 + 16, 0x09 << 56 | (0x40_0000 >> 12) << 8 | 1);
+            let engine = TestEngine::shared(48 << 20, 2, false);
+            engine.lock().unwrap().window.packed = Some(PACKED);
+            fb.set_device_ce(Some(engine.clone()));
+            // The guest's BAR1 tables over the area, whose page 5 maps X.
+            let t = |k: u64| 0x80_0000 + k * 0x1000;
+            for k in 0..3 {
+                fb.write_u64(t(k), (t(k + 1) >> 12) << 8 | 2);
+            }
+            fb.write_u64(t(3) + 8, (t(4) >> 12) << 8 | 2);
+            fb.set_bar1_pool(t(0), 40 << 20, 2 << 20, (0, 40 << 20));
+            fb.write_u64(t(4) + 8 * 5, (X >> 12) << 8 | 1);
+            assert!(poll(&mut fb, &mut NoGpu));
+            assert_eq!(fb.remap(X), (40 << 20) + 0x5000);
+            if retired {
+                fb.write_u64(t(4) + 8 * 5, 0);
+                assert!(poll(&mut fb, &mut NoGpu));
+                for _ in 0..3 {
+                    reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9);
+                    assert_eq!((reg.blocked_software_channels().len(), engine.lock().unwrap().submitted), (1, 0), "waits");
+                }
+                assert!(poll(&mut fb, &mut NoGpu), "the parked batch");
+                assert_eq!(fb.remap(X), X);
+            }
+            doorbell_until_done(&mut fb, &sys, &mut reg);
+            let seen = engine.lock().unwrap().seen.clone();
+            match retired {
+                true => assert!(matches!(seen[..], [Op::Fill { dst, .. }] if dst == PACKED + 0x40_0000), "{seen:?}"),
+                false => assert!(seen.is_empty(), "{seen:?}"),
+            }
+            for at in [0x40_0000, X, 0x5F_FFF8] {
+                assert_eq!(fb.read_u64(at), Some(0xAABB_CCDD_AABB_CCDD), "{at:#x}");
+            }
+            std::fs::remove_file(path).ok();
+        }
     }
 
     /// A 4 MiB copy out of 1024 small pages that lie apart in VRAM, `lines` lines, the target

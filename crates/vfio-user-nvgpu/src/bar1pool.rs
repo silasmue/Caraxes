@@ -509,6 +509,8 @@ pub struct PoolStats {
     pub relocations: u64,
     pub slot_evictions: u64,
     pub aged_out: u64,
+    /// Retired pages that went home for the device CE ([`send_home`]).
+    pub engine_homes: u64,
     /// FB store window maps the moves needed (a page's home outside the store's windows).
     pub move_window_maps: u64,
     /// Device-CE transfers kept on the CPU because a pooled page lies in them (fb.rs
@@ -1211,7 +1213,7 @@ impl Bar1Pool {
         let s = &self.stats;
         let (pool0, len) = self.table.pool();
         format!(
-            "bar1 pool: guest BAR1 [0, {len:#x}) on the pool FB [{pool0:#x}, {:#x}); {} poll(s), {} unit walk(s); {} page(s) in the pool now; moved in {} cold + {} behind the barrier, back {} cold + {} behind the barrier; {} barrier(s) ({} refused, {} with channels stopped, {} TSG preempt(s)); {} refused, {} pending now, {} sysmem page(s) in the area; copied {} KiB in, {} KiB back in {} us; {} page-table hazard(s) ({} evicted, {} refused, {} re-read(s) while pooled); {} replica(s) made, {} now, {} merge(s) at sync points, {} page merge(s) to home, {} to the area, {} conflicting word(s); {} page(s) also behind the BAR2 memfd; {} retry poll(s), {} of them moved nothing (interval now {} ms, at most {} ms); slowest poll {} us (docs/caraxes/bar1-pool.md §10); lazy move back: {} retired now, {} retired in all (no copy), {} re-lived (no copy), home {} for another page, {} relocated, {} aged out after {} ms; {} FB store window map(s) for moves; {} device-CE transfer(s) kept on the CPU by a pooled page ({} by a retired one) (§13); lock holds: {} batch(es) in more than one hold ({} hold(s) left the rest for the next poll, longest batch {} us), {} wait(s) for a shadow job in flight ({} left to the next poll, {} us of worker waits in all), {} hold(s) left a barrier to the worker, GPU checks {} ms, barriers {} ms, moves {} ms, re-syncs {} ms in all (§14, §15); {} poll(s) skipped after a BAR0 write with nothing due; {} doorbell(s) merged {} replica(s) their channels see, {} carried area writes home (§16); {} sync point(s) left the full merge to a later one (§18)",
+            "bar1 pool: guest BAR1 [0, {len:#x}) on the pool FB [{pool0:#x}, {:#x}); {} poll(s), {} unit walk(s); {} page(s) in the pool now; moved in {} cold + {} behind the barrier, back {} cold + {} behind the barrier; {} barrier(s) ({} refused, {} with channels stopped, {} TSG preempt(s)); {} refused, {} pending now, {} sysmem page(s) in the area; copied {} KiB in, {} KiB back in {} us; {} page-table hazard(s) ({} evicted, {} refused, {} re-read(s) while pooled); {} replica(s) made, {} now, {} merge(s) at sync points, {} page merge(s) to home, {} to the area, {} conflicting word(s); {} page(s) also behind the BAR2 memfd; {} retry poll(s), {} of them moved nothing (interval now {} ms, at most {} ms); slowest poll {} us (docs/caraxes/bar1-pool.md §10); lazy move back: {} retired now, {} retired in all (no copy), {} re-lived (no copy), home {} for another page, {} relocated, {} aged out after {} ms, {} for the device CE; {} FB store window map(s) for moves; {} device-CE transfer(s) kept on the CPU by a pooled page ({} by a retired one) (§13); lock holds: {} batch(es) in more than one hold ({} hold(s) left the rest for the next poll, longest batch {} us), {} wait(s) for a shadow job in flight ({} left to the next poll, {} us of worker waits in all), {} hold(s) left a barrier to the worker, GPU checks {} ms, barriers {} ms, moves {} ms, re-syncs {} ms in all (§14, §15); {} poll(s) skipped after a BAR0 write with nothing due; {} doorbell(s) merged {} replica(s) their channels see, {} carried area writes home (§16); {} sync point(s) left the full merge to a later one (§18)",
             pool0 + len,
             s.polls,
             s.units_walked,
@@ -1253,6 +1255,7 @@ impl Bar1Pool {
             s.relocations,
             s.aged_out,
             RETIRE_AGE.as_millis(),
+            s.engine_homes,
             s.move_window_maps,
             s.devce_blocked.get(),
             s.devce_blocked_retired.get(),
@@ -1708,6 +1711,48 @@ pub fn continue_model(b: &mut crate::boot::BootModel, mem: &GuestMemory, pace: P
     true
 }
 
+/// Retired pages of the FB ranges `(start, length)` go home now, so that the device CE can take
+/// a transfer of compressed memory there: the CPU would write the raw words and leave the
+/// comptags of what was there before. The moves are a parked batch, which the ring completer
+/// runs (§17). Returns whether the transfer should wait and ask again; `false` when that
+/// cannot help: no retired page there, a page the guest still maps, or one that may not move.
+pub fn send_home(fb: &FakeFb, ranges: &[(u64, u64)]) -> bool {
+    let mut guard = fb.pool_mut();
+    let Some(p) = guard.as_mut() else { return false };
+    let inside = |x: u64| ranges.iter().any(|&(a, n)| x < a + n && a < x + PAGE);
+    let there: Vec<(u64, u64)> = p.table.held().into_iter().filter(|&(_, x)| inside(x)).collect();
+    if there.is_empty() || there.iter().any(|(g, _)| !p.retired.contains_key(g) || p.waiting.contains(g)) {
+        return false;
+    }
+    if p.batch.is_none() {
+        let mut releases: Vec<Op> = there
+            .iter()
+            .map(|&(g, x)| Op { install: false, g, x, evict: false, home: Some(Home::Engine) })
+            .collect();
+        releases.sort_by_key(|o| o.x);
+        p.batch = Some(Box::new(Batch {
+            ops: releases.clone().into(),
+            releases,
+            refused: Vec::new(),
+            replicate: Vec::new(),
+            notes: Vec::new(),
+            retry: false,
+            before: (p.pending.len(), p.waiting.len()),
+            moved: 0,
+            held: HashMap::new(),
+            stamp: None,
+            blocked: None,
+            wait: None,
+            stage: None,
+            since: Instant::now(),
+            slices: 0,
+            bd: PollBreakdown::default(),
+        }));
+    }
+    crate::ringgate::global_ref().set_pool_parked(true);
+    true
+}
+
 /// The next step of a parked batch and nothing else: no new decision, so no walk of page
 /// tables the guest may be changing. For a caller that no guest access brought here (the
 /// ring completer, §17). Returns whether a batch was parked.
@@ -1756,6 +1801,8 @@ enum Home {
     Relocate,
     /// It stayed retired for [`RETIRE_AGE`].
     Aged,
+    /// The device CE is to write or read compressed memory around it ([`send_home`]).
+    Engine,
 }
 
 /// Whether FB page `page` (a 4 KiB page number) is a guest page-table page whose writes
@@ -2924,12 +2971,14 @@ fn run_moves(fb: &mut FakeFb, gpu: &mut dyn PoolGpu, b: &mut Batch, run: Vec<Op>
                     Some(Home::Slot) => pool.stats.slot_evictions += 1,
                     Some(Home::Relocate) => pool.stats.relocations += 1,
                     Some(Home::Aged) => pool.stats.aged_out += 1,
+                    Some(Home::Engine) => pool.stats.engine_homes += 1,
                     None => {}
                 }
                 match op.home {
                     Some(Home::Slot) => pool.churn.slot_evictions += 1,
                     Some(Home::Relocate) => pool.churn.relocations += 1,
                     Some(Home::Aged) => pool.churn.aged_out += 1,
+                    Some(Home::Engine) => {}
                     None => {}
                 }
                 pool.churn.releases += 1;
@@ -3884,6 +3933,37 @@ mod tests {
         assert!(fb.plain_vram(x + 0x3000, 0x1000));
         let st = stats(&fb);
         assert_eq!((st.devce_blocked.get(), st.devce_blocked_retired.get()), (2, 1));
+    }
+
+    /// A transfer of compressed memory sends the retired pages in its way home and waits for
+    /// them; a page the guest maps, or one that may not move, leaves it to the CPU.
+    #[test]
+    fn retired_pages_go_home_for_the_device_ce() {
+        let (mut fb, pt, pool0) = setup();
+        assert!(poll(&mut fb, &mut NoGpu));
+        let (x, y) = (BASE + 0x10_0000, BASE + 0x20_0000);
+        let at = [(x, 0x10000u64)];
+        assert!(!send_home(&fb, &at), "nothing pooled there");
+        fb.write_u64(pt + 8 * 5, pte(x + 0x2000));
+        fb.write_u64(pt + 8 * 6, pte(y));
+        assert!(poll(&mut fb, &mut NoGpu));
+        assert!(!send_home(&fb, &at), "the guest maps it");
+        fb.write_u64(x + 0x2008, 0x7777);
+        fb.write_u64(pt + 8 * 5, 0);
+        fb.write_u64(pt + 8 * 6, 0);
+        assert!(poll(&mut fb, &mut NoGpu));
+        assert!(send_home(&fb, &at));
+        assert!(send_home(&fb, &at), "still to wait for");
+        assert_eq!(run_parked(&mut fb, &mut NoGpu, Pace::SLICED), Some(true));
+        assert!(fb.plain_vram(x, 0x10000) && !send_home(&fb, &at));
+        assert_eq!((fb.remap(y), stats(&fb).engine_homes), (pool0 + 0x6000, 1), "only the page in the way");
+        let mut w = [0u8; 8];
+        fb.read_raw(x + 0x2008, &mut w);
+        assert_eq!(u64::from_le_bytes(w), 0x7777);
+        // One whose move home was refused.
+        let g = 6 * PAGE;
+        fb.pool_mut().as_mut().unwrap().waiting.insert(g);
+        assert!(!send_home(&fb, &[(y, PAGE)]));
     }
 
     #[test]

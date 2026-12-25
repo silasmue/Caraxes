@@ -134,6 +134,11 @@ Records: `R/kick/smoke.txt`, `R/vm10/`, `R/sottr/`, `R/win-bench2/`.
   Nomad in the order off, compression, both, both, compression, off: 1745 and 1759 without,
   1799 and 1841 with compression (+4 %), 1818 and 1820 with compression and ZCULL (nothing on
   top). No line of the host driver, no compressed memory copied raw.
+- Compression per slice as the default, GPU cache off, 2 ms slices, 2026-12-25, Superposition
+  1080p Medium with 2.5 GiB per VM, in the order two VMs, one, one without compression, two
+  without, two: one VM 105.7 fps with compression and 93.8 without (one run each); two VMs
+  together 101.9 and 100.5 with, 90.1 without. That is 95 to 96 % of one VM in both cases, and
+  11 to 13 % more frames with compression. Steel Nomad 1837 (one run).
 - glmark2 `build` on the same binary this morning: 4501 to 4756, and 432 once
   (`caraxes/runs/gate-2026-09-30/stack/RESULT.md`).
 - v1 SotTR at texture and shadow 1, LOD 2: 67.2 fps (2026-08-21) and 48.0 (2026-09-19) [e].

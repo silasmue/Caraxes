@@ -518,7 +518,7 @@ fn config_block(c: &ConfigView) -> Vec<String> {
     let a = c.a;
     let on = |b: bool| if b { "on" } else { "off" };
     let from = |name: &str| {
-        if c.env.iter().any(|(k, _)| k == name) {
+        if c.env.iter().any(|(k, v)| k == name && !v.is_empty()) {
             "set"
         } else {
             "default"

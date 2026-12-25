@@ -246,7 +246,7 @@ pub fn set_of(env: &[(String, String)], class: Class) -> Vec<String> {
 
 /// The knob `name` as the log shows it: `NAME=value` when set, else its default.
 pub fn knob(env: &[(String, String)], name: &str) -> String {
-    match (get(env, name), lookup(name)) {
+    match (get(env, name).filter(|x| !x.is_empty()), lookup(name)) {
         (Some(x), _) => format!("{name}={x} (set)"),
         (None, Some(v)) => format!("{name}={} (default)", v.default),
         (None, None) => format!("{name} (unknown)"),
@@ -396,6 +396,7 @@ mod tests {
         let e = env(&[("CARAXES_DOORBELL_POLL", "spin"), ("CARAXES_PROFILE", "1"), ("CARAXES_BAR2_MEMFD", "1")]);
         assert_eq!(knob(&e, "CARAXES_DOORBELL_POLL"), "CARAXES_DOORBELL_POLL=spin (set)");
         assert_eq!(knob(&e, "CARAXES_COMPRESSION"), "CARAXES_COMPRESSION=slice where the host grants it (default)");
+        assert_eq!(knob(&env(&[("CARAXES_COMPRESSION", "")]), "CARAXES_COMPRESSION"), knob(&e, "CARAXES_COMPRESSION"));
         assert_eq!(set_of(&e, Diag), ["CARAXES_PROFILE=1"]);
         assert_eq!(set_of(&e, Open), ["CARAXES_BAR2_MEMFD=1"]);
         assert!(set_of(&e, Input).is_empty());

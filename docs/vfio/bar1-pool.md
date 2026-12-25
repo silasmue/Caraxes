@@ -852,6 +852,9 @@ C59b-poolstall (ch15, pool 32 MiB, trace without access lines); the Windows anal
   retirement leaves alone. The only path that bypasses it is the guest CPU through area page `g`,
   which the guest unmapped; an access there reaches `X` (its own data), where the real card would
   fault or read garbage.
+- A transfer of compressed memory over retired pages sends them home first (`send_home`, a
+  parked batch, §17) and then runs on the device CE: the CPU would write raw words under the
+  comptags of what was there before (2026-12-25, one memset per Windows session).
 - The device CE keeps off pooled pages (`FakeFb::plain_vram`), retired ones too: a large
   software-CE transfer over one runs on the CPU. Counted (`device-CE transfer(s) kept on the CPU
   by a pooled page (N by a retired one)`); `RETIRE_AGE` bounds how long a page can cause it.
