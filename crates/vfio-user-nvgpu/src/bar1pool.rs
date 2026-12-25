@@ -1749,6 +1749,10 @@ pub fn send_home(fb: &FakeFb, ranges: &[(u64, u64)]) -> bool {
             bd: PollBreakdown::default(),
         }));
     }
+    // The refused plan (fb.rs `plain_vram`) kept nothing on the CPU.
+    for n in [&p.stats.devce_blocked, &p.stats.devce_blocked_retired] {
+        n.set(n.get().saturating_sub(1));
+    }
     crate::ringgate::global_ref().set_pool_parked(true);
     true
 }
@@ -3952,8 +3956,11 @@ mod tests {
         fb.write_u64(pt + 8 * 5, 0);
         fb.write_u64(pt + 8 * 6, 0);
         assert!(poll(&mut fb, &mut NoGpu));
-        assert!(send_home(&fb, &at));
-        assert!(send_home(&fb, &at), "still to wait for");
+        for _ in 0..2 {
+            assert!(!fb.plain_vram(x, 0x10000));
+            assert!(send_home(&fb, &at), "to wait for");
+            assert_eq!((stats(&fb).devce_blocked.get(), stats(&fb).devce_blocked_retired.get()), (0, 0));
+        }
         assert_eq!(run_parked(&mut fb, &mut NoGpu, Pace::SLICED), Some(true));
         assert!(fb.plain_vram(x, 0x10000) && !send_home(&fb, &at));
         assert_eq!((fb.remap(y), stats(&fb).engine_homes), (pool0 + 0x6000, 1), "only the page in the way");
