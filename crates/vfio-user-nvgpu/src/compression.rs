@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Real compression per VM slice, the guest's side (operator's decision of 2026-09-28,
 //! replacing the "no compression" of D16; docs/research/compression-guest-view-2026-09-28.md).
-//! With `CARAXES_COMPRESSION=slice` every answer the guest driver decides compression by is
-//! a real TU106's with compression; without it (the default) every answer stays as before,
-//! byte for byte. Paths are relative to open-gpu-kernel-modules 615.71.09, the RM sources
+//! With compression (`CARAXES_COMPRESSION`, compslice.rs) every answer the guest driver decides
+//! compression by is a real TU106's with compression; without it every answer is D16's, byte
+//! for byte. Paths are relative to open-gpu-kernel-modules 615.71.09, the RM sources
 //! to `src/nvidia/src/kernel/`.
 //!
 //! The card runs 1:1 comptag lines ([`ComprData`], chips/tu106/chip.toml `[compression]`):
@@ -50,9 +50,6 @@ use crate::gmcapi::RegValue;
 use crate::ver::common::{NV_ERR_NOT_SUPPORTED, NV_OK};
 use crate::ver::Abi;
 
-/// The switch: `off` (default) or `slice`.
-pub const ENV: &str = "CARAXES_COMPRESSION";
-
 /// `NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO` (ctrl0080fb.h:148).
 pub const FB_GET_COMPBIT_STORE_INFO: u32 = 0x0080_1306;
 /// `NV2080_CTRL_CMD_FB_GET_CTAGS_FOR_CBC_EVICTION` (ctrl2080fb.h:1548).
@@ -76,31 +73,6 @@ pub const LABEL_CTAGS: &str =
     "guest (compression slice, 1:1: comptag lines follow the page address; none reserved for CBC eviction)";
 pub const LABEL_COMPBITCOPY: &str =
     "refused (compression slice: the compbits live in the host's backing store; no compbit copy)";
-
-/// `CARAXES_COMPRESSION`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode {
-    /// D16: the guest is told there is no compression.
-    #[default]
-    Off,
-    /// Real compression, each VM's slice with its own comptag lines.
-    Slice,
-}
-
-impl Mode {
-    /// Unset, empty, `off` or `0` is [`Mode::Off`]; anything but `slice` is refused.
-    pub fn parse(value: Option<&str>) -> Result<Mode, String> {
-        match value {
-            None | Some("" | "off" | "0") => Ok(Mode::Off),
-            Some("slice") => Ok(Mode::Slice),
-            Some(x) => Err(format!("{ENV}={x:?}: expected \"off\" or \"slice\"")),
-        }
-    }
-
-    pub fn from_env() -> Result<Mode, String> {
-        Mode::parse(std::env::var(ENV).ok().as_deref())
-    }
-}
 
 /// The comptag line allocation policy of a card
 /// (`NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO_POLICY_*`, ctrl0080fb.h:174-203).
@@ -364,25 +336,29 @@ pub fn finish_off(cmd: u32, a: &mut Answer) {
     }
 }
 
-/// The guest registry under compression. A Linux guest with `RMDisableScrubOnFree` set
-/// gets no compressible surface at all: without scrub on free and without the Windows
-/// (WDDM), vGPU-host or VF exemptions `kmemsysAllocComprResources_KERNEL` returns
-/// NV_ERR_INVALID_STATE (kern_mem_sys.c:480-495), and the allocation fails instead of
-/// falling back. Scrub on free in turn runs the scrubber's CeUtils channel in virtual
-/// mode over a compressible alias of the whole heap (1:1 sets `bUseVasForCeMemoryOps`,
+/// Whether a guest's registry switches scrub on free off (`RMDisableScrubOnFree`). Under
+/// compression a Linux guest with the key gets no compressible surface at all: without scrub
+/// on free and without the Windows (WDDM), vGPU-host or VF exemptions
+/// `kmemsysAllocComprResources_KERNEL` returns NV_ERR_INVALID_STATE (kern_mem_sys.c:480-495),
+/// and the allocation fails instead of falling back. Such a guest is told no compression
+/// (boot.rs `fit_compression`). Scrub on free in turn runs the scrubber's CeUtils channel in
+/// virtual mode over a compressible alias of the whole heap (1:1 sets `bUseVasForCeMemoryOps`,
 /// mem_mgr_gm107.c:1523-1527; gpu/mem_mgr/mem_scrub.c:152-155;
 /// arch/maxwell/mem_utils_gm107.c:456-480, 831-850), which the device must execute.
-pub fn guest_key_warnings(entries: &[(String, RegValue)]) -> Vec<String> {
-    let scrub_off = entries.iter().any(|(n, v)| {
+pub fn scrub_off(entries: &[(String, RegValue)]) -> bool {
+    entries.iter().any(|(n, v)| {
         n == "RMDisableScrubOnFree" && matches!(v, RegValue::U32(x) if *x != 0)
-    });
-    let mut out = Vec::new();
-    if scrub_off {
-        out.push(format!(
-            "WARNING guest registry RMDisableScrubOnFree is set while {ENV}=slice: a Linux guest's compressible allocations fail with NV_ERR_INVALID_STATE (kmemsysAllocComprResources_KERNEL, kern_mem_sys.c:480-495); drop the key (its scrubber then runs a virtual-mode CE channel)"
-        ));
+    })
+}
+
+/// The warning for a guest that gives compression up that way.
+pub fn guest_key_warnings(entries: &[(String, RegValue)]) -> Vec<String> {
+    if !scrub_off(entries) {
+        return Vec::new();
     }
-    out
+    vec![
+        "WARNING guest registry RMDisableScrubOnFree is set: this guest is told no compression, since its compressible allocations would fail (kmemsysAllocComprResources_KERNEL, kern_mem_sys.c:480-495); drop the key to get compression".into(),
+    ]
 }
 
 /// The verdict on the vidmem PTEs the walker saw, `(kind, comptagline, count)` (fb.rs
@@ -485,12 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn the_switch() {
-        assert_eq!(Mode::parse(None), Ok(Mode::Off));
-        assert_eq!(Mode::parse(Some("off")), Ok(Mode::Off));
-        assert_eq!(Mode::parse(Some("")), Ok(Mode::Off));
-        assert_eq!(Mode::parse(Some("slice")), Ok(Mode::Slice));
-        assert!(Mode::parse(Some("on")).unwrap_err().contains(ENV));
+    fn only_a_reservation_is_compressible() {
         // Only a reservation can be compressible: its pages carry the lines.
         assert!(FbLayout::plain(GIB).with_compression(true).is_err());
         assert!(!FbLayout::plain(GIB).with_compression(false).unwrap().compressible);

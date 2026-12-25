@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Real compression per VM slice (decision D16b, docs/caraxes/README.md; the research in
-//! docs/research/compression-isolation-2026-09-28.md). `CARAXES_COMPRESSION=slice` lets the
-//! shadow map the guest's compressible kinds into the VRAM reservation. Off (the default)
-//! keeps D16: no compressible kind reaches the host.
+//! docs/research/compression-isolation-2026-09-28.md). The shadow maps the guest's
+//! compressible kinds into the VRAM reservation. `CARAXES_COMPRESSION=off` keeps D16: no
+//! compressible kind reaches the host. The default is compression where the host grants it.
 //!
 //! **The CPU's view.** The reservation itself is allocated uncompressed. A CPU window takes the
 //! kind of its object, and a page keeps its compression state when the guest reuses it. Through
@@ -53,7 +53,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
-/// The knob: `slice` or `off` (the default).
+/// The knob: `slice` or `off`; unset, compression is on where the host grants it.
 pub const ENV: &str = "CARAXES_COMPRESSION";
 
 /// One comptag line per 64 KiB on TU10x (`comprPageShift` 16).
@@ -128,15 +128,33 @@ pub fn comptag_line(spa: u64) -> u32 {
 /// The switch's value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
-    #[default]
+    /// D16: the guest is told there is no compression.
     Off,
+    /// The default: compression where the card, the mode and the host's grant allow it, else off.
+    #[default]
+    IfGranted,
+    /// Asked for: a start without it is refused.
     Slice,
 }
 
-/// Parse [`ENV`]: unset, empty, `0` or `off` is off; `slice` is on; anything else is an error.
+impl Mode {
+    /// The mode of a device that `can` (host execution on a VRAM reservation, with the card's
+    /// compression facts known) or cannot compress: the default falls back to off.
+    pub fn on_device(self, can: bool) -> Mode {
+        if self == Mode::IfGranted && !can {
+            Mode::Off
+        } else {
+            self
+        }
+    }
+}
+
+/// Parse [`ENV`]: unset or empty is the default; `0` or `off` is off; `slice` is on; anything
+/// else is an error.
 pub fn parse(v: Option<&str>) -> Result<Mode, String> {
     match v.map(str::trim) {
-        None | Some("") | Some("0") | Some("off") => Ok(Mode::Off),
+        None | Some("") => Ok(Mode::IfGranted),
+        Some("0") | Some("off") => Ok(Mode::Off),
         Some("slice") => Ok(Mode::Slice),
         Some(o) => Err(format!(
             "{ENV}={o:?} is not a compression mode: expected slice or off"
@@ -601,8 +619,13 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_slice() {
-        assert_eq!(parse(None), Ok(Mode::Off));
+    fn the_switch_is_on_where_granted_unless_set() {
+        assert_eq!(parse(None), Ok(Mode::IfGranted));
+        assert_eq!(parse(Some("")), Ok(Mode::IfGranted));
+        assert_eq!(Mode::IfGranted.on_device(true), Mode::IfGranted);
+        assert_eq!(Mode::IfGranted.on_device(false), Mode::Off);
+        assert_eq!(Mode::Slice.on_device(false), Mode::Slice, "asked for: main.rs refuses the start");
+        assert_eq!(Mode::Off.on_device(true), Mode::Off);
         assert_eq!(parse(Some("off")), Ok(Mode::Off));
         assert_eq!(parse(Some("0")), Ok(Mode::Off));
         assert_eq!(parse(Some("slice")), Ok(Mode::Slice));

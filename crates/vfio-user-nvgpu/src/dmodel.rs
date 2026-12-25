@@ -119,7 +119,7 @@ pub struct DState {
     pub rc: crate::rc::RcState,
     /// Created at the first ZBC control from the chip's defaults (zbc.rs).
     pub zbc: Option<crate::zbc::ZbcTable>,
-    /// With real compression (`CARAXES_COMPRESSION=slice`): the VM's share of the host's ZBC
+    /// With real compression (set by ctrl.rs `with_layout`): the VM's share of the host's ZBC
     /// table, which answers the ZBC controls instead of `zbc` (zbc.rs `SliceZbc`).
     pub zbc_slice: Option<crate::zbc::SliceZbc>,
     pub compute_mode: u32,
@@ -199,8 +199,7 @@ impl DState {
                 ..Default::default()
             },
             zbc: None,
-            zbc_slice: crate::zbc::slice_from_env()
-                .then(|| crate::zbc::SliceZbc::new(&chip.name, crate::zbc::DEFAULT_MAX)),
+            zbc_slice: None,
             compute_mode: 0,
             gpuacct: BTreeMap::new(),
             fecs: (false, 0, 0),

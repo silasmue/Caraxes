@@ -57,9 +57,8 @@ printf 'options nvidia NVreg_GpuInitOnProbe=1 NVreg_RegistryDwords="RmDisableGlo
 
 - The keys skip two channels the device does not serve yet (the copy-engine self-test and
   the watchdog, [kernel-rm-hal-and-registry](../wiki/kernel-rm-hal-and-registry.md)). The
-  provisioning script also sets `RMDisableScrubOnFree=1`; keep it only when the device runs
-  without compression (`CARAXES_COMPRESSION=off`), because the compressed slice needs the
-  guest's scrubber and the device warns when the key is set.
+  provisioning script also sets `RMDisableScrubOnFree=1`; drop it. Compression needs the
+  guest's scrubber, so the device tells a guest with the key no compression and warns.
 - No Leandro module, no firmware copy, no module load order: the GSP firmware comes with
   the package and the device reads the guest's driver version at its GSP boot.
 
@@ -74,7 +73,7 @@ export VM=vm0 CARAXES_DRIVER=615
 export CARAXES_BOOT_MODEL=1 CARAXES_HOST_RM=1 CARAXES_RESERVE_VRAM=1 CARAXES_HOST_EXEC=1 CARAXES_DMA=register
 export CARAXES_DISPLAY=1 CARAXES_DISPLAY_PAGE=1 CARAXES_DISPLAY_PAGE_READONLY=1
 export CARAXES_FB_MIB=2048 CARAXES_RESERVE_SLOT=0 CARAXES_MEM=8G CARAXES_CPUS=8
-export CARAXES_BAR2_MEMFD=1 CARAXES_DOORBELL_TOKENS=64 CARAXES_MSI_REARM_IOEVENTFD=1 CARAXES_COMPRESSION=slice
+export CARAXES_BAR2_MEMFD=1 CARAXES_DOORBELL_TOKENS=64 CARAXES_MSI_REARM_IOEVENTFD=1
 tools/caraxes-vm.sh up
 tools/caraxes-vm.sh wait          # until ssh answers
 tools/caraxes-vm.sh ssh nvidia-smi

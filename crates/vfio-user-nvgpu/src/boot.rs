@@ -141,6 +141,9 @@ pub struct BootModel {
     fw: Box<dyn FirmwareBoot>,
     /// Which FB addresses the guest uses (fb.rs; docs/caraxes/memory-model.md).
     layout: FbLayout,
+    /// The layout the device started with; `layout` drops its compression for a guest that
+    /// cannot use it (`fit_compression`).
+    card_layout: FbLayout,
     identity: StaticIdentity,
     wpr_meta_pa: Option<u64>,
     wpr: Option<WprLayout>,
@@ -314,6 +317,7 @@ impl BootModel {
             regs: r,
             fw: chip.firmware_boot(fb_bytes),
             layout,
+            card_layout: layout,
             ctrl: Dispatcher::new(d, &identity, None).with_layout(layout),
             identity,
             wpr_meta_pa: None,
@@ -1816,6 +1820,7 @@ impl BootModel {
             fresh.stats = p.stats;
             fresh
         });
+        self.layout = self.card_layout;
         // The old mirror frees its host objects when the old model drops (Mirror::drop).
         let mut fresh = BootModel::new(self.chip, self.layout, self.identity.clone());
         if let Some(h) = host {
@@ -4499,7 +4504,7 @@ impl BootModel {
 
     /// The guest registry keys the device needs (gspboot.rs `missing_guest_keys`): each
     /// warning goes to the trace and to the device log, where a boot check reads it.
-    fn guest_key_warnings(&self, entries: &[(String, crate::gmcapi::RegValue)], notes: &mut Vec<String>) {
+    fn guest_key_warnings(&mut self, entries: &[(String, crate::gmcapi::RegValue)], notes: &mut Vec<String>) {
         // The keys are OpenRM's module options; nova-core (a 570 guest) sends its own three
         // (Linux 7.2.7 gsp/commands.rs `SetRegistry`) and runs no CeUtils or watchdog.
         if crate::ver::older_guest() == Some(570) {
@@ -4507,7 +4512,8 @@ impl BootModel {
         }
         // With compression per VM slice a Linux guest needs scrub on free, the reverse of
         // the quickstart key (compression.rs `guest_key_warnings`).
-        let slice = crate::compression::GuestView::of(&self.layout, self.chip.data()).is_some();
+        let slice = crate::compression::GuestView::of(&self.card_layout, self.chip.data()).is_some();
+        self.fit_compression(slice && !crate::compression::scrub_off(entries));
         let compression = if slice {
             crate::compression::guest_key_warnings(entries)
         } else {
@@ -4520,6 +4526,15 @@ impl BootModel {
         {
             crate::guest_log!("{w}");
             notes.push(w);
+        }
+    }
+
+    /// Tell this guest about compression or not. The registry comes before every answer the
+    /// guest decides compression by, and the host's side is the same either way.
+    fn fit_compression(&mut self, on: bool) {
+        if self.layout.compressible != on {
+            self.layout.compressible = on;
+            self.ctrl.set_layout(self.layout);
         }
     }
 
@@ -4647,7 +4662,7 @@ pub(crate) mod tests {
         ];
         let scrubbing = vec![key("RmDisableGlobalCeUtils", 1), key("RmRcWatchdog", 0)];
         let warn = |layout: crate::fb::FbLayout, e: &[(String, RegValue)]| {
-            let b = BootModel::new(f.chip, layout, f.identity(4 << 30));
+            let mut b = BootModel::new(f.chip, layout, f.identity(4 << 30));
             let mut notes = Vec::new();
             b.guest_key_warnings(e, &mut notes);
             notes
@@ -4659,6 +4674,17 @@ pub(crate) mod tests {
         let w = warn(on, &quickstart);
         assert!(w.len() == 1 && w[0].contains("kern_mem_sys.c:480-495"), "{w:?}");
         assert!(warn(on, &scrubbing).is_empty());
+        // The guest with the key is told no compression; without it, or after a reset, it is.
+        let mut b = BootModel::new(f.chip, on, f.identity(4 << 30));
+        let told = |b: &BootModel| (b.ctrl.compression().is_some(), b.layout.compressible, b.ctrl.dstate.zbc_slice.is_some());
+        assert_eq!(told(&b), (true, true, true));
+        b.guest_key_warnings(&quickstart, &mut Vec::new());
+        assert_eq!(told(&b), (false, false, false));
+        b.guest_key_warnings(&scrubbing, &mut Vec::new());
+        assert_eq!(told(&b), (true, true, true));
+        b.guest_key_warnings(&quickstart, &mut Vec::new());
+        b.reset();
+        assert_eq!(told(&b), (true, true, true));
     }
 
     /// NV_PTIMER_TIME_0/1 run on the device clock, the usermode TIME_0/1's base, and a

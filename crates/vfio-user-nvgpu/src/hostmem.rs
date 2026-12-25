@@ -2883,7 +2883,7 @@ impl HostMemory {
     /// [`Mode::Slice`](crate::compslice::Mode) lets the guest compress in it (decision
     /// D16b): what the host grants for one compressed page must pass
     /// [`Grant::verdict`](crate::compslice::Grant::verdict), anything else is refused and
-    /// the reservation freed. The reservation itself is uncompressed in every mode, so the
+    /// the reservation freed. The default mode keeps the reservation then, without compression. The reservation itself is uncompressed in every mode, so the
     /// CPU sees its bytes as they are. It is cleared through its own BAR1 windows
     /// ([`Self::clear_slice`]). Returns the log lines.
     pub fn reserve(
@@ -2946,7 +2946,6 @@ impl HostMemory {
         self.guard
             .check_reservation(s, f, VRAM_HEADROOM)
             .map_err(|e| anyhow::anyhow!(e))?;
-        let compressed = compression == crate::compslice::Mode::Slice;
         let mut p = sys::NV_MEMORY_ALLOCATION_PARAMS::default();
         p.owner = OWNER_TAG;
         p.type_ = sys::NVOS32_TYPE_IMAGE;
@@ -2991,19 +2990,23 @@ impl HostMemory {
             p.attr,
             p.attr2
         ));
-        let (compression, compressed_mark) = if compressed {
-            match self.compressed_mark() {
+        use crate::compslice::Mode;
+        let (compression, compressed_mark) = match compression {
+            Mode::Off => (None, None),
+            wanted => match self.compressed_mark() {
                 Ok((mark, g)) => {
                     log.push(g.describe());
                     (Some(g.for_slice(base, s)), Some(mark))
+                }
+                Err(why) if wanted == Mode::IfGranted => {
+                    log.push(format!("WARNING no compression for this VM: {why}"));
+                    (None, None)
                 }
                 Err(why) => {
                     let _ = self.rm.free(h);
                     bail!("refused: {}=slice, but {why}; freed", crate::compslice::ENV);
                 }
-            }
-        } else {
-            (None, None)
+            },
         };
         self.reservation = Some(Reservation {
             handle: h,

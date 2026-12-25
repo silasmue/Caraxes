@@ -123,7 +123,8 @@ Configuration: one set for every guest OS. With --host-exec every host channel r
   doorbell reactor, the guest-token ioeventfds, a 32 MiB BAR1 pool (8 x 4 MiB windows
   beside it) and the host clock boost are on; pure emulation keeps the trapped paths.
   The knobs, besides --profile/--fb-mib and --display:
-  CARAXES_COMPRESSION=off|slice  real compression per VM slice (default off, D16b)
+  CARAXES_COMPRESSION=off|slice  real compression per VM slice (D16b; default on where
+             the host grants it, slice refuses to start without it)
   CARAXES_DOORBELL_POLL=off|hybrid|spin  how the doorbell reactor waits (default hybrid
              with --host-exec, off without; off is refused with the interrupt page)
   CARAXES_BAR1_POOL_MIB=<n>  the BAR1 pool, an even 2-128 MiB, 0 for none (default 32
@@ -1024,17 +1025,13 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     if zero_fb && !a.host_exec {
         bail!("CARAXES_FB_ZERO_BASED=1 needs --host-exec");
     }
-    // D16b (compslice.rs): real compression per VM slice. The reservation is allocated
-    // compressed, and only shadow-only host execution may run on it (invariant (b)).
-    let compression = compslice::requested().map_err(anyhow::Error::msg)?;
-    if compression == compslice::Mode::Slice {
-        if !a.host_exec {
-            bail!("{}=slice needs --host-exec", compslice::ENV);
-        }
-        eprintln!(
-            "vfio-user-nvgpu: compression: {}=slice: the reservation is allocated compressed and the shadow maps compressible guest kinds on its pages (D16b)",
-            compslice::ENV
-        );
+    // D16b (compslice.rs): real compression per VM slice. Only shadow-only host execution may
+    // run on such a reservation (invariant (b)).
+    let compression = compslice::requested()
+        .map_err(anyhow::Error::msg)?
+        .on_device(a.host_exec && a.reserve_vram && a.chip.data().compression.is_some());
+    if compression == compslice::Mode::Slice && !a.host_exec {
+        bail!("{}=slice needs --host-exec", compslice::ENV);
     }
     if intr_page_config.is_some() && poll.mode == vfio_user_nvgpu::poll::Mode::Off {
         bail!(
@@ -1279,10 +1276,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     // Real compression per VM slice (compression.rs): the guest is told about it only when
     // the host holds the reservation as compressible backing (the grant above).
     if compression == compslice::Mode::Slice && !compression_granted {
-        eprintln!(
-            "vfio-user-nvgpu: WARNING {}=slice, but the host did not grant a compressible reservation: the guest is told no compression (D16)",
-            compslice::ENV
-        );
+        bail!("{}=slice needs --reserve-vram", compslice::ENV);
     }
     if compression_granted {
         layout = layout.with_compression(true).map_err(anyhow::Error::msg)?;
@@ -1290,7 +1284,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             Some(view) => eprintln!("vfio-user-nvgpu: {}", view.describe()),
             None => eprintln!(
                 "vfio-user-nvgpu: WARNING {}=slice, but chip {} has no compression facts of its own ([compression] of chip.toml): the guest is told no compression (D16)",
-                vfio_user_nvgpu::compression::ENV,
+                compslice::ENV,
                 chip.data().name
             ),
         }
@@ -1800,7 +1794,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         a,
         env: &env,
         poll: poll.mode.name(),
-        compression: compression == compslice::Mode::Slice,
+        compression: compression_granted,
         pool_mib: bar1_pool.map(|b| b >> 20),
         doorbell_tokens,
         guest_tokens: guest_tokens.as_ref().map(|g| g.len()),

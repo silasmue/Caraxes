@@ -452,9 +452,18 @@ impl Dispatcher {
     }
 
     pub fn with_layout(mut self, layout: crate::fb::FbLayout) -> Self {
+        self.set_layout(layout);
+        self
+    }
+
+    pub(crate) fn set_layout(&mut self, layout: crate::fb::FbLayout) {
         self.reservation = layout.host_reservation;
         self.fb_layout = Some(layout);
-        self
+        // The guest's fast clears are resolved through the host's ZBC table exactly when the
+        // guest is told about compression.
+        self.dstate.zbc_slice = self
+            .compression()
+            .map(|_| crate::zbc::SliceZbc::new(&self.chip.name, crate::zbc::DEFAULT_MAX));
     }
 
     /// What this VM's guest is told about compression (compression.rs): `None` is D16,

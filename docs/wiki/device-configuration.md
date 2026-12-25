@@ -36,14 +36,14 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
 | VRAM: `--profile` / `--fb-mib`, else `LEA_VRAM_PROFILE_MIB` | 4096 MiB | a size |
 | `--fb-slice /dev/nova-slice` | off | takes that VRAM from a slice of the host's nova driver; `--boot-model` only ([nova-host.md](../vfio/nova-host.md)) |
 | Display: `--display` | off | flag |
-| `CARAXES_COMPRESSION` | off | `off`, `slice` (real compression per VM slice, D16b; needs `--host-exec`). Off for now: 3 to 4 copies per Windows session still read compressed memory raw (2026-12-24) |
+| `CARAXES_COMPRESSION` | on where the host grants it (since 2026-12-25) | `off`, `slice` (real compression per VM slice, D16b; refuses to start without `--host-exec` and the host's grant). A Linux guest with `RMDisableScrubOnFree=1` runs without it |
 | `CARAXES_DOORBELL_POLL` | `hybrid` with `--host-exec`, else `off` | `off`, `hybrid`, `spin`; `off` is refused while the interrupt page runs |
 | `CARAXES_BAR1_POOL_MIB` | 32 with `--host-exec` | 0 (none) or an even 2 to 128; refused without host execution |
 
 ## Removed variables
 
 - 54 removed: 42 became defaults, 11 were deleted with their code, and `CARAXES_WIN_COMPBIT`
-  was retired by D16 (without compression the compbit store is refused, with `slice` it is answered).
+  was retired by D16 (without compression the compbit store is refused, with it it is answered).
 - Deleted: the fixed-layout BAR1 passthrough (design G, four variables), the token-less doorbell
   ioeventfd, the c2 GR experiment (`MIRROR_GR`, `MIRROR_CE=0`), `BAR1_POOL_WARM`,
   `DOORBELL_POLL_ADAPT_US`, `INTR_PAGE_VBLANK_SPIN_US`, `BAR2_MEMFD_SYNC_DOORBELL`, `GSP_FW_VERSION`.

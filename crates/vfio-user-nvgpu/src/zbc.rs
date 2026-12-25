@@ -502,13 +502,13 @@ fn fill_value(b: &mut [u8], st: &str, ty: u32, e: Option<&Entry>) {
 // ---------------------------------------------------------------------------------
 // Real compression per VM slice: the host's table.
 
-/// `CARAXES_COMPRESSION=slice`: real compression per VM slice
-/// (docs/research/compression-isolation-2026-09-28.md). A ZBC fast clear on a compressible
-/// kind stores a table index in the compbits, and the hardware resolves it through the one
-/// table of the host GPU (mem_mgr_gm107.c:516-523 of 615.71.09), so the guest's entries go
-/// to the host's table ([`SliceZbc`]). Anything else keeps this VM's local table. The one
-/// parser of the switch is compslice.rs [`requested`](crate::compslice::requested).
-pub const COMPRESSION_ENV: &str = crate::compslice::ENV;
+// Real compression per VM slice
+// (docs/research/compression-isolation-2026-09-28.md). A ZBC fast clear on a compressible
+// kind stores a table index in the compbits, and the hardware resolves it through the one
+// table of the host GPU (mem_mgr_gm107.c:516-523 of 615.71.09), so the guest's entries go
+// to the host's table ([`SliceZbc`]). Without it this VM keeps its local table. The
+// dispatcher decides by what the guest is told (ctrl.rs `with_layout`).
+
 /// How many entries of each host table (colour, depth, stencil) one VM may use beside the
 /// chip defaults, whether its setter filled the slot or met an equal entry of somebody else:
 /// the answer must not tell the two apart. Each host table has 15 slots, 2-3 of them the chip defaults; at most
@@ -539,12 +539,6 @@ pub const REFUSED_HERE: &str =
 /// D9 label of the guest's ZBC-surface flag.
 pub const REFERENCED: &str =
     "guest (this guest's ZBC-kind surfaces recorded; not forwarded: kernel-privileged on the host)";
-
-/// Whether `CARAXES_COMPRESSION=slice`, by the switch's one parser (compslice.rs; a value
-/// it refuses ends start-up in main.rs before this is read).
-pub fn slice_from_env() -> bool {
-    crate::compslice::requested() == Ok(crate::compslice::Mode::Slice)
-}
 
 /// A host slot this VM's guest set.
 #[derive(Clone, Debug, PartialEq, Eq)]

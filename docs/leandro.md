@@ -115,8 +115,8 @@ Wiki: [rm-resource-model](wiki/rm-resource-model.md), [rm-controls](wiki/rm-cont
   `GMCAPI_CMD_GSP_INIT`. Two keys make the stock Linux driver skip work the device does not
   serve yet: `RmDisableGlobalCeUtils=1` (no copy-engine self-test on a channel the device
   never learns the VA space of) and `RmRcWatchdog=0` (no watchdog GR channel);
-  `RMDisableScrubOnFree=1` is set only without compression, because the compressed slice
-  needs the guest's scrubber.
+  a guest with `RMDisableScrubOnFree=1` runs without compression, because the compressed
+  slice needs the guest's scrubber.
 - **Other clients of the same firmware interface.** The Windows 617 KMD boots the same GSP
   model with its own registry (`EnableGpuFirmware`) and its own controls (the deferred API
   objects, `RUSD`); nova-core and nouveau boot GSP-RM 570 with the pre-610 element framing
@@ -291,10 +291,9 @@ Evidence: [research/memory-model.md](research/memory-model.md),
   FIXED_ADDRESS, CONTIGUOUS; slot n lies n profile sizes below the top, and a reservation
   that would leave the host under its floor (1024 MiB) is refused. The guest is told the
   card's full address space so that its fake WPR lands in the host's reserved top.
-  Compression: by default no guest comptag line reaches the host (D16); with
-  `CARAXES_COMPRESSION=slice` the reservation is allocated compressed with comptags that
-  belong to its physical pages, as vGPU and MIG do (D16b; on for the Linux gates, off on
-  Windows pending an A/B).
+  Compression: the guest compresses in its slice, with comptags that belong to the slice's
+  physical pages, as vGPU and MIG do (D16b, the default); with `CARAXES_COMPRESSION=off` no
+  guest comptag line reaches the host (D16).
 - **Sysmem: registered guest RAM.** Each 1 GiB chunk of guest RAM is one
   `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` over the device's mapping of the guest memfd, pinned
   with `FOLL_LONGTERM` (`os-mlock.c`), and gets one contiguous IOVA range. The guest writes

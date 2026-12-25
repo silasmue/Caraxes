@@ -64,9 +64,9 @@ options nvidia NVreg_GpuInitOnProbe=1 NVreg_ResmanDebugLevel=0 NVreg_RegistryDwo
 
 - The device logs one warning per missing key (`missing_guest_keys` in
   `crates/vfio-user-nvgpu/src/gspboot.rs`).
-- With `CARAXES_COMPRESSION=slice` (the Linux gates) the guest must not set
-  `RMDisableScrubOnFree`: the compressed slice relies on the guest's scrubber, and the device
-  warns when the key is set (`crates/vfio-user-nvgpu/src/compression.rs`); the kick-smoke
+- With compression (the default) the guest should not set `RMDisableScrubOnFree`: the
+  compressed slice relies on the guest's scrubber. The device warns and tells a guest with the
+  key no compression (`crates/vfio-user-nvgpu/src/compression.rs`); the kick-smoke
   records of Linux B carry `RmDisableGlobalCeUtils=1;RmRcWatchdog=0` only
   (`caraxes/runs/night-2026-09-28/kick-smoke-70614b41/smoke.txt`).
 - The keys stay until the device serves the CeUtils channel, which needs its default VA space

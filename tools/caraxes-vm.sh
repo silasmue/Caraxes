@@ -40,7 +40,7 @@
 # channel on a shadow VA space, guest DMA addresses as GPAs (no caraxes_dma_range in the
 # guest), the interrupt page, the hybrid doorbell reactor, a 32 MiB BAR1 pool beside two
 # 16 MiB BAR1 windows (the host's shared BAR1 is 256 MiB on the RTX 2070, parallel.md §2) and
-# the host boost. The device's knobs are CARAXES_COMPRESSION=off|slice,
+# the host boost. The device's knobs are CARAXES_COMPRESSION=slice|off,
 # CARAXES_DOORBELL_POLL=off|hybrid|spin and CARAXES_BAR1_POOL_MIB (0: no pool); the device
 # logs its configuration in one block of "config:" lines in gpu.log and warns about every
 # variable it no longer reads (crates/vfio-user-nvgpu/src/settings.rs).

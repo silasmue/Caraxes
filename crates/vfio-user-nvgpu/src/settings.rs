@@ -46,7 +46,7 @@ use Class::{Diag, Input, Knob, Open};
 /// Every variable the device reads.
 pub const VARS: &[Var] = &[
     // The knobs (with `--profile`/`--fb-mib` and `--display`).
-    var("CARAXES_COMPRESSION", Knob, "off", "off or slice: real compression per VM slice (D16b)"),
+    var("CARAXES_COMPRESSION", Knob, "slice where the host grants it", "off or slice: real compression per VM slice (D16b)"),
     var("CARAXES_DOORBELL_POLL", Knob, "hybrid with --host-exec, else off", "off, hybrid or spin: how the doorbell reactor waits (latency against a core)"),
     var("CARAXES_BAR1_POOL_MIB", Knob, "32 with --host-exec", "the BAR1 pool in MiB, 0 for none: the host BAR1 this VM takes beside its 8 x 4 MiB windows"),
     var("LEA_VRAM_PROFILE_MIB", Knob, "4096", "the guest FB in MiB when --fb-mib and --profile are not given"),
@@ -211,7 +211,7 @@ pub const REMOVED: &[Removed] = &[
     gone("CARAXES_GSP_FW_VERSION", "the served guest ABI's driver"),
     gone("CARAXES_GUEST_ABI", "the guest chooses; --guest-abi pins"),
     gone("CARAXES_TRACE_FLUSH", "flushed at event lines and every 100 ms"),
-    gone("CARAXES_WIN_COMPBIT", "retired by D16: without compression the compbit store is refused, with CARAXES_COMPRESSION=slice compression.rs answers it"),
+    gone("CARAXES_WIN_COMPBIT", "retired by D16: without compression the compbit store is refused, with it compression.rs answers it"),
 ];
 
 /// The variable `name`, if the device reads it.
@@ -395,7 +395,7 @@ mod tests {
     fn knobs_show_their_value_or_default_and_classes_their_set_members() {
         let e = env(&[("CARAXES_DOORBELL_POLL", "spin"), ("CARAXES_PROFILE", "1"), ("CARAXES_BAR2_MEMFD", "1")]);
         assert_eq!(knob(&e, "CARAXES_DOORBELL_POLL"), "CARAXES_DOORBELL_POLL=spin (set)");
-        assert_eq!(knob(&e, "CARAXES_COMPRESSION"), "CARAXES_COMPRESSION=off (default)");
+        assert_eq!(knob(&e, "CARAXES_COMPRESSION"), "CARAXES_COMPRESSION=slice where the host grants it (default)");
         assert_eq!(set_of(&e, Diag), ["CARAXES_PROFILE=1"]);
         assert_eq!(set_of(&e, Open), ["CARAXES_BAR2_MEMFD=1"]);
         assert!(set_of(&e, Input).is_empty());
