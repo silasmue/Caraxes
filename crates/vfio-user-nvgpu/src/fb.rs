@@ -2518,7 +2518,7 @@ impl FakeFb {
         a.stats.table_syncs += 1;
         a.stats.table_key_lists_reused += reused;
         a.stats.table_key_lists_listed += listed;
-        a.stats.table_syncs_owed += u64::from(a.flush_pending());
+        a.stats.table_syncs_owed += u64::from(a.flush_told());
         a.stats.table_sync_pages += keys.len() as u64;
         a.stats.table_sync_ns += t0.elapsed().as_nanos() as u64;
         drop(pool);
@@ -2547,6 +2547,12 @@ impl FakeFb {
     /// Whether a deferred flush read's sync is owed.
     pub fn bar2_flush_pending(&self) -> bool {
         self.bar2.as_deref().is_some_and(|a| a.flush_pending())
+    }
+
+    /// Whether the guest is known to have flushed since the last sync (bar2area.rs
+    /// `DeferredFlush::told`): what a doorbell settles in full.
+    pub fn bar2_flush_told(&self) -> bool {
+        self.bar2.as_deref().is_some_and(|a| a.flush_told())
     }
 
     /// A flush point's sync begins: it covers the flushes until now.

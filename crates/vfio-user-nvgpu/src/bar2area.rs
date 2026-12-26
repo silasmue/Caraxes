@@ -1049,8 +1049,14 @@ impl DeferredFlush {
 
     /// Whether a sync is owed.
     pub fn pending(&self) -> bool {
-        self.standing
-            || self.marks.load(Ordering::Acquire) != self.covered.load(Ordering::Acquire)
+        self.standing || self.told()
+    }
+
+    /// Whether the guest flushed since the last sync. With the flush page as memory nobody
+    /// tells: what a doorbell hands over is found by the compare of its channels' pages
+    /// (`BootModel::bar2_doorbell_sync`), all else by the other hand-overs and the clock.
+    pub fn told(&self) -> bool {
+        self.marks.load(Ordering::Acquire) != self.covered.load(Ordering::Acquire)
             || self.loads() != self.loads_covered.load(Ordering::Acquire)
     }
 
@@ -1708,6 +1714,11 @@ impl Bar2Area {
         self.defer.as_ref().is_some_and(|d| d.pending())
     }
 
+    /// Whether the guest is known to have flushed since the last sync ([`DeferredFlush::told`]).
+    pub fn flush_told(&self) -> bool {
+        self.defer.as_ref().is_some_and(|d| d.told())
+    }
+
     /// A flush point's sync begins: it covers the flushes until now.
     pub fn flush_begins(&mut self) {
         self.covers = self.defer.as_ref().map(|d| d.so_far());
@@ -1744,6 +1755,11 @@ impl Bar2Area {
     /// ([`Self::note_trapped_access`]); the doorbell rule is then a second line of defence.
     pub fn flush_is_seen(&self) -> bool {
         self.flush_reads >= FLUSH_READS
+    }
+
+    /// Whether the flush page is memory, so no flush of the guest is ever seen.
+    pub fn flush_is_memory(&self) -> bool {
+        self.defer.as_ref().is_some_and(|d| d.standing)
     }
 
     /// Whether a message to the GSP can go without a sync: the guest's flush is seen and none is
@@ -2324,7 +2340,9 @@ mod flush_page_tests {
         assert!(d.clear(d.so_far()));
         assert!(d.pending(), "owed again from the sync on");
         assert!(d.due_in().unwrap() <= DEFER_BOUND);
-        assert!(!d.mark(), "a trapped flush read (a client without the mapping) adds nothing");
+        assert!(!d.told(), "no flush is known of");
+        assert!(!d.mark(), "a trapped flush read (a client without the mapping) finds the clock running");
+        assert!(d.told() && d.clear(d.so_far()) && !d.told());
         let plain = DeferredFlush::default();
         assert!(!plain.pending());
     }

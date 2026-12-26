@@ -113,7 +113,7 @@ unsafe impl Send for Page {}
 impl Page {
     /// Nothing arrived since that a doorbell must not pass.
     pub fn clear(&self) -> bool {
-        !self.flush.as_ref().is_some_and(|f| f.pending())
+        !self.flush.as_ref().is_some_and(|f| f.told())
             && !self.posted.has_posted()
             && !self.bar2.as_ref().is_some_and(|w| w.pending())
     }

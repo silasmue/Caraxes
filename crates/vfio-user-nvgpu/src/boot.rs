@@ -74,6 +74,9 @@ struct ObserveEntry {
     /// The channel's own ring is behind BAR2 (its GPFIFO or USERD), or the device cannot tell:
     /// the guest writes it before every doorbell and need not flush it.
     ring_here: bool,
+    /// All of `pages` are the channel's instance structures: the guest hands those over by a
+    /// message to the GSP, which syncs, not by a doorbell.
+    by_message: bool,
     /// When these pages were last compared at a doorbell.
     compared: Option<std::time::Instant>,
 }
@@ -1333,7 +1336,11 @@ impl BootModel {
         mem: &GuestMemory,
         cause: crate::bar2area::Settle,
     ) -> bool {
-        if !self.fb.bar2_flush_pending() {
+        let owed = match cause {
+            crate::bar2area::Settle::Doorbell => self.fb.bar2_flush_told(),
+            _ => self.fb.bar2_flush_pending(),
+        };
+        if !owed {
             return false;
         }
         self.flush_point(mem, crate::bar2area::Point::of(cause));
@@ -1686,7 +1693,7 @@ impl BootModel {
 
     /// Whether nothing is pending that a doorbell would have to wait for (early.rs).
     pub fn early_quiet(&self) -> bool {
-        self.ctrl.mirror.as_ref().is_some_and(|m| m.early_quiet()) && !self.fb.bar2_flush_pending()
+        self.ctrl.mirror.as_ref().is_some_and(|m| m.early_quiet()) && !self.fb.bar2_flush_told()
     }
 
     /// What pool token slot `slot` needs to ring the card before the device lock (early.rs),
@@ -1705,10 +1712,11 @@ impl BootModel {
     fn early_until(&mut self, chid: u32) -> Option<std::time::Instant> {
         let mut until = std::time::Instant::now() + crate::early::ARMED_FOR;
         if self.fb.bar2_area().is_some() {
-            if !self.fb.bar2_area()?.flush_is_seen() {
+            let (seen, memory) = self.fb.bar2_area().map(|a| (a.flush_is_seen(), a.flush_is_memory()))?;
+            let e = self.bar2_observed(chid)?;
+            if !(seen || memory && e.by_message) {
                 return None;
             }
-            let e = self.bar2_observed(chid)?;
             until = until.min(e.compared.filter(|_| !e.ring_here)? + crate::bar2area::DOORBELL_RECHECK);
         }
         if self.fb.pool_mut().as_ref().is_some_and(|p| p.has_replicas()) && !self.pool_observed(chid)?.is_empty() {
@@ -2675,14 +2683,17 @@ impl BootModel {
             return;
         }
         let now = std::time::Instant::now();
-        let relaxed = self.fb.bar2_area().is_some_and(|a| a.flush_is_seen());
+        // A compare stands for a while when the guest's flush is seen; with the flush page as
+        // memory, when all the channel could observe is handed over by a message anyway.
+        let (seen, memory) = self.fb.bar2_area().map_or((false, false), |a| (a.flush_is_seen(), a.flush_is_memory()));
         let mut known: Vec<u32> = Vec::new();
         let mut unknown = false;
-        let mut fresh = relaxed && !chids.is_empty();
+        let mut fresh = (seen || memory) && !chids.is_empty();
         for &chid in chids {
             match self.bar2_observed(chid) {
                 Some(e) => {
                     fresh &= !e.ring_here
+                        && (seen || e.by_message)
                         && e.compared.is_some_and(|t| now.saturating_duration_since(t) < crate::bar2area::DOORBELL_RECHECK);
                     known.push(chid);
                 }
@@ -2761,7 +2772,7 @@ impl BootModel {
             .as_ref()
             .is_some_and(|p| p.has_replicas());
         // A flush owed is settled by the BAR2 sync below with every replica merged.
-        let owed = self.fb.bar2_flush_pending();
+        let owed = self.fb.bar2_flush_told();
         if self.fb.bar2_area().is_some() {
             self.bar2_doorbell_sync(mem, chids);
         }
@@ -2897,6 +2908,9 @@ impl BootModel {
             .with_walk(Target::Fb(root), |c| live.iter().filter(|&&k| c.watches(k)).count())
             .unwrap_or(0);
         let ring_here = self.ring_behind_bar2(chid, root, &live);
+        let own = crate::ptcache::keys_in(&self.ctrl.channels.channel(chid)?.structures, &pages);
+        let mapped = self.fb.with_walk(Target::Fb(root), |c| c.observed_keys(&exclude, &pages)).flatten();
+        let by_message = own.len() == pages.len() && mapped.is_some_and(|m| m.is_empty());
         self.fb.bar2_area_mut()?.note_observe_set(pages.len(), tables);
         self.bar2_observe.insert(
             chid,
@@ -2905,6 +2919,7 @@ impl BootModel {
                 live_gen,
                 pages,
                 ring_here,
+                by_message,
                 compared: None,
             },
         );
@@ -6188,11 +6203,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn memfd_model(defer: bool) -> (BootModel, u64, crate::bar2area::SharedView) {
-        memfd_model_with_store(defer, None)
+        memfd_model_with_store(defer, false, None)
     }
 
     fn memfd_model_with_store(
         defer: bool,
+        memory: bool,
         store: Option<Box<dyn crate::fb::FbStore>>,
     ) -> (BootModel, u64, crate::bar2area::SharedView) {
         use crate::bar2area::{Bar2Area, Config};
@@ -6216,9 +6232,9 @@ pub(crate) mod tests {
         b.fb.write_u64(pt + 8 * 2, pte(x));
         b.fb.write_u64(pt + 8 * 0x1f, pte(base + 0x2_0000));
         let cfg = Config {
-            traps: vec![0x1f000],
+            traps: if memory { Vec::new() } else { vec![0x1f000] },
             defer_flush: defer,
-            flush_page_memory: false,
+            flush_page_memory: memory,
         };
         let area = Bar2Area::create(0x20000, &cfg).unwrap();
         let guest = area.mem.map_again().unwrap();
@@ -6542,10 +6558,15 @@ pub(crate) mod tests {
     }
 
     fn doorbell_world(maps_x: bool, pt_in_bar2: bool, userd: u64, inst: u64, walk: bool) -> DoorbellWorld {
+        doorbell_world_of(false, maps_x, pt_in_bar2, userd, inst, walk)
+    }
+
+    /// `memory`: the flush page is memory.
+    fn doorbell_world_of(memory: bool, maps_x: bool, pt_in_bar2: bool, userd: u64, inst: u64, walk: bool) -> DoorbellWorld {
         use nvrm_sys::RmAbi;
         type Abi = nvrm_sys::V610;
         let mem = GuestMemory::new();
-        let (mut b, x, guest) = memfd_model(true);
+        let (mut b, x, guest) = memfd_model_with_store(true, memory, None);
         // Settle the flush the model's set-up left standing, so only the rule acts below.
         b.settle_deferred_flush(&mem, crate::bar2area::Settle::Clock);
         let base = DB_BASE;
@@ -6846,6 +6867,47 @@ pub(crate) mod tests {
         assert_eq!(w.b.early_until(5), None, "its USERD is behind BAR2");
         assert_eq!(w.b.early_until(6), None, "no such channel");
         assert!(!w.b.early_quiet(), "no host channels at all");
+    }
+
+    /// The flush page as memory: no flush is seen, so a doorbell compares what its channel could
+    /// observe and leaves the rest to the other hand-overs and the clock. Only where that is
+    /// nothing but the channel's instance structures does a compare stand for a while.
+    #[test]
+    fn with_the_flush_page_as_memory_a_doorbell_compares_only_its_channels_pages() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world_of(true, true, false, y_userd, inst, true);
+        let (x, z) = (w.x, w.z);
+        assert!(w.b.fb.bar2_flush_pending() && !w.b.fb.bar2_flush_told());
+        for n in 1..4u64 {
+            w.guest.store_word(2, 0, n);
+            w.guest.store_word(3, 0, n);
+            w.ring();
+            assert_eq!((w.vram(x), w.vram(z)), (n, 0), "every doorbell, only what the channel sees");
+        }
+        let s = w.stats();
+        assert_eq!((s.settled_doorbell, s.doorbell_syncs, s.doorbells_spared), (0, 3, 0));
+        assert_eq!(w.b.early_until(5), None, "its VAS maps a page behind BAR2");
+        assert!(w.b.settle_deferred_flush(&w.mem, crate::bar2area::Settle::Clock));
+        assert_eq!(w.vram(z), 3, "the clock finds the rest");
+        // The channel's instance block behind BAR2, and nothing else of it.
+        let mut w = doorbell_world_of(true, false, false, y_userd, DB_BASE + 0x11_0000, true);
+        w.ring();
+        assert!(w.b.bar2_observe[&5].by_message && w.b.early_until(5).is_some());
+        w.compared(true);
+        w.ring();
+        assert_eq!((w.stats().doorbell_syncs, w.stats().doorbells_spared), (1, 1));
+        w.guest.store_word(3, 0, 7);
+        w.compared(false);
+        w.ring();
+        assert_eq!(w.vram(w.z), 7);
+        // Its USERD behind BAR2: compared at every doorbell.
+        let mut w = doorbell_world_of(true, false, false, DB_BASE + 0x11_0000, inst, true);
+        for put in 1..4u64 {
+            w.guest.store_word(3, 0x8C / 8, put << 32);
+            w.ring();
+            assert_eq!(w.vram(w.z + 0x88) >> 32, put);
+        }
+        assert_eq!(w.b.early_until(5), None);
     }
 
     /// What the hand-over before a ring finds is in the ring's record: a page changed behind
@@ -7209,6 +7271,7 @@ pub(crate) mod tests {
         let flushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut b, x, guest) = memfd_model_with_store(
             true,
+            false,
             Some(Box::new(FenceStore {
                 inner: crate::fb::HostRamStore::default(),
                 hosts,
