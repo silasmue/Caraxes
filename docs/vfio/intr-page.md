@@ -1167,7 +1167,7 @@ kicks. Runs: `caraxes/runs/display-page-2026-09-25/` series P1, T1, U1, U2, W1, 
 (`series.sh` header), vm0 at reservation slot 2 beside the game VM (vm4, slot 0 of its 3 GiB
 profile), `CARAXES_RESERVE_SLOT_DESK=2`.
 
-### 12.1 The BAR2 flush page as memory (`CARAXES_BAR2_FLUSH_PAGE=memory`)
+### 12.1 The BAR2 flush page as memory (`CARAXES_BAR2_FLUSH_PAGE=memory`, the default since 2026-12-26)
 
 > **Dev (merge of 2026-09-28):** ported onto dev's deferred flush: with `memory` the owed
 > flush stands from every sync on (`DeferredFlush::standing`), dev's hand-overs (MMU

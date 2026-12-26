@@ -51,7 +51,7 @@ comes.
   card's own page read-only, which also answers PTIMER).
 - ioeventfds: the doorbell at 0xbb0090 (guest tokens with `--boot-model`, the token pool with
   `CARAXES_DOORBELL_TOKENS=N`), the re-arm at 0x88704 (`CARAXES_MSI_REARM_IOEVENTFD=1`), the
-  GSP queue head (`CARAXES_RPC_IOEVENTFD=1`).
+  GSP queue head (`CARAXES_RPC_IOEVENTFD`, on by default, not on Windows).
 - Answered before the device lock: `TRIGGER`, PTIMER and usermode `TIME` reads (`fastread.rs`)
   and the trapped doorbell, which is posted and rung by a completer thread.
 - The device clock is one per process and survives an FLR: the RM sets PTIMER forward before

@@ -97,10 +97,12 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
 - `EMU_GR` and `PREFER_RECORDED` act only in pure emulation (Windows bring-up); `EMU_GR` breaks
   the Linux emu-boot. Both, `WIN_ACKS` and `LPWR_2806_OK` answer from the chip's recorded
   data, so they act only on TU106 and the ladder chips on top of it.
-- Built, off, set by no wrapper: `USERMODE_PAGE`, `SYSMEM_GPU_CACHE`, `INVALIDATE_PAGE`, `BAR2_FLUSH_PAGE=memory`,
+- On by default since 2026-12-26: `BAR_SHMEM`, `GSP_PAGE`, `RPC_IOEVENTFD` (not with `HOST_CONTROL_OFFLOCK=1`)
+  and, with `BAR2_MEMFD=1`, `BAR2_FLUSH_PAGE=memory`. `0` or `trap` gives the trap back. They replaced the
+  host module `leandro_kvm` ([comparison](../vfio/leandro-kvm.md)).
+- Built, off, set by no wrapper: `USERMODE_PAGE`, `SYSMEM_GPU_CACHE`, `INVALIDATE_PAGE`,
   `CLOCK_KICKS`, `CLOCK_SLICE_US`, `INTR_GATE_MS`, `INTR_TAGGED_REARM`, `DISPLAY_SINGLE_ACK`,
-  `RPC_IOEVENTFD`, `GSP_PAGE`, `BAR_SHMEM`, `LEGACY_CACHEABLE`, `EXT_CONFIG`. `BAR_SHMEM=1` with
-  `BAR2_FLUSH_PAGE=memory`, `GSP_PAGE=1` and `RPC_IOEVENTFD=1` replaces `leandro_kvm` ([comparison](../vfio/leandro-kvm.md)).
+  `LEGACY_CACHEABLE`, `EXT_CONFIG`.
 - `INTR_DIRECT` is on with the interrupt page (host execution); `0` gives the interrupts back to
   the reactor.
 - Interrupt tree mode is a launcher choice: the Windows wrappers map the tree page read-only in Cloud

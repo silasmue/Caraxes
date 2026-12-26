@@ -82,7 +82,7 @@ the command queue on each trapped pointer write and fills the status queue itsel
 
 ## The head as an ioeventfd
 
-- `CARAXES_RPC_IOEVENTFD=1` registers `QUEUE_HEAD` as a KVM ioeventfd without datamatch; the
+- `CARAXES_RPC_IOEVENTFD` (on by default, not on Windows) registers `QUEUE_HEAD` as a KVM ioeventfd without datamatch; the
   token pool's reactor reads its count (`Device::rpc_ioeventfd`). The value is lost, the count
   is exact: the CPU writes the register once per element, and `msgqTxCreate`'s 0 is the only
   other write ([vfio/gsp-transport-615.md](../vfio/gsp-transport-615.md) §11.2).

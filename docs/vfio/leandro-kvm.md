@@ -1,18 +1,17 @@
 <!-- SPDX-License-Identifier: MIT -->
-# `leandro_kvm` and what does the same without it
+# `leandro_kvm`, removed on 2026-12-26
 
-[`leandro_kvm`](../../host-module/leandro_kvm/README.md) answers register accesses inside KVM
-(`LEA_KVM=1`, off by default). On 2026-12-26 every use of it was compared with a way that needs no
-host module. None is left where the module is clearly faster. Nothing else of the device depends on
-it: own page tables, the invalidate and doorbell pages, compression, the BAR1 pool and the time slices
-never used it. Managed memory needs [`leandro_uvm`](managed-memory.md), another module.
+The host module `leandro_kvm` answered register accesses inside KVM. Every use of it was compared with a
+way that needs no host module, and none was left where the module was clearly faster. It is deleted;
+its last version is commit `a8b97d31`. What replaced it is on by default. The only host module left is
+[`leandro_uvm`](managed-memory.md), which managed memory needs.
 
-| What the module does | Without it | Switch |
+| What the module did | Now | Switch, all on by default |
 |---|---|---|
-| Interrupt tree window | nothing: never used, Cloud Hypervisor refuses it because the page is mapped | - |
-| BAR2 stores, posted (Windows; about 2 million per session, 5.9 million with Steel Nomad and Time Spy) | a trap through memory shared with the VMM instead of the socket | `CARAXES_BAR_SHMEM=1` |
-| BAR2 flush reads (Linux) | the flush page is memory, a doorbell compares its own channel's pages ([rule 4](bar2-memfd.md)) | `CARAXES_BAR2_FLUSH_PAGE=memory` |
-| GSP queue registers (Linux 615 and later) | loads from a page the guest only reads, the queue head as an eventfd of KVM | `CARAXES_GSP_PAGE=1`, `CARAXES_RPC_IOEVENTFD=1` (not with `CARAXES_HOST_CONTROL_OFFLOCK=1`, so not on Windows) |
+| Interrupt tree window | nothing: never used, Cloud Hypervisor refused it because the page is mapped | - |
+| BAR2 stores, posted (Windows; about 2 million per session, 5.9 million with Steel Nomad and Time Spy) | a trap through memory shared with the VMM instead of the socket | `CARAXES_BAR_SHMEM` |
+| BAR2 flush reads (Linux) | the flush page is memory, a doorbell compares its own channel's pages ([rule 4](bar2-memfd.md)) | `CARAXES_BAR2_FLUSH_PAGE` (`trap`: as before) |
+| GSP queue registers (Linux 615 and later) | loads from a page the guest only reads, the queue head as an eventfd of KVM | `CARAXES_GSP_PAGE` (off where the GSP's heartbeat is in the page: GA106, AD106, GB206), `CARAXES_RPC_IOEVENTFD` (off with `CARAXES_HOST_CONTROL_OFFLOCK=1`, so on Windows) |
 
 ## Measured
 
@@ -53,12 +52,17 @@ difference:
 
 ## Guests
 
-All four ran without the module on 2026-12-26, device `947b9391`, with the switches of the table:
+Run on 2026-12-26 with the defaults, no switch set, Cloud Hypervisor `0986eaf35`:
 
-- nouveau with NVK and nova: the same checks pass as with the older binary.
-- Linux 620 with `leandro_uvm`: 47 CUDA, PyTorch and managed-memory tests pass. `managed-oversub` runs the
-  guest out of memory, with the module too. The host's four Xid 31 are the test that reads an illegal address.
-- Windows without the eventfd: Superposition 110.3 fps (one run), no Xid.
+- **The GSP page hid the end of an unload** (devices `947b9391` and `96bd24b2`): a driver that unloads polls
+  `MAILBOX0` for the stopped processor, and the page did not show it. nova-core gave up after 5 s in every
+  cycle, and Linux 620 needed 6.7 s to unload with a GSP timeout in its log. Fixed in `94f39c56`: nova without
+  an error in four runs, Linux 620 unloads in 0.5 s.
+- nouveau with NVK: offscreen, compute and draw tests pass. Its `suspend failed, -22` at the end is older.
+- Linux 620 with `leandro_uvm`: the CUDA, PyTorch and managed-memory tests pass. `managed-oversub` runs the
+  guest out of memory, as before. The host's four Xid 31 are the test that reads an illegal address.
+- Windows, two VMs at once without any host module, 2.5 GiB each: Superposition 1080p medium 111.8 fps alone,
+  107.7 and 104.6 together (96 and 94 %; one clean run alone). No new host Xid.
 
 ## Tried and not taken
 
@@ -69,7 +73,7 @@ All four ran without the module on 2026-12-26, device `947b9391`, with the switc
 - **A longer spin** of the shared-memory server (1 ms instead of 0.1 ms): no clear gain at a program's
   start.
 
-## What only a module could do
+## What only a module could have done
 
 - Take a store of any value without a wake-up of the device; a doorbell eventfd matches registered
   values only.

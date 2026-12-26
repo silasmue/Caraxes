@@ -75,6 +75,37 @@ Sources:
   945431f9 (`caraxes/runs/night-2026-09-28/series945-fast2/`), which did not boot in today's
   configuration (`R/ab-short/n945/`), so there is no same-day comparison.
 
+### One and two at a time, 2026-12-26
+
+Device `94f39c56` with its defaults and `leandro_uvm`, driver 620.85.02 on host and guest, kernel 7.3.9. **The
+host desktop ran on the same card in every run, native ones too: two monitors, 2560x1440 at 144 Hz each
+(Hyprland).** A VM had 8 vCPUs, 6 GiB of RAM and 1792 MiB of video memory. Two programs waited for each other
+before every measured section, so the sections overlap. Rates of two are the sum, times the mean of both.
+
+| | native | VM | 2x native | 2 VMs | 2 VMs, 1 ms slices |
+|---|---|---|---|---|---|
+| runs | 3 | 2 | 3 | 1 | 1 |
+| transformer, tokens/s | 95,400 | 104,400 | 92,800 | 97,200 | 97,600 |
+| transformer AMP, tokens/s | 242,400 | 265,700 | 244,800 | 230,800 | 256,800 |
+| ResNet-18 AMP, images/s | 1,110 | 1,160 | 1,080 | 916 | 1,093 |
+| llama.cpp 0.6B pp512, tokens/s | 14,300 | 14,800 | 14,700 | 13,900 | 16,500 |
+| llama.cpp 0.6B tg256, tokens/s | 347 | 315 | 270 | 282 | 294 |
+| copy h2d / d2h pinned, 256 MiB, GB/s | 13.1 / 13.2 | 12.9 / 12.9 | 13.0 / 13.2 | 13.1 / 13.2 | 13.1 / 13.2 |
+| PPO, steps/s | 99,500 | 65,000, 95,100 | 140,900 | 68,600 | 94,500 |
+| RL, transfers/s | 2,130 | 1,600, 2,200 | 2,810 | 1,460 | 2,030 |
+| program start to end, ms | 266 | 307 | 398 | 527 | 401 |
+| allocate / free 1 MiB, us | 61 / 40 | 49 / 43 | 66 / 44 | 52 / 45 | 49 / 41 |
+| allocate / free 64 MiB, us | 91 / 92 | 119 / 125 | 234 / 149 | 349 / 173 | 293 / 142 |
+| managed memory, 256 MiB: changed by the GPU, ms | 79 | 202 | 171 | 568 | 576 |
+| managed memory, 256 MiB: first touch, ms | 66 | 109 | 146 | 376 | 374 |
+
+- Native runs differ by about 10 %, so values above 100 % are no gain.
+- PPO in one VM with 1 ms slices (`CARAXES_GR_SLICE_MIN_US=0`): 95,900 and 96,800 steps/s. The 65,000 is probably
+  an outlier.
+- The default slice of 2 ms helps two VMs with 3D and hurts two VMs with many small kernels.
+- The two-VM columns are one run each: the desktop's own memory lay in the second VM's range when they were to
+  be repeated.
+
 ## Graphics
 
 v2 Linux on the GNOME desktop guest, native on the host's own Wayland desktop.

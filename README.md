@@ -166,7 +166,7 @@ CARAXES_CHECK_EMU_BOOT=1 ./tools/check.sh    # also boots the synthetic GPU with
 | `crates/vhost-user-nvrm`, `guest-module/virtio_nvrm`, `guest-module/nvrm_nodes` | v1: the host backend and the guest modules |
 | `crates/nvrm-abi`, `crates/nvrm-sys`, `crates/nvrm-client`, `crates/nvrm-trace`, `crates/nvrm-wire` | shared: translation tables and the naming model, generated driver bindings, the host RM client, the `LD_PRELOAD` tracer, the v1 wire schema |
 | `guest-module/caraxes_dma_range` | v2: the former guest DMA-range module (decision D13), no longer loaded |
-| `host-module/leandro_kvm` | an optional host module, an experiment: device registers answered inside KVM; used with `LEA_KVM=1` and a VMM that binds its windows |
+| `host-module/leandro_uvm` | v2: an optional host module, [managed memory](docs/vfio/managed-memory.md) on demand; used with `LEA_UVM=1` |
 | `patches/` | Cloud Hypervisor patches for both, the record of the ACPI `_DMA` route, the vendored vfio-user crate change |
 | `caraxes/abi/` | the GSP ABI snapshots of 615.71.09 and 610.57.04 and their delta |
 | `caraxes/reference/` | captures of the RTX 2070 and the RTX 5060 Ti |

@@ -37,8 +37,7 @@ binary with `CAP_SYS_ADMIN`. Tested on 2026-12-23: RTX 2070, driver 620, Linux g
 
 ## What was tested
 
-The managed-memory tests, repeated illegal accesses, threads and the CUDA, PyTorch and `uvm_migration` tests pass, also with
-[`leandro_kvm`](leandro-kvm.md) loaded.
+The managed-memory tests, repeated illegal accesses, threads and the CUDA, PyTorch and `uvm_migration` tests pass.
 
 **More than the card has:** 3,648 MiB on 1,845 MiB, written, changed three times and read by the GPU, every word
 right, no Xid. A pass takes 3.3 to 3.9 s (1.0 to 1.2 GB/s). There is no native value: on the host the test would

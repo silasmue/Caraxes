@@ -638,7 +638,7 @@ Two mechanisms of [gsp-transport-classes.md](gsp-transport-classes.md) §6 and �
 - Opt-in: `CARAXES_LEGACY_CACHEABLE=1` sends the flag; unset (the default since the merge into
   dev, 2026-09-28) sends 0 as before. The runs of 2026-09-25 had it on by default.
 
-### 11.2 `NV_PGSP_QUEUE_HEAD(0)` as a KVM ioeventfd (`CARAXES_RPC_IOEVENTFD=1`)
+### 11.2 `NV_PGSP_QUEUE_HEAD(0)` as a KVM ioeventfd (`CARAXES_RPC_IOEVENTFD`, on by default since 2026-12-26)
 
 - The register is one more region-io-fds sub-region without datamatch, the shape of the MSI
   re-arm register (intr-page.md §4). The token pool's reactor reads its eventfd

@@ -44,9 +44,9 @@ instead of by workload.
 3. A `QUEUE_HEAD` write of 0 (reload) needs a datamatch-0 ioeventfd registered first; the
    falcon data ports on the page must never be read by the guest while mapped; FLR restores
    the boot values.
-4. The first step, the `QUEUE_HEAD` ioeventfd alone (about 30 us per RPC), is built as the
-   open switch `CARAXES_RPC_IOEVENTFD` ([gsp-message-queue](gsp-message-queue.md)); with the
-   falcon status words served from memory it saves four traps per RPC. The Cloud Hypervisor
+4. The first step, the `QUEUE_HEAD` ioeventfd alone (about 30 us per RPC), is built and on
+   by default (`CARAXES_RPC_IOEVENTFD`, [gsp-message-queue](gsp-message-queue.md)); so is the
+   falcon's page as memory the guest reads (`CARAXES_GSP_PAGE`), together four traps per RPC less. The Cloud Hypervisor
    fork maps read-only areas today (the display page, the Windows interrupt page).
 
 ## Depth

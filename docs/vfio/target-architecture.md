@@ -82,12 +82,12 @@ channels the device runs in software. The table is the design; the route is exch
 | **The card's page, writable** | no exit | no stock guest completely, see below | a guest can ring any channel on the card |
 
 - **The kernel route is the target.** It needs no thread, keeps the isolation rule and still tells the
-  device about software channels. Two ways, neither built for the doorbell:
+  device about software channels. Not built for the doorbell:
   - **A hook on the wait queue of today's ioeventfds**, as `VFIO_DEVICE_IOEVENTFD` does for a register of
     its own. KVM and Cloud Hypervisor stay unchanged, and without it the userspace route simply goes on.
     It comes first. It covers only the values registered at start, at most 253: enough for Linux, while
-    Windows rang about 500 times per second outside them (Heaven, 2026-09-30).
-  - **A window of `leandro_kvm`**, which sees every value; its posted store costs 1.75 us.
+    Windows rang about 500 times per second outside them (Heaven, 2026-09-30). Only a module inside KVM
+    sees every value; [`leandro_kvm`](leandro-kvm.md) did, at 1.75 us per store, and is removed.
 - **The gain over the early ring is CPU, not latency:** short CUDA kernels start every 8.7 us now,
   5.6 natively ([CUDA suite](cuda-suite-2026-12-23.md)). The route saves at most the 0.5 to 0.8 us
   after the exit. The exit itself, 1.4 to 2.3 us, stays, and it is most of what PPO loses
@@ -125,10 +125,9 @@ and wake-ups. The target is one description per word and two back ends:
 | request | MMU invalidate trigger, BAR2 flush read | the read waits until the device is done; never a plain page, on which the guest would run into its 4 s limit |
 
 - **Userspace back end, the default:** mapped pages, ioeventfds, the socket for the rest. No host module.
-- **`leandro_kvm`** was the back end inside KVM. Compared on 2026-12-26 it is not faster than the
-  mapped pages and the shared-memory traps ([leandro-kvm.md](leandro-kvm.md)), so the target has no
-  host module here.
-- **The mapped pages** are what it did not beat: with a writable tree, the
+- **No back end inside KVM.** The module `leandro_kvm` was one. It was not faster than the mapped pages
+  and the shared-memory traps and is removed ([comparison](leandro-kvm.md)).
+- **What the mapped pages save:** with a writable tree, the
   display status and the card's clock as pages, a Windows guest's vCPU 0 went from 13,000 to 15,000
   exits per second down to 1,300 to 2,300 (Superposition, 2026-12-22, two runs). No wrapper uses that set yet.
 
@@ -143,7 +142,7 @@ raises the vector itself. An irqfd fed directly by the card's driver is not poss
   2026-09-29, 128,200 of 129,504 came while the guest had no doorbell waiting.
 
 What can still go is the guest's acknowledgements out of the reactor, which needs the tree's owner
-to raise and acknowledge in one place. With `leandro_kvm` that is the kernel. One wake-up of the
+to raise and acknowledge in one place, inside the kernel. One wake-up of the
 device per host event stays.
 
 ## What each shortcut becomes
@@ -165,7 +164,7 @@ device per host event stays.
 | `INVALIDATE_PAGE`, `RPC_IOEVENTFD` | words of the kinds "request" and "posted store" | the common description |
 | `DISPLAY_PAGE=1`, `ro`, `exact-ro`, `DISPLAY_WINDOW_RO`, `DISPLAY_SINGLE_ACK` | one display window: status readable, PUT posted, acks write-1-to-clear | `ro` lacks the posted PUT, which Linux needs (vkmark 6520 to 1651) |
 | `LOCAL_IRQ` | nothing, delete | the writable tree has no exit at all; no gain is shown |
-| `BAR_SHMEM` | stays, always on | what still traps costs about 9 us instead of 48; it replaces `leandro_kvm` for Windows' BAR2 stores ([comparison](leandro-kvm.md)) |
+| `BAR_SHMEM` | stays, on by default since 2026-12-26 | what still traps costs about 9 us instead of 48, Windows' BAR2 stores above all ([comparison](leandro-kvm.md)) |
 | **Interrupt** | | |
 | read-only and writable tree page | one tree with exact behaviour | a long Windows run |
 | `INTR_DIRECT`, `INTR_TAGGED_REARM`, `MSI_REARM_IOEVENTFD` | fixed behaviour, no switches | the four-guest gate |
