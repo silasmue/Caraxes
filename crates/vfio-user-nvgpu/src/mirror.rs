@@ -1112,6 +1112,8 @@ struct HostTsg {
     generation: u64,
     /// Only a successful physical SET advances this record.
     timeslice_applied: Option<crate::channel::TimesliceRequest>,
+    /// One of its channels has a 3D object.
+    three_d: bool,
     /// It has a slice from [`crate::limits::graphics_slice_min`], the guest asked for none.
     own_slice: bool,
     gfxp: Option<OwnedGfxp>,
@@ -1137,6 +1139,25 @@ fn held_the_engine(n: &[u8; crate::events::NOTIFIER_SIZE]) -> bool {
         .is_some_and(|(xid, _)| xid == crate::gspmem::XID_CTXSW_TIMEOUT)
 }
 
+fn has_3d(objects: &[(u32, u32)]) -> bool {
+    objects.iter().any(|(class, _)| crate::board::host_class_of(*class) == HOST_3D_CLASS)
+}
+
+/// The longer slice for a group with a 3D object whose guest asked for none. A group that only
+/// computes keeps the host driver's: two VMs with many short kernels lose a quarter of their
+/// speed with 2 ms (docs/performance.md).
+fn slice_of_ours(tsg: &mut HostTsg, mut control: impl FnMut(u32, u32, &mut [u8]) -> u32) {
+    let least = crate::limits::graphics_slice_min();
+    if !(tsg.graphics && tsg.three_d) || least == 0 || tsg.own_slice || tsg.timeslice_applied.is_some() {
+        return;
+    }
+    let mut p = crate::limits::host_timeslice(true, least).to_le_bytes();
+    let st = control(tsg.handle, v::CMD_TSG_SET_TIMESLICE, &mut p);
+    // The host's own slice does as well.
+    crate::guest_log!("host TSG {:#x}: time slice {} us of ours: {}", tsg.handle, u64::from_le_bytes(p), status_name(st));
+    tsg.own_slice = true;
+}
+
 /// Apply the latest accepted request and schedule under the caller's HostMemory lock.
 /// A failed SET never marks the request applied and never reaches GPFIFO_SCHEDULE.
 fn first_schedule(
@@ -1157,14 +1178,7 @@ fn first_schedule(
         }
         tsg.timeslice_applied = Some(request);
     }
-    let least = crate::limits::graphics_slice_min();
-    if desired.is_none() && tsg.graphics && least != 0 && !tsg.own_slice {
-        let mut p = crate::limits::host_timeslice(true, least).to_le_bytes();
-        let st = control(tsg.handle, v::CMD_TSG_SET_TIMESLICE, &mut p);
-        // The host's own slice does as well.
-        crate::guest_log!("host TSG {:#x}: time slice {} us of ours: {}", tsg.handle, u64::from_le_bytes(p), status_name(st));
-        tsg.own_slice = true;
-    }
+    slice_of_ours(tsg, &mut control);
     let mut sched = [1u8, 0, 0];
     let st = control(channel, CMD_GPFIFO_SCHEDULE, &mut sched);
     if st != sys::NV_OK {
@@ -2208,10 +2222,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>, sv: Option<&mut crate::s
         // gets a slot of the VM's slice bound before its first schedule, for every guest
         // (NVIDIA's vGPU binds GFXP for every 3D object of a Unix guest, rpc.c:3951-3956 of
         // 615). The switch is off: no slot is reserved, every context stays in graphics WFI.
-        let three_d = objects
-            .iter()
-            .any(|(class, _)| crate::board::host_class_of(*class) == HOST_3D_CLASS);
-        if made_tsg && three_d {
+        if made_tsg && has_3d(&objects) {
             gfxp = match &b.gfxp_slot {
                 Some(Ok((slot, buffers))) => Some(attach_gfxp_slot(
                     &mut lock(),
@@ -5252,7 +5263,7 @@ impl Mirror {
                 graphics: pb.graphics,
                 guest: pb.tsg_guest,
                 generation: pb.tsg_generation,
-                timeslice_applied: None, own_slice: false,
+                timeslice_applied: None, three_d: false, own_slice: false,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
                 shares: out.shares,
@@ -5460,6 +5471,7 @@ impl Mirror {
             if t.guest != pb.tsg_guest || built.tsg != t.handle {
                 return Err("host TSG ownership changed during mirror build; not scheduling".into());
             }
+            t.three_d |= has_3d(&built.objects);
             first_schedule(t, pb.tsg_generation, reg.timeslice_desired(pb.tsg_guest),
                 built.channel, |handle, cmd, p| h.control(handle, cmd, p))?;
             let mut tok = [0u8; 4];
@@ -6880,7 +6892,7 @@ impl Mirror {
                 graphics: false,
                 guest,
                 generation,
-                timeslice_applied: None, own_slice: false,
+                timeslice_applied: None, three_d: false, own_slice: false,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
                 shares: Default::default(),
@@ -7093,6 +7105,7 @@ impl Mirror {
                 return Err("no engine object could be created on the host channel; GPFIFO_SCHEDULE needs one".into());
             }
             let t = self.tsgs.get_mut(&tsg_key).ok_or("missing host TSG at schedule")?;
+            t.three_d |= has_3d(&objects);
             first_schedule(t, reg.tsg_generation(tsg_guest).ok_or("unknown TSG generation")?,
                 reg.timeslice_desired(tsg_guest), handle, |handle, cmd, p| h.control(handle, cmd, p))?;
             let mut tok = [0u8; 4];
@@ -7303,15 +7316,15 @@ impl Mirror {
                 "chid {chid}: video object {class:#x} deferred until the guest's context page has left the shadow [host]"
             ));
         }
-        let r = self
-            .hm
-            .lock()
-            .unwrap()
-            .alloc_engine_object(hc.handle, class, params, "engine-object");
-        Some(match r {
+        let mut h = self.hm.lock().unwrap();
+        Some(match h.alloc_engine_object(hc.handle, class, params, "engine-object") {
             Ok(oh) => {
                 hc.objects.push((class, oh));
                 hc.engine_map.insert(guest_handle, oh);
+                if let Some(t) = self.tsgs.get_mut(&hc.tsg).filter(|_| has_3d(&[(class, oh)])) {
+                    t.three_d = true;
+                    slice_of_ours(t, |handle, cmd, p| h.control(handle, cmd, p));
+                }
                 format!("chid {chid}: host object class {class:#x} {oh:#x} added [host]")
             }
             Err(e) => format!(
@@ -10416,7 +10429,7 @@ mod tests {
 
     fn timeslice_host(reg: &Registry, guest: (u32, u32)) -> HostTsg {
         HostTsg { handle: 0x700, vas: (1, 0x20), engine: 1, graphics: true, guest,
-            generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None, own_slice: false,
+            generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None, three_d: false, own_slice: false,
             gfxp: None, preempt: TsgPreempt::default(), shares: Default::default(), zcull: None, struck: false }
     }
 
@@ -10492,6 +10505,39 @@ mod tests {
             .unwrap();
             assert_eq!(set, [want.to_le_bytes()], "{engine:#x} {graphics}");
         }
+    }
+
+    /// Only a group with a 3D object gets the longer slice of ours, once, and never over a
+    /// slice the guest asked for.
+    #[test]
+    fn a_group_that_only_computes_keeps_the_hosts_slice() {
+        let mut reg = registry();
+        let guest = (1, 0x30);
+        reg.record_alloc(1, 0x10, guest.1, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(Some(7)));
+        let set = |host: &mut HostTsg, objects: &[(u32, u32)]| {
+            let mut set = Vec::new();
+            host.three_d |= has_3d(objects);
+            first_schedule(host, host.generation, None, 0x41, |_, cmd, p| {
+                if cmd == v::CMD_TSG_SET_TIMESLICE {
+                    set.push(u64::from_le_bytes(p.try_into().unwrap()));
+                }
+                sys::NV_OK
+            })
+            .unwrap();
+            set
+        };
+        let mut host = timeslice_host(&reg, guest);
+        host.graphics = true;
+        assert_eq!(set(&mut host, &[(0xC5C0, 1), (0xC5B5, 2)]), [0u64; 0], "compute and copies");
+        assert_eq!(set(&mut host, &[(HOST_3D_CLASS, 3)]), [2000], "a 3D object came later");
+        assert_eq!(set(&mut host, &[(HOST_3D_CLASS, 3)]), [0u64; 0], "once");
+        let mut asked = timeslice_host(&reg, guest);
+        (asked.graphics, asked.three_d) = (true, true);
+        asked.timeslice_applied = reg.accept_timeslice(guest, 1000);
+        slice_of_ours(&mut asked, |_, _, _| panic!("the guest's own slice stays"));
+        let mut other = timeslice_host(&reg, guest);
+        (other.graphics, other.three_d) = (false, true);
+        slice_of_ours(&mut other, |_, _, _| panic!("not on the graphics engine"));
     }
 
     /// Only the host's context-switch timeout counts as a hang; other errors of a channel, a
@@ -11119,7 +11165,7 @@ mod tests {
                 graphics: true,
                 guest: (0xb4, 0x30),
                 generation: reg.tsg_generation((0xb4, 0x30)).unwrap(),
-                timeslice_applied: None, own_slice: false,
+                timeslice_applied: None, three_d: false, own_slice: false,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
                 shares: Default::default(),

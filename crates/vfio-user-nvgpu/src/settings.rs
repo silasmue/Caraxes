@@ -97,7 +97,7 @@ pub const VARS: &[Var] = &[
     var("CARAXES_SLICE_REST", Open, "1", "0: endless software channel work may keep a whole host core busy (no longer pause after 1 s of it)"),
     var("CARAXES_LANDLOCK", Open, "1", "0: the running device may open every file of its user (confine.rs)"),
     var("CARAXES_SECCOMP", Open, "log", "1: a system call the running device does not need is refused; log: only logged by the kernel; 0: no filter (confine.rs)"),
-    var("CARAXES_GR_SLICE_MIN_US", Open, "2000, or 4000 with CARAXES_GR_INTERLEAVE_LOW", "shortest time slice of a guest group on the graphics engine, in us; 0: the host driver's 1024. Longer: fewer switches between busy VMs, the desktop waits longer"),
+    var("CARAXES_GR_SLICE_MIN_US", Open, "2000, or 4000 with CARAXES_GR_INTERLEAVE_LOW", "shortest time slice of a guest group on the graphics engine, in us (where the guest asks for none: only with a 3D object); 0: the host driver's 1024. Longer: fewer switches between busy VMs, the desktop waits longer"),
     var("CARAXES_TSG_SLICE_MAX_US", Open, "4000", "us: the longest time slice of a guest's graphics channel group (limits.rs); 0: the guest's own value"),
     var("CARAXES_PREEMPT_STEP_MS", Open, "50", "ms: the longest single host wait for a guest's channel group to leave its engine; 0: the host's own timeout in one call"),
     var("CARAXES_GR_STRIKES", Open, "2", "hung graphics groups within a minute (or 5 within an hour) that pause the VM's graphics work (limits.rs); 0: never, and channel errors go straight into the guest's notifier page"),

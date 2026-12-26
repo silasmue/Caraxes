@@ -345,9 +345,9 @@ pub const OTHER_SLICE_MAX_US: u64 = 16_000;
 /// The shortest slice (seen: 400): below it the engine mostly switches.
 pub const SLICE_MIN_US: u64 = 400;
 
-/// The shortest time slice in us of a guest's channel group on the graphics engine, also where
-/// the guest asks for none; 0: the host driver's 1024 us. Two busy VMs take turns at the end of
-/// a slice, and each turn waits until the engine is idle. With the
+/// The shortest time slice in us of a guest's channel group on the graphics engine, and of a
+/// group with a 3D object where the guest asks for none; 0: the host driver's 1024 us. Two busy
+/// VMs take turns at the end of a slice, and each turn waits until the engine is idle. With the
 /// default, 95 of 100 frames of a third client beside two busy VMs take at most 7 ms, one
 /// refresh at 144 Hz; with 4000 us it needs [`gr_low`] for that (docs/performance.md).
 pub const GR_SLICE_ENV: &str = "CARAXES_GR_SLICE_MIN_US";
