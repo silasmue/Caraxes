@@ -77,34 +77,38 @@ Sources:
 
 ### One and two at a time, 2026-12-26
 
-Device `94f39c56` with its defaults and `leandro_uvm`, driver 620.85.02 on host and guest, kernel 7.3.9. **The
-host desktop ran on the same card in every run, native ones too: two monitors, 2560x1440 at 144 Hz each
-(Hyprland).** A VM had 8 vCPUs, 6 GiB of RAM and 1792 MiB of video memory. Two programs waited for each other
-before every measured section, so the sections overlap. Rates of two are the sum, times the mean of both.
+Device with its defaults and `leandro_uvm`, driver 620.85.02 on host and guest, kernel 7.3.9. **The host desktop
+ran on the same card in every run, native ones too: two monitors, 2560x1440 at 144 Hz each (Hyprland).** A VM had
+8 vCPUs, 5 or 6 GiB of RAM and 1792 MiB of video memory. Two programs waited for each other before every measured
+section, so the sections overlap. Rates of two are the sum, times the mean of both. Means of 4 native runs, 3 with
+one VM, 4 times 2 native programs and 4 times 2 VMs, in two blocks of one evening:
 
-| | native | VM | 2x native | 2 VMs | 2 VMs, 1 ms slices |
-|---|---|---|---|---|---|
-| runs | 3 | 2 | 3 | 1 | 1 |
-| transformer, tokens/s | 95,400 | 104,400 | 92,800 | 97,200 | 97,600 |
-| transformer AMP, tokens/s | 242,400 | 265,700 | 244,800 | 230,800 | 256,800 |
-| ResNet-18 AMP, images/s | 1,110 | 1,160 | 1,080 | 916 | 1,093 |
-| llama.cpp 0.6B pp512, tokens/s | 14,300 | 14,800 | 14,700 | 13,900 | 16,500 |
-| llama.cpp 0.6B tg256, tokens/s | 347 | 315 | 270 | 282 | 294 |
-| copy h2d / d2h pinned, 256 MiB, GB/s | 13.1 / 13.2 | 12.9 / 12.9 | 13.0 / 13.2 | 13.1 / 13.2 | 13.1 / 13.2 |
-| PPO, steps/s | 99,500 | 65,000, 95,100 | 140,900 | 68,600 | 94,500 |
-| RL, transfers/s | 2,130 | 1,600, 2,200 | 2,810 | 1,460 | 2,030 |
-| program start to end, ms | 266 | 307 | 398 | 527 | 401 |
-| allocate / free 1 MiB, us | 61 / 40 | 49 / 43 | 66 / 44 | 52 / 45 | 49 / 41 |
-| allocate / free 64 MiB, us | 91 / 92 | 119 / 125 | 234 / 149 | 349 / 173 | 293 / 142 |
-| managed memory, 256 MiB: changed by the GPU, ms | 79 | 202 | 171 | 568 | 576 |
-| managed memory, 256 MiB: first touch, ms | 66 | 109 | 146 | 376 | 374 |
+| | native | VM | | 2x native | 2 VMs | |
+|---|---|---|---|---|---|---|
+| transformer, tokens/s | 97,600 | 99,900 | 102 % | 94,000 | 98,200 | 105 % |
+| transformer AMP, tokens/s | 249,500 | 263,400 | 106 % | 246,900 | 254,800 | 103 % |
+| ResNet-18 AMP, images/s | 1,133 | 1,140 | 101 % | 1,093 | 1,123 | 103 % |
+| llama.cpp 0.6B pp512, tokens/s | 14,500 | 14,700 | 101 % | 14,900 | 16,600 | 111 % |
+| llama.cpp 0.6B tg256, tokens/s | 352 | 343 | 97 % | 273 | 310 | 114 % |
+| copy h2d / d2h pinned, 256 MiB, GB/s | 13.1 / 13.2 | 12.9 / 12.9 | 98 % | 13.0 / 13.1 | 12.9 / 13.2 | 100 % |
+| PPO, steps/s | 101,000 | 95,100 | 94 % | 143,200 | 103,100 | 72 % |
+| RL, transfers/s | 2,200 | 2,110 | 96 % | 2,860 | 2,120 | 74 % |
+| program start to end, ms | 263 | 295 | 89 % | 397 | 404 | 98 % |
+| launch / launch and wait, us | 6.6 / 20.4 | 8.2 / 23.3 | 81 / 88 % | 241 / 246 | 88 / 197 | - |
+| allocate / free 1 MiB, us | 61 / 41 | 49 / 41 | 127 / 99 % | 67 / 44 | 49 / 42 | 135 / 105 % |
+| allocate / free 64 MiB, us | 90 / 91 | 116 / 121 | 78 / 76 % | 200 to 1,950 / 151 | 316 / 147 | - / 103 % |
+| managed memory, 256 MiB: changed by the GPU, ms | 79 | 199 | 40 % | 171 | 600 | 28 % |
+| managed memory, 256 MiB: first touch, ms | 66 | 109 | 61 % | 143 | 354 | 40 % |
 
-- Native runs differ by about 10 %, so values above 100 % are no gain.
-- PPO in one VM with 1 ms slices (`CARAXES_GR_SLICE_MIN_US=0`): 95,900 and 96,800 steps/s. The 65,000 is probably
-  an outlier.
-- The default slice of 2 ms helps two VMs with 3D and hurts two VMs with many small kernels.
-- The two-VM columns are one run each: the desktop's own memory lay in the second VM's range when they were to
-  be repeated.
+- Native runs differ by up to 15 %, so values a little above 100 % are no gain.
+- Every VM run was with the host driver's 1 ms slice for CUDA (`52b35953`, or `CARAXES_GR_SLICE_MIN_US=0` on
+  `94f39c56`). With 2 ms two VMs reached 68,600 steps/s in PPO and 916 images/s in ResNet-18 (one run). Only a
+  group with a 3D object gets 2 ms now: two Windows VMs with Superposition 1080p medium reached 99.9 fps together
+  and 102.3 alone (98 %, one run each).
+- All 23 programs of every run passed, no new host Xid.
+- The programs of open-iov-rs (`iovrs_profile`, 8 rounds, medians, native and one VM): launch 2.3 and 2.4 us,
+  launch and wait 5.1 and 6.5 us, 64 MiB allocated in 0.20 and 0.26 ms, copies 13.0 and 13.0 GB/s up, 13.2 and
+  13.1 down. Two at a time are not comparable: their sections do not overlap.
 
 ## Graphics
 
