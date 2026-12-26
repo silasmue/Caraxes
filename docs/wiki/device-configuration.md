@@ -99,7 +99,8 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
   data, so they act only on TU106 and the ladder chips on top of it.
 - Built, off, set by no wrapper: `USERMODE_PAGE`, `SYSMEM_GPU_CACHE`, `INVALIDATE_PAGE`, `BAR2_FLUSH_PAGE=memory`,
   `CLOCK_KICKS`, `CLOCK_SLICE_US`, `INTR_GATE_MS`, `INTR_TAGGED_REARM`, `DISPLAY_SINGLE_ACK`,
-  `RPC_IOEVENTFD`, `LEGACY_CACHEABLE`, `EXT_CONFIG`.
+  `RPC_IOEVENTFD`, `GSP_PAGE`, `BAR_SHMEM`, `LEGACY_CACHEABLE`, `EXT_CONFIG`. `BAR_SHMEM=1` with
+  `BAR2_FLUSH_PAGE=memory`, `GSP_PAGE=1` and `RPC_IOEVENTFD=1` replaces `leandro_kvm` ([comparison](../vfio/leandro-kvm.md)).
 - `INTR_DIRECT` is on with the interrupt page (host execution); `0` gives the interrupts back to
   the reactor.
 - Interrupt tree mode is a launcher choice: the Windows wrappers map the tree page read-only in Cloud

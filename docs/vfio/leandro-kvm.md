@@ -1,55 +1,79 @@
 <!-- SPDX-License-Identifier: MIT -->
-# `LEA_KVM=1`: register accesses answered in KVM through `leandro_kvm`
+# `leandro_kvm` and what does the same without it
 
-The module and its interface: [host-module/leandro_kvm](../../host-module/leandro_kvm/README.md).
-This page has what it changes for the guests. It is off by default and needs a VMM that binds the
-windows.
+[`leandro_kvm`](../../host-module/leandro_kvm/README.md) answers register accesses inside KVM
+(`LEA_KVM=1`, off by default). On 2026-12-26 every use of it was compared with a way that needs no
+host module. None is left where the module is clearly faster. Nothing else of the device depends on
+it: own page tables, the invalidate and doorbell pages, compression, the BAR1 pool and the time slices
+never used it. Managed memory needs [`leandro_uvm`](managed-memory.md), another module.
 
-## What it covers today
-
-- **BAR2 stores**, posted: the vCPU puts the store into a ring and goes on. Without the BAR2 memfd only,
-  so for Windows.
-- **BAR2 flush reads** (module version 3), with the memfd, so for Linux. The guest reads this page after it
-  changed page tables, 5.5 times for a 64 MiB block allocated and freed. A read costs about 2 us instead of
-  25 to 30.
-- **The GSP queues' registers**, while the queues are linked. For every message to the GSP the driver stores two
-  of them and reads two, each once a trap. The stores are posted, the reads answered from memory. A message takes
-  21 us instead of 141 (median of the 383 messages of an empty CUDA program; 14 of the difference come from
-  [the BAR2 rule](bar2-memfd.md), not from the window); `cuInit` went from 25 to 14 ms.
-  Drivers with the 615 transport and later. Not with `CARAXES_RPC_IOEVENTFD=1`.
-- **Not the interrupt tree.** The device offers a window for it, but its page is mapped into the
-  guest already, so Cloud Hypervisor refuses the window ("overlaps a mapped area").
-
-## What only the module can do
-
-Every guest runs without it, only slower.
-
-- **Answer a read in the kernel.** KVM's own shortcut, the ioeventfd, takes stores only.
-- **Take a store of any value.** Doorbell ioeventfds match values registered at start, at most 253. That is
-  enough for Linux; Windows rings others too.
-- **Registers with a rule**, such as write 1 to clear.
-
-It does not make an exit cheap: a doorbell answered in the kernel still costs the guest 1.4 to 2.3 us
-([launch path](launch-path.md#8-ppo-taken-apart-2026-12-23)).
-
-## Windows
-
-Measured 2026-12-23: RTX 2070, driver 620.85.02, 8 vCPUs, 5 GiB of video memory, device `e4954fd8`,
-Cloud Hypervisor `f728fd311`, quiet host, no new host Xid. **One run per value**, so differences of
-a few percent can be noise.
-
-| 3DMark | without the module | with the module |
+| What the module does | Without it | Switch |
 |---|---|---|
-| Time Spy: total / graphics / CPU | 6,512 / 7,181 / 4,263 | 6,743 / 7,466 / 4,356 |
-| Time Spy Extreme: total / graphics / CPU | 3,231 / 3,433 / 2,426 | 3,294 / 3,532 / 2,387 |
-| Steel Nomad | 1,746 | 1,771 |
+| Interrupt tree window | nothing: never used, Cloud Hypervisor refuses it because the page is mapped | - |
+| BAR2 stores, posted (Windows; about 2 million per session, 5.9 million with Steel Nomad and Time Spy) | a trap through memory shared with the VMM instead of the socket | `CARAXES_BAR_SHMEM=1` |
+| BAR2 flush reads (Linux) | the flush page is memory, a doorbell compares its own channel's pages ([rule 4](bar2-memfd.md)) | `CARAXES_BAR2_FLUSH_PAGE=memory` |
+| GSP queue registers (Linux 615 and later) | loads from a page the guest only reads, the queue head as an eventfd of KVM | `CARAXES_GSP_PAGE=1`, `CARAXES_RPC_IOEVENTFD=1` (not with `CARAXES_HOST_CONTROL_OFFLOCK=1`, so not on Windows) |
 
-The device took 5.3 million BAR2 stores in the Time Spy Extreme run and 5.9 million in the run with
-Steel Nomad and Time Spy. The ring was full 7 times in each.
+## Measured
 
-## Linux
+RTX 2070, driver 620.85.02, Cloud Hypervisor `a333137c5`, 8 vCPUs. The variants took turns, no new host
+Xid.
 
-- Without the memfd there is no gain ([CUDA suite](cuda-suite-2026-12-23.md), last two columns).
-- With the memfd and version 3 allocating and freeing is faster, about half of the gain in
-  [memory-free](../research/memory-free-2026-12-23.md#the-same-evening).
-- Together with `leandro_uvm` ([managed memory](managed-memory.md)) 43 of 43 CUDA and UVM tests pass.
+**Windows**, devices between `8270ecc9` and `947b9391`, 5 GiB of video memory (Superposition 2.5 GiB):
+
+| | Without the module | With it |
+|---|---|---|
+| Superposition 1080p medium, fps | 108.6, 108.7 | 108.2, 108.3 |
+| Steel Nomad | 1936, 1913 | 1912, 1915 |
+| Time Spy, total | 7394, 7441 | 7375, 7382 |
+| Time Spy, graphics | 7968, 7987 | 7973, 7938 |
+| Time Spy, CPU | 5253, 5365 | 5177, 5285 |
+
+Time Spy ran on a quiet host. With builds on half of the CPUs its CPU score was about 4300 in three
+of five runs, with and without the module.
+
+**Linux**, medians. Allocations without `leandro_uvm`, two runs each:
+
+| | Without | Without, flush page trapped | With the module |
+|---|---|---|---|
+| allocate / free 1 MiB, us | 57 / 78 | 101 / 134 | 63 / 92 |
+| allocate / free 64 MiB, us | 101 / 147 | 173 / 252 | 122 / 170 |
+| PPO, steps/s | 110 k, 109 k | 106 k, 113 k | 112 k, 110 k |
+
+With `leandro_uvm` all three are equal: 50 / 44 us for 1 MiB.
+
+A program's start, eight starts each. They scatter by 20 to 80 ms, so only `cuInit` is a clear
+difference:
+
+| ms | With the GSP page and the eventfd | Without both | With the module |
+|---|---|---|---|
+| `cuInit` | 8.6 | 11.0 | 7.3 |
+| create the context | 99 | 120 | 114 |
+| destroy it | 62 | 76 | 67 |
+
+## Guests
+
+All four ran without the module on 2026-12-26, device `947b9391`, with the switches of the table:
+
+- nouveau with NVK and nova: the same checks pass as with the older binary.
+- Linux 620 with `leandro_uvm`: 47 CUDA, PyTorch and managed-memory tests pass. `managed-oversub` runs the
+  guest out of memory, with the module too. The host's four Xid 31 are the test that reads an illegal address.
+- Windows without the eventfd: Superposition 110.3 fps (one run), no Xid.
+
+## Tried and not taken
+
+- **KVM's own coalesced MMIO** for the BAR2 stores (`KVM_REGISTER_COALESCED_MMIO`, branch
+  `lane/coalesced-device`): Superposition 108.8 and 107.5 fps, no gain over the shared-memory traps.
+- **BAR2 in host RAM on Windows** (`CARAXES_BAR2_MEMFD=1`): Steel Nomad 1906, Time Spy graphics 7487
+  (one run). It stays off there.
+- **A longer spin** of the shared-memory server (1 ms instead of 0.1 ms): no clear gain at a program's
+  start.
+
+## What only a module could do
+
+- Take a store of any value without a wake-up of the device; a doorbell eventfd matches registered
+  values only.
+- Answer a register with a rule, such as write 1 to clear, in the kernel.
+
+Neither makes the exit itself cheap: a doorbell answered in the kernel costs the guest 1.4 to 2.3 us
+([launch path](launch-path.md#8-ppo-taken-apart-2026-12-23)).

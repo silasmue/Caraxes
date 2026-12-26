@@ -125,10 +125,10 @@ and wake-ups. The target is one description per word and two back ends:
 | request | MMU invalidate trigger, BAR2 flush read | the read waits until the device is done; never a plain page, on which the guest would run into its 4 s limit |
 
 - **Userspace back end, the default:** mapped pages, ioeventfds, the socket for the rest. No host module.
-- **`leandro_kvm`, optional:** the same table answered inside KVM. Built for BAR2 stores only (integ,
-  off by default). The interrupt tree is not covered: Cloud Hypervisor refuses its window because the
-  page is already mapped. Its page: [leandro-kvm.md](leandro-kvm.md).
-- **What it must beat** is not the trapped state but the mapped pages: with a writable tree, the
+- **`leandro_kvm`** was the back end inside KVM. Compared on 2026-12-26 it is not faster than the
+  mapped pages and the shared-memory traps ([leandro-kvm.md](leandro-kvm.md)), so the target has no
+  host module here.
+- **The mapped pages** are what it did not beat: with a writable tree, the
   display status and the card's clock as pages, a Windows guest's vCPU 0 went from 13,000 to 15,000
   exits per second down to 1,300 to 2,300 (Superposition, 2026-12-22, two runs). No wrapper uses that set yet.
 
@@ -164,7 +164,8 @@ device per host event stays.
 | host channel at the first doorbell, `DEFERRED_CONTEXT` hold | build at the schedule RPC, schedule after the context is promoted | item 3 |
 | `INVALIDATE_PAGE`, `RPC_IOEVENTFD` | words of the kinds "request" and "posted store" | the common description |
 | `DISPLAY_PAGE=1`, `ro`, `exact-ro`, `DISPLAY_WINDOW_RO`, `DISPLAY_SINGLE_ACK` | one display window: status readable, PUT posted, acks write-1-to-clear | `ro` lacks the posted PUT, which Linux needs (vkmark 6520 to 1651) |
-| `LOCAL_IRQ`, `BAR_SHMEM` | nothing, delete | the writable tree has no exit at all; `BAR_SHMEM` made single accesses cheaper and gave no frames in single runs, for `LOCAL_IRQ` no gain is shown |
+| `LOCAL_IRQ` | nothing, delete | the writable tree has no exit at all; no gain is shown |
+| `BAR_SHMEM` | stays, always on | what still traps costs about 9 us instead of 48; it replaces `leandro_kvm` for Windows' BAR2 stores ([comparison](leandro-kvm.md)) |
 | **Interrupt** | | |
 | read-only and writable tree page | one tree with exact behaviour | a long Windows run |
 | `INTR_DIRECT`, `INTR_TAGGED_REARM`, `MSI_REARM_IOEVENTFD` | fixed behaviour, no switches | the four-guest gate |
