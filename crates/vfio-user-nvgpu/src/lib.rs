@@ -70,7 +70,6 @@ pub mod latework;
 pub mod launch;
 pub mod lazy;
 pub mod limits;
-pub mod lkvm;
 pub mod mbuild;
 pub mod mirror;
 pub mod msgq;

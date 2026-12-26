@@ -352,8 +352,6 @@ pub struct QueueStateV2 {
     sent: u32,
     held: VecDeque<Vec<u8>>,
     held_stalls: u32,
-    /// Where KVM answers the CPU's polls of `NV_PGSP_MSGQ_HEAD(0)`.
-    pub window: Option<QueueWindow>,
     /// Where the guest reads `NV_PGSP_QUEUE_TAIL(0)` and `NV_PGSP_MSGQ_HEAD(0)` itself.
     pub page: Option<QueuePage>,
 }
@@ -369,34 +367,6 @@ pub struct QueuePage {
 impl std::fmt::Debug for QueuePage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "QueuePage({:#x}, {:#x})", self.cmd_tail, self.msg_head)
-    }
-}
-
-/// The queues' registers in a window of leandro_kvm (lkvm.rs), for as long as the queues are linked.
-pub struct QueueWindow {
-    window: std::sync::Arc<crate::lkvm::Window>,
-    msg_head: u64,
-}
-
-impl QueueWindow {
-    /// KVM takes the stores to `NV_PGSP_QUEUE_HEAD(0)` and `NV_PGSP_MSGQ_TAIL(0)` (`stores`) and
-    /// answers `NV_PGSP_MSGQ_HEAD(0)` and `debuginfo` (register, value), which the driver reads
-    /// around every message. All are offsets in the window.
-    pub fn open(window: std::sync::Arc<crate::lkvm::Window>, msg_head: u64, debuginfo: (u64, u32), stores: [u64; 2]) -> Self {
-        window.answer(&[(msg_head, 0), debuginfo], &[stores[0], stores[1], debuginfo.0]);
-        QueueWindow { window, msg_head }
-    }
-}
-
-impl Drop for QueueWindow {
-    fn drop(&mut self) {
-        self.window.hide();
-    }
-}
-
-impl std::fmt::Debug for QueueWindow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "QueueWindow({:#x})", self.msg_head)
     }
 }
 
@@ -441,7 +411,6 @@ impl QueueStateV2 {
             sent: 0,
             held: VecDeque::new(),
             held_stalls: 0,
-            window: None,
             page: None,
         })
     }
@@ -993,9 +962,6 @@ impl QueueStateV2 {
             // register read is served after this returns).
             fence(Ordering::Release);
             self.write_ptr = self.write_ptr.wrapping_add(slots);
-            if let Some(w) = &self.window {
-                w.window.set(w.msg_head, self.write_ptr);
-            }
             if let Some(p) = &self.page {
                 p.page.set(p.msg_head, self.write_ptr);
             }

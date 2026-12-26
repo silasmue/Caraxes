@@ -59,13 +59,12 @@ pub const VARS: &[Var] = &[
     var("CARAXES_DISPLAY_SINGLE_ACK", Open, "off", "1: with CARAXES_DISPLAY_PAGE=1 and a read-only VMM mapping of the page, one trapped ack per flip instead of two (A/B open)"),
     var("CARAXES_DISPLAY_WINDOW_RO", Open, "0", "window:0..31: one exact read-only window USERD page, a diagnostic part of CARAXES_DISPLAY_PAGE=ro; no legacy kick page"),
     var("CARAXES_LOCAL_IRQ", Open, "0", "1: require negotiated VMM-owned exact interrupt tree; fresh boot only; restart backend after disconnect"),
-    var("CARAXES_BAR_SHMEM", Open, "0", "1: trapped accesses up to 8 bytes through shared memory when the VMM offers it, else the socket; the server spins at most 100 us after one (CARAXES_VFIO_IDLE_POLL=hybrid:N: N us)"),
+    var("CARAXES_BAR_SHMEM", Open, "1", "trapped accesses up to 8 bytes through shared memory when the VMM offers it, else the socket; 0: always the socket; the server spins at most 100 us after one (CARAXES_VFIO_IDLE_POLL=hybrid:N: N us)"),
     var("CARAXES_EARLY_RING", Open, "1", "0: a pool token's doorbell waits for the device lock at every ring (early.rs)"),
     var("CARAXES_ALLOC_LAZY", Open, "off", "1: shadow plans deferred to the next doorbell (Linux B); not with LEA_OWN_TABLES"),
     var("CARAXES_SHADOW_BLOCKS", Open, "1", "0: every 2 MiB region of the shadow has its own virtual object and map (shadow.rs, Blocks)"),
     var("LEA_OWN_TABLES", Open, "off", "1: shadow VA spaces on page tables the device writes itself, and every invalidate finished before the guest goes on (owntables.rs; needs CAP_SYS_ADMIN, Turing)"),
-    var("CARAXES_GSP_PAGE", Open, "off", "1: the GSP falcon's first page as memory the guest only reads, so a message to the GSP costs two traps instead of four (gsppage.rs); needs a VMM with sparse_mmap_fds or the page stays trapped"),
-    var("LEA_KVM", Open, "off", "1: stores to the interrupt tree and to BAR2 taken in KVM (lkvm.rs; needs the host module leandro_kvm and a VMM that binds its windows)"),
+    var("CARAXES_GSP_PAGE", Open, "1", "0: reads of the GSP falcon's first page trap; else it is memory the guest only reads, so a message to the GSP costs two traps instead of four (gsppage.rs); needs a VMM with sparse_mmap_fds or the page stays trapped"),
     var("LEA_UVM", Open, "off", "1: managed memory on demand: the guest's nvidia-uvm serves the page faults of its channels (uvmhost.rs, mirror/faults.rs; needs LEA_OWN_TABLES and the host module leandro_uvm)"),
     var("CARAXES_ALLOC_LAZY_MS", Open, "20", "the lazy plans' deadline in ms"),
     var("CARAXES_HOST_BOOST_POLICY", Open, "vm", "vm: finite highest-P-state hints throughout host-exec backend lifetime; activity: prior activity policy; no MHz guarantee"),
@@ -85,13 +84,13 @@ pub const VARS: &[Var] = &[
     var("CARAXES_INVALIDATE_PAGE", Open, "off", "1: the MMU invalidate page as memory (fixed since, not GPU-validated)"),
     var("CARAXES_SYSMEM_GPU_CACHE", Open, "0", "1: guest RAM is mapped GPU cacheable where the guest PTE is not volatile, and the guest's L2 write-backs and invalidates on software channels reach the card (A/B open; each cacheable map evicts the card's whole L2; refused on a card whose L2 does not write through)"),
     var("CARAXES_CACHED_GATHER", Open, "1", "0: with CARAXES_SYSMEM_GPU_CACHE=1, scattered guest RAM is mapped page by page instead of through gather descriptors"),
-    var("CARAXES_BAR2_FLUSH_PAGE", Open, "trap", "memory: the BAR2 flush page untrapped; what a doorbell hands over is found by comparing its channel's pages"),
+    var("CARAXES_BAR2_FLUSH_PAGE", Open, "memory", "with CARAXES_BAR2_MEMFD=1 the BAR2 flush page is untrapped; what a doorbell hands over is found by comparing its channel's pages; trap: a flush read traps"),
     var("CARAXES_INTR_DIRECT", Open, "on with the page", "0: the reactor completes every interrupt instead of the raising thread"),
     var("CARAXES_INTR_TAGGED_REARM", Open, "off", "1: the tagged interrupt page answers the guest's MSI re-arm at once instead of by the 10 ms watchdog (A/B open)"),
     var("CARAXES_CLOCK_KICKS", Open, "off", "1: the display clock takes page flips from the kick page before its tick, and the reactor sleeps up to 10 ms while it expects no guest store (needs a GPU run)"),
     var("CARAXES_CLOCK_SLICE_US", Open, "off", "500: a scheduler time slice of 500 us and no timer slack for the display clock thread, so that it wakes on time on a busy host (100 to 100000; needs a GPU run)"),
     var("CARAXES_INTR_GATE_MS", Open, "off", "ms: foreign non-stall events held while idle (no measured change)"),
-    var("CARAXES_RPC_IOEVENTFD", Open, "off", "1: the GSP queue head as an ioeventfd (no verdict)"),
+    var("CARAXES_RPC_IOEVENTFD", Open, "1", "the GSP queue head as an ioeventfd, except with CARAXES_HOST_CONTROL_OFFLOCK=1 (Windows); 0: it traps"),
     var("CARAXES_HOST_CONTROL_OFFLOCK", Open, "0", "1: experimental ordered A612/A613 host controls outside Device; 615 and 620, MsgqV2 trapped head only"),
     var("CARAXES_LEGACY_CACHEABLE", Open, "off", "1: experimental CACHEABLE on sampled GSS-legacy candidates"),
     var("CARAXES_SLOT_CLEAR", Open, "1", "0: the device does not clear an uncompressed VRAM slot at start, at exit and between two clients (about 0.2 s per GiB each)"),
@@ -204,7 +203,7 @@ pub const REMOVED: &[Removed] = &[
     gone("CARAXES_LINEAR_IOVA", "always on"),
     gone("CARAXES_COMPRESSION_CLEAR", "always on"),
     gone("CARAXES_BAR2_MEMFD_DEFER_FLUSH", "always on"),
-    gone("CARAXES_BAR2_MEMFD_TRAP", "the flush page, or none with CARAXES_BAR2_FLUSH_PAGE=memory"),
+    gone("CARAXES_BAR2_MEMFD_TRAP", "none, or the flush page with CARAXES_BAR2_FLUSH_PAGE=trap"),
     gone("CARAXES_BAR2_MEMFD_SYNC_DOORBELL", "deleted (the reference sync)"),
     gone("CARAXES_MAP_BUDGET", "fixed at 32768"),
     gone("CARAXES_ZBC_MAX", "fixed at 4"),
@@ -212,8 +211,19 @@ pub const REMOVED: &[Removed] = &[
     gone("CARAXES_GSP_FW_VERSION", "the served guest ABI's driver"),
     gone("CARAXES_GUEST_ABI", "the guest chooses; --guest-abi pins"),
     gone("CARAXES_TRACE_FLUSH", "flushed at event lines and every 100 ms"),
+    gone("LEA_KVM", "deleted with leandro_kvm: shared memory (CARAXES_BAR_SHMEM) and pages the guest reads do the same"),
     gone("CARAXES_WIN_COMPBIT", "retired by D16: without compression the compbit store is refused, with it compression.rs answers it"),
 ];
+
+/// The 0 or 1 of `name`; `None`: unset.
+pub fn switch(name: &str) -> Result<Option<bool>, String> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(v) if v.trim() == "0" => Ok(Some(false)),
+        Ok(v) if v.trim() == "1" => Ok(Some(true)),
+        other => Err(format!("{name}={other:?}: expected 0 or 1")),
+    }
+}
 
 /// The variable `name`, if the device reads it.
 pub fn lookup(name: &str) -> Option<&'static Var> {

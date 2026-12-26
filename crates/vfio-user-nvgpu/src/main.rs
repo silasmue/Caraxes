@@ -35,7 +35,6 @@ use vfio_user_nvgpu::hostmem::HostMemory;
 use vfio_user_nvgpu::hostrm::HostRmClient;
 use vfio_user_nvgpu::intr::IntrShared;
 use vfio_user_nvgpu::intr_page::{self, IntrPage, PageHook};
-use vfio_user_nvgpu::lkvm;
 use vfio_user_nvgpu::privilege::Privilege;
 use vfio_user_nvgpu::profile;
 use vfio_user_nvgpu::profile::submission_timeline::{Ids, Source, Span, Stage};
@@ -299,16 +298,16 @@ fn requested_vfio_idle_poll() -> Result<IdlePollMode> {
     parse_vfio_idle_poll(value.as_deref()).map_err(anyhow::Error::msg)
 }
 
-/// `CARAXES_BAR_SHMEM`: whether trapped accesses may come through shared memory, and then
-/// for how long the server spins at most after one (vendor/vfio-user-rs/src/bar_shmem.rs).
+/// `CARAXES_BAR_SHMEM`: whether trapped accesses may come through shared memory (unless 0), and
+/// then for how long the server spins at most after one (vendor/vfio-user-rs/src/bar_shmem.rs).
 fn parse_bar_shmem(
     value: Option<&str>,
     idle_poll: IdlePollMode,
 ) -> std::result::Result<Option<std::time::Duration>, String> {
     match (value, idle_poll) {
-        (None | Some("0"), _) => Ok(None),
-        (Some("1"), IdlePollMode::Off) => Ok(Some(BAR_SHMEM_SPIN)),
-        (Some("1"), IdlePollMode::Hybrid(limit)) => Ok(Some(limit)),
+        (Some("0"), _) | (None, IdlePollMode::Spin) => Ok(None),
+        (None | Some("1"), IdlePollMode::Off) => Ok(Some(BAR_SHMEM_SPIN)),
+        (None | Some("1"), IdlePollMode::Hybrid(limit)) => Ok(Some(limit)),
         (Some("1"), IdlePollMode::Spin) => Err(format!(
             "CARAXES_BAR_SHMEM=1 spins for a bounded time; use {VFIO_IDLE_POLL_ENV}=0 or hybrid:1..1000"
         )),
@@ -847,9 +846,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     }
     // The command-queue head write as an ioeventfd, read by the token pool's reactor
     // (docs/caraxes/gsp-transport-615.md §11).
-    let rpc_ioeventfd = rpc_ioeventfd_requested();
+    let rpc_ioeventfd = rpc_ioeventfd_requested().map_err(anyhow::Error::msg)?;
+    let rpc_ioeventfd_asked = rpc_ioeventfd == Some(true);
     let host_control_offlock =
         std::env::var(vfio_user_nvgpu::host_control::ENV).is_ok_and(|v| v == "1");
+    let rpc_ioeventfd = rpc_ioeventfd.unwrap_or(a.boot_model && !host_control_offlock && !local_irq);
     if host_control_offlock {
         if !a.host_rm || !a.boot_model || !a.host_exec {
             bail!("CARAXES_HOST_CONTROL_OFFLOCK=1 requires --host-exec/GPA, --host-rm and --boot-model");
@@ -922,7 +923,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         );
     }
     // Fail closed: without the pool's reactor or the boot model the register stays trapped.
-    if rpc_ioeventfd && (!token_reactor_on || !a.boot_model) {
+    if rpc_ioeventfd_asked && (!token_reactor_on || !a.boot_model) {
         bail!(
             "{RPC_IOEVENTFD_ENV}=1 needs the token pool's reactor to read its eventfd ({}=N or the guest tokens) and the boot model (--boot-model)",
             tokens::TOKENS_ENV
@@ -1464,10 +1465,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         if let Some(n) = doorbell_tokens {
             model = model.with_doorbell_tokens(n);
         }
-        if rpc_ioeventfd {
-            let Some(offset) = model.cmd_head_register() else {
-                bail!("{RPC_IOEVENTFD_ENV}=1: this chip's boot model names no command-queue head register");
-            };
+        let head = model.cmd_head_register().filter(|_| rpc_ioeventfd && token_reactor_on);
+        if rpc_ioeventfd_asked && head.is_none() {
+            bail!("{RPC_IOEVENTFD_ENV}=1: this chip's boot model names no command-queue head register");
+        }
+        if let Some(offset) = head {
             let (sub_region, reader) =
                 rpc_head_sub_region(offset).context("command-queue head eventfd")?;
             model = model
@@ -1645,17 +1647,27 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         None
     };
     // The GSP falcon's page (gsppage.rs), where the queues' registers are.
-    let gsp_page = if vfio_user_nvgpu::gsppage::requested().map_err(anyhow::Error::msg)? {
-        let env = vfio_user_nvgpu::gsppage::GSP_PAGE_ENV;
-        let intr = intr_page.as_ref().with_context(|| format!("{env}=1 needs the interrupt page"))?;
-        let head = bar0.boot().and_then(|b| b.gsp_queue_registers()).with_context(|| format!("{env}=1: no queue registers"))?.cmd_head;
-        let page = vfio_user_nvgpu::gsppage::GspPage::create(intr, head & !(intr_page::PAGE - 1)).map_err(|e| anyhow::anyhow!("{env}=1: {e}"))?;
-        bar0 = bar0.with_gsp_page(page.clone()).map_err(|e| anyhow::anyhow!("{env}=1: {e}"))?;
-        let (base, len) = page.area();
-        eprintln!("vfio-user-nvgpu: GSP page: BAR0 [{base:#x}, {:#x}) offered read-only; every store traps ({env}=1)", base + len);
-        Some(page)
-    } else {
-        None
+    let gsp_page_asked = vfio_user_nvgpu::gsppage::requested().map_err(anyhow::Error::msg)?;
+    let gsp_page_place = match (&intr_page, bar0.boot()) {
+        _ if gsp_page_asked == Some(false) => Err("switched off".into()),
+        _ if gsp_page_asked.is_none() && local_irq => Err("CARAXES_LOCAL_IRQ=1".into()),
+        (Some(intr), Some(boot)) => boot.gsp_page_base().map(|base| (intr, base)),
+        _ => Err("needs the interrupt page and the boot model".to_string()),
+    };
+    let gsp_page = match gsp_page_place {
+        Ok((intr, base)) => {
+            let env = vfio_user_nvgpu::gsppage::GSP_PAGE_ENV;
+            let page = vfio_user_nvgpu::gsppage::GspPage::create(intr, base).map_err(|e| anyhow::anyhow!("{env}: {e}"))?;
+            bar0 = bar0.with_gsp_page(page.clone()).map_err(|e| anyhow::anyhow!("{env}: {e}"))?;
+            let (base, len) = page.area();
+            eprintln!("vfio-user-nvgpu: GSP page: BAR0 [{base:#x}, {:#x}) offered read-only; every store traps ({env}=0 traps the reads too)", base + len);
+            Some(page)
+        }
+        Err(e) if gsp_page_asked == Some(true) => bail!("{}=1: {e}", vfio_user_nvgpu::gsppage::GSP_PAGE_ENV),
+        Err(e) => {
+            eprintln!("vfio-user-nvgpu: GSP page: trapped ({e})");
+            None
+        }
     };
     // The usermode page (um_page.rs, docs/caraxes/intr-page.md §12.2): a fifth area, the
     // clock and the doorbell as memory the reactor owns.
@@ -1715,7 +1727,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     let page_hook: Option<PageHook> = match &intr_page {
         Some(p) => {
             let (hook, wake) = PageHook::new(p.clone()).context("intr page wake eventfd")?;
-            flush_wake = Some(wake.try_clone().context("flush wake eventfd")?);
+            if inv.is_some() {
+                flush_wake = Some(wake.try_clone().context("flush wake eventfd")?);
+            }
             intr_shared.attach_page(wake);
             if intr_direct && intr_shared.attach_direct(p) {
                 eprintln!(
@@ -1813,7 +1827,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         doorbell_tokens,
         guest_tokens: guest_tokens.as_ref().map(|g| g.len()),
         msi_rearm,
-        rpc_ioeventfd,
+        rpc_ioeventfd: rpc_head.is_some(),
         intr_page: intr_page.is_some(),
         display_page: fe.is_some(),
         kick_page: kicks.is_some(),
@@ -1916,59 +1930,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         slot: device.display_slot(),
         mem: device.mem_view(),
     });
-    // Stores KVM takes instead of the VMM (lkvm.rs): the interrupt tree's, which the guest
-    // waits for, and BAR2's, posted. With the local IRQ page the VMM owns the tree; with the
-    // BAR2 memfd the guest's writes do not trap, only its flush reads, which KVM answers then.
-    // The GSP queues' registers are KVM's while the queues are linked: the driver makes four
-    // accesses to them for every message to the GSP.
-    let (mut tree_window, mut bar2_window, mut flush_window, mut gsp_window) = (None, None, None, None);
-    if lkvm::requested().map_err(anyhow::Error::msg)? {
-        let mut offer = |name: &str, index: u32, offset: u64, posted_writes: bool, w: Result<Arc<lkvm::Window>, String>| {
-            let w = w.map_err(anyhow::Error::msg)?;
-            let (fd, size) = w.node().context("no node")?;
-            server
-                .add_ioregionfd(index, vfio_user::IoRegionFdSubRegion { offset, size, posted_writes, fd })
-                .map_err(|e| anyhow::anyhow!("window of {name}: {e}"))?;
-            eprintln!(
-                "vfio-user-nvgpu: leandro_kvm: {name}: region {index} {offset:#x}, {size:#x} bytes, offered as an ioregionfd; a client that does not bind it keeps trapping ({}=1)",
-                lkvm::ENV
-            );
-            anyhow::Ok(w)
-        };
-        if let Some(p) = intr_page.as_ref().filter(|_| !local_irq) {
-            let page = vfio_user_nvgpu::intr_page::PAGE;
-            let w = lkvm::Window::open("interrupt tree", page);
-            tree_window = Some(offer("interrupt tree", VFIO_PCI_BAR0_REGION_INDEX, p.tree_base(), false, w)?);
-        }
-        if a.boot_model && bar2_region.is_none() {
-            let size = region_size(&a.board_data, 3);
-            let w = offer("BAR2", 3, 0, true, lkvm::Window::open("BAR2", size))?;
-            device.set_bar2_window(w.clone());
-            bar2_window = Some(w);
-        }
-        let page_at = vfio_user_nvgpu::bar2area::DEFAULT_TRAP;
-        let trapped = bar2_region.is_some() && bar2_config.as_ref().is_some_and(|c| c.traps == [page_at]);
-        if let (true, Some(wake), Some(c)) = (trapped, &flush_wake, device.bar2_flush_clock()) {
-            let wake = wake.try_clone().context("flush wake eventfd")?;
-            let page = vfio_user_nvgpu::intr_page::PAGE;
-            let w = offer("BAR2 flush page", 3, page_at, true, lkvm::Window::open_loads("BAR2 flush page", page, wake))?;
-            c.count_loads_of(w.clone());
-            device.serve_flush_through(page_at, w.clone());
-            flush_window = Some(w);
-        }
-        // With the head's eventfd, or a host that drives the GSP, these registers stay trapped.
-        if let Some(head) = device.gsp_queue_head().filter(|_| rpc_head.is_none() && gsp_page.is_none()) {
-            let size = vfio_user_nvgpu::intr_page::PAGE;
-            let page = head & !(size - 1);
-            let w = offer("GSP queues", VFIO_PCI_BAR0_REGION_INDEX, page, true, lkvm::Window::open_closed("GSP queues", size))?;
-            device.set_gsp_window(page, w.clone());
-            gsp_window = Some(w);
-        }
-    }
     let routes = Routes {
-        tree_window: tree_window.clone(),
-        bar2_window: bar2_window.clone(),
-        gsp_window: gsp_window.clone(),
         terminal_fault: Some(device.terminal_fault_handle()),
         intr_page: intr_page.clone(),
         rearm: intr_page.as_ref().and_then(|_| {
@@ -2056,16 +2018,9 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         None
     };
 
-    let kvm_flush = flush_window.as_ref().and_then(|_| {
-        device.lock().unwrap_or_else(PoisonError::into_inner).bar2_flush_clock()
-    });
     let early_on = vfio_user_nvgpu::early::requested().map_err(anyhow::Error::msg)?;
     let early_slots = doorbell_tokens.filter(|_| early_on).unwrap_or(0);
     let mut page_hook: Option<Box<dyn vfio_user_nvgpu::poll::Hook>> = page_hook.map(|h| {
-        let h = match &kvm_flush {
-            Some(f) => h.with_flush(f.clone()),
-            None => h,
-        };
         let h = match &inv {
             Some(i) => {
                 let d = device.clone();
@@ -2238,7 +2193,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         .unwrap_or_else(PoisonError::into_inner)
         .bar2_flush_clock();
     if let Some(c) = flush_clock {
-        if let (Some(w), true) = (flush_wake, inv.is_some()) {
+        if let Some(w) = flush_wake {
             c.announce_to(w);
         }
         let d = device.clone();
@@ -2323,42 +2278,6 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             }
         })
     }).transpose().context("spawn the page fault thread")?;
-    let tree_writes = tree_window.clone().zip(intr_page.clone()).map(|(w, p)| {
-        let stop = soak_stop.clone();
-        std::thread::Builder::new().name("lkvm-tree".into()).spawn(move || {
-            // The guest acknowledges with several stores in a row, a few microseconds apart.
-            w.serve(std::time::Duration::from_micros(100), &stop, || {
-                vfio_user_nvgpu::device::take_tree_writes(&w, &p, true)
-            });
-        })
-    }).transpose().context("spawn the interrupt tree's window")?;
-    let bar2_writes = bar2_window.clone().map(|w| {
-        let d = device.clone();
-        let stop = soak_stop.clone();
-        std::thread::Builder::new().name("lkvm-bar2".into()).spawn(move || {
-            w.serve(std::time::Duration::ZERO, &stop, || {
-                if !w.pending() {
-                    return 0;
-                }
-                // Writes come in runs; the device's own work takes them earlier.
-                std::thread::sleep(std::time::Duration::from_micros(100));
-                drop(vfio_user_nvgpu::dlock::lock(&d, "BAR2 writes KVM took"));
-                1
-            });
-        })
-    }).transpose().context("spawn the BAR2 window")?;
-    let gsp_writes = gsp_window.clone().map(|w| {
-        let d = device.clone();
-        let stop = soak_stop.clone();
-        std::thread::Builder::new().name("lkvm-gsp".into()).spawn(move || {
-            let _ = vfio_user_nvgpu::poll::wake_promptly(std::time::Duration::from_micros(100));
-            // The driver waits for the answer to most messages and sends the next soon after.
-            w.serve(std::time::Duration::from_micros(60), &stop, || match w.pending() {
-                true => vfio_user_nvgpu::dlock::lock(&d, "GSP queue writes KVM took").take_gsp_writes(true),
-                false => 0,
-            });
-        })
-    }).transpose().context("spawn the GSP queues' window")?;
     // Private USERD needs progress even before display initialization or in a headless
     // guest. The host sees guest submissions only after the shadow mapping barrier.
     let userd_poll = if std::env::var("CARAXES_SHADOW_USERD").as_deref() == Ok("1") {
@@ -2547,16 +2466,6 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     soak_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = ce_slices.join();
     let _ = device_ctl.join();
-    if let Some(w) = &flush_window {
-        eprintln!("vfio-user-nvgpu: {}", w.summary());
-    }
-    for (w, t) in [(tree_window, tree_writes), (bar2_window, bar2_writes), (gsp_window, gsp_writes)] {
-        if let (Some(w), Some(t)) = (w, t) {
-            w.wake();
-            let _ = t.join();
-            eprintln!("vfio-user-nvgpu: {}", w.summary());
-        }
-    }
     if let Some(t) = userd_poll {
         let _ = t.join();
     }
@@ -2813,18 +2722,16 @@ mod vfio_idle_poll_tests {
     }
 
     #[test]
-    fn bar_shmem_is_explicit_and_bounded() {
+    fn bar_shmem_is_on_and_bounded() {
         let hybrid = IdlePollMode::Hybrid(std::time::Duration::from_micros(70));
-        for off in [None, Some("0")] {
-            for mode in [IdlePollMode::Off, hybrid, IdlePollMode::Spin] {
-                assert_eq!(parse_bar_shmem(off, mode).unwrap(), None);
-            }
+        for mode in [IdlePollMode::Off, hybrid, IdlePollMode::Spin] {
+            assert_eq!(parse_bar_shmem(Some("0"), mode).unwrap(), None);
         }
-        assert_eq!(parse_bar_shmem(Some("1"), IdlePollMode::Off).unwrap(), Some(BAR_SHMEM_SPIN));
-        assert_eq!(
-            parse_bar_shmem(Some("1"), hybrid).unwrap(),
-            Some(std::time::Duration::from_micros(70))
-        );
+        for on in [None, Some("1")] {
+            assert_eq!(parse_bar_shmem(on, IdlePollMode::Off).unwrap(), Some(BAR_SHMEM_SPIN));
+            assert_eq!(parse_bar_shmem(on, hybrid).unwrap(), Some(std::time::Duration::from_micros(70)));
+        }
+        assert_eq!(parse_bar_shmem(None, IdlePollMode::Spin).unwrap(), None);
         assert!(parse_bar_shmem(Some("1"), IdlePollMode::Spin).is_err());
         for bad in ["", "on", "true", "2", " 1", "1 "] {
             assert!(parse_bar_shmem(Some(bad), IdlePollMode::Off).is_err());

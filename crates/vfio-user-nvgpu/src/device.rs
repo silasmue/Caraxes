@@ -65,10 +65,6 @@ pub struct DmaMapping {
 
 pub struct Device {
     host_control: Option<crate::host_control::Service>,
-    /// The guest's BAR2 writes KVM takes (lkvm.rs).
-    bar2_window: Option<Arc<crate::lkvm::Window>>,
-    /// The page of the GSP queues' registers in BAR0 and the writes there that KVM takes.
-    gsp_window: Option<(u64, Arc<crate::lkvm::Window>)>,
     cfg: ConfigSpace,
     /// The configuration space as the device came up, for a new client ([`Device::client_gone`]).
     cfg_reset: ConfigSpace,
@@ -149,9 +145,9 @@ pub fn msi_rearm_ioeventfd_requested() -> bool {
 /// The switch for the command-queue head ioeventfd (docs/caraxes/gsp-transport-615.md §11).
 pub const RPC_IOEVENTFD_ENV: &str = "CARAXES_RPC_IOEVENTFD";
 
-/// Whether `CARAXES_RPC_IOEVENTFD=1` is set.
-pub fn rpc_ioeventfd_requested() -> bool {
-    std::env::var(RPC_IOEVENTFD_ENV).is_ok_and(|v| v.trim() == "1")
+/// `CARAXES_RPC_IOEVENTFD`; `None`: unset, on where the device can.
+pub fn rpc_ioeventfd_requested() -> Result<Option<bool>, String> {
+    crate::settings::switch(RPC_IOEVENTFD_ENV)
 }
 
 /// The command-queue head sub-region at BAR0 `offset` (`NV_PGSP_QUEUE_HEAD(0)`): 4
@@ -325,7 +321,6 @@ pub fn spawn_token_reader_hooked(
             let routed_rearm = match (rearm_at, routes.intr_page.as_ref()) {
                 (Some((i, _)), Some(p)) => {
                     rings.iter().find(|r| r.0 == i).map(|r| {
-                        routes.catch_up();
                         p.note_routed();
                         p.rearm_count(r.1);
                         i
@@ -465,32 +460,9 @@ pub struct Routes {
     /// read-only) is applied under the page's own lock, as the reactor applies a store to
     /// the mapping.
     pub fe_page: Option<Arc<crate::display::fe_page::FePage>>,
-    /// The stores to the interrupt tree that KVM takes (lkvm.rs).
-    pub tree_window: Option<Arc<crate::lkvm::Window>>,
-    /// The BAR2 writes KVM takes; the device lock's holder applies them.
-    pub bar2_window: Option<Arc<crate::lkvm::Window>>,
-    /// The writes to the GSP queues' registers that KVM takes.
-    pub gsp_window: Option<Arc<crate::lkvm::Window>>,
-}
-
-/// Apply the stores to the interrupt tree waiting in `w`, each as its trapped write.
-pub fn take_tree_writes(w: &crate::lkvm::Window, p: &crate::intr_page::IntrPage, own: bool) -> usize {
-    w.drain(crate::lkvm::RING as usize, own, |offset, data| {
-        p.note_routed();
-        p.write(p.tree_base() + offset, data);
-    })
 }
 
 impl Routes {
-    /// The guest made the stores KVM took before the access served now.
-    fn catch_up(&self) {
-        if let (Some(w), Some(p)) = (&self.tree_window, &self.intr_page) {
-            if w.pending() {
-                take_tree_writes(w, p, false);
-            }
-        }
-    }
-
     /// Whether a write is the MSI re-arm: at its BAR0 offset, or at [`NV_XVE_CYA_2`] of the
     /// config region, where it arrives when the VMM answers the `NV_PCFG` mirror from
     /// configuration space (Cloud Hypervisor since v55.0).
@@ -517,7 +489,6 @@ impl Routes {
 
     /// Serve a trapped write without the device mutex; false when it is not routed.
     pub fn write(&self, region: u32, offset: u64, data: &[u8]) -> bool {
-        self.catch_up();
         if let Some(p) = self.fe_page_for(region, offset, data.len()) {
             if p.exact_readonly() {
                 return self.display.as_ref().is_some_and(|route| {
@@ -567,7 +538,6 @@ impl Routes {
 
     /// Serve a trapped read without the device mutex; false when it is not routed.
     pub fn read(&self, region: u32, offset: u64, data: &mut [u8]) -> bool {
-        self.catch_up();
         if let Some(p) = self.fe_page_for(region, offset, data.len()) {
             let read = |data: &mut [u8]| {
                 p.stats.routed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -675,19 +645,6 @@ impl SharedDevice {
         let mut d = crate::dlock::lock(&self.device, label);
         d.ring_posted(&self.gate, true);
         d
-    }
-
-    /// Whether BAR2 writes KVM took are not applied yet.
-    fn bar2_writes_wait(&self) -> bool {
-        self.routes.bar2_window.as_ref().is_some_and(|w| w.pending())
-    }
-
-    /// The guest made the writes to the GSP queues' registers that KVM took before the access
-    /// served now.
-    fn gsp_writes_first(&self) {
-        if self.routes.gsp_window.as_ref().is_some_and(|w| w.pending()) {
-            self.lock("GSP queue writes before an access").take_gsp_writes(false);
-        }
     }
 
     /// A trapped write of the usermode doorbell, posted.
@@ -825,7 +782,6 @@ impl ServerBackend for SharedDevice {
     fn region_read(&mut self, region: u32, offset: u64, data: &mut [u8]) -> std::io::Result<()> {
         self.require_live()?;
         self.reject_remote_access(region, offset, data.len(), false)?;
-        self.gsp_writes_first();
         let t0 = crate::profile::on().then(std::time::Instant::now);
         if self.routes.read(region, offset, data) {
             if let Some(t0) = t0 {
@@ -839,10 +795,7 @@ impl ServerBackend for SharedDevice {
         // suffice, take the lock below.
         if region == VFIO_PCI_BAR0_REGION_INDEX || region == 3 {
             let t0 = std::time::Instant::now();
-            // A read of BAR2 flushes the writes before it: with some in the ring, the lock.
-            if !(region == 3 && self.bar2_writes_wait())
-                && self.fast_reads().try_read(region, offset, data)
-            {
+            if self.fast_reads().try_read(region, offset, data) {
                 if crate::profile::on() {
                     let name = self.fast_reads().name_of(region, offset);
                     crate::profile::access(region, false, offset, name, t0);
@@ -867,19 +820,17 @@ impl ServerBackend for SharedDevice {
     fn region_write(&mut self, region: u32, offset: u64, data: &[u8]) -> std::io::Result<()> {
         self.require_live()?;
         self.reject_remote_access(region, offset, data.len(), true)?;
-        self.gsp_writes_first();
         if self.post_doorbell(region, offset, data) {
             return Ok(());
         }
         // A display channel's PUT (its USERD page) that the routes serve without the device
         // lock: a flip's semaphore acquire may wait for work a posted doorbell starts, so
         // the posted doorbells are rung first (`lock` rings them), as for every other access.
-        // The display's instance memory may be among the BAR2 writes KVM took.
         if region == VFIO_PCI_BAR0_REGION_INDEX
-            && (self.gate.has_posted() || self.bar2_writes_wait())
+            && self.gate.has_posted()
             && crate::display::USERD_RANGE.contains(&offset)
         {
-            drop(self.lock("display PUT after posted writes"));
+            drop(self.lock("display PUT after posted doorbells"));
         }
         let t0 = crate::profile::on().then(std::time::Instant::now);
         if self.routes.write(region, offset, data) {
@@ -1149,8 +1100,6 @@ impl Device {
         if let Some(boot) = bar0.boot() { boot.prepare_rusd_memory(&mut mem); }
         Device {
             host_control: bar0.boot().and_then(|b| b.host_control()),
-            bar2_window: None,
-            gsp_window: None,
             cfg_reset: cfg.clone(),
             cfg,
             bar0,
@@ -1376,9 +1325,7 @@ impl Device {
     }
 
     pub fn early_page(&self) -> Option<crate::early::Page> {
-        let mut page = self.bar0.boot()?.early_page()?;
-        page.bar2 = self.bar2_window.clone();
-        Some(page)
+        self.bar0.boot()?.early_page()
     }
 
     /// Whether the card still has entries of slot `slot`'s channel to fetch.
@@ -2420,74 +2367,6 @@ impl Device {
         }
     }
 
-    /// KVM answers the guest's reads of the BAR2 flush page through `w` (lkvm.rs).
-    pub fn serve_flush_through(&self, bar2_page: u64, w: Arc<crate::lkvm::Window>) {
-        if let Some(b) = self.bar0.boot() {
-            b.fast().serve_flush_through(bar2_page, w);
-        }
-    }
-
-    /// The guest's BAR2 writes go through `w` (lkvm.rs), a window on all of the region.
-    pub fn set_bar2_window(&mut self, w: Arc<crate::lkvm::Window>) {
-        self.bar2_window = Some(w);
-    }
-
-    /// The BAR0 offset of the boot model's command queue head.
-    pub fn gsp_queue_head(&mut self) -> Option<u64> {
-        self.bar0.boot_mut().and_then(|b| b.cmd_head_register())
-    }
-
-    /// The guest's writes to the GSP queues' registers go through `w` (lkvm.rs), a window on the
-    /// page at BAR0 `page`.
-    pub fn set_gsp_window(&mut self, page: u64, w: Arc<crate::lkvm::Window>) {
-        if let Some(b) = self.bar0.boot_mut() {
-            b.set_gsp_window(w.clone());
-            self.gsp_window = Some((page, w));
-        }
-    }
-
-    /// Apply the writes to the GSP queues' registers KVM took, in the guest's order, each as its
-    /// trapped write: a command is served here. `own`: the window's own thread asks.
-    pub fn take_gsp_writes(&mut self, own: bool) -> usize {
-        let Some((page, w)) = self.gsp_window.as_ref().filter(|(_, w)| w.pending()).cloned() else {
-            return 0;
-        };
-        if own {
-            self.ring_posted_first();
-        }
-        w.drain(crate::lkvm::RING as usize, own, |offset, data| {
-            // A session that ended refuses it, as it does a trapped one.
-            let _ = self.region_write(VFIO_PCI_BAR0_REGION_INDEX, page + offset, data);
-        })
-    }
-
-    /// Apply the BAR2 writes KVM took, in the guest's order, each as its trapped write. They
-    /// are posted, as on PCIe: whoever takes the device lock applies them before its own work
-    /// ([`crate::dlock::Locked`]), so nothing the device does for the guest passes one.
-    fn take_bar2_writes(&mut self) {
-        let Some(w) = self.bar2_window.as_ref().filter(|w| w.pending()).cloned() else {
-            return;
-        };
-        let live = !self.terminal_fault.load(Ordering::Acquire) && self.reset_error.is_none();
-        let t0 = std::time::Instant::now();
-        if live {
-            self.apply_registrations();
-        }
-        let n = w.drain(crate::lkvm::RING as usize, true, |offset, data| {
-            if let Some(boot) = self.bar0.boot_mut().filter(|_| live) {
-                let t = boot.bar_access(&self.mem, 3, offset, &mut data.to_vec(), true);
-                self.trace.access(Dir::Write, 3, offset, data, Some(&t));
-            }
-        });
-        crate::profile::record(
-            crate::profile::Key::Window("BAR2 writes KVM took: one go"),
-            t0.elapsed(),
-            n as u64,
-            None,
-            "",
-        );
-    }
-
     /// A guest access that did not trap (an eventfd, a shared page's reactor) rings the
     /// posted doorbells first, as a trapped access does, so it does not pass a doorbell the
     /// guest wrote before it (execution.md §9.9).
@@ -2826,12 +2705,6 @@ impl Device {
 
     pub fn dma_mappings(&self) -> &[DmaMapping] {
         &self.dma
-    }
-}
-
-impl crate::dlock::Locked for Device {
-    fn locked(&mut self) {
-        self.take_bar2_writes();
     }
 }
 
@@ -4423,110 +4296,6 @@ mod tests {
         assert!(!routes.write(1, tree, &0u32.to_le_bytes()), "BAR0 only");
         drop(held);
         assert!(page.summary().contains("served without the device mutex"));
-    }
-
-    /// Stores to the interrupt tree that KVM took (lkvm.rs) are applied before a later access
-    /// that came through the VMM, whichever it is.
-    #[test]
-    fn tree_stores_kvm_took_come_before_a_trapped_access() {
-        use crate::lkvm::tests::{put, window};
-        let tree = 0x00B8_1000;
-        let page = crate::intr_page::IntrPage::create(
-            16 << 20,
-            tree,
-            crate::fixture::rtx2070().chip.data().identity,
-            crate::intr::IntrShared::new(),
-            crate::intr_page::Config::default(),
-        )
-        .unwrap();
-        let w = Arc::new(window(crate::intr_page::PAGE));
-        let routes = Routes {
-            intr_page: Some(page.clone()),
-            tree_window: Some(w.clone()),
-            ..Routes::default()
-        };
-        let enables = || {
-            let mut b = [0u8; 4];
-            assert!(!w.pending() && routes.read(0, tree + 0x400, &mut b));
-            u32::from_le_bytes(b)
-        };
-        assert!(put(&w, 0x200, &0x10u32.to_le_bytes()));
-        assert!(!routes.read(0, 0x10_0000, &mut [0; 4]), "the device's register");
-        assert_eq!(enables(), 0x10);
-        // LEAF_EN_SET then LEAF_EN_CLEAR of one bit: in the guest's order.
-        assert!(put(&w, 0x200, &0x20u32.to_le_bytes()) && put(&w, 0x400, &0x30u32.to_le_bytes()));
-        assert!(routes.write(0, tree + 0x200, &1u32.to_le_bytes()));
-        assert_eq!(enables(), 1);
-        // The window's own thread.
-        assert!(put(&w, 0x400, &1u32.to_le_bytes()));
-        assert_eq!(take_tree_writes(&w, &page, true), 1);
-        assert_eq!(enables(), 0);
-    }
-
-    /// Whoever takes the device lock finds the BAR2 writes KVM took applied, in order; a dead
-    /// session drops them, so that the ring does not fill.
-    #[test]
-    fn the_device_lock_applies_the_bar2_writes_kvm_took() {
-        use crate::lkvm::tests::{put, window};
-        let f = crate::fixture::rtx2070();
-        let boot = crate::boot::BootModel::new(
-            f.chip,
-            crate::fb::FbLayout::plain(4 << 30),
-            f.identity(4 << 30),
-        );
-        let mut device = Device::new(
-            rtx2070_device().cfg.clone(),
-            Bar0::new(f.chip, Vec::new(), None).with_boot_model(boot),
-            Trace::new(None).unwrap(),
-        );
-        let w = Arc::new(window(32 << 20));
-        device.set_bar2_window(w.clone());
-        let device = Mutex::new(device);
-        for i in 0..3u32 {
-            assert!(put(&w, 0x100_0000 + 4 * i, &i.to_le_bytes()));
-        }
-        let d = crate::dlock::lock(&device, "test: BAR2");
-        assert!(!w.pending());
-        assert_eq!(d.trace.writes(3), 3);
-        d.terminal_fault.store(true, Ordering::Release);
-        drop(d);
-        assert!(put(&w, 0, &[1]));
-        let d = crate::dlock::lock(&device, "test: BAR2");
-        assert_eq!((w.pending(), d.trace.writes(3)), (false, 3));
-    }
-
-    /// A write to the GSP queues' registers that KVM took reaches the model before an access
-    /// that came through the VMM, whichever it is.
-    #[test]
-    fn gsp_writes_kvm_took_come_before_a_trapped_access() {
-        use crate::lkvm::tests::{put, window};
-        let f = crate::fixture::rtx2070();
-        let boot = crate::boot::BootModel::new(f.chip, crate::fb::FbLayout::plain(4 << 30), f.identity(4 << 30));
-        let mut device = Device::new(
-            rtx2070_device().cfg.clone(),
-            Bar0::new(f.chip, Vec::new(), None).with_boot_model(boot),
-            Trace::new(None).unwrap(),
-        );
-        assert_eq!(device.gsp_queue_head(), Some(0x11_0C00));
-        let w = Arc::new(window(0x1000));
-        device.set_gsp_window(0x11_0000, w.clone());
-        let device = Arc::new(Mutex::new(device));
-        let routes = Routes { gsp_window: Some(w.clone()), ..Routes::default() };
-        let mut shared = SharedDevice::with_gate(device.clone(), routes, Arc::default());
-        let writes = || device.lock().unwrap().trace.writes(0);
-        for v in 1..3u32 {
-            assert!(put(&w, 0xC00, &v.to_le_bytes()));
-        }
-        // PMC_BOOT_0.
-        shared.region_read(0, 0, &mut [0; 4]).unwrap();
-        assert_eq!((w.pending(), writes()), (false, 2));
-        assert!(put(&w, 0xC84, &1u32.to_le_bytes()));
-        shared.region_write(0, 0x11_0040, &[0; 4]).unwrap();
-        assert_eq!((w.pending(), writes()), (false, 4));
-        // The window's own thread.
-        assert!(put(&w, 0xC84, &2u32.to_le_bytes()));
-        assert_eq!(device.lock().unwrap().take_gsp_writes(true), 1);
-        assert_eq!((w.pending(), writes()), (false, 5));
     }
 
     /// Exact-mode re-arm eventfds account every coalesced guest write for the Windows

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! `CARAXES_GSP_PAGE=1`: the GSP falcon's first BAR0 page (0x110000) as memory the guest only
+//! `CARAXES_GSP_PAGE` (on unless 0): the GSP falcon's first BAR0 page (0x110000) as memory the guest only
 //! reads.
 //!
 //! For every message to the GSP a 615 driver stores two registers of this page (`QUEUE_HEAD`,
@@ -51,14 +51,9 @@ pub struct GspPage {
     pub full: AtomicU64,
 }
 
-/// `CARAXES_GSP_PAGE`: off unless 1.
-pub fn requested() -> Result<bool, String> {
-    match std::env::var(GSP_PAGE_ENV) {
-        Err(std::env::VarError::NotPresent) => Ok(false),
-        Ok(v) if v == "0" => Ok(false),
-        Ok(v) if v == "1" => Ok(true),
-        other => Err(format!("{GSP_PAGE_ENV}={other:?}: expected 0 or 1")),
-    }
+/// `CARAXES_GSP_PAGE`; `None`: unset, on where the device can.
+pub fn requested() -> Result<Option<bool>, String> {
+    crate::settings::switch(GSP_PAGE_ENV)
 }
 
 /// Whether `rel` is a data port of the falcon.

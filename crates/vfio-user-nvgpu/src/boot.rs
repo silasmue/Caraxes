@@ -242,8 +242,6 @@ pub struct BootModel {
     /// count itself (at the queue link, and before a trapped access of the GSP page), and
     /// what came through it.
     rpc_eventfd: Option<std::fs::File>,
-    /// The page of the queues' registers in KVM ([`crate::msgq::v2::QueueWindow`]).
-    gsp_window: Option<Arc<crate::lkvm::Window>>,
     /// The GSP falcon's page the guest reads (gsppage.rs).
     gsp_page: Option<Arc<crate::gsppage::GspPage>>,
     pub rpc_eventfd_stats: RpcEventfdStats,
@@ -379,7 +377,6 @@ impl BootModel {
             auto_guest: crate::ver::pinned().is_none(),
             cpu_cmd_head: 0,
             rpc_eventfd: None,
-            gsp_window: None,
             gsp_page: None,
             rpc_eventfd_stats: RpcEventfdStats::default(),
             fast,
@@ -1736,7 +1733,6 @@ impl BootModel {
             page: self.ctrl.mirror.as_ref()?.doorbell_page()?,
             flush: self.fb.bar2_area().and_then(|a| a.deferred_flush()),
             posted: self.ctrl.mirror.as_ref()?.ring_gate(),
-            bar2: None,
         })
     }
 
@@ -1869,7 +1865,6 @@ impl BootModel {
         fresh.transport = self.transport;
         fresh.auto_guest = self.auto_guest;
         fresh.rpc_eventfd = self.rpc_eventfd.take();
-        fresh.gsp_window = self.gsp_window.take();
         fresh.gsp_page = self.gsp_page.take();
         fresh.rpc_eventfd_stats = self.rpc_eventfd_stats;
         // The reads without the lock keep their state object (the server found it once);
@@ -4183,19 +4178,20 @@ impl BootModel {
         Ok(self)
     }
 
-    /// KVM serves the queues' registers through `w`, a window on their page, while the queues are
-    /// linked.
-    pub fn set_gsp_window(&mut self, w: Arc<crate::lkvm::Window>) {
-        self.gsp_window = Some(w);
-    }
-
     /// The guest reads the GSP falcon's registers from `page` (gsppage.rs).
     pub fn set_gsp_page(&mut self, page: Arc<crate::gsppage::GspPage>) {
         self.gsp_page = Some(page);
     }
 
-    pub fn gsp_heartbeats(&self) -> Option<[u64; 2]> {
-        self.fw.heartbeats()
+    /// The BAR0 page of the queues' registers, if the guest may read it from memory: not with the
+    /// GSP's heartbeat in it, which counts without a store.
+    pub fn gsp_page_base(&self) -> Result<u64, String> {
+        let page = |r: u64| r & !(crate::intr_page::PAGE - 1);
+        let base = page(self.fw.queue_registers().ok_or("no queue registers")?.cmd_head);
+        if self.fw.heartbeats().is_some_and(|h| h.iter().any(|&r| page(r) == base)) {
+            return Err("this chip's GSP counts its heartbeat in the page, a store shows none".into());
+        }
+        Ok(base)
     }
 
     /// Whether the firmware model answers `off`: a store there can move the GSP's falcon.
@@ -4536,19 +4532,6 @@ impl BootModel {
             let qm = QueueMemory::new(mem, &pages);
             QueueStateV2::link(&qm, &args, self.cpu_cmd_head)?
         };
-        if let (Some(w), Some(r)) = (self.gsp_window.as_ref().filter(|_| self.host_control.is_none()), self.fw.queue_registers()) {
-            let debuginfo = (r.cmd_head & !0xFFF) | crate::falcon::DEBUGINFO;
-            let value = self.fw.read32(debuginfo).unwrap_or(0);
-            let at = |register: u64| register & 0xFFF;
-            // The end of a link before closes the window.
-            self.queues = None;
-            q.window = Some(crate::msgq::v2::QueueWindow::open(
-                w.clone(),
-                at(r.msg_head),
-                (at(debuginfo), value),
-                [at(r.cmd_head), at(r.msg_tail)],
-            ));
-        }
         notes.push(format!(
             "queues linked (v2): cmd {:?}; status header written (size {:#x}, {} slots); pointers in QUEUE_HEAD/TAIL(0), MSGQ_HEAD/TAIL(0); no GSP_INIT_DONE",
             q.cmd, q.stat.size, q.stat.msg_count
@@ -5384,11 +5367,6 @@ pub(crate) mod tests {
             .with_transport(GspTransport::MsgqV2);
         let (cmd_head, cmd_tail, msg_head, msg_tail) =
             (0x0011_0C00u64, 0x0011_0C04u64, 0x0011_0C80u64, 0x0011_0C84u64);
-        // The same registers in KVM, while the queues are linked.
-        let w = Arc::new(crate::lkvm::tests::window(0x1000));
-        b.set_gsp_window(w.clone());
-        let in_kvm = || [falcon::DEBUGINFO, 0xC04, 0xC80].map(|r| crate::lkvm::tests::load(&w, r as usize / 4));
-        assert_eq!(in_kvm(), [None; 3]);
         // msgqTxCreate before the boot (msgq.c:175-177): no link, no reply.
         let notes = b.write32(cmd_head, 0, &mem).unwrap();
         assert!(notes.iter().any(|n| n.contains("not linked yet")), "{notes:?}");
@@ -5403,8 +5381,6 @@ pub(crate) mod tests {
             "0200000000000400001000003f00000000100000000000000000000000000000"
         );
         assert_eq!((b.read32(cmd_tail), b.read32(msg_head)), (Some(0), Some(0)));
-        let debuginfo = b.read32(0x0011_0000 + falcon::DEBUGINFO).or(Some(0));
-        assert_eq!(in_kvm(), [debuginfo, None, Some(0)]);
 
         // The guest links its status queue, queues GSP_INIT and rings.
         let slot0 = std::fs::read(
@@ -5426,7 +5402,6 @@ pub(crate) mod tests {
         assert_eq!(b.ctrl.bar_offsets, [0xe600_0000, 0x3fff_e000_0000, 0x3fff_fc00_0000, 0]);
         // QUEUE_TAIL: one element consumed; MSGQ_HEAD: one element published.
         assert_eq!((b.read32(cmd_tail), b.read32(msg_head)), (Some(1), Some(1)));
-        assert_eq!(in_kvm(), [debuginfo, None, Some(1)]);
         // The CPU's view of the response (message_queue_cpu.c:634-822, gpu.c:7887-7893).
         let mut el = vec![0u8; 0x1000];
         assert!(mem.read(0x88a0_0000 + 0x42000, &mut el));
@@ -5444,7 +5419,6 @@ pub(crate) mod tests {
         let notes = b.write32(cmd_head, 0, &mem).unwrap();
         assert!(notes.iter().any(|n| n.contains("link dropped")), "{notes:?}");
         assert_eq!(b.read32(msg_head), Some(0), "the falcon register again");
-        assert_eq!(in_kvm(), [None; 3]);
         b.reset();
         assert_eq!(b.transport(), GspTransport::MsgqV2, "a reset keeps the transport");
         let _ = std::fs::remove_file(&path);

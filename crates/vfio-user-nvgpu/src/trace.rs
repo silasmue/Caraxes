@@ -236,12 +236,6 @@ impl Trace {
         self.out.is_some() && self.accesses.wants(region, offset)
     }
 
-    /// How many writes of `region` there were.
-    #[cfg(test)]
-    pub(crate) fn writes(&self, region: usize) -> u64 {
-        self.writes[region]
-    }
-
     pub fn access(&mut self, dir: Dir, region: u32, offset: u64, data: &[u8], note: Option<&str>) {
         let r = region as usize;
         if r < 9 {

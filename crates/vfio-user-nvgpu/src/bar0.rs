@@ -309,8 +309,8 @@ impl Bar0 {
     /// The guest reads the GSP falcon's page from `page` (gsppage.rs).
     pub fn with_gsp_page(mut self, page: std::sync::Arc<crate::gsppage::GspPage>) -> Result<Self, String> {
         let boot = self.boot.as_mut().ok_or("the GSP page needs the boot model")?;
-        if boot.gsp_heartbeats().is_some_and(|h| h.iter().any(|&r| page.covers(r))) {
-            return Err("this chip's GSP counts its heartbeat in the page, a store shows none".into());
+        if boot.gsp_page_base()? != page.area().0 {
+            return Err("not the page of the queues' registers".into());
         }
         boot.set_gsp_page(page.clone());
         self.gsp_page = Some(page);

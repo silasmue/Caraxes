@@ -102,8 +102,6 @@ pub struct Page {
     /// The guest's flush read marks a BAR2 sync owed without the lock (fastread.rs).
     pub flush: Option<std::sync::Arc<crate::bar2area::DeferredFlush>>,
     pub posted: std::sync::Arc<crate::ringgate::RingGate>,
-    /// BAR2 writes KVM took and nobody applied yet (lkvm.rs).
-    pub bar2: Option<std::sync::Arc<crate::lkvm::Window>>,
 }
 
 // SAFETY: the mapping is one device page in this process; a store to it is valid from every
@@ -113,9 +111,7 @@ unsafe impl Send for Page {}
 impl Page {
     /// Nothing arrived since that a doorbell must not pass.
     pub fn clear(&self) -> bool {
-        !self.flush.as_ref().is_some_and(|f| f.told())
-            && !self.posted.has_posted()
-            && !self.bar2.as_ref().is_some_and(|w| w.pending())
+        !self.flush.as_ref().is_some_and(|f| f.told()) && !self.posted.has_posted()
     }
 
     /// Whether the mapping is still there (a device reset frees it).

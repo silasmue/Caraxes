@@ -46,10 +46,10 @@ pub type PageBuf = [u64; WORDS];
 pub const ENV: &str = "CARAXES_BAR2_MEMFD";
 /// How long an owed flush may wait for a hand-over before the flush clock settles it.
 pub const DEFER_BOUND: Duration = Duration::from_millis(1);
-/// `memory`: the flush page is memory as well, no longer trapped (docs/caraxes/intr-page.md
-/// §12.1); `trap` (the default) keeps it trapped. With it no flush read marks a sync owed,
-/// so the owed flush stands from every sync on ([`DeferredFlush::standing`]): the
-/// hand-overs and the flush clock settle it.
+/// `memory` (the default): the flush page is memory as well, not trapped
+/// (docs/caraxes/intr-page.md §12.1); `trap` keeps it trapped. With memory no flush read
+/// marks a sync owed, so the owed flush stands from every sync on
+/// ([`DeferredFlush::standing`]): the hand-overs and the flush clock settle it.
 pub const FLUSH_PAGE_ENV: &str = "CARAXES_BAR2_FLUSH_PAGE";
 /// The guest RM's BAR2 flush page: `pReadToFlush`, a persistent (top-down) BAR2 mapping
 /// made once at boot (kern_bus_gv100.c:85-87); BAR2 0xfea000 in every device trace of
@@ -87,7 +87,8 @@ pub fn config() -> Result<Option<Config>, String> {
     config_from(None, true, std::env::var(FLUSH_PAGE_ENV).ok().as_deref()).map(Some)
 }
 
-/// The settings from the variables' values (unset: `None`). Fail closed: the flush page as
+/// The settings from the variables' values (unset: `None`, the flush page as memory unless a trap
+/// list or the switched-off deferred flush forbids it). Fail closed: the flush page as
 /// memory refuses a trap list that still holds the flush page and a switched-off deferred
 /// flush (without the flush clock nothing would settle what the guest wrote through BAR2
 /// between hand-overs); with it the trap list defaults to none.
@@ -97,7 +98,8 @@ pub fn config_from(
     flush_page: Option<&str>,
 ) -> Result<Config, String> {
     let flush_page_memory = match flush_page.map(str::trim).unwrap_or("") {
-        "" | "trap" => false,
+        "" => traps.is_none() && defer_flush,
+        "trap" => false,
         "memory" => true,
         v => return Err(format!("{FLUSH_PAGE_ENV}={v:?}: trap or memory")),
     };
@@ -968,10 +970,6 @@ pub struct DeferredFlush {
     /// flush during a sync stays owed, since the sync may have compared its page before.
     marks: AtomicU64,
     covered: AtomicU64,
-    /// The window through which KVM answers flush reads (lkvm.rs) and how many of those a sync
-    /// covered.
-    window: std::sync::OnceLock<Arc<crate::lkvm::Window>>,
-    loads_covered: AtomicU64,
     /// The flush page is memory (`CARAXES_BAR2_FLUSH_PAGE=memory`): no read marks a sync
     /// owed, so one stands from every sync on and the clock settles it [`DEFER_BOUND`]
     /// after the last one.
@@ -984,13 +982,6 @@ pub struct DeferredFlush {
     announce: std::sync::OnceLock<std::fs::File>,
 }
 
-/// The flushes a sync covers ([`DeferredFlush::so_far`]).
-#[derive(Clone, Copy, Debug)]
-struct Covered {
-    marks: u64,
-    loads: u64,
-}
-
 impl DeferredFlush {
     fn now_ns(&self) -> u64 {
         self.epoch.get_or_init(Instant::now).elapsed().as_nanos() as u64
@@ -1001,22 +992,6 @@ impl DeferredFlush {
     /// follows some microseconds later is a store nobody else announces.
     pub fn announce_to(&self, wake: std::fs::File) {
         let _ = self.announce.set(wake);
-    }
-
-    /// KVM answers flush reads through `w` and counts them.
-    pub fn count_loads_of(&self, w: Arc<crate::lkvm::Window>) {
-        let _ = self.window.set(w);
-    }
-
-    fn loads(&self) -> u64 {
-        self.window.get().map_or(0, |w| w.loads())
-    }
-
-    /// The reactor was woken: if KVM answered flush reads, the clock hears of the owed sync.
-    pub fn note_loads(&self) {
-        if self.loads() != self.loads_covered.load(Ordering::Acquire) && self.clock_idle() {
-            self.mark_owed();
-        }
     }
 
     /// No mark is owed, so the clock does not run.
@@ -1057,7 +1032,6 @@ impl DeferredFlush {
     /// (`BootModel::bar2_doorbell_sync`), all else by the other hand-overs and the clock.
     pub fn told(&self) -> bool {
         self.marks.load(Ordering::Acquire) != self.covered.load(Ordering::Acquire)
-            || self.loads() != self.loads_covered.load(Ordering::Acquire)
     }
 
     /// The owed flush of the flush page as memory (`CARAXES_BAR2_FLUSH_PAGE=memory`,
@@ -1073,20 +1047,16 @@ impl DeferredFlush {
     }
 
     /// The flushes so far. Taken before a sync, it is what the sync covers.
-    fn so_far(&self) -> Covered {
-        Covered {
-            marks: self.marks.load(Ordering::Acquire),
-            loads: self.loads(),
-        }
+    fn so_far(&self) -> u64 {
+        self.marks.load(Ordering::Acquire)
     }
 
     /// A sync of `c` ran: what was flushed since is still owed, for another [`DEFER_BOUND`]
     /// (standing: owed again from now on). Returns whether something was owed.
-    fn clear(&self, c: Covered) -> bool {
+    fn clear(&self, marks: u64) -> bool {
         let was = self.pending();
         self.since_ns.store(self.now_ns(), Ordering::Release);
-        self.covered.store(c.marks, Ordering::Release);
-        self.loads_covered.store(c.loads, Ordering::Release);
+        self.covered.store(marks, Ordering::Release);
         was
     }
 
@@ -1386,7 +1356,7 @@ pub struct Bar2Area {
     /// The owed flush when flush reads defer ([`Config::defer_flush`]).
     defer: Option<Arc<DeferredFlush>>,
     /// What the sync that runs now covers ([`Self::flush_begins`]).
-    covers: Option<Covered>,
+    covers: Option<u64>,
     /// Reads that look like the RM's flush, and whether the guest used a trapped page for
     /// anything else ([`Self::note_trapped_access`]).
     flush_reads: u32,
@@ -2318,16 +2288,19 @@ mod flush_page_tests {
     /// on a trap list with the flush page or the deferred flush off.
     #[test]
     fn flush_page_as_memory_settings() {
-        let c = config_from(None, true, None).unwrap();
+        for v in [None, Some("memory")] {
+            let c = config_from(None, true, v).unwrap();
+            assert!(c.traps.is_empty() && c.flush_page_memory && c.defer_flush);
+        }
+        let c = config_from(None, true, Some("trap")).unwrap();
         assert_eq!(c.traps, vec![DEFAULT_TRAP]);
         assert!(!c.flush_page_memory && c.defer_flush);
-        let c = config_from(None, true, Some("memory")).unwrap();
-        assert!(c.traps.is_empty() && c.flush_page_memory);
+        assert!(!config_from(None, false, None).unwrap().flush_page_memory);
+        assert!(!config_from(Some("0x1000"), true, None).unwrap().flush_page_memory);
         assert!(config_from(None, false, Some("memory")).is_err());
         assert!(config_from(Some("0xfea000"), true, Some("memory")).is_err());
         assert!(config_from(Some("0x1000"), true, Some("memory")).is_ok());
         assert!(config_from(None, true, Some("maybe")).is_err());
-        assert!(!config_from(None, true, Some("trap")).unwrap().flush_page_memory);
     }
 
     /// Standing mode: owed from the start and again after every sync, the bound counting
@@ -2393,27 +2366,6 @@ mod tests {
         assert!(!d.pending());
         std::thread::sleep(3 * DEFER_BOUND);
         assert_eq!(settled.load(Ordering::SeqCst), 1, "nothing owed, nothing settled");
-    }
-
-    /// Flush reads KVM answers are owed from the read on, whether or not anyone was woken; a
-    /// wake tells the clock.
-    #[test]
-    fn a_flush_read_in_kvm_is_owed_like_a_trapped_one() {
-        use crate::lkvm::tests::{load, window};
-        let d = DeferredFlush::default();
-        let w = Arc::new(window(PAGE));
-        d.count_loads_of(w.clone());
-        d.note_loads();
-        assert!(!d.pending(), "no read yet");
-        w.show(&[0; PAGE as usize]);
-        load(&w, 0).unwrap();
-        assert!(d.pending());
-        d.note_loads();
-        assert!(d.due_in().unwrap() <= DEFER_BOUND);
-        let sync = d.so_far();
-        load(&w, 0).unwrap();
-        assert!(d.clear(sync) && d.pending(), "read while the sync ran");
-        assert!(d.clear(d.so_far()) && !d.pending());
     }
 
     #[test]

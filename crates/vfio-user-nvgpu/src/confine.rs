@@ -251,8 +251,6 @@ const CHECKED: &[(libc::c_long, u32, u32, u32)] = &[
     (libc::SYS_ioctl, 1, 0xFF00, (b'F' as u32) << 8),
     (libc::SYS_ioctl, 1, !0, libc::FIONBIO as u32),
     (libc::SYS_ioctl, 1, !0, libc::FIOCLEX as u32),
-    // A window of leandro_kvm taken off its VM (lkvm.rs).
-    (libc::SYS_ioctl, 1, !0, crate::lkvm::UNBIND as u32),
     // leandro_uvm, and the host's nvidia-uvm up to the registration of the GPU (uvmhost.rs); the
     // files open only with `LEA_UVM=1` (Landlock).
     (libc::SYS_ioctl, 1, crate::uvmhost::IOCTL_MASK, crate::uvmhost::IOCTL_VALUE),

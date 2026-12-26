@@ -86,8 +86,6 @@ pub struct FastReads {
     traced: AtomicU32,
     holds: Mutex<Vec<Hold>>,
     flush: Mutex<Option<FlushPage>>,
-    /// The window through which KVM answers the reads of a BAR2 page, and that page.
-    window: std::sync::OnceLock<(u64, Arc<crate::lkvm::Window>)>,
     flush_fb_page: AtomicU64,
     /// BAR0 offsets of PTIMER TIME_0, TIME_1 and the usermode TIME_0, TIME_1 (`NONE`: unset).
     time: [AtomicU64; 4],
@@ -105,7 +103,6 @@ impl Default for FastReads {
             pool_busy: AtomicBool::new(false),
             traced: AtomicU32::new(0),
             holds: Mutex::new(Vec::new()),
-            window: std::sync::OnceLock::new(),
             flush: Mutex::new(None),
             flush_fb_page: AtomicU64::new(NONE),
             time: [const { AtomicU64::new(NONE) }; 4],
@@ -262,16 +259,11 @@ impl FastReads {
 
     /// The flush page as a locked read found it (BAR2 page `bar2_page`, FB page `fb_page`).
     pub fn publish_flush(&self, bar2_page: u64, fb_page: u64, bytes: Vec<u8>, defer: Arc<DeferredFlush>) {
-        let mut flush = lock(&self.flush);
-        if let Some((_, w)) = self.window.get().filter(|(at, _)| *at == bar2_page) {
-            w.show(&bytes);
-        }
-        *flush = Some(FlushPage {
+        *lock(&self.flush) = Some(FlushPage {
             bar2_page,
             bytes: bytes.into_boxed_slice(),
             defer,
         });
-        drop(flush);
         self.flush_fb_page.store(fb_page, Ordering::Release);
         self.c.flush_published.fetch_add(1, Ordering::Relaxed);
     }
@@ -286,17 +278,7 @@ impl FastReads {
         if self.flush_fb_page.swap(NONE, Ordering::AcqRel) != NONE {
             self.c.flush_dropped.fetch_add(1, Ordering::Relaxed);
         }
-        let mut flush = lock(&self.flush);
-        if let Some((_, w)) = self.window.get() {
-            w.hide();
-        }
-        *flush = None;
-    }
-
-    /// KVM answers the reads of BAR2 page `bar2_page` through `w` (lkvm.rs) while the page's
-    /// copy is current.
-    pub fn serve_flush_through(&self, bar2_page: u64, w: Arc<crate::lkvm::Window>) {
-        let _ = self.window.set((bar2_page, w));
+        *lock(&self.flush) = None;
     }
 
     /// A device write to FB pages `first..=last` (fb.rs `FakeFb::note_write`): the flush
