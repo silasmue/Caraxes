@@ -1644,6 +1644,19 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     } else {
         None
     };
+    // The GSP falcon's page (gsppage.rs), where the queues' registers are.
+    let gsp_page = if vfio_user_nvgpu::gsppage::requested().map_err(anyhow::Error::msg)? {
+        let env = vfio_user_nvgpu::gsppage::GSP_PAGE_ENV;
+        let intr = intr_page.as_ref().with_context(|| format!("{env}=1 needs the interrupt page"))?;
+        let head = bar0.boot().and_then(|b| b.gsp_queue_registers()).with_context(|| format!("{env}=1: no queue registers"))?.cmd_head;
+        let page = vfio_user_nvgpu::gsppage::GspPage::create(intr, head & !(intr_page::PAGE - 1)).map_err(|e| anyhow::anyhow!("{env}=1: {e}"))?;
+        bar0 = bar0.with_gsp_page(page.clone()).map_err(|e| anyhow::anyhow!("{env}=1: {e}"))?;
+        let (base, len) = page.area();
+        eprintln!("vfio-user-nvgpu: GSP page: BAR0 [{base:#x}, {:#x}) offered read-only; every store traps ({env}=1)", base + len);
+        Some(page)
+    } else {
+        None
+    };
     // The usermode page (um_page.rs, docs/caraxes/intr-page.md §12.2): a fifth area, the
     // clock and the doorbell as memory the reactor owns.
     let um_mode = vfio_user_nvgpu::um_page::requested(intr_page.is_some(), bar0.boot().is_some())
@@ -1769,6 +1782,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 .iter()
                 .map(|f| f.area())
                 .chain(ro_window.as_ref().map(|p| p.area()))
+                .chain(gsp_page.as_ref().map(|p| p.area()))
                 .collect();
             let read_only = if ro_areas.is_empty() {
                 None
@@ -1943,7 +1957,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             flush_window = Some(w);
         }
         // With the head's eventfd, or a host that drives the GSP, these registers stay trapped.
-        if let Some(head) = device.gsp_queue_head().filter(|_| rpc_head.is_none()) {
+        if let Some(head) = device.gsp_queue_head().filter(|_| rpc_head.is_none() && gsp_page.is_none()) {
             let size = vfio_user_nvgpu::intr_page::PAGE;
             let page = head & !(size - 1);
             let w = offer("GSP queues", VFIO_PCI_BAR0_REGION_INDEX, page, true, lkvm::Window::open_closed("GSP queues", size))?;

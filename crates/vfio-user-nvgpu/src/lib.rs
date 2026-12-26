@@ -45,6 +45,7 @@ pub mod gfxpslot;
 pub mod gmcapi;
 pub mod gspboot;
 pub mod gspmem;
+pub mod gsppage;
 pub mod gpuclock;
 pub mod gsprpc;
 pub mod grcapture;

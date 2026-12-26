@@ -200,6 +200,8 @@ pub struct Bar0 {
     /// The optional exact read-only window USERD pages. Unlike `chan_page`, every
     /// guest write to them stays on the ordinary trapped BAR0 path.
     ro_chan_page: Option<std::sync::Arc<crate::display::ro_chan_page::RoChanPage>>,
+    /// The GSP falcon's page, which the guest only reads (`CARAXES_GSP_PAGE=1`, gsppage.rs).
+    gsp_page: Option<std::sync::Arc<crate::gsppage::GspPage>>,
 }
 
 impl Bar0 {
@@ -227,6 +229,7 @@ impl Bar0 {
             um_page: None,
             chan_page: None,
             ro_chan_page: None,
+            gsp_page: None,
         }
     }
 
@@ -280,6 +283,9 @@ impl Bar0 {
 
     /// Erase the old client's mapped register image before ending its backend.
     pub fn clear_ro_chan_page(&self) {
+        if let Some(page) = &self.gsp_page {
+            page.clear();
+        }
         if let Some(page) = &self.ro_chan_page {
             page.clear();
         }
@@ -298,6 +304,37 @@ impl Bar0 {
         if let Some(mut boot) = self.boot.take() {
             self.notes.extend(boot.ctrl.dstate.release_zbc());
         }
+    }
+
+    /// The guest reads the GSP falcon's page from `page` (gsppage.rs).
+    pub fn with_gsp_page(mut self, page: std::sync::Arc<crate::gsppage::GspPage>) -> Result<Self, String> {
+        let boot = self.boot.as_mut().ok_or("the GSP page needs the boot model")?;
+        if boot.gsp_heartbeats().is_some_and(|h| h.iter().any(|&r| page.covers(r))) {
+            return Err("this chip's GSP counts its heartbeat in the page, a store shows none".into());
+        }
+        boot.set_gsp_page(page.clone());
+        self.gsp_page = Some(page);
+        self.publish_gsp_page(crate::gsppage::Touched::All, 0);
+        Ok(self)
+    }
+
+    /// Bring the GSP page up to what a trapped read answers now.
+    fn publish_gsp_page(&mut self, t: crate::gsppage::Touched, stored: u64) {
+        let Some(page) = self.gsp_page.clone().filter(|_| t != crate::gsppage::Touched::Nothing) else {
+            return;
+        };
+        page.refresh(t, stored, |reg| self.gsp_dword(reg));
+        if let Some(b) = self.boot.as_mut() {
+            b.publish_gsp();
+        }
+    }
+
+    /// The dword of the GSP falcon's page at `reg`, as [`Self::dword_at`] finds it.
+    fn gsp_dword(&mut self, reg: u64) -> u32 {
+        (self.boot.as_mut().and_then(|b| b.gsp_register(reg)))
+            .or_else(|| self.latched.get(&reg).copied())
+            .or_else(|| self.captured.as_ref().and_then(|c| c.get(reg)))
+            .unwrap_or(0)
     }
 
     /// Serve the usermode page from its memory (um_page.rs).
@@ -428,6 +465,7 @@ impl Bar0 {
         } else if self.ro_chan_page.is_some() {
             return Err("read-only window page: boot model disappeared after erasing image".into());
         }
+        self.publish_gsp_page(crate::gsppage::Touched::All, 0);
         if let Some(p) = &self.page {
             p.reset();
         }
@@ -515,6 +553,23 @@ impl Bar0 {
     }
 
     pub fn write(
+        &mut self,
+        cfg: &mut ConfigSpace,
+        mem: &GuestMemory,
+        offset: u64,
+        data: &[u8],
+    ) -> WriteEffect {
+        let effect = self.write_model(cfg, mem, offset, data);
+        if let Some(page) = self.gsp_page.as_ref() {
+            let v = data.try_into().ok().map(u32::from_le_bytes);
+            let boot = self.boot.as_ref();
+            let t = page.touched(offset, v, |off| off & !3 == NV_PMC_ENABLE || boot.is_some_and(|b| b.firmware_register(off)));
+            self.publish_gsp_page(t, offset);
+        }
+        effect
+    }
+
+    fn write_model(
         &mut self,
         cfg: &mut ConfigSpace,
         mem: &GuestMemory,
@@ -689,6 +744,73 @@ mod tests {
             .with_chan_page(writable)
             .unwrap();
         assert!(forward.with_ro_chan_page(ro).err().unwrap().contains("overlaps"));
+    }
+
+    /// A boot of a 615 guest up to its first message, and what a driver does to the falcon around
+    /// it: after every store each word of the GSP page is what a trapped read answers.
+    #[test]
+    fn the_gsp_page_reads_as_a_trapped_read() {
+        use crate::falcon::*;
+        use crate::gsppage::{GspPage, Touched};
+        const GSP: u64 = 0x11_0000;
+        const SEC2: u64 = 0x84_0000;
+        let f = crate::fixture::rtx2070();
+        let intr = crate::intr_page::IntrPage::create(
+            16 << 20,
+            0xb8_1000,
+            f.chip.data().identity,
+            crate::intr::IntrShared::new(),
+            crate::intr_page::Config::default(),
+        )
+        .unwrap();
+        let page = GspPage::create(&intr, GSP).unwrap();
+        let (mem, path) = crate::boot::tests::guest_615("gsp-page");
+        let boot = BootModel::new(f.chip, crate::fb::FbLayout::plain(4 << 30), f.identity(4 << 30))
+            .with_transport(crate::ver::GspTransport::MsgqV2);
+        let (plain, mut cfg) = parts();
+        let mut bar0 = plain.with_boot_model(boot).with_intr_page(intr).with_gsp_page(page.clone()).unwrap();
+        // The data ports advance at a read; the page has 0 there.
+        let port = |rel: u64| (IMEMC0..IMEMC0 + 64).contains(&rel) && rel % 16 == 4 || (DMEMC0..DMEMC0 + 64).contains(&rel) && rel % 8 == 4;
+        let same = |bar0: &mut Bar0, cfg: &ConfigSpace, at: &str| {
+            for rel in (0..0x1000).step_by(4).filter(|&r| !port(r)) {
+                let mut b = [0u8; 4];
+                bar0.read(cfg, &mem, GSP + rel, &mut b);
+                assert_eq!(page.get(GSP + rel), u32::from_le_bytes(b), "{at}: {rel:#x}");
+            }
+        };
+        same(&mut bar0, &cfg, "at the start");
+        let slot0 = std::fs::read(
+            "../../caraxes/runs/guest-driver-2026-09-24/615.71.09/linked/gmcapi-gsp-init-slot0.bin",
+        )
+        .unwrap();
+        assert!(mem.write(0x88a0_0000 + 0x2000, &slot0));
+        let (head, tail, msg_head, msg_tail) = (GSP + 0xC00, GSP + 0xC04, GSP + 0xC80, GSP + 0xC84);
+        let stores = [
+            (GSP + ENGINE, 1), (GSP + ENGINE, 0), (GSP + IMEMC0, 1 << 24), (GSP + IMEMC0 + 4, 0x1234),
+            (GSP + DMEMC0, 1 << 24 | 0x100), (GSP + DMEMC0 + 4, 7), (GSP + DMEMC0 + 4, 8), (GSP + 0x624, 0x190),
+            (GSP + CPUCTL, 2), (GSP + DMATRFCMD, 0x610), (GSP + 0x3E8, 5), (head, 0),
+            (GSP + MAILBOX0, 0x0769_d000), (GSP + MAILBOX1, 0),
+            (SEC2 + MAILBOX0, 0x0769_c000), (SEC2 + MAILBOX1, 0), (SEC2 + CPUCTL, 2),
+            (msg_tail, 0), (head, 1), (GSP + 4, 1 << 6), (msg_tail, 1),
+        ];
+        for (at, v) in stores {
+            bar0.write(&mut cfg, &mem, at, &u32::to_le_bytes(v));
+            same(&mut bar0, &cfg, &format!("after {at:#x} = {v:#x}"));
+        }
+        assert_eq!((page.get(tail), page.get(msg_head)), (1, 1), "a message taken and answered");
+        bar0.write(&mut cfg, &mem, GSP + 0x44, &[0xAB]);
+        same(&mut bar0, &cfg, "after a byte");
+        // A message is two stores of the queues' registers: two words and the five that move alone.
+        let none = |_: u64| false;
+        assert_eq!((page.touched(head, Some(1), none), page.touched(SEC2, None, none)), (Touched::Word, Touched::Nothing));
+        assert_eq!((page.touched(SEC2 + DMEMC0 + 4, None, |_| true), page.touched(SEC2 + CPUCTL, None, |_| true)), (Touched::Nothing, Touched::All));
+        // The queue created anew, then a reset: nothing of the old session stays.
+        bar0.write(&mut cfg, &mem, head, &[0; 4]);
+        same(&mut bar0, &cfg, "after the link went");
+        bar0.reset().unwrap();
+        same(&mut bar0, &cfg, "after a reset");
+        assert_eq!((page.get(GSP + MAILBOX0), page.get(msg_head)), (0, 0));
+        let _ = std::fs::remove_file(path);
     }
 
     /// This changes the process-global display Setup, so run it alone:

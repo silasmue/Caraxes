@@ -313,6 +313,11 @@ guest's tables. So no other page needs to trap.
      Counted: `... spared (the guest's flush is seen, ...)`. Tests:
      `a_guest_whose_flush_is_seen_is_compared_once_per_bound`,
      `every_doorbell_compares_without_a_seen_flush_or_with_the_ring_behind_bar2`.
+   - With the flush page as memory (`CARAXES_BAR2_FLUSH_PAGE=memory`) no flush is ever seen. A doorbell then
+     compares its channel's pages each time, as for nouveau. Only a channel whose observable pages are all its own
+     instance structures is compared once per 10 ms: the guest hands those over by a message to the GSP, which
+     syncs (2026-12-26, `ObserveEntry::by_message`). Until then every doorbell settled the standing debt in full,
+     28 us. Test: `with_the_flush_page_as_memory_a_doorbell_compares_only_its_channels_pages`.
    - Since 2026-12-24 the same holds for a message to the GSP: with the flush seen and none owed, all
      pages are compared at most once per 10 ms (`Bar2Area::spares_message`). A compare of some 130 pages
      took 20 us of the 35 us of a message.

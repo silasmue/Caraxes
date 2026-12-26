@@ -244,6 +244,8 @@ pub struct BootModel {
     rpc_eventfd: Option<std::fs::File>,
     /// The page of the queues' registers in KVM ([`crate::msgq::v2::QueueWindow`]).
     gsp_window: Option<Arc<crate::lkvm::Window>>,
+    /// The GSP falcon's page the guest reads (gsppage.rs).
+    gsp_page: Option<Arc<crate::gsppage::GspPage>>,
     pub rpc_eventfd_stats: RpcEventfdStats,
     /// What the trapped TRIGGER and flush-page reads are answered from without the device
     /// lock (fastread.rs); the FB holds it too, and a reset carries it.
@@ -378,6 +380,7 @@ impl BootModel {
             cpu_cmd_head: 0,
             rpc_eventfd: None,
             gsp_window: None,
+            gsp_page: None,
             rpc_eventfd_stats: RpcEventfdStats::default(),
             fast,
         }
@@ -659,6 +662,7 @@ impl BootModel {
         if sent > 0 {
             self.gsp_swgen0 = true;
             self.events_posted = true;
+            self.publish_gsp();
             let raised = if self.ctrl.display.enabled {
                 crate::display::engine::ticker().raise_gsp()
             } else {
@@ -1184,6 +1188,7 @@ impl BootModel {
         self.queues = Some(queues);
         if sent > 0 {
             self.gsp_swgen0 = true;
+            self.publish_gsp();
             crate::display::engine::ticker().raise_gsp();
         }
     }
@@ -1865,6 +1870,7 @@ impl BootModel {
         fresh.auto_guest = self.auto_guest;
         fresh.rpc_eventfd = self.rpc_eventfd.take();
         fresh.gsp_window = self.gsp_window.take();
+        fresh.gsp_page = self.gsp_page.take();
         fresh.rpc_eventfd_stats = self.rpc_eventfd_stats;
         // The reads without the lock keep their state object (the server found it once);
         // nothing is in flight after the reset.
@@ -2104,6 +2110,7 @@ impl BootModel {
     fn status_available(&mut self) {
         self.gsp_swgen0 = true;
         self.events_posted = true;
+        self.publish_gsp();
         if self.ctrl.display.enabled {
             crate::display::engine::ticker().raise_gsp();
         } else {
@@ -4182,6 +4189,45 @@ impl BootModel {
         self.gsp_window = Some(w);
     }
 
+    /// The guest reads the GSP falcon's registers from `page` (gsppage.rs).
+    pub fn set_gsp_page(&mut self, page: Arc<crate::gsppage::GspPage>) {
+        self.gsp_page = Some(page);
+    }
+
+    pub fn gsp_heartbeats(&self) -> Option<[u64; 2]> {
+        self.fw.heartbeats()
+    }
+
+    /// Whether the firmware model answers `off`: a store there can move the GSP's falcon.
+    pub fn firmware_register(&self, off: u64) -> bool {
+        self.fw.handles(off & !3)
+    }
+
+    /// What a trapped read of the GSP falcon's register `off` answers.
+    pub fn gsp_register(&mut self, off: u64) -> Option<u32> {
+        let v = self.read32(off)?;
+        let routed = self.ctrl.display.enabled;
+        Some(match off {
+            GSP_IRQSTAT if self.gsp_swgen0 => v | GSP_SWGEN0,
+            GSP_IRQMASK | GSP_IRQDEST if routed => v | GSP_SWGEN0,
+            _ => v,
+        })
+    }
+
+    /// Write the registers of the GSP page that change without a store of the guest: the
+    /// queues' pointers and the interrupt of a message sent unasked.
+    pub fn publish_gsp(&mut self) {
+        let Some(page) = self.gsp_page.clone() else {
+            return;
+        };
+        let queues = self.fw.queue_registers().map(|r| [r.cmd_tail, r.msg_head]);
+        for off in [GSP_IRQSTAT, GSP_IRQMASK, GSP_IRQDEST].into_iter().chain(queues.into_iter().flatten()) {
+            if let Some(v) = self.gsp_register(off).filter(|_| page.covers(off)) {
+                page.set(off, v);
+            }
+        }
+    }
+
     /// The head writes counted by the eventfd since it was last read (0 without one).
     pub fn take_rpc_writes(&mut self) -> u64 {
         use std::io::Read;
@@ -4511,8 +4557,14 @@ impl BootModel {
             args.shared_mem_pa,
             u64::from(args.page_table_entry_count) * 8,
         ));
+        q.page = self.gsp_page.as_ref().zip(self.fw.queue_registers()).map(|(page, r)| crate::msgq::v2::QueuePage {
+            page: page.clone(),
+            cmd_tail: r.cmd_tail,
+            msg_head: r.msg_head,
+        });
         self.pages = pages;
         self.queues = Some(crate::msgq::QueueState::from_v2(q));
+        self.publish_gsp();
         self.pending = None;
         Ok(notes)
     }

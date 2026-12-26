@@ -69,6 +69,10 @@ pub trait FirmwareBoot: Send {
     }
     /// The four registers that hold the message-queue pointers from driver 615 on
     /// (message queue v2), when the chip has them.
+    /// Registers that count on by themselves, so no page can hold them (gsppage.rs).
+    fn heartbeats(&self) -> Option<[u64; 2]> {
+        None
+    }
     fn queue_registers(&self) -> Option<QueueRegisters> {
         None
     }

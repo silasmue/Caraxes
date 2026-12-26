@@ -354,6 +354,22 @@ pub struct QueueStateV2 {
     held_stalls: u32,
     /// Where KVM answers the CPU's polls of `NV_PGSP_MSGQ_HEAD(0)`.
     pub window: Option<QueueWindow>,
+    /// Where the guest reads `NV_PGSP_QUEUE_TAIL(0)` and `NV_PGSP_MSGQ_HEAD(0)` itself.
+    pub page: Option<QueuePage>,
+}
+
+/// The two pointers the device moves, in the page the guest reads (gsppage.rs).
+#[derive(Clone)]
+pub struct QueuePage {
+    pub page: std::sync::Arc<crate::gsppage::GspPage>,
+    pub cmd_tail: u64,
+    pub msg_head: u64,
+}
+
+impl std::fmt::Debug for QueuePage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "QueuePage({:#x}, {:#x})", self.cmd_tail, self.msg_head)
+    }
 }
 
 /// The queues' registers in a window of leandro_kvm (lkvm.rs), for as long as the queues are linked.
@@ -426,6 +442,7 @@ impl QueueStateV2 {
             held: VecDeque::new(),
             held_stalls: 0,
             window: None,
+            page: None,
         })
     }
 
@@ -628,6 +645,9 @@ impl QueueStateV2 {
         }
         self.read_ptr = self.read_ptr.wrapping_add(slots);
         fence(Ordering::Release);
+        if let Some(p) = &self.page {
+            p.page.set(p.cmd_tail, self.read_ptr);
+        }
         let (payload, slot_payload) = match (&rejected, gm) {
             (Some(_), _) => (Vec::new(), Vec::new()),
             (None, Some(g)) => {
@@ -975,6 +995,9 @@ impl QueueStateV2 {
             self.write_ptr = self.write_ptr.wrapping_add(slots);
             if let Some(w) = &self.window {
                 w.window.set(w.msg_head, self.write_ptr);
+            }
+            if let Some(p) = &self.page {
+                p.page.set(p.msg_head, self.write_ptr);
             }
             self.held.pop_front();
         }

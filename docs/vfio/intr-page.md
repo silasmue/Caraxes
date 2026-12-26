@@ -1177,6 +1177,11 @@ profile), `CARAXES_RESERVE_SLOT_DESK=2`.
 > `CARAXES_BAR2_MEMFD_DEFER_FLUSH=0` or a trap list holding the flush page. Needs a GPU run
 > before the knob is trusted.
 
+> **2026-12-26:** run on the card with Linux 620, nouveau with NVK and nova. A doorbell no longer pays the
+> standing debt, only its own channel's pages ([bar2-memfd.md](bar2-memfd.md) rule 4), so the cost for CUDA named
+> below is gone: PPO 110 k and 109 k steps/s against 106 k and 113 k with the page trapped. Allocating and freeing
+> 1 MiB takes 57 and 78 us instead of 101 and 134.
+
 - The flush is `kbusFlushSingle_GV100`'s read of a BAR2 CPU pointer (kern_bus_gv100.c:384-395),
   a plain read. A memory page cannot report a read, so without the trap no read can start a debt.
 - With the switch no BAR2 page traps (bar2area.rs `config_from`: the trap list defaults to none,

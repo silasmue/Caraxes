@@ -377,6 +377,10 @@ impl FirmwareBoot for TuringBoot {
         Some(((m1 as u64) << 32) | m0 as u64).filter(|&pa| pa != 0)
     }
 
+    fn heartbeats(&self) -> Option<[u64; 2]> {
+        self.d.heartbeat
+    }
+
     fn queue_registers(&self) -> Option<super::QueueRegisters> {
         Some(super::QueueRegisters {
             cmd_head: self.d.gsp_queue_head,
