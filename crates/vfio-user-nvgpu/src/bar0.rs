@@ -800,7 +800,7 @@ mod tests {
         assert_eq!((page.get(tail), page.get(msg_head)), (1, 1), "a message taken and answered");
         bar0.write(&mut cfg, &mem, GSP + 0x44, &[0xAB]);
         same(&mut bar0, &cfg, "after a byte");
-        // A message is two stores of the queues' registers: two words and the five that move alone.
+        // A message is two stores of the queues' registers: two words and the six that move alone.
         let none = |_: u64| false;
         assert_eq!((page.touched(head, Some(1), none), page.touched(SEC2, None, none)), (Touched::Word, Touched::Nothing));
         assert_eq!((page.touched(SEC2 + DMEMC0 + 4, None, |_| true), page.touched(SEC2 + CPUCTL, None, |_| true)), (Touched::Nothing, Touched::All));

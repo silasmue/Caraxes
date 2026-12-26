@@ -4211,13 +4211,14 @@ impl BootModel {
     }
 
     /// Write the registers of the GSP page that change without a store of the guest: the
-    /// queues' pointers and the interrupt of a message sent unasked.
+    /// queues' pointers, the interrupt of a message sent unasked, and the mailbox in which the
+    /// answer to a driver's unload stops the processor.
     pub fn publish_gsp(&mut self) {
         let Some(page) = self.gsp_page.clone() else {
             return;
         };
         let queues = self.fw.queue_registers().map(|r| [r.cmd_tail, r.msg_head]);
-        for off in [GSP_IRQSTAT, GSP_IRQMASK, GSP_IRQDEST].into_iter().chain(queues.into_iter().flatten()) {
+        for off in [GSP_IRQSTAT, GSP_IRQMASK, GSP_IRQDEST, GSP_MAILBOX0].into_iter().chain(queues.into_iter().flatten()) {
             if let Some(v) = self.gsp_register(off).filter(|_| page.covers(off)) {
                 page.set(off, v);
             }
@@ -6122,6 +6123,35 @@ pub(crate) mod tests {
         let r = Guest615::reply(&el, rpc::FN_GSP_RM_CONTROL).unwrap().1;
         let count = u32::from_le_bytes(r[v::RM_CONTROL_PARAMS..][..4].try_into().unwrap());
         assert_eq!((count, goe_records(&g)), (3, 2), "{notes:?}");
+    }
+
+    /// A driver's unload stops the GSP's processor in answer to a message. The driver then polls
+    /// MAILBOX0 for it, on the GSP page without a trap (nova-core gives up after 5 s).
+    #[test]
+    fn an_unload_reaches_the_gsp_page() {
+        use crate::gsppage::{GspPage, Touched};
+        let mut g = Guest615::boot("gsp-page-unload");
+        let identity = crate::fixture::rtx2070().chip.data().identity;
+        let intr = crate::intr_page::IntrPage::create(
+            16 << 20,
+            0xb8_1000,
+            identity,
+            crate::intr::IntrShared::new(),
+            crate::intr_page::Config::default(),
+        )
+        .unwrap();
+        let page = GspPage::create(&intr, g.b.gsp_page_base().unwrap()).unwrap();
+        g.b.set_gsp_page(page.clone());
+        page.refresh(Touched::All, 0, |reg| g.b.gsp_register(reg).unwrap_or(0));
+        assert_eq!(page.get(GSP_MAILBOX0) & GSP_PROCESSOR_SUSPENDED, 0);
+        g.rpc(crate::gsprpc::FN_UNLOADING_GUEST_DRIVER, &[0u8; 8]);
+        // What Bar0 does after the store that rang.
+        g.b.publish_gsp();
+        assert_ne!(page.get(GSP_MAILBOX0) & GSP_PROCESSOR_SUSPENDED, 0);
+        let base = page.area().0;
+        for reg in (base..base + 0x1000).step_by(4).filter(|r| !(0xC00..0xD00).contains(&(r & 0xFFF))) {
+            assert_eq!(page.get(reg), g.b.gsp_register(reg).unwrap_or(0), "{reg:#x}");
+        }
     }
 
     /// B3, B7 and B5 against the captured 615 guest: the opt-in and the registry of the
