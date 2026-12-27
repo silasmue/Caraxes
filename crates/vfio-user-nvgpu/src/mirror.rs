@@ -1144,8 +1144,7 @@ fn has_3d(objects: &[(u32, u32)]) -> bool {
 }
 
 /// The longer slice for a group with a 3D object whose guest asked for none. A group that only
-/// computes keeps the host driver's: two VMs with many short kernels lose a quarter of their
-/// speed with 2 ms (docs/performance.md).
+/// computes keeps the host driver's: a longer one made PPO in two VMs no faster (docs/vfio/launch-path.md §8).
 fn slice_of_ours(tsg: &mut HostTsg, mut control: impl FnMut(u32, u32, &mut [u8]) -> u32) {
     let least = crate::limits::graphics_slice_min();
     if !(tsg.graphics && tsg.three_d) || least == 0 || tsg.own_slice || tsg.timeslice_applied.is_some() {

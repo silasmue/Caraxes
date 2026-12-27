@@ -102,8 +102,9 @@ one VM, 4 times 2 native programs and 4 times 2 VMs, in two blocks of one evenin
 
 - Native runs differ by up to 15 %, so values a little above 100 % are no gain.
 - Every VM run was with the host driver's 1 ms slice for CUDA (`52b35953`, or `CARAXES_GR_SLICE_MIN_US=0` on
-  `94f39c56`). With 2 ms two VMs reached 68,600 steps/s in PPO and 916 images/s in ResNet-18 (one run). Only a
-  group with a 3D object gets 2 ms now: two Windows VMs with Superposition 1080p medium reached 99.9 fps together
+  `94f39c56`). Only a group with a 3D object gets 2 ms now. That made PPO in two VMs no faster: 109,300 and
+  116,200 steps/s with 2 ms, 105,500 and 108,700 with 1 ms (2026-12-27, in turns). What is missing there:
+  [launch-path.md](vfio/launch-path.md) §8. Two Windows VMs with Superposition 1080p medium reached 99.9 fps together
   and 102.3 alone (98 %, one run each).
 - All 23 programs of every run passed, no new host Xid.
 - The programs of open-iov-rs (`iovrs_profile`, 8 rounds, medians, native and one VM): launch 2.3 and 2.4 us,

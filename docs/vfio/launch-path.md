@@ -381,6 +381,32 @@ Four causes, in the order of their size:
 What is left of the page's weak points: the reactor has to run. On a host with more work than cores it lost
 its core for milliseconds. It has a short time slice now; not measured again under load.
 
+### Two at a time (2026-12-27)
+
+Two VMs with 8 vCPUs each, or two native programs, on 8 cores with 16 threads; the desktop drew two
+2560x1440 screens at 144 Hz on the same card. One long run each, the condition changed every 4 s, sums in steps/s:
+
+| | 2 native | 2 VMs, run 1 | 2 VMs, run 2 |
+|---|---|---|---|
+| the scheduler places the threads | 161,800 | 120,900 | 118,300 |
+| each on cores of its own, none of them a reactor's | 165,000 | 131,400 | 131,800 |
+| waiting for a CPU, second row (first row) | 0 % (0 %) | reactors 3 % (9 %), vCPUs 2 % (6 %) | 3 % (10 %), 2 % (7 %) |
+
+- **Waiting for a CPU costs 9 to 11 %.** A reactor does not leave its CPU, and the scheduler puts vCPUs there.
+  "Cores of its own" was set from outside with `sched_setaffinity` on the VMM; nothing does that by default yet.
+- **About 20 % are still open.** The clock is the same (3.9 to 4.1 GHz).
+
+No cause, each tried in turns with two pairs or more, one pair where noted:
+
+- both reactors on one CPU: 101,900 (one pair) against 105,400 to 119,700 on two;
+- the second ring of each doorbell (`AGAIN`): 113,400 and 113,600 with it, 101,400 and 113,500 without;
+- the doorbell page: trapped doorbells gave 101,900 and 98,700;
+- the time slice: 2 ms gave 116,200 and 109,300;
+- `nvidia-smi` once per second and VM, as the test script calls it: 115,700 and 118,300 with it.
+
+Huge pages are not settled. With two VMs most of the guests' RAM was in small pages, but the VM with fewer huge
+ones was often the faster of its pair.
+
 ## 9. Late work at a doorbell
 
 Built on 2026-12-23 (`latework.rs`), always on; [first numbers](#first-numbers) below. The
