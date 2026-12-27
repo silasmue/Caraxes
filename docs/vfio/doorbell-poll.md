@@ -15,7 +15,8 @@ In five sentences:
    timeout 0 in a loop (`spin`), or poll for a while after each event and then block (`hybrid`).
    `CARAXES_DOORBELL_POLL` selects the mode at device start.
 2. A polling reader pins itself to one core: the one `CARAXES_DOORBELL_POLL_CPU` names, or one
-   it picks itself (not CPU 0, not a vCPU thread's, the highest-numbered idle core).
+   it picks itself (not CPU 0, not the CPU of another device's reader, best not its core either, not a
+   vCPU thread's, the highest-numbered idle core).
 3. The loop allocates and logs nothing and takes the Device mutex only when an eventfd fired,
    so the lock discipline and the dispatch path are unchanged.
 4. The exit summary reports iterations, events, the time from ring to host doorbell write

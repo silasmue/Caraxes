@@ -517,27 +517,66 @@ pub fn idle_fractions(before: &str, after: &str) -> Vec<(usize, f64)> {
         .collect()
 }
 
-/// The core for the reader among `candidates`: not one a vCPU thread of the VMM runs on
-/// (`busy`), unless that leaves none; among the rest the highest-numbered one at least
-/// 90 % idle, else the most idle one (the highest-numbered on a tie).
-pub fn choose_cpu(candidates: &[usize], busy: &[usize], idle: &[(usize, f64)]) -> Option<usize> {
-    let free: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|c| !busy.contains(c))
-        .collect();
-    let pool = if free.is_empty() {
-        candidates.to_vec()
-    } else {
-        free
-    };
+/// The core for the reader among `candidates`: none of `avoid`, whose lists come in order of
+/// importance; when they leave none, the last list is given up first. Among the rest the
+/// highest-numbered one at least 90 % idle, else the most idle one (the highest-numbered on a tie).
+pub fn choose_cpu(candidates: &[usize], avoid: &[&[usize]], idle: &[(usize, f64)]) -> Option<usize> {
     let idle_of = |c: usize| idle.iter().find(|x| x.0 == c).map_or(0.0, |x| x.1);
+    let pool = (0..=avoid.len()).rev().find_map(|n| {
+        let left: Vec<usize> =
+            candidates.iter().copied().filter(|c| !avoid[..n].iter().any(|a| a.contains(c))).collect();
+        (!left.is_empty()).then_some(left)
+    })?;
     if let Some(&c) = pool.iter().filter(|&&c| idle_of(c) >= 0.9).max() {
         return Some(c);
     }
     pool.iter()
         .copied()
         .max_by(|&a, &b| idle_of(a).total_cmp(&idle_of(b)).then(a.cmp(&b)))
+}
+
+/// The start of a reader thread's name: other devices find the reader by it.
+const READER_NAME: &str = "doorbell-";
+
+/// The other polling readers of this host that are pinned, as `(thread, CPU)`: a reader does not
+/// leave its CPU, so two of them on one CPU take turns for as long as both VMs work.
+fn other_readers() -> Vec<(i32, usize)> {
+    // SAFETY: gettid has no preconditions.
+    let me = unsafe { libc::gettid() };
+    let mut found = Vec::new();
+    let number = |n: &std::ffi::OsStr| n.to_str().and_then(|n| n.parse::<i32>().ok());
+    for p in std::fs::read_dir("/proc").into_iter().flatten().flatten().filter(|p| number(&p.file_name()).is_some()) {
+        for t in std::fs::read_dir(p.path().join("task")).into_iter().flatten().flatten() {
+            let Some(tid) = number(&t.file_name()).filter(|t| *t != me) else { continue };
+            if !std::fs::read(t.path().join("comm")).is_ok_and(|c| c.starts_with(READER_NAME.as_bytes())) {
+                continue;
+            }
+            // `Cpus_allowed_list: 9`; a reader that has not chosen yet has a range (proc_pid_status(5)).
+            let status = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+            let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:"));
+            if let Some(cpu) = list.and_then(|l| l.trim().parse().ok()) {
+                found.push((tid, cpu));
+            }
+        }
+    }
+    found
+}
+
+/// The CPUs that share a core with one of `cpus`, from `/proc/cpuinfo` (x86: `physical id`, `core id`).
+fn siblings(cpuinfo: &str, cpus: &[usize]) -> Vec<usize> {
+    let cores: Vec<(usize, (usize, usize))> = cpuinfo
+        .split("\n\n")
+        .filter_map(|block| {
+            let field = |name: &str| {
+                let (_, v) = block.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim() == name)?;
+                v.trim().parse::<usize>().ok()
+            };
+            Some((field("processor")?, (field("physical id")?, field("core id")?)))
+        })
+        .collect();
+    let of = |c: &usize| cores.iter().find(|x| x.0 == *c).map(|x| x.1);
+    let taken: Vec<_> = cpus.iter().filter_map(of).collect();
+    cores.iter().filter(|x| taken.contains(&x.1)).map(|x| x.0).collect()
 }
 
 /// The cores the vCPU threads (`vcpuN`) of the VMM serving `socket` run on now: the
@@ -583,6 +622,37 @@ pub fn vcpu_cores(socket: &Path) -> Option<(u32, Vec<usize>)> {
     None
 }
 
+/// Choose a core and pin the calling reader to it, away from the readers of other devices, best
+/// on another core than theirs. Devices that start together see the same idle CPUs, so each
+/// looks again once it is pinned: whoever finds another reader on its CPU moves on, of two that
+/// find each other the younger thread first. Returns the core and the others' CPUs.
+fn apart(
+    candidates: &[usize],
+    vcpus: &[usize],
+    idle: &[(usize, f64)],
+    cpuinfo: &str,
+) -> Result<(usize, Vec<usize>), String> {
+    // SAFETY: gettid has no preconditions.
+    let me = unsafe { libc::gettid() };
+    let cpus = |r: Vec<(i32, usize)>| r.into_iter().map(|x| x.1).collect::<Vec<_>>();
+    let mut others = cpus(other_readers());
+    for _ in 0..8 {
+        let cpu = choose_cpu(candidates, &[&others, vcpus, &siblings(cpuinfo, &others)], idle).ok_or("no candidate core")?;
+        pin_current_thread(cpu).map_err(|e| format!("sched_setaffinity CPU {cpu}: {e}"))?;
+        let mut now = other_readers();
+        if now.iter().any(|r| r.1 == cpu) && !now.iter().any(|r| r.1 == cpu && r.0 < me) {
+            std::thread::sleep(Duration::from_millis(100));
+            now = other_readers();
+        }
+        let shared = now.iter().any(|r| r.1 == cpu);
+        others = cpus(now);
+        if !shared || candidates.iter().all(|c| others.contains(c)) {
+            return Ok((cpu, others));
+        }
+    }
+    Err("the readers of other devices took every core it chose".into())
+}
+
 /// Pick and pin the reader's core at the start of the reader thread (before the loop):
 /// wait up to 20 s for the VMM's vCPU threads, sample `/proc/stat` over 1 s, choose,
 /// pin, log the choice. Returns the core.
@@ -602,14 +672,14 @@ fn auto_pin(candidates: &[usize], socket: Option<&Path>) -> Result<usize, String
     let after = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let idle = idle_fractions(&before, &after);
     let busy = vcpus.as_ref().map(|v| v.1.clone()).unwrap_or_default();
-    let cpu = choose_cpu(candidates, &busy, &idle).ok_or("no candidate core")?;
     let allowed = allowed_cpus().map_err(|e| format!("sched_getaffinity: {e}"))?;
-    pin_current_thread(cpu).map_err(|e| format!("sched_setaffinity CPU {cpu}: {e}"))?;
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let (cpu, others) = apart(candidates, &busy, &idle, &cpuinfo)?;
     ELSEWHERE.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(allowed).retain(|c| *c != cpu);
     let left = leave_cpu(cpu).map_err(|e| format!("the other threads stay on CPU {cpu}: {e}"))?;
     let idle_of = idle.iter().find(|x| x.0 == cpu).map_or(0.0, |x| x.1);
     eprintln!(
-        "vfio-user-nvgpu: doorbell poll: reader pinned to CPU {cpu}, {left} other thread(s) off it (auto: {:.0} % idle over 1 s; not CPU 0; VMM vCPU threads {})",
+        "vfio-user-nvgpu: doorbell poll: reader pinned to CPU {cpu}, {left} other thread(s) off it (auto: {:.0} % idle over 1 s; not CPU 0; readers of other devices on CPU(s) {others:?}; VMM vCPU threads {})",
         idle_of * 100.0,
         match &vcpus {
             Some((pid, c)) => format!("of pid {pid} on CPU(s) {c:?} at the sample, avoided"),
@@ -732,7 +802,7 @@ impl Reactor {
         let st = stats.clone();
         let name = self.name;
         std::thread::Builder::new()
-            .name(format!("doorbell-{name}"))
+            .name(format!("{READER_NAME}{name}"))
             .spawn(move || {
                 // SAFETY: gettid has no preconditions.
                 st.tid.store(i64::from(unsafe { libc::gettid() }), Relaxed);
@@ -1096,12 +1166,51 @@ mod tests {
         // Highest-numbered idle core.
         assert_eq!(choose_cpu(&[1, 2, 3], &[], &idle), Some(3));
         // Not where a vCPU runs.
-        assert_eq!(choose_cpu(&[1, 2, 3], &[3], &idle), Some(2));
+        assert_eq!(choose_cpu(&[1, 2, 3], &[&[3]], &idle), Some(2));
         // Only busy ones left: the most idle.
-        assert_eq!(choose_cpu(&[1, 2], &[2], &idle), Some(1));
+        assert_eq!(choose_cpu(&[1, 2], &[&[2]], &idle), Some(1));
         // Every candidate hosts a vCPU: choose among them anyway.
-        assert_eq!(choose_cpu(&[2, 3], &[2, 3], &idle), Some(3));
+        assert_eq!(choose_cpu(&[2, 3], &[&[2, 3]], &idle), Some(3));
+        // The first list counts most: another reader's CPU stays taken when the others leave none.
+        assert_eq!(choose_cpu(&[2, 3], &[&[3], &[2]], &idle), Some(2));
+        assert_eq!(choose_cpu(&[1, 2, 3], &[&[3], &[], &[2, 3]], &idle), Some(1));
         assert_eq!(choose_cpu(&[], &[], &idle), None);
+    }
+
+    #[test]
+    fn the_siblings_of_a_core() {
+        let info = "processor\t: 0\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 1\nphysical id\t: 0\ncore id\t\t: 1\n\nprocessor\t: 2\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
+        assert_eq!(siblings(info, &[2]), [0, 2]);
+        assert_eq!(siblings(info, &[1, 3]), [1, 3]);
+        assert!(siblings(info, &[]).is_empty() && siblings("", &[1]).is_empty());
+    }
+
+    #[test]
+    fn readers_that_start_together_get_cpus_of_their_own() {
+        let cpus = candidates(Pin::Auto).unwrap();
+        if cpus.len() < 4 {
+            return;
+        }
+        // All of them see every CPU idle, as devices started in the same second do.
+        let idle: Vec<(usize, f64)> = cpus.iter().map(|c| (*c, 1.0)).collect();
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let done = Arc::new(std::sync::Barrier::new(3));
+        let threads: Vec<_> = (0..3)
+            .map(|i| {
+                let (cpus, idle, start, done) = (cpus.clone(), idle.clone(), start.clone(), done.clone());
+                let run = move || {
+                    start.wait();
+                    let r = apart(&cpus, &[], &idle, "").map(|x| x.0);
+                    done.wait(); // pinned until all have chosen
+                    r
+                };
+                std::thread::Builder::new().name(format!("{READER_NAME}test{i}")).spawn(run).unwrap()
+            })
+            .collect();
+        let mut got: Vec<usize> = threads.into_iter().map(|t| t.join().unwrap().unwrap()).collect();
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), 3, "two readers on one CPU: {got:?}");
     }
 
     #[test]
