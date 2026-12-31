@@ -1,1 +1,0 @@
-window_s=20.5 kicks=258 kicks_per_s=12.6

@@ -1,2 +1,0 @@
-launcher window: 8388612 after 39 s
-launcher still open

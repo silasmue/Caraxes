@@ -1,3 +1,0 @@
-Selected GPU 0: NVIDIA GeForce RTX 2070 (NVK TU106), type: DiscreteGpu
-Selected GPU 0: NVIDIA GeForce RTX 2070 (NVK TU106), type: DiscreteGpu
-Selected GPU 0: NVIDIA GeForce RTX 2070 (NVK TU106), type: DiscreteGpu

@@ -1,3 +1,0 @@
-COV nvrtc fail compile: nvrtc: error: failed to open libnvrtc-builtins.so.13.0.
-  Make sure that libnvrtc-builtins.so.13.0 is installed correctly.
-# rc=1

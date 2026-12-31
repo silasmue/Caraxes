@@ -1,3 +1,0 @@
-[build] <default>: FPS: 22 FrameTime: 46.771 ms
-                                  glmark2 Score: 21 
-glrc=0

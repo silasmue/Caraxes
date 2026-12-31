@@ -1,3 +1,0 @@
-GBM platform:
-eglinfo: eglInitialize failed
-

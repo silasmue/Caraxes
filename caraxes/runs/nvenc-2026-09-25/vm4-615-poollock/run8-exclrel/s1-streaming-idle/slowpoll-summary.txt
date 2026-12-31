@@ -1,3 +1,0 @@
-slow=1645 per_min=787.1 dominant=-
-parts_ms {}
-registers {}

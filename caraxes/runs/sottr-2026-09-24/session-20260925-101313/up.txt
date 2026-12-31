@@ -1,1 +1,0 @@
-games disk: /mnt/vmstore/caraxes/vm4/games.qcow2

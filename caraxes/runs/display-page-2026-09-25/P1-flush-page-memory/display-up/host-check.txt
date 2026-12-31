@@ -1,3 +1,0 @@
-# SPDX-License-Identifier: MIT
-since 2026-09-25 10:51:52: host kernel log lines 7
-nvidia-smi: 6037 MiB, 1743 MiB
