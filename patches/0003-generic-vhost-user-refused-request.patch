@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Muhammad Usama Chaudhry <muhammadusama@google.com>
+From: Muhammad Usama Chaudhry
 Date: Mon, 23 Nov 2026 20:32:09 +0000
 Subject: [PATCH] virtio-devices: vhost-user: Keep req channel open on handler
  error
@@ -17,7 +17,7 @@ a single rejected request. Log a warning and continue on handler
 errors instead, while keeping transport and protocol framing errors
 fatal.
 
-Signed-off-by: Muhammad Usama Chaudhry <muhammadusama@google.com>
+Signed-off-by: Muhammad Usama Chaudhry
 (cherry picked from commit 4ba01039fd8d450b15cf874ede0b4f05d144caa5)
 ---
  virtio-devices/src/vhost_user/mod.rs | 21 +++++++++++++--------

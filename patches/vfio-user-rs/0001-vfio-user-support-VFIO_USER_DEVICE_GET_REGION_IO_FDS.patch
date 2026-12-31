@@ -53,7 +53,7 @@ against a libvfio-user-shaped reply, the server's reply bytes, a
 client/server round trip with descriptor sharing, truncation and
 max_msg_fds, and a server that does not implement the request.
 
-Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 (1M context)
 ---
  vfio-user/CHANGELOG.md |    6 +
  vfio-user/src/lib.rs   | 1084 +++++++++++++++++++++++++++++++++++++++-

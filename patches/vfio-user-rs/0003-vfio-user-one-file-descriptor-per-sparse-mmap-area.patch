@@ -29,7 +29,7 @@ flag without areas would mean the whole region.
 
 SparseArea and Region gain a public field each.
 
-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6
 ---
  vfio-user/CHANGELOG.md |   6 +
  vfio-user/src/lib.rs   | 666 ++++++++++++++++++++++++++++++++++++-----

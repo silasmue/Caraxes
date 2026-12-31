@@ -2,8 +2,8 @@
 # Cloud Hypervisor patches
 
 Apply the patches in numeric order to the tag in [CH_VERSION](../CH_VERSION),
-currently `v55.0`. 0001 and 0003 are for virtio-nvrm (v1), 0005, 0007 and 0009 to 0014
-for the Leandro VFIO device (v2); each group also applies without the other. Within a group the
+currently `v55.0`. 0001 and 0003 are for Leandro VirtIO, 0005, 0007 and 0009 to 0014
+for Leandro VFIO; each group also applies without the other. Within a group the
 later patches need the earlier ones.
 `tools/build.sh ch` fetches, patches and builds it. The
 [manual setup](../docs/virtio/vm-preparation.md#build-and-patch-cloud-hypervisor)
@@ -20,13 +20,13 @@ them refers to NVIDIA or to Leandro; virtio-nvrm is one user, the Leandro VFIO d
 |---|---|---|
 | [0001](0001-generic-vhost-user-shmem.patch) | VIRTIO Shared Memory Regions: `SHMEM` negotiation, `GET_SHMEM_CONFIG`, `SHMEM_MAP`/`SHMEM_UNMAP` | `virtio-devices/src/vhost_user/{generic_vhost_user,mod}.rs`, `virtio-devices/src/lib.rs`, `virtio-devices/src/transport/pci_device.rs`, `vmm/src/device_manager.rs` |
 | [0003](0003-generic-vhost-user-refused-request.patch) | Keep serving the backend channel after a refused request. Upstream commit `4ba01039fd8d`, newer than v55.0; drop it once CH_VERSION contains it | `virtio-devices/src/vhost_user/mod.rs` |
-| [0005](0005-vfio-user-region-io-fds.patch) | vfio-user region I/O fds: request `VFIO_USER_DEVICE_GET_REGION_IO_FDS` for each BAR and register the server's ioeventfd sub-regions with KVM (exact length and datamatch), moved with the BAR, removed with the device; a region the server refuses stays trapped. One INFO line per region (registered of offered, descriptors received, datamatch range). Builds against [../vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md) beside the tree ([Patch 0005](#patch-0005-vfio-user-region-io-fds), [Datamatch sub-regions at one offset](#datamatch-sub-regions-at-one-offset)) | `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `hypervisor/src/vm.rs`, `hypervisor/src/kvm/mod.rs`, `pci/src/vfio.rs`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/ioevents.rs` and its tests, `vmm/src/device_manager.rs` |
+| [0005](0005-vfio-user-region-io-fds.patch) | vfio-user region I/O fds: request `VFIO_USER_DEVICE_GET_REGION_IO_FDS` for each BAR and register the server's ioeventfd sub-regions with KVM (exact length and datamatch), moved with the BAR, removed with the device; a region the server refuses stays trapped. One INFO line per region (registered of offered, descriptors received, datamatch range). Builds against [../vendor/vfio-user-rs](../vendor/vfio-user-rs/README.leandro.md) beside the tree ([Patch 0005](#patch-0005-vfio-user-region-io-fds), [Datamatch sub-regions at one offset](#datamatch-sub-regions-at-one-offset)) | `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `hypervisor/src/vm.rs`, `hypervisor/src/kvm/mod.rs`, `pci/src/vfio.rs`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/ioevents.rs` and its tests, `vmm/src/device_manager.rs` |
 | [0007](0007-vfio-user-readonly-mmap-areas.patch) | Read-only vfio-user mmap areas: `--user-device ...,x_readonly_mmap_areas=[<region>:<offset>:<size>,...]` maps those parts of a region's sparse areas as read-only KVM slots, so reads stay direct and writes trap to the region protocol. An area outside one readable mmap area of its region, unaligned or overlapping another fails device creation. The areas stay read-only when firmware moves the BAR | `docs/vfio-user.md`, `pci/src/lib.rs`, `pci/src/vfio_user.rs`, `vm-allocator/src/guest_memory.rs`, `vmm/src/api/openapi/cloud-hypervisor.yaml`, `vmm/src/config.rs`, `vmm/src/device_manager.rs`, `vmm/src/vm_config.rs` |
-| [0009](0009-vfio-user-area-fds.patch) | One file per sparse mmap area (`VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS`, 0x8001). A file that cannot be mapped writable (open for reading only, or sealed with `F_SEAL_FUTURE_WRITE`) is mapped read-only without an option. Used by `CARAXES_DISPLAY_PAGE=ro` | `docs/vfio-user.md`, `pci/src/vfio_user.rs` |
+| [0009](0009-vfio-user-area-fds.patch) | One file per sparse mmap area (`VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS`, 0x8001). A file that cannot be mapped writable (open for reading only, or sealed with `F_SEAL_FUTURE_WRITE`) is mapped read-only without an option. Used by the display page | `docs/vfio-user.md`, `pci/src/vfio_user.rs` |
 | [0010](0010-vfio-user-readonly-ioeventfds.patch) | Register the server's ioeventfds inside read-only areas too, because stores there trap | `docs/vfio-user.md`, `pci/src/vfio_user.rs` |
 | [0011](0011-kvm-wait-for-host-pages.patch) | Repeat `KVM_RUN` for up to 60 s when the host has no page for a guest access (`EFAULT`), as the NVIDIA driver does around a system suspend. Applies to every KVM guest: an access that can never succeed ends the VM after that time instead of at once. A real suspend is untested | `hypervisor/src/kvm/mod.rs` |
-| [0012](0012-vfio-user-region-views.patch) | Region views (experimental capability 0xC001): a server region with a file of its own shows through at bytes of a BAR, always read-only. Used by `CARAXES_USERMODE_PAGE=gpu` | `docs/vfio-user.md`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/views.rs` |
-| [0013](0013-vfio-user-region-shmem.patch) | Offer the vfio-user capability `x_region_shmem`: a server that takes it gets trapped region accesses of up to 8 bytes through a request slot in a sealed memfd instead of the socket ([README.caraxes.md](../vendor/vfio-user-rs/README.caraxes.md)); without it nothing changes. Off in the device unless `CARAXES_BAR_SHMEM=1` | `vmm/src/device_manager.rs`, `vmm/src/seccomp_filters.rs`, `docs/vfio-user.md` |
+| [0012](0012-vfio-user-region-views.patch) | Region views (experimental capability 0xC001): a server region with a file of its own shows through at bytes of a BAR, always read-only. Leandro no longer uses it | `docs/vfio-user.md`, `pci/src/vfio_user.rs`, `pci/src/vfio_user/views.rs` |
+| [0013](0013-vfio-user-region-shmem.patch) | Offer the vfio-user capability `x_region_shmem`: a server that takes it gets trapped region accesses of up to 8 bytes through a request slot in a sealed memfd instead of the socket ([README.leandro.md](../vendor/vfio-user-rs/README.leandro.md)); without it nothing changes. The device takes it by default | `vmm/src/device_manager.rs`, `vmm/src/seccomp_filters.rs`, `docs/vfio-user.md` |
 | [0014](0014-vfio-user-intx-unmask.patch) | Send the INTx unmask after each trapped access only to a vfio-user server whose INTx has `VFIO_IRQ_INFO_AUTOMASKED`. The Leandro VFIO device does not set it, so an access costs one round trip instead of two while the guest has MSI off | `pci/src/vfio_user.rs` |
 
 Dropped with the move from v53.0 to v55.0 (2026-12-22); the last commit that has them is
@@ -57,7 +57,7 @@ fetched from `https://gitlab.com/qemu-project/qemu/-/raw/1276e6c85dcc/docs/inter
 
 The vfio-user specification was fetched as a single file with the QEMU v11.1.1
 client sources into the git-ignored `vendor/qemu-vfio-user`
-([docs/vfio/environment.md](../docs/history/caraxes-environment-2026-09-23.md)); the tag's commit
+(llm/history/environment-2026-09-23.md); the tag's commit
 id was not recorded with it, the tag and the sha256 above identify the text. It is
 the current home of the specification: `vendor/libvfio-user` (nutanix/libvfio-user
 at `803924493a7c`, 2026-09-08) no longer carries `docs/vfio-user.rst`. libvfio-user
@@ -78,10 +78,14 @@ A 0.16 peer and a later one never negotiate SHMEM (see [Compatibility](#compatib
 
 Patch 0005 needs `vfio_user` with `Client::get_region_io_fds()`, which no release
 has. The patch adds `[patch.crates-io] vfio_user = { path = "../vfio-user-rs" }`:
-[vendor/vfio-user-rs](../vendor/vfio-user-rs/README.caraxes.md) is 0.1.7, the version
-v55.0 locks, plus the change ([vfio-user-rs/](vfio-user-rs/), an upstream candidate for
+[vendor/vfio-user-rs](../vendor/vfio-user-rs/README.leandro.md) is 0.1.7, the version
+v55.0 locks, plus the change ([vfio-user-rs/](vfio-user-rs), an upstream candidate for
 rust-vmm/vfio). `Cargo.lock` only loses the registry source and checksum of `vfio_user`;
 `fuzz/` has the same entry, because it is a workspace of its own.
+The crate's [0004](vfio-user-rs/0004-vfio-user-offer-read-only-areas-only-to-a-client-that-maps-them-so.patch)
+lets a client say that it maps read-only areas read-only; a device from 2026-12-30 or later
+offers them to no other. A Cloud Hypervisor built with an older copy of the crate works, but
+these pages trap.
 `tools/build.sh ch` builds `vendor/cloud-hypervisor`, beside which the path
 resolves; another checkout needs a `../vfio-user-rs` link to it. The Leandro VFIO
 workspace uses the same copy for the device.
@@ -465,12 +469,12 @@ marked **differs**.
 
 ### Use by the Leandro VFIO device
 
-`CARAXES_DOORBELL_IOEVENTFD=1` makes `vfio-user-nvgpu` declare one ioeventfd
+`LVFIO_DOORBELL_IOEVENTFD=1` makes `vfio-user-nvgpu` declare one ioeventfd
 sub-region on BAR0: offset = the chip's `registers.usermode_doorbell` (0xbb0090 on
 TU106, `NOTIFY_CHANNEL_PENDING`), size 4, no datamatch. With 0005 alone the crate's
 client announced no `max_msg_fds` (so 1), one eventfd per region was all a reply could
 carry, and per-token datamatch entries would have shared it without naming the token
-(the token pool, `CARAXES_DOORBELL_TOKENS=N`, needs crate patch 0002: [Datamatch
+(the token pool needs crate patch 0002: [Datamatch
 sub-regions at one offset](#datamatch-sub-regions-at-one-offset)). A reader thread reads the
 eventfd; KVM drops the written token, so the thread rings every recorded channel
 through the BAR0 write path a trapped doorbell takes (a channel without new GPFIFO
@@ -504,15 +508,15 @@ v53.0-5-gba20497bc`. v53.0 + 0005 alone: applies with `git apply` and builds.
 | `cargo test -p vfio_user` (rust-vmm/vfio at `a38ee7a3eeb5` + the crate patch) | 10 passed, 7 new: parser on the specification's bytes, on a libvfio-user reply, truncated and malformed replies, the server's reply bytes, a client/server round trip (descriptor sharing, truncation and retry, `max_msg_fds`, error reply and reuse), a server without the request |
 | `cargo test -p vfio-user-nvgpu` (Leandro VFIO, vendored crate) | 97 passed |
 
-Functional check in vm3, pure emulation (`CARAXES_HOST_RM=1 CARAXES_BOOT_MODEL=1`),
-[../caraxes/runs/patch0005-2026-09-24](../caraxes/runs/patch0005-2026-09-24)
+Functional check in vm3, pure emulation (`LVFIO_HOST_RM=1 LVFIO_BOOT_MODEL=1`),
+../the patch0005 experiment
 (`commands.txt`):
 
 | Run | Result |
 |---|---|
 | S: patched CH, stock server (vfio_user 0.1.6) | the stray reply (`message_id: 656, command: 0`) dropped, one line `the server provides no region I/O fds`, driver loads |
 | A: new server, flag off | no sub-regions; driver loads; bench-trap doorbell (0xbb0090) write p50 28.2 us, scratch 26.7 us; 20000 trapped doorbell writes in the device trace |
-| B: new server, `CARAXES_DOORBELL_IOEVENTFD=1` | CH: `ioeventfd at 0xe6bb0090, len 4, datamatch None`; driver loads; bench-trap doorbell write p50 3.9 us (p99 10.3), scratch still 26.7 us; no doorbell write arrived as a region write, 20000 counted by the eventfd; UVM GPU registration (`uvm-register`) succeeds with its 7 doorbells through the eventfd |
+| B: new server, `LVFIO_DOORBELL_IOEVENTFD=1` | CH: `ioeventfd at 0xe6bb0090, len 4, datamatch None`; driver loads; bench-trap doorbell write p50 3.9 us (p99 10.3), scratch still 26.7 us; no doorbell write arrived as a region write, 20000 counted by the eventfd; UVM GPU registration (`uvm-register`) succeeds with its 7 doorbells through the eventfd |
 | B, removal and re-add | hot-remove: no unregister error, the server exits; re-add with a new server registers the same address, length and (no) datamatch again without `EEXIST`, so the first was deassigned; doorbell write p50 3.9 us on the re-added device |
 
 ## Datamatch sub-regions at one offset
@@ -521,7 +525,7 @@ Part of 0005; it was patch 0006 up to v53.0. A server may offer several ioeventf
 datamatch, each with its own eventfd. KVM then signals the eventfd of the value the
 guest wrote, and the server knows the value without a `VFIO_USER_REGION_WRITE`. The
 Leandro VFIO doorbell token pool uses this: one sub-region per device-chosen work-submit
-token ([../docs/vfio/doorbell-token-pool.md](../docs/vfio/doorbell-token-pool.md)).
+token ([../llm/design/vfio/doorbell-token-pool.md](../llm/design/vfio/doorbell-token-pool.md)).
 
 What the specification allows, with vfio-user.rst lines:
 
@@ -549,7 +553,7 @@ The change:
   datamatch that fits and refuses a sub-region KVM would refuse as a duplicate
   (`ioeventfds_collide`: same offset and I/O space, and a size of 0 on either side or the
   same size with a wildcard on either side or the same datamatch; measured on the host's
-  KVM, [../caraxes/runs/doorbell-tokens-2026-09-24/kvm-ioeventfd-probe.txt](../caraxes/runs/doorbell-tokens-2026-09-24/kvm-ioeventfd-probe.txt) §2).
+  KVM, ../the doorbell-tokens experiment §2).
 - Cloud Hypervisor (0005, `pci/src/vfio_user/ioevents.rs`): after a region's entries are
   registered, one INFO line `<id>: region <i>: <r> of <n> sub-region(s) registered as
   ioeventfds, <d> descriptor(s) received, <m> with datamatch in [<lo>, <hi>]`
@@ -567,7 +571,7 @@ passed, so a value that matches none pays for all of them before it exits.
 
 ### Verification (2026-09-24)
 
-Tree: `/mnt/vmstore/caraxes/ch-0006`, a clone of ch-0005 (v53.0 + 0001-0005, `ba20497bc`)
+Tree: `/var/lib/leandro/vfio/ch-0006`, a clone of ch-0005 (v53.0 + 0001-0005, `ba20497bc`)
 plus 0006 (`88e92aded`, branch `patch0006`), built against the worktree's
 `vendor/vfio-user-rs` with `--config 'patch.crates-io.vfio_user.path="<tree>/vendor/vfio-user-rs"'`
 (the tree's own `../vfio-user-rs` is the main checkout's symlink); `cloud-hypervisor
@@ -579,11 +583,11 @@ v53.0-6-g88e92aded`, no warnings.
 | `cargo test -p pci --lib` | 29 passed, 1 new (`datamatch_entries_at_one_offset_are_used`) |
 | `cargo test -p hypervisor --features kvm --lib` | 1 passed |
 | `cargo clippy -p pci -p hypervisor -p vmm --features kvm --all-targets` | only the unfulfilled lint expectation at `vmm/src/lib.rs:775` that v53.0 has |
-| `cargo test -p vfio_user` (rust-vmm/vfio at `a38ee7a3eeb5` + crate patches 0001 and 0002, `/mnt/vmstore/caraxes/vfio-rs-0006`) | 14 passed, 4 new: declaration rules at one offset, descriptor limits (`max_msg_fds` 1, 64, 253, 1000), a round trip of 253 datamatch sub-regions with 253 eventfds (each received descriptor checked against its token's eventfd), a hand-built reply with datamatch entries at one offset; clippy `-D warnings` clean, rustfmt clean |
+| `cargo test -p vfio_user` (rust-vmm/vfio at `a38ee7a3eeb5` + crate patches 0001 and 0002, `/var/lib/leandro/vfio/vfio-rs-0006`) | 14 passed, 4 new: declaration rules at one offset, descriptor limits (`max_msg_fds` 1, 64, 253, 1000), a round trip of 253 datamatch sub-regions with 253 eventfds (each received descriptor checked against its token's eventfd), a hand-built reply with datamatch entries at one offset; clippy `-D warnings` clean, rustfmt clean |
 
 Functional check in vm1, pure emulation: see
-[../caraxes/runs/doorbell-tokens-2026-09-24](../caraxes/runs/doorbell-tokens-2026-09-24)
-(`commands.txt`) and [../docs/vfio/doorbell-token-pool.md](../docs/vfio/doorbell-token-pool.md), "Verification".
+../the doorbell-tokens experiment
+(`commands.txt`) and [../llm/design/vfio/doorbell-token-pool.md](../llm/design/vfio/doorbell-token-pool.md), "Verification".
 
 ## The configuration space mirror in BAR0 needs no patch
 
@@ -597,7 +601,7 @@ serves both views from one model instead of asking for a patch:
 | read in the mirror | `VFIO_USER_REGION_READ` of the configuration space | the same bytes; only 0x100, the head of the extended capability chain, reads 0 (`config.rs` `region_read`) |
 | write in the mirror | `VFIO_USER_REGION_WRITE` of the configuration space | the same steps as after a BAR0 write (`device.rs` `after_write`) |
 | write to 0x88704, the MSI re-arm, with the interrupt tree page mapped read-only | `VFIO_USER_REGION_WRITE` of the configuration space at 0x704 | taken as the re-arm (`device.rs` `Routes::is_rearm`) |
-| write to 0x88704 with `CARAXES_MSI_REARM_IOEVENTFD=1` | its eventfd (patch 0005) | unchanged, KVM matches it before Cloud Hypervisor sees it |
+| write to 0x88704 | its eventfd (patch 0005) | unchanged, KVM matches it before Cloud Hypervisor sees it |
 
 ## How Leandro uses the series
 
@@ -634,8 +638,6 @@ series nor an earlier part of it. To discard them and rebuild:
 git -C vendor/cloud-hypervisor reset --hard
 tools/build.sh ch
 ```
-
-## Verification
 
 ### Build and unit tests
 
@@ -732,7 +734,7 @@ no timings are given.
 | `nix build .#cloud-hypervisor` | builds |
 | v1: `test.sh gpu` in the NixOS guest (tables, smi, memory, kernel, torch, robustness, own, encode) | 8 of 8 pass |
 | v2 with host execution: Linux 7.3.9 with the 620.85.02 open modules | CUDA, Vulkan and 1200 page flips on the emulated monitor pass |
-| v2 with host execution: Windows 11 with 621.47, `CARAXES_BAR2_MEMFD=1` | `nvidia-smi`, CUDA, D3D11 and D3D12 pass |
+| v2 with host execution: Windows 11 with 621.47 | `nvidia-smi`, CUDA, D3D11 and D3D12 pass |
 | Host Xid during these runs | 0 |
 
 The v1 row ran with a fifth patch, 0009, which was dropped later the same day. It changed only
@@ -755,7 +757,7 @@ New unit tests in 0001 since the v53.0 series:
 The [manual VM check](#manual-vm-check) on a v1 VM, plus the negative pairing
 with the previous frontend. Logs, the launcher, the CUDA test program and every
 command are in
-[caraxes/runs/vhost-user-check-2026-09-23](../caraxes/runs/vhost-user-check-2026-09-23)
+the vhost-user-check experiment
 (`commands.txt` lists the commands in order).
 
 Setup: Cloud Hypervisor `v53.0-3-g993681a04` built from this series (the

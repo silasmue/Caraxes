@@ -35,7 +35,7 @@ entries at one offset; the declaration rules; the descriptor limits
 sub-regions at one offset with 253 eventfds, each received descriptor
 checked against its token's eventfd.
 
-Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 (1M context)
 ---
  vfio-user/CHANGELOG.md |  10 ++
  vfio-user/src/lib.rs   | 291 +++++++++++++++++++++++++++++++++++++++--

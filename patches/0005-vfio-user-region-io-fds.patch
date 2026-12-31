@@ -97,7 +97,7 @@ index 44c5e1eaf..06502c18e 100644
  unreachable_pub = "deny"
 +
 +# vfio_user with VFIO_USER_DEVICE_GET_REGION_IO_FDS, which no release has yet.
-+# The path is the Caraxes vendored copy next to this tree:
++# The path is the Leandro VFIO vendored copy next to this tree:
 +# vendor/vfio-user-rs beside vendor/cloud-hypervisor.
 +[patch.crates-io]
 +vfio_user = { path = "../vfio-user-rs" }

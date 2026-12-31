@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-<!-- Written 2026-09-23 for backlog item N1 (docs/vfio/README.md, parked idea P8). Citations:
+<!-- Written 2026-09-23 for backlog item N1 (llm/design/vfio/overview.md, parked idea P8). Citations:
      ACPI = ACPI 6.5 (uefi.org/specs/ACPI/6.5, read through the Wayback Machine because uefi.org
      answered 403); "6.8" = the guest kernel, Ubuntu tag Ubuntu-6.8.0-136.136 (the files cited are
      identical to upstream v6.8 except kernel/dma/direct.c, which carries a stable fix); "6.12" =
@@ -14,7 +14,7 @@
 > them against v53.0 and is unchanged.
 
 Two patches replace the guest module
-[`caraxes_dma_range`](../guest-module/caraxes_dma_range/) (decision D13) with the firmware path:
+[`leandro_dma_range`](../guest-module/leandro_dma_range) (decision D13) with the firmware path:
 
 | Patch | Project | State |
 |---|---|---|
@@ -27,7 +27,7 @@ guest then gives the host IOVA: guest physical address + the offset of that rang
 
 ## 1. The problem
 
-The facts come from [sysmem-iova.md](../docs/vfio/sysmem-iova.md):
+The facts come from [sysmem-iova.md](../llm/design/vfio/sysmem-iova.md):
 
 - The guest has no vIOMMU, so it writes guest physical addresses (GPAs) into GPU page tables.
 - The physical GPU sits in a translated host IOMMU domain (DMA-FQ), so it can reach only the IOVAs
@@ -110,7 +110,7 @@ The facts come from [sysmem-iova.md](../docs/vfio/sysmem-iova.md):
    `kfree(dev->dma_range_map)` on unbind and on a failed probe (6.8 `drivers/base/dd.c:607-611`).
    `device_release` frees it as well. A table from `acpi_dma_get_range` is therefore rebuilt at each
    probe and never leaks. The guest module had to rebuild this lifecycle by hand with a bus
-   notifier (`caraxes_dma_range.c:12-19`).
+   notifier (`leandro_dma_range.c:12-19`).
 6. **Precedent on x86.** The x86 DMA layer already honours a per-device table: the STA2X11 fixup
    sets one with `dma_direct_set_offset` (`arch/x86/pci/sta2x11-fixup.c:144`). x86 does not select
    `ARCH_HAS_PHYS_TO_DMA`, so it takes the generic `phys_to_dma`.
@@ -252,13 +252,6 @@ ff ff ff ff fd 7f 00 00         _MAX 0x00007ffdffffffff
 79 00                           EndTag, checksum 0
 ```
 
-**Round trip through ACPICA's iasl** (20260408, built from source in the scratch space):
-- Disassembling these bytes, wrapped in an SSDT with `_HID PNP0A08`, gives
-  `Name (_DMA, ResourceTemplate () { QWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-  Cacheable, ReadWrite, 0x0, 0x7FFE00000000, 0x7FFEBFFFFFFF, 0xFFFF800200000000, 0xC0000000, …) … })`.
-- Recompiling that ASL reports "0 Errors, 0 Warnings, 0 Remarks" and produces **byte-identical**
-  AML.
-
 **What Linux derives** (§2.2):
 - entry 0: `cpu_start` = 0x7ffe00000000 + 0xffff800200000000 = 0x0 (mod 2^64), `dma_start` =
   0x7ffe00000000, `size` = 0xc0000000;
@@ -365,7 +358,7 @@ but the DSDT is built from the VM config:
 
 A static `dma_ranges=` therefore cannot carry IOVAs that are first allocated during that boot.
 Today's harness writes `$W/dma-ranges` only after `DMA_MAP`, which suits the module
-(`tools/caraxes-vm.sh:82-115`, `:134-149`), not `_DMA`.
+(`tools/vfio-vm.sh:82-115`, `:134-149`), not `_DMA`.
 
 **The fix within the static option is to register first:**
 1. The harness creates the guest RAM backing itself, for example a 4 GiB file in `/dev/shm` or on
@@ -401,12 +394,12 @@ Both are larger and less generic than 0004.
 ## 6. Test plan in the Leandro VFIO VM
 
 These steps need the operator (VM use and host GPU, §8). Record the results in
-`caraxes/runs/acpi-dma-<date>/`.
+`the acpi-dma- experiment<date>/`.
 
 **Setup:**
 - Cloud Hypervisor from `tools/build.sh ch` (now 0001-0004).
-- The guest kernel: Ubuntu 6.8.0-136 source with the Linux patch, built as a `-caraxes` flavour and
-  installed in the guest image, or passed with `CARAXES_KERNEL` and `CARAXES_INITRD`.
+- The guest kernel: Ubuntu 6.8.0-136 source with the Linux patch, built as a `-leandro` flavour and
+  installed in the guest image, or passed with `LVFIO_KERNEL` and `LVFIO_INITRD`.
 - The guest command line adds `dyndbg="file drivers/acpi/x86/dma.c +p"`.
 
 **Steps:**
@@ -418,7 +411,7 @@ These steps need the operator (VM use and host GPU, §8). Record the results in
      with the §3.3 layout, and none under `PC00`.
    - The stock kernel ignores it: no dyndbg line, and `nvidia` behaves as without the option.
    - Nothing reaches the GPU yet.
-2. **T1: patched kernel, identity table.** Use `CARAXES_DMA=identity` or
+2. **T1: patched kernel, identity table.** Use `LVFIO_DMA=identity` or
    `dma_ranges=[0:0:0xc0000000,0x100000000:0x100000000:0x40000000]`.
    - Expect the dyndbg line for `0001:00:xx.0` only.
    - Expect nvidia-smi and the E5a UVM registration to pass unchanged.
@@ -426,7 +419,7 @@ These steps need the operator (VM use and host GPU, §8). Record the results in
 3. **T2: patched kernel, real IOVAs (non-zero offset).** Use the pre-registration flow of §5.
    - Expect the dyndbg line with the bus limit at the top IOVA.
    - Expect `nvidia-smi` to be normal.
-   - Run the same UVM checks as with the module (`tools/caraxes-vm.sh uvm`,
+   - Run the same UVM checks as with the module (`tools/vfio-vm.sh uvm`,
      `crates/vfio-user-nvgpu/guest/uvm-register.c`):
      - The semaphore payloads appear in guest RAM, and GPGet advances.
      - The device log shows only IOVAs from the table in RPC addresses.
@@ -436,8 +429,8 @@ These steps need the operator (VM use and host GPU, §8). Record the results in
        `journalctl -k`, filtered);
      - a `DMA addr … overflow` or `swiotlb` error in the guest.
 4. **T3: fallback comparison.**
-   - Run the same T2 flow on the **stock** kernel with `caraxes_dma_range` loaded with the same
-     table (`tools/caraxes-vm.sh dma`).
+   - Run the same T2 flow on the **stock** kernel with `leandro_dma_range` loaded with the same
+     table (`tools/vfio-vm.sh dma`).
    - The module's `live` parameter and the kernel's dyndbg line must describe the same
      `{cpu_start, dma_start, size}` entries.
    - The UVM and nvidia-smi results must match T2.
@@ -499,14 +492,14 @@ These steps need the operator (VM use and host GPU, §8). Record the results in
 5. **Not run:** no VM boot, no guest kernel boot, no GPU contact.
 6. **Not edited (the task allowed new files only):**
    - `patches/README.md` should gain a row for 0004;
-   - `docs/vfio/README.md` should mark N1 and P8 as having patches;
-   - `docs/vfio/sysmem-iova.md` §3(a) and §5 should link here.
+   - `llm/design/vfio/overview.md` should mark N1 and P8 as having patches;
+   - `llm/design/vfio/sysmem-iova.md` §3(a) and §5 should link here.
 
 ## Results (2026-09-23)
 
 Run in vm3 (4 GiB, 8 vCPUs, the quickstart's device settings, stock nvidia 610.57.04). Evidence, with every
-command: [caraxes/runs/acpi-dma-2026-09-23/](../caraxes/runs/acpi-dma-2026-09-23/) (`commands.txt` first).
-Raw DSDTs and their `iasl -d` output: `/mnt/vmstore/caraxes/vm3/acpi/`.
+command: the acpi-dma experiment (`commands.txt` first).
+Raw DSDTs and their `iasl -d` output: `/var/lib/leandro/vfio/vm3/acpi/`.
 
 **Verdict.** Patch 0004 does its work. Without the option the DSDT is byte-identical to today's binary. With it,
 the `_DMA` object sits on the chosen host bridge only, in the §3.3 byte layout, and the stock guest kernel ignores
@@ -515,7 +508,7 @@ the device. What is still missing is the §5 pre-registration flow; without it r
 
 ### How the table was observed in the guest
 
-`caraxes_dma_range_test.ko` cannot see a firmware map. It refuses to run while a driver is bound, and a map from
+`leandro_dma_range_test.ko` cannot see a firmware map. It refuses to run while a driver is bound, and a map from
 `_DMA` exists only between `dma_configure` in `really_probe()` and `device_unbind_cleanup()`. A new checker,
 `dmacheck` (in the run directory, MIT), is a PCI driver with no id table, bound through `driver_override`. From
 inside its probe it:
@@ -524,7 +517,7 @@ inside its probe it:
   `dma_to_phys` above the table;
 - returns `-ENODEV`, so the driver core frees the map again.
 
-`caraxes_dma_range` was never loaded in vm3.
+`leandro_dma_range` was never loaded in vm3.
 
 ### T0: firmware only, stock guest kernel 6.8.0-136-generic
 
@@ -541,12 +534,12 @@ inside its probe it:
     79 00`).
 - **The stock kernel ignores it.** On `0001:00:01.0`, `dmacheck` reports `dma_range_map absent`, and all 264
   mappings are identity.
-- **nvidia is unaffected.** `tools/caraxes-vm.sh probe` (FLR, then modprobe) gives `RmInitAdapter succeeded!` on
+- **nvidia is unaffected.** `tools/vfio-vm.sh probe` (FLR, then modprobe) gives `RmInitAdapter succeeded!` on
   `0001:00:01.0`, and `nvidia-smi` shows `Leandro RTX 2070-4G`, bus id `00000001:00:01.0`, 4096 MiB.
 - **One difference from segment 0.** The I/O BAR 5 gets no address on segment 1: `PC01`'s `_CRS` has no I/O window,
   and the driver enables memory decoding only (`0000 -> 0002`). This is harmless for nvidia.
 
-### T1: patched kernel 6.8.12-caraxesdma, identity table
+### T1: patched kernel 6.8.12-leandrodma, identity table
 
 **Pass.**
 - At every probe the kernel logs `ACPI _DMA: 2 range(s), bus limit 0x13fffffff` (dynamic debug).
@@ -601,7 +594,7 @@ The exact additions for the device and the launcher are in the run's `t3-boot-or
 - a `DMA_MAP` check by inode and offset;
 - registrations kept across guest reboots;
 - `0x`-prefixed table output;
-- a `CARAXES_DMA=acpi` launcher mode that orders file, device, table and Cloud Hypervisor, and skips the module.
+- a `LVFIO_DMA=acpi` launcher mode that orders file, device, table and Cloud Hypervisor, and skips the module.
 
 **T4, validation part (extra, no guest).** Cloud Hypervisor refuses each bad table before it creates a VM:
 - overlap on the CPU side;
@@ -617,20 +610,20 @@ already covers.
 ### Guest kernel build recipe
 
 The exact commands are in `commands.txt`.
-- **Source:** tag `Ubuntu-6.8.0-136.136` plus `linux/0001`. The release is `6.8.12-caraxesdma`: the Ubuntu tree's
-  Makefile says 6.8.12, and `LOCALVERSION=-caraxesdma`.
+- **Source:** tag `Ubuntu-6.8.0-136.136` plus `linux/0001`. The release is `6.8.12-leandrodma`: the Ubuntu tree's
+  Makefile says 6.8.12, and `LOCALVERSION=-leandrodma`.
 - **Config:**
   - the guest's `/boot/config-6.8.0-136-generic`;
   - `localmodconfig` against vm3's `lsmod`, taken with nvidia loaded;
   - `WERROR` off, the Canonical key files emptied, debug info and BTF off.
 - **Compiler:** gcc 13.4.0 from nixpkgs (unwrapped) for the kernel, the system gcc for host programs.
-- **Build:** `nice -n 19 make -j12`, 6 minutes, output in `target/caraxes/kbuild-caraxesdma/`.
+- **Build:** `nice -n 19 make -j12`, 6 minutes, output in `target/vfio/kbuild-leandrodma/`.
 - **Install:**
   - `modules_install INSTALL_MOD_PATH=` into a staging directory;
   - the build tree from `scripts/package/install-extmod-build`;
   - both copied by rsync (`install-kernel.sh`);
   - in the guest: `depmod`, `update-initramfs -c` and `update-grub`, which keeps the stock kernel;
-  - nvidia rebuilt in the guest from `~/ogkm` against `/lib/modules/6.8.12-caraxesdma/build`.
+  - nvidia rebuilt in the guest from `~/ogkm` against `/lib/modules/6.8.12-leandrodma/build`.
 - **Boot:** Cloud Hypervisor boots the kernel directly (`--kernel`/`--initramfs`), so the grub entries are not used.
 
 ### Deviations from §6
@@ -644,8 +637,8 @@ The exact commands are in `commands.txt`.
 - **The compiler** was gcc 13.4.0 rather than the host's GCC 16. GCC 16 defaults to C23, where `bool` is a keyword,
   and 6.8's boot-code Makefiles set no `-std`; gcc-13 also matches the guest's module compiler.
 - **Verification** used `dmacheck` instead of the test module and the module's `live` readback (see above).
-- **Kernel and flavour name:** `-caraxesdma` instead of a `-caraxes` flavour.
-- **Launcher gap found:** once `nvidia-smi` has loaded `nvidia_uvm`, `tools/caraxes-vm.sh probe`'s `rmmod nvidia`
+- **Kernel and flavour name:** `-leandrodma` instead of a `-leandro` flavour.
+- **Launcher gap found:** once `nvidia-smi` has loaded `nvidia_uvm`, `tools/vfio-vm.sh probe`'s `rmmod nvidia`
   fails and the probe does not reload (probe `t1-identity-2`). `rmmod nvidia_uvm` first fixed it.
 
 ### Before the Linux patch can be posted

@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Silas=20M=C3=BCller?= <github@silasmueller.de>
+Date: Wed, 30 Dec 2026 04:12:44 +0100
+Subject: [PATCH] vfio-user: offer read-only areas only to a client that maps
+ them so
+
+A sparse mmap area with a descriptor of its own may refuse a writable
+mapping: the file is open for reading only, or a memfd sealed with
+F_SEAL_FUTURE_WRITE. The specification has no way to say so. QEMU 11.2
+maps every area with the access flags of the region (hw/vfio/region.c,
+vfio_region_mmap); the first refused area makes it give up all areas of
+the region, and every access to it traps.
+
+Let the client announce x_readonly_mmap_fds: it maps an area read-only
+when its descriptor refuses more. The server offers such an area only
+to a client that does. To others it stays trapped, and the areas beside
+it are mapped as before.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ vfio-user/CHANGELOG.md |   3 ++
+ vfio-user/src/lib.rs   | 107 ++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 102 insertions(+), 8 deletions(-)
+
+diff --git a/vfio-user/CHANGELOG.md b/vfio-user/CHANGELOG.md
+index 8dbd9ea..7d7bce8 100644
+--- a/vfio-user/CHANGELOG.md
++++ b/vfio-user/CHANGELOG.md
+@@ -14,6 +14,9 @@
+   area: `SparseArea::fd` on the server, `Region::sparse_area_file()` on the
+   client. A client without the capability is only told of the areas in the
+   region's own file.
++- The client announces `x_readonly_mmap_fds`: it maps an area read-only when
++  its descriptor refuses a writable mapping. The server offers such an area only
++  to a client that does; others may fail to map it and drop the whole region.
+ 
+ - `Server::add_ioeventfd()` accepts several sub-regions at one offset told
+   apart by datamatch, checks that a datamatch fits the access size, and refuses
+diff --git a/vfio-user/src/lib.rs b/vfio-user/src/lib.rs
+index a36b53a..b05a95a 100644
+--- a/vfio-user/src/lib.rs
++++ b/vfio-user/src/lib.rs
+@@ -553,6 +553,12 @@ struct Capabilities {
+     /// VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS is understood.
+     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+     sparse_mmap_fds: bool,
++    /// Not in the specification: a sparse mmap area whose descriptor refuses a writable
++    /// mapping is mapped read-only. A client that does not say so may map every area with
++    /// the region's access flags, fail there and drop the areas of the whole region, as
++    /// QEMU 11.2 does (hw/vfio/region.c, `vfio_region_mmap`).
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    x_readonly_mmap_fds: bool,
+ }
+ 
+ #[derive(Serialize, Deserialize, Debug, Default)]
+@@ -567,6 +573,7 @@ impl Default for Capabilities {
+             max_data_xfer_size: default_max_data_xfer_size(),
+             migration: default_migration_capabilities(),
+             sparse_mmap_fds: false,
++            x_readonly_mmap_fds: false,
+         }
+     }
+ }
+@@ -592,7 +599,9 @@ pub struct Region {
+ }
+ 
+ impl Region {
+-    /// The file, and the offset in it, to map sparse area `index` from.
++    /// The file, and the offset in it, to map sparse area `index` from. A file that is open
++    /// for reading only, or sealed against writing, must be mapped read-only: the client
++    /// tells the server that it does (`x_readonly_mmap_fds`).
+     pub fn sparse_area_file(&self, index: usize) -> Option<FileOffset> {
+         let area = self.sparse_areas.get(index)?;
+         if !self.sparse_area_files.is_empty() {
+@@ -809,11 +818,13 @@ impl Client {
+     fn negotiate_version(&mut self) -> Result<(), Error> {
+         // "VFIO_USER_VERSION", capabilities: max_msg_fds is what this side can
+         // receive in one message, sparse_mmap_fds that it takes one descriptor per
+-        // sparse mmap area; the other capabilities keep their defaults.
++        // sparse mmap area, x_readonly_mmap_fds that it maps each as its descriptor
++        // allows (see Region::sparse_area_file); the others keep their defaults.
+         let caps = CapabilitiesData {
+             capabilities: Capabilities {
+                 max_msg_fds: CLIENT_MAX_MSG_FDS,
+                 sparse_mmap_fds: true,
++                x_readonly_mmap_fds: true,
+                 ..Default::default()
+             },
+         };
+@@ -1584,8 +1595,9 @@ pub struct SparseArea {
+     pub area: vfio_region_sparse_mmap_area,
+     /// `None`: the area lies in the region's `mmap_fd`. An area with a
+     /// descriptor of its own, for example one that only allows reading, is
+-    /// offered to clients with the `sparse_mmap_fds` capability. Others do not
+-    /// learn of it, so `region_read` and `region_write` must still handle it.
++    /// offered to clients with the `sparse_mmap_fds` capability, and if it cannot be
++    /// mapped writable, with `x_readonly_mmap_fds` too. Others do not learn of it,
++    /// so `region_read` and `region_write` must still handle it.
+     pub fd: Option<SparseAreaFd>,
+ }
+ 
+@@ -1596,6 +1608,20 @@ pub struct ServerRegion {
+     pub mmap_fd: Option<RawFd>,
+ }
+ 
++/// Whether `mmap()` would refuse a shared writable mapping of `fd`: it is open for reading
++/// only, or a memfd sealed against new writable mappings.
++fn refuses_writable_mapping(fd: RawFd) -> bool {
++    // SAFETY: both only read the state of a descriptor and return an error for a bad one.
++    let (flags, seals) = unsafe {
++        (
++            libc::fcntl(fd, libc::F_GETFL),
++            libc::fcntl(fd, libc::F_GET_SEALS),
++        )
++    };
++    (flags >= 0 && flags & libc::O_ACCMODE != libc::O_RDWR)
++        || (seals > 0 && seals & (libc::F_SEAL_WRITE | libc::F_SEAL_FUTURE_WRITE) != 0)
++}
++
+ /// Whether KVM would refuse `b` as a duplicate of `a` (both of one region):
+ /// `KVM_IOEVENTFD` returns `EEXIST` for a second ioeventfd at the same address
+ /// in the same I/O space when either has length 0, or both have the same length
+@@ -1624,6 +1650,8 @@ pub struct Server {
+     client_max_msg_fds: AtomicU32,
+     /// The client's sparse_mmap_fds capability.
+     client_sparse_mmap_fds: AtomicBool,
++    /// The client's x_readonly_mmap_fds capability.
++    client_readonly_mmap_fds: AtomicBool,
+ }
+ 
+ impl Server {
+@@ -1648,6 +1676,7 @@ impl Server {
+             io_fds: Vec::new(),
+             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
+             client_sparse_mmap_fds: AtomicBool::new(false),
++            client_readonly_mmap_fds: AtomicBool::new(false),
+         })
+     }
+ 
+@@ -1668,6 +1697,7 @@ impl Server {
+             io_fds: Vec::new(),
+             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
+             client_sparse_mmap_fds: AtomicBool::new(false),
++            client_readonly_mmap_fds: AtomicBool::new(false),
+         }
+     }
+ 
+@@ -1773,7 +1803,8 @@ impl Server {
+     /// descriptors that go with it. Areas with a descriptor of their own need
+     /// VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS, which "the server may only include"
+     /// if the client advertised `sparse_mmap_fds`; a client that did not, or that
+-    /// takes fewer descriptors, gets the areas in `mmap_fd` alone.
++    /// takes fewer descriptors, gets the areas in `mmap_fd` alone. One that did not
++    /// advertise `x_readonly_mmap_fds` gets no area that it could not map writable.
+     fn sparse_mmap_cap(&self, region: &ServerRegion) -> (Vec<u8>, Vec<RawFd>) {
+         // The structures the client reads the list back through, in the order it
+         // reads them.
+@@ -1790,7 +1821,12 @@ impl Server {
+             [header.as_slice(), sparse.as_slice()].concat()
+         };
+ 
+-        let areas = &region.sparse_areas;
++        let readonly = self.client_readonly_mmap_fds.load(Ordering::Relaxed);
++        let areas: Vec<_> = region
++            .sparse_areas
++            .iter()
++            .filter(|a| readonly || !a.fd.is_some_and(|f| refuses_writable_mapping(f.fd)))
++            .collect();
+         if self.client_sparse_mmap_fds.load(Ordering::Relaxed)
+             && areas.iter().any(|a| a.fd.is_some())
+         {
+@@ -1829,7 +1865,7 @@ impl Server {
+             }
+         }
+ 
+-        let areas: Vec<_> = areas.iter().filter(|a| a.fd.is_none()).collect();
++        let areas: Vec<_> = areas.into_iter().filter(|a| a.fd.is_none()).collect();
+         if areas.is_empty() {
+             return (Vec::new(), Vec::new());
+         }
+@@ -1892,6 +1928,10 @@ impl Server {
+                     client_capabilities.capabilities.sparse_mmap_fds,
+                     Ordering::Relaxed,
+                 );
++                self.client_readonly_mmap_fds.store(
++                    client_capabilities.capabilities.x_readonly_mmap_fds,
++                    Ordering::Relaxed,
++                );
+ 
+                 let server_capabilities = CapabilitiesData::default();
+                 let server_version_data = serde_json::to_string(&server_capabilities)
+@@ -3080,7 +3120,12 @@ mod tests {
+     /// A memory file of `pages` pages, each filled with `fill` plus its number.
+     fn memory_file(pages: u8, fill: u8) -> File {
+         // SAFETY: plain syscall; the result is checked before use
+-        let fd = unsafe { libc::memfd_create(c"vfio-user-test".as_ptr(), libc::MFD_CLOEXEC) };
++        let fd = unsafe {
++            libc::memfd_create(
++                c"vfio-user-test".as_ptr(),
++                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
++            )
++        };
+         assert!(fd >= 0);
+         // SAFETY: a new descriptor owned by nobody else
+         let mut file = unsafe { File::from_raw_fd(fd) };
+@@ -3215,6 +3260,52 @@ mod tests {
+         assert!(cap.is_empty() && fds.is_empty());
+     }
+ 
++    /// A page that refuses a writable mapping is only offered to a client that says it
++    /// maps read-only then; the others in the region stay.
++    #[test]
++    fn test_readonly_areas_only_for_clients_that_map_them_so() {
++        let path =
++            std::env::temp_dir().join(format!("vfio-user-ro-areas-{}.sock", std::process::id()));
++        let _ = std::fs::remove_file(&path);
++        let (own, sealed) = (memory_file(8, 0), memory_file(3, 0));
++        let read_only = File::open(format!("/proc/self/fd/{}", sealed.as_raw_fd())).unwrap();
++        assert!(!refuses_writable_mapping(sealed.as_raw_fd()));
++        // SAFETY: a plain syscall on a descriptor of this test.
++        let rc = unsafe {
++            libc::fcntl(
++                sealed.as_raw_fd(),
++                libc::F_ADD_SEALS,
++                libc::F_SEAL_FUTURE_WRITE,
++            )
++        };
++        assert_eq!(rc, 0);
++        assert!(refuses_writable_mapping(sealed.as_raw_fd()));
++        assert!(refuses_writable_mapping(read_only.as_raw_fd()));
++        assert!(!refuses_writable_mapping(own.as_raw_fd()));
++
++        let server = Server::new(&path, false, Vec::new(), Vec::new()).unwrap();
++        server.client_sparse_mmap_fds.store(true, Ordering::Relaxed);
++        server.client_max_msg_fds.store(16, Ordering::Relaxed);
++        let region = two_file_region(&own, &sealed);
++        let areas = |server: &Server| {
++            let (cap, fds) = server.sparse_mmap_cap(&region);
++            let info = vfio_region_info {
++                size: 0x8000,
++                cap_offset: size_of::<vfio_region_info>() as u32,
++                ..Default::default()
++            };
++            let id = u16::from_ne_bytes([cap[0], cap[1]]) as u32;
++            (id, fds, Client::parse_region_caps(&cap, &info).unwrap().sparse_areas.len())
++        };
++        assert_eq!(
++            areas(&server),
++            (VFIO_REGION_INFO_CAP_SPARSE_MMAP, vec![own.as_raw_fd()], 1)
++        );
++        server.client_readonly_mmap_fds.store(true, Ordering::Relaxed);
++        let (id, fds, n) = areas(&server);
++        assert_eq!((id, fds.len(), n), (VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS, 2, 3));
++    }
++
+     /// A region none of whose areas the client can take is not offered for mmap at
+     /// all: with the flag and without areas it would be the whole region.
+     #[test]
+-- 
+2.98.0
+
