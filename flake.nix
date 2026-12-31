@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 # SPDX-FileCopyrightText: 2026 Universität Stuttgart, IKR
 # Production binaries, guest modules/images, NixOS modules and development shells.
-# Hardware acceptance and VM orchestration are packaged by Leandro-Test.
+# Hardware acceptance and VM orchestration are packaged by acceptance-tests.
 # Guest NVIDIA userspace must match the running host driver.
 # New source files must be indexed with git add -N before Nix sees them.
 {
@@ -18,7 +18,7 @@
       system = "x86_64-linux";
       lib = nixpkgs.lib;
       pkgs = import nixpkgs { inherit system; overlays = [ self.overlays.default ]; };
-      driverVersion = lib.fileContents ./DRIVER_VERSION;   # "610.57.04"
+      driverVersion = lib.fileContents ./DRIVER_VERSION;
       chVersion = lib.fileContents ./CH_VERSION;           # "v55.0"
 
       # The GUEST side, declared once and built two ways. Kept in the `let`
@@ -30,7 +30,7 @@
       # headers-only fetch in nix/packages/nvidia-headers.nix is not enough to
       # build nvidia-modeset). A new DRIVER_VERSION needs a new hash here:
       #   nix store prefetch-file --unpack https://github.com/NVIDIA/open-gpu-kernel-modules/archive/<version>.tar.gz
-      openModulesHash = "sha256-rQHOOOY4KL92Ww3KDwh+j4eGU7oNAH8LutZC5wmFnPo=";   # 610.57.04
+      openModulesHash = "sha256-pMAfJikevW482raBJdRBfqMwP9tJemA2znTVJRumPCo=";   # 620.85.02
 
       guestModulesFor = kernel: pkgs.callPackage ./nix/packages/guest-modules.nix {
         src = ./.; inherit kernel;

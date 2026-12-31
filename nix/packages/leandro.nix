@@ -15,7 +15,7 @@
 { lib, rustPlatform, nvidiaHeaders, src, crates ? [ ] }:
 rustPlatform.buildRustPackage {
   pname = if crates == [ ] then "leandro" else lib.concatStringsSep "-" crates;
-  version = "0.0.1";
+  version = "0.1.0-alpha.1";
   src = lib.fileset.toSource {
     root = src;
     fileset = lib.fileset.unions [

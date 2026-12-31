@@ -27,6 +27,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Screen tracked files and exported source
+        run: |
+          tools/check-public.sh
+          tools/release/source.sh "$RUNNER_TEMP/leandro-src"
       - name: Install pinned Rust
         run: rustup show active-toolchain
       - name: Rust formatting

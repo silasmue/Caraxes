@@ -7,3 +7,6 @@ if [ "$1" = remove ] || [ "$1" = upgrade ]; then
     systemctl disable leandro-nvrm.service leandro-display.service || true
     dkms remove -m leandro-guest -v @VERSION@ --all || true
 fi
+if [ "$1" = remove ]; then
+    dpkg-divert --package leandro-guest-dkms --quiet --remove --rename /usr/bin/nvidia-modprobe
+fi

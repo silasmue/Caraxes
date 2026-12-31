@@ -77,25 +77,23 @@ tmp.md
 # Optional upstream input backend source checkout.
 /vendor/vhost-device/
 
-# Caraxes reference checkouts (not tracked)
+# Reference checkouts of Leandro VFIO (not tracked)
 /vendor/vfio
 /vendor/libvfio-user
 /vendor/qemu-vfio-user
 /vendor/open-gpu-kernel-modules-615
-/caraxes/reference/rtx2070/rom.bin
-# The PROM window capture (caraxes/reference/rtx2070/prom-window-2026-09-25.md): the card's firmware
-/caraxes/reference/rtx2070/prom-window-*.bin
-/caraxes/reference/rtx2070/synth-vbios.bin
-# The costume ladder's Ampere/Ada image: caraxes/tools/synth-vbios.py --desc v3 rom.bin <this>
-/caraxes/reference/rtx2070/synth-vbios-fwsec-v3.bin
-# The nova-core image (docs/caraxes/nova-guest.md): synth-vbios.py --ext-sig 0x4E56 --appid 0x85 rom.bin <this>
-/caraxes/reference/rtx2070/synth-vbios-nova.bin
+/vfio/reference/rtx2070/rom.bin
+# The PROM window capture: the card's firmware
+/vfio/reference/rtx2070/prom-window-*.bin
+/vfio/reference/rtx2070/synth-vbios.bin
+# The costume ladder's Ampere/Ada image: vfio/tools/synth-vbios.py --desc v3 rom.bin <this>
+/vfio/reference/rtx2070/synth-vbios-fwsec-v3.bin
+# The nova-core image (llm/design/vfio/nova-guest.md): synth-vbios.py --ext-sig 0x4E56 --appid 0x85 rom.bin <this>
+/vfio/reference/rtx2070/synth-vbios-nova.bin
 
-# Caraxes raw device traces stay on disk (evidence notes are committed, multi-GB traces are not)
-caraxes/runs/**/*.trace
-caraxes/runs/**/device/
-caraxes/runs/**/transcript.log
-/caraxes/reference/gb206/gpu-0000_01_00.0/rom.bin
+# Local experiment outputs
+/vfio/runs/
+/vfio/reference/gb206/gpu-0000_01_00.0/rom.bin
 
 # Python bytecode of the tools and run scripts.
 __pycache__/

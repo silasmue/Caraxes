@@ -4,6 +4,10 @@
 # SPDX-FileCopyrightText: 2026 Universität Stuttgart, IKR
 set -e
 if [ "$1" = configure ]; then
+    # NVIDIA's helper loads nvidia.ko, and only for a PCI card. This guest has neither: the helper
+    # fails and NVML and CUDA give up. Without it they use the device nodes virtio_nvrm made.
+    dpkg-divert --package leandro-guest-dkms --quiet --add --rename \
+        --divert /usr/bin/nvidia-modprobe.leandro-off /usr/bin/nvidia-modprobe
     dkms add -m leandro-guest -v @VERSION@ 2>/dev/null || true
     dkms install -m leandro-guest -v @VERSION@ -k "$(uname -r)" || true
     systemd-tmpfiles --create leandro.conf || true

@@ -8,7 +8,7 @@
 let
   cfg = config.services.leandro;
   tapNames = lib.genList (i: "${cfg.taps.prefix}${toString i}") cfg.taps.count;
-  # 192.168.100.1/24 -> 192.168.100.0/24
+  # 198.18.100.1/24 -> 198.18.100.0/24
   octets = lib.splitString "." cfg.bridge.address;
   subnet = "${lib.concatStringsSep "." (lib.take 3 octets)}.0/${toString cfg.bridge.prefixLength}";
 in {
@@ -34,7 +34,7 @@ in {
     };
     bridge = {
       name = lib.mkOption { type = lib.types.str; default = "br-poco"; description = "Bridge name (LEA_BRIDGE)."; };
-      address = lib.mkOption { type = lib.types.str; default = "192.168.100.1"; description = "Bridge address, the guests' gateway (LEA_GATEWAY)."; };
+      address = lib.mkOption { type = lib.types.str; default = "198.18.100.1"; description = "Bridge address, the guests' gateway (LEA_GATEWAY)."; };
       prefixLength = lib.mkOption { type = lib.types.int; default = 24; description = "Prefix length of the guest subnet (LEA_NETMASK)."; };
       trusted = lib.mkOption { type = lib.types.bool; default = false; description = "Add the bridge to networking.firewall.trustedInterfaces."; };
     };
@@ -91,7 +91,7 @@ in {
         this Leandro targets ${driverVersion}. The ioctl layouts are version
         specific -- expect nvidia-smi in the guest to misread memory. Pin the
         driver (nvidiaPackages.mkDriver { version = "${driverVersion}"; ... })
-        or follow docs/abi-versions.md before selecting another driver.
+        or follow docs/virtio/abi-versions.md before selecting another driver.
       '';
 
     environment.systemPackages = [ cfg.package cfg.cloudHypervisorPackage ];

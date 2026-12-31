@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+# A tag v* builds the release archive on Ubuntu 22.04 (glibc 2.35) and attaches it to a draft release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev libssl-dev pkg-config
+      - name: Install pinned Rust
+        run: rustup show active-toolchain
+      - name: Device and backend
+        run: cargo build --locked --release -p vfio-user-nvgpu -p vhost-user-nvrm
+      - name: Cloud Hypervisor
+        run: tools/build.sh ch
+      - name: CUDA check for Linux and Windows
+        run: tools/release/cucheck.sh
+      - uses: DeterminateSystems/nix-installer-action@e50d5f73bfe71c2dd0aa4218de8f4afa59f8f81d # v16
+      - name: Guest package of Leandro VirtIO
+        run: |
+          nix build .#guest-deb --no-update-lock-file -o "$RUNNER_TEMP/deb"
+          mkdir -p target/package
+          cp "$RUNNER_TEMP"/deb/*.deb target/package/
+      - name: Archive
+        run: tools/release/package.sh "${GITHUB_REF_NAME//\//-}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: leandro
+          path: target/package
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --prerelease --title "Leandro $GITHUB_REF_NAME" --notes-file docs/release-notes.md target/package/*
