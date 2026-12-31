@@ -38,6 +38,8 @@
 - A release archive holds our programs, the patched Cloud Hypervisor and `THIRD-PARTY.txt` with the licences of all crates in
   them. No guest image, no NVIDIA driver or firmware, no ROM and nothing of Windows: the tools fetch those from their makers
   on your machine, or you bring them.
+- The guest package of Leandro VirtIO holds our modules (GPL-2.0-only) and NVIDIA's open display modules (MIT/GPL-2.0), both as
+  source that the guest compiles.
 - NVIDIA userspace libraries and tools are not bundled; deployment uses the version matching the host driver.
 
 ## License history

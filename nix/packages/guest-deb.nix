@@ -71,6 +71,11 @@ stdenv.mkDerivation {
     install -D -m644 $p/leandro-display.environment $root/usr/lib/leandro/display.environment
     install -D -m644 $p/leandro.tmpfiles.conf $root/usr/lib/tmpfiles.d/leandro.conf
 
+    d=$root/usr/share/doc/leandro-guest-dkms
+    mkdir -p $d
+    subst $p/copyright > $d/copyright
+    cp ${src}/LICENSES/GPL-2.0-only.txt ${src}/LICENSES/MIT.txt $d/
+
     mkdir -p $root/DEBIAN
     subst $p/control > $root/DEBIAN/control
     echo "Installed-Size: $(du -sk --exclude=DEBIAN $root | cut -f1)" >> $root/DEBIAN/control

@@ -1,0 +1,31 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Leandro
+Source: https://github.com/UniStuttgart-IKR/Leandro
+Comment: The sources of everything built from here are in /usr/src/leandro-guest-@VERSION@.
+ No NVIDIA user space, firmware or prebuilt object is in this package.
+
+Files: *
+Copyright: 2026 Silas Müller <github@silasmueller.de>
+ 2026 Universität Stuttgart, IKR
+License: GPL-2.0-only
+ The text is in the file GPL-2.0-only.txt beside this one.
+
+Files: usr/lib/systemd/* usr/lib/modprobe.d/* usr/lib/tmpfiles.d/* usr/lib/leandro/* etc/*
+Copyright: 2026 Silas Müller <github@silasmueller.de>
+ 2026 Universität Stuttgart, IKR
+License: MIT
+ The text is in the file MIT.txt beside this one.
+
+Files: usr/src/leandro-guest-@VERSION@/nvkms/*
+Copyright: NVIDIA CORPORATION & AFFILIATES
+License: MIT or GPL-2.0-only
+ The sources are MIT unless a file says otherwise, the modules built from them
+ are MIT/GPLv2. The text is in COPYING in that directory.
+
+Files: usr/bin/nvrm-nodes-tool
+Copyright: 2026 Silas Müller <github@silasmueller.de>
+ 2026 Universität Stuttgart, IKR
+ 2005-2025 Rich Felker, et al. (musl, linked statically)
+License: GPL-2.0-only and MIT
+ Our source is GPL-2.0-only, in nvrm_nodes under /usr/src. musl is MIT:
+ https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT
