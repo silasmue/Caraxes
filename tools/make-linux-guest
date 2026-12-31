@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Make a Linux guest for leandro-vm: Ubuntu 24.04 with NVIDIA's open driver.
+
+Downloads Ubuntu's cloud image and boots it once without a GPU, in QEMU with user networking.
+cloud-init creates the user and installs the driver; then the guest switches itself off.
+Result in DIR: disk.qcow2 and vm.toml.
+"""
+import argparse
+import http.server
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import textwrap
+import threading
+import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent/"lib"))
+from guest import download, firmware, need_space  # noqa: E402
+
+UBUNTU = "https://cloud-images.ubuntu.com/releases/noble/release/"
+IMAGE = "ubuntu-24.04-server-cloudimg-amd64.img"
+NVIDIA = "https://us.download.nvidia.com/XFree86/Linux-x86_64/{v}/NVIDIA-Linux-x86_64-{v}.run"
+
+USER_DATA = """#cloud-config
+users:
+  - name: {user}
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys: ["{key}"]
+ssh_pwauth: false
+package_update: true
+packages: [build-essential, dkms, pkg-config, libglvnd-dev, {kernel}]
+write_files:
+  - path: /etc/cloud/cloud.cfg.d/99-leandro.cfg
+    content: |
+      network: {{config: disabled}}
+  - path: /root/driver.sh
+    content: |
+      set -eux
+      cd /var/tmp
+      run=$(basename {url})
+      curl -fsS --retry 5 -O {url}
+      curl -fsS --retry 5 {url}.sha256sum | sha256sum -c
+{driver}
+      rm "$run"
+      # Ubuntu's updates may have brought a newer kernel than the one that runs now
+      for k in /lib/modules/*; do dkms autoinstall -k "${{k##*/}}"; done
+      new=$(ls /boot/vmlinuz-* | sort -V | tail -n 1)
+      modinfo -k "${{new#/boot/vmlinuz-}}" -n {module}
+      rm -f /etc/netplan/*.yaml
+      printf 'network:\\n  version: 2\\n  ethernets:\\n    lan: {{match: {{name: "en*"}}, dhcp4: true}}\\n' > /etc/netplan/60-leandro.yaml
+      chmod 600 /etc/netplan/60-leandro.yaml
+      update-initramfs -u -k all
+      touch /etc/cloud/cloud-init.disabled
+runcmd:
+  - bash /root/driver.sh > /var/log/leandro-driver.log 2>&1; rc=$?; tail -n 30 /var/log/leandro-driver.log > /dev/ttyS0; curl -s "http://10.0.2.2:{port}/result?$rc"; sync; poweroff
+"""
+
+
+VFIO = """\
+echo nvidia-drm > /etc/modules-load.d/nvidia-drm.conf
+cat > /etc/modprobe.d/leandro.conf <<'END'
+blacklist nouveau
+options nouveau modeset=0
+options nvidia NVreg_GpuInitOnProbe=1 NVreg_RegistryDwords="RmDisableGlobalCeUtils=1;RmRcWatchdog=0"
+END
+sh "$run" --silent --dkms --kernel-module-type=open --no-x-check --no-nouveau-check
+modinfo -F version nvidia | grep -Fx {version}"""
+
+VIRTIO = """\
+curl -fsS -o guest.deb http://10.0.2.2:{port}/guest.deb
+mkdir -p /etc/leandro
+curl -fsS -o /etc/leandro/params http://10.0.2.2:{port}/params
+apt-get install -y --no-install-recommends ./guest.deb
+sh "$run" --silent --no-kernel-modules --no-nvidia-modprobe --no-x-check --no-nouveau-check"""
+
+
+def image(cache):
+    """Ubuntu's image in the cache, checked against Ubuntu's own list."""
+    sums = urllib.request.urlopen(UBUNTU + "SHA256SUMS", timeout=30).read().decode()
+    want = next(line.split()[0] for line in sums.splitlines() if line.endswith("*" + IMAGE))
+    return download(UBUNTU + IMAGE, cache/IMAGE, want)
+
+
+def serve(files):
+    """cloud-init reads its files here, on the loopback address; the guest reports back the same way."""
+    result = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            path, _, query = self.path.partition("?")
+            if path == "/result":
+                result.append(query)
+            body = files.get(path, b"")
+            self.send_response(200 if path in files or path == "/result" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_port, result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("dir", type=Path)
+    parser.add_argument("--driver", default="620.85.02", help="driver version in the guest (tested: %(default)s)")
+    parser.add_argument("--virtio", type=Path, metavar="DEB",
+                        help="a guest for Leandro VirtIO, with this leandro-guest-dkms package")
+    parser.add_argument("--ssh-key", type=Path, help="public key to install (default: the first ~/.ssh/id_*.pub)")
+    parser.add_argument("--user", default="leandro")
+    parser.add_argument("--size", default="40G", help="largest size of the disk (default %(default)s)")
+    parser.add_argument("--cache", type=Path, default=Path.home()/".cache/leandro")
+    args = parser.parse_args()
+    keys = [args.ssh_key] if args.ssh_key else sorted(Path.home().glob(".ssh/id_*.pub"))
+    if not keys:
+        raise ValueError("no SSH key found, make one with ssh-keygen or pass --ssh-key")
+    key = " ".join(keys[0].read_text().split()[:2])     # without the comment, it names user and host
+    code, template = firmware()
+    args.dir.mkdir(parents=True, exist_ok=True)
+    disk, vm = args.dir/"disk.qcow2", args.dir/"vm.toml"
+    if disk.exists():
+        raise ValueError(f"{disk} exists")
+    need_space(args.dir, 15)
+    base = image(args.cache)
+    part = args.dir/"disk.part"
+    sp.run(["qemu-img", "convert", "-O", "qcow2", base, part], check=True)
+    sp.run(["qemu-img", "resize", "-q", part, args.size], check=True)
+    files = {"/meta-data": b"instance-id: leandro\nlocal-hostname: leandro\n", "/vendor-data": b""}
+    port, result = serve(files)
+    if args.virtio:
+        files["/guest.deb"] = args.virtio.read_bytes()
+        files["/params"] = Path("/proc/driver/nvidia/params").read_bytes()
+    driver = (VIRTIO if args.virtio else VFIO).format(version=args.driver, port=port)
+    files["/user-data"] = USER_DATA.format(user=args.user, key=key, port=port, url=NVIDIA.format(v=args.driver),
+                                           module="virtio_nvrm" if args.virtio else "nvidia",
+                                           # the image's own kernel has no drm_display_helper, nvidia-drm needs it
+                                           kernel="linux-headers-generic" if args.virtio else "linux-generic",
+                                           driver=textwrap.indent(driver, " "*6)).encode()
+    log = args.dir/"install.log"
+    print(f"Installing the driver in the guest, 5 to 15 minutes. Log: {log}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="leandro-") as tmp:
+        shutil.copyfile(template, Path(tmp)/"vars.fd")
+        sp.run(["qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", "kvm", "-cpu", "host",
+                "-machine", "q35", "-smp", str(min(8, os.cpu_count() or 1)), "-m", "4096M",
+                "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+                "-drive", f"if=pflash,format=raw,file={tmp}/vars.fd",
+                "-drive", f"if=virtio,format=qcow2,file={part}",
+                "-nic", "user,model=virtio-net-pci", "-serial", f"file:{log}",
+                "-smbios", f"type=1,serial=ds=nocloud;s=http://10.0.2.2:{port}/"], check=True, timeout=3600)
+    if result != ["0"]:
+        raise RuntimeError(f"the installation failed, see the end of {log}")
+    part.replace(disk)
+    if not vm.exists():
+        kind = 'device = "virtio"\n' if args.virtio else 'device = "vfio"\nvram_mib = 4096\n'
+        vm.write_text('guest = "linux"\nvmm = "qemu"\n' + kind + 'vcpus = 8\nmemory_mib = 6144\ndisk = "disk.qcow2"\n')
+    print(f"Ready. Start it: tools/leandro-vm run {vm}, then: ssh -p 2222 {args.user}@127.0.0.1")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+        sys.exit(f"make-linux-guest: {error}")

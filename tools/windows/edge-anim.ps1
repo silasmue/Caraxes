@@ -8,11 +8,11 @@
 # Runs in the signed-in user's session (upack), so that Edge has a desktop.
 param([int]$Seconds = 330)
 $ErrorActionPreference = "Stop"
-$dir = "C:\Users\Public\caraxes\edge-anim"
+$dir = "C:\Users\Public\leandro\edge-anim"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $page = Join-Path $dir "anim.html"
 Set-Content -Encoding utf8 $page @'
-<!doctype html><html><head><meta charset="utf-8"><title>caraxes edge-anim</title>
+<!doctype html><html><head><meta charset="utf-8"><title>leandro edge-anim</title>
 <style>body{margin:0;background:#202020;overflow:hidden}
 #spin{position:absolute;left:40px;top:40px;width:120px;height:120px;background:#3a8;animation:r 2s linear infinite}
 @keyframes r{from{transform:rotate(0)}to{transform:rotate(360deg)}}

@@ -12,7 +12,7 @@ param([int]$Minutes = 60, [int]$SampleSeconds = 10,
       [string]$YouTube = 'https://www.youtube.com/embed/LXb3EKWsInQ?autoplay=1&mute=1&loop=1&playlist=LXb3EKWsInQ',
       [switch]$NoYouTube, [switch]$NoVulkan)
 $ErrorActionPreference = "Continue"
-$dir = 'C:\Users\Public\caraxes'
+$dir = 'C:\Users\Public\leandro'
 $log = Join-Path $dir 'soak-media.csv'
 $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1

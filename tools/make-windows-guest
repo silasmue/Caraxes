@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Make a Windows 11 guest for leandro-vm. Experimental.
+
+Installs Windows from your ISO without questions and without a GPU, in QEMU without a network, and stages
+NVIDIA's driver. Windows installs it at the first start with the card. By using this you accept Microsoft's
+and NVIDIA's licence terms. You bring both files:
+
+  Windows 11 x64 ISO        https://www.microsoft.com/software-download/windows11
+                            or the Enterprise evaluation, https://www.microsoft.com/evalcenter
+  NVIDIA driver 621.47      https://www.nvidia.com/drivers (GeForce, Windows 11, desktop)
+
+Result in DIR: disk.qcow2, vm.toml, password.txt.
+"""
+import argparse
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+from xml.sax.saxutils import escape
+
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS/"lib"))
+from guest import download, firmware, need_space  # noqa: E402
+
+VIRTIO = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+
+
+def answers(root, args, password):
+    """The second CD: the answer file, our scripts and the NVIDIA driver."""
+    text = (TOOLS/"windows/guest/autounattend.xml").read_text()
+    for word, value in (("INDEX", str(args.index)), ("USER", args.user), ("PASSWORD", password)):
+        text = text.replace(f"@{word}@", escape(value))
+    (root/"autounattend.xml").write_text(text)
+    (root/"leandro").mkdir()
+    for name in ("specialize.ps1", "setup.ps1", "gpu.ps1"):
+        shutil.copy(TOOLS/"windows/guest"/name, root/"leandro")
+    (root/"nv").mkdir()
+    sp.run(["bsdtar", "-xf", args.driver, "-C", root/"nv", "--strip-components", "1", "Display.Driver"], check=True)
+    if not (root/"nv/nv_dispi.inf").is_file():
+        raise ValueError(f"{args.driver} has no Display.Driver/nv_dispi.inf")
+
+
+def press_space(path):
+    """'Press any key to boot from CD': answer it for 20 s."""
+    for _ in range(40):
+        time.sleep(.5)
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(1)
+                s.connect(str(path))
+                s.recv(4096)
+                for command in ('{"execute":"qmp_capabilities"}',
+                                '{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"spc"}]}}'):
+                    s.sendall(command.encode())
+                    s.recv(4096)
+        except OSError:
+            pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("dir", type=Path)
+    parser.add_argument("--iso", type=Path, required=True, help="Windows 11 x64")
+    parser.add_argument("--driver", type=Path, required=True, help="NVIDIA's driver package (.exe)")
+    parser.add_argument("--virtio", type=Path, help="virtio-win.iso (default: download it)")
+    parser.add_argument("--index", type=int, default=1, help="edition on the ISO (default %(default)s)")
+    parser.add_argument("--user", default="leandro")
+    parser.add_argument("--size", default="80G", help="largest size of the disk (default %(default)s)")
+    parser.add_argument("--cache", type=Path, default=Path.home()/".cache/leandro")
+    parser.add_argument("--show", action="store_true", help="show the installation in a window")
+    args = parser.parse_args()
+    for tool in ("bsdtar", "mkisofs", "swtpm", "qemu-system-x86_64", "qemu-img"):
+        if not shutil.which(tool):
+            raise ValueError(f"install {tool} (Arch: libarchive, cdrtools, swtpm, qemu-base; "
+                             "Debian and Ubuntu: libarchive-tools, genisoimage, swtpm, qemu-system-x86)")
+    for file in filter(None, (args.iso, args.driver, args.virtio)):
+        if not file.is_file():
+            raise ValueError(f"no file {file}")
+    code, template = firmware(secure=True)
+    os.umask(0o077)
+    args.dir.mkdir(parents=True, exist_ok=True)
+    disk, vm = args.dir/"disk.qcow2", args.dir/"vm.toml"
+    if disk.exists() or vm.exists():
+        raise ValueError(f"{args.dir} has a guest already")
+    need_space(args.dir, 30)
+    args.virtio = args.virtio or download(VIRTIO, args.cache/"virtio-win.iso")
+    password = secrets.token_urlsafe(12) + "1a"
+    part, log = args.dir/"disk.part", args.dir/"install.log"
+    state = args.dir/"vm.toml.state/tpm"
+    shutil.rmtree(state, ignore_errors=True)
+    state.mkdir(parents=True)
+    sp.run(["qemu-img", "create", "-q", "-f", "qcow2", part, args.size], check=True)
+    print(f"Installing Windows, 15 to 40 minutes. Log: {log}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="leandro-", dir=args.dir) as tmp:
+        tmp = Path(tmp)
+        (tmp/"cd").mkdir()
+        answers(tmp/"cd", args, password)
+        sp.run(["mkisofs", "-quiet", "-J", "-joliet-long", "-r", "-V", "LEANDRO", "-o", tmp/"answers.iso", tmp/"cd"], check=True)
+        shutil.rmtree(tmp/"cd")
+        shutil.copyfile(template, tmp/"vars.fd")
+        tpm = sp.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}",
+                        "--ctrl", f"type=unixio,path={tmp}/tpm.sock", "--terminate"])
+        try:
+            time.sleep(.5)
+            qemu = sp.Popen([
+                "qemu-system-x86_64", "-nodefaults", "-machine", "q35,smm=on,accel=kvm",
+                "-global", "driver=cfi.pflash01,property=secure,value=on",
+                "-cpu", "host,hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-time,hv-vpindex,hv-synic,hv-stimer",
+                "-smp", str(min(8, os.cpu_count() or 1)), "-m", "5120M", "-rtc", "base=utc",
+                "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+                "-drive", f"if=pflash,format=raw,file={tmp}/vars.fd",
+                "-chardev", f"socket,id=tpm,path={tmp}/tpm.sock", "-tpmdev", "emulator,id=tpm0,chardev=tpm",
+                "-device", "tpm-crb,tpmdev=tpm0",
+                "-drive", f"if=none,id=os,format=qcow2,file={part},discard=unmap,detect-zeroes=unmap",
+                "-device", "virtio-blk-pci,drive=os,disable-legacy=on,bootindex=2",
+                "-drive", f"if=none,id=cd0,media=cdrom,readonly=on,file={args.iso}",
+                "-device", "ide-cd,drive=cd0,bus=ide.0,bootindex=1",
+                "-drive", f"if=none,id=cd1,media=cdrom,readonly=on,file={tmp}/answers.iso",
+                "-device", "ide-cd,drive=cd1,bus=ide.1",
+                "-drive", f"if=none,id=cd2,media=cdrom,readonly=on,file={args.virtio}",
+                "-device", "ide-cd,drive=cd2,bus=ide.2", "-device", "qemu-xhci", "-device", "usb-tablet",
+                "-vga", "std", "-display", "gtk" if args.show else "none", "-nic", "none",
+                "-serial", f"file:{log}", "-qmp", f"unix:{tmp}/qmp,server=on,wait=off"])
+            try:
+                press_space(tmp/"qmp")
+                if qemu.wait(timeout=5400):
+                    raise RuntimeError("QEMU failed")
+            finally:
+                if qemu.poll() is None:
+                    qemu.kill()
+                    qemu.wait()
+        finally:
+            tpm.terminate()
+            tpm.wait()
+    if "LEANDRO setup end, failed 0" not in log.read_text(errors="replace"):
+        raise RuntimeError(f"the installation did not finish, see {log} or try again with --show")
+    part.replace(disk)
+    (args.dir/"password.txt").write_text(password + "\n")
+    vm.write_text('guest = "windows"\nvmm = "qemu"\nvram_mib = 4096\nvcpus = 8\nmemory_mib = 6144\ndisk = "disk.qcow2"\n')
+    print(f"Ready. Start it: tools/leandro-vm run {vm}. The first start restarts Windows once.\n"
+          f"Then connect with Remote Desktop to 127.0.0.1:3389 as {args.user}, password in {args.dir}/password.txt")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+        sys.exit(f"make-windows-guest: {error}")

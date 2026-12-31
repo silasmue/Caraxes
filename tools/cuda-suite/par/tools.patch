@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: MIT
+--- a/vfio/tools/bench-cu.c
++++ b/vfio/tools/bench-cu.c
+@@ -41,6 +41,7 @@
+ 	exit(1);
+ }
+ 
++#include "meet.h"
+ static double now_us(void)
+ {
+ 	struct timespec ts;
+@@ -107,7 +108,7 @@
+ 	ck(cuInit(0), "cuInit");
+ 	CUcontext ctx = make_ctx();
+ 	const size_t sizes_mib[] = { 1, 16, 256 };
+-	for (unsigned si = 0; si < 3; si++) {
++	for (unsigned si = secs() ? 2 : 0; si < 3; si++) {
+ 		size_t bytes = sizes_mib[si] << 20;
+ 		/* fewer reps for the big size, at least 5 */
+ 		int reps = sizes_mib[si] == 1 ? reps_base * 5 : sizes_mib[si] == 16 ? reps_base * 2 : reps_base;
+@@ -128,6 +129,7 @@
+ 			((uint32_t *)pageable)[i] = (uint32_t)(i * 2654435761u);
+ 			((uint32_t *)pinned)[i] = (uint32_t)(i * 2654435761u);
+ 		}
++		if (secs()) reps = 5000;
+ 		double *t = malloc(sizeof(double) * reps);
+ 		for (int mem = 0; mem < 2; mem++) {
+ 			void *h = mem ? pageable : pinned;
+@@ -135,7 +137,10 @@
+ 			for (int dir = 0; dir < 3; dir++) {
+ 				if (dir == D2D && mem == 1)
+ 					continue; /* D2D has no host side: report once */
++				reps = secs() ? 5000 : reps;
++				double st = 0;
+ 				for (int r = -1; r < reps; r++) { /* r = -1: warmup */
++					if (!r) { meet(); st = now_us(); }
+ 					double a = now_us();
+ 					if (dir == H2D)
+ 						ck(cuMemcpyHtoD(d0, h, bytes), "HtoD");
+@@ -147,6 +152,7 @@
+ 					double b = now_us();
+ 					if (r >= 0)
+ 						t[r] = b - a;
++					if (secs() && r >= 4 && b - st > secs() * 1e6) reps = r + 1;
+ 				}
+ 				double med = median(t, reps);
+ 				printf("BW dir=%s mem=%s size_mib=%zu reps=%d med_us=%.1f min_us=%.1f gbps=%.3f\n",
+@@ -315,6 +321,7 @@
+ 		ck(cuCtxSynchronize(), "warm-up sync");
+ 	}
+ 	double *tl = malloc(n * sizeof *tl), *ts = malloc(n * sizeof *ts), *ti = malloc(n * sizeof *ti);
++	meet();
+ 	double start = now_us(), prev = start;
+ 	for (int i = 0; i < n; i++) {
+ 		double t0 = now_us();
+@@ -325,6 +332,7 @@
+ 		tl[i] = t1 - t0;
+ 		ts[i] = t2 - t1;
+ 		ti[i] = t2 - prev;
++		if (secs() && t2 - start > secs() * 1e6) n = i + 1;
+ 		prev = t2;
+ 	}
+ 	double total = now_us() - start;
+--- a/vfio/tools/transformer.py
++++ b/vfio/tools/transformer.py
+@@ -123,6 +123,7 @@
+     if device.type == "cuda":
+         torch.cuda.synchronize()
+     times, loss = [], loss_first
++    from meet import meet; meet()
+     start = time.perf_counter()
+     last_print = start
+     i = args.warmup + 1
+--- a/vfio/tools/convnet.py
++++ b/vfio/tools/convnet.py
+@@ -108,6 +108,7 @@
+     if device.type == "cuda":
+         torch.cuda.synchronize()
+     times, loss = [], loss_first
++    from meet import meet; meet()
+     start = time.perf_counter()
+     last_print = start
+     i = args.warmup + 1

@@ -64,7 +64,7 @@ public static class Present {
   }
   public static string Run(int frames, int seconds, int w, int h) {
     var sb = new System.Text.StringBuilder();
-    var form = new Form { Text = "caraxes present probe", Width = w, Height = h, StartPosition = FormStartPosition.CenterScreen };
+    var form = new Form { Text = "leandro present probe", Width = w, Height = h, StartPosition = FormStartPosition.CenterScreen };
     var screen = Screen.PrimaryScreen.Bounds;
     string kind = "windowed " + w + "x" + h;
     if (w >= screen.Width && h >= screen.Height) {

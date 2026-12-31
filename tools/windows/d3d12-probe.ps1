@@ -6,7 +6,7 @@
 $ErrorActionPreference = "Stop"
 $src = @'
 using System; using System.Runtime.InteropServices;
-namespace CaraxesD3D12 {
+namespace LeandroD3D12 {
 [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IDXGIFactory1 {
   void SetPrivateData(); void SetPrivateDataInterface(); void GetPrivateData(); void GetParent();
@@ -122,7 +122,7 @@ public static class Probe {
       double roundTripUs = clock.Elapsed.TotalMilliseconds * 1000.0 / 100;
       // 2. Compute: 4 groups of 64 threads store 3i+1 at word i of a root UAV.
       byte[] hlsl = System.Text.Encoding.ASCII.GetBytes("RWByteAddressBuffer o : register(u0); [numthreads(64,1,1)] void cs(uint3 i : SV_DispatchThreadID) { o.Store(i.x * 4, i.x * 3 + 1); }");
-      int hr = D3DCompile(hlsl, (UIntPtr)hlsl.Length, "caraxes-d3d12", IntPtr.Zero, IntPtr.Zero, "cs", "cs_5_0", 0, 0, out code, out err);
+      int hr = D3DCompile(hlsl, (UIntPtr)hlsl.Length, "leandro-d3d12", IntPtr.Zero, IntPtr.Zero, "cs", "cs_5_0", 0, 0, out code, out err);
       if (hr < 0 && err != IntPtr.Zero) throw new Exception("D3DCompile: " + Marshal.PtrToStringAnsi(Fn<BlobPtr>(err, 3)(err)));
       Check(hr, "D3DCompile");
       // D3D12_ROOT_PARAMETER (32 bytes): type 4 (UAV) @0, register u0 space 0 @8, visibility ALL @24.
@@ -187,5 +187,5 @@ public static class Probe {
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
-[CaraxesD3D12.Probe]::Run()
-if (-not [CaraxesD3D12.Probe]::Passed) { throw "No NVIDIA hardware adapter passed the D3D12 gate" }
+[LeandroD3D12.Probe]::Run()
+if (-not [LeandroD3D12.Probe]::Passed) { throw "No NVIDIA hardware adapter passed the D3D12 gate" }

@@ -41,6 +41,13 @@ process, while an external harness should also apply its own timeout. One run
 does not establish sustained FPS, physical DRAM bandwidth, clock equivalence,
 or a depth-rendering result.
 
+## Desktop latency beside a busy VM
+
+`vk-frame-latency [seconds] [iterations] [Hz]` (`build.sh /absolute/output/vk-frame-latency`)
+runs on the host. Like a compositor it submits a little GPU work at every frame of a 60 Hz
+screen (1000 iterations: about 1 ms on an idle RTX 2070) and prints how long the work took
+and how many frames missed their period.
+
 ## Vulkan per-draw timing
 
 `vk-draw-timing` (`build.sh /absolute/output/vk-draw-timing`) is the Linux counterpart of
@@ -69,8 +76,8 @@ checks the arithmetic without Vulkan.
 
 `guest-memory.c` is an `LD_PRELOAD` library that gives a native program the memory attributes
 the emulated device gives a guest, and changes nothing else. `GUEST_MEMORY` is a comma list:
-`volatile` (the default; system memory without GPU caching, `CARAXES_SYSMEM_GPU_CACHE=0`) and
-`uncompressed` (`CARAXES_COMPRESSION=off`). With it a game tells natively what each attribute
+`volatile` (the default; system memory without GPU caching, `LVFIO_SYSMEM_GPU_CACHE=0`) and
+`uncompressed` (`LVFIO_COMPRESSION=off`). With it a game tells natively what each attribute
 costs it:
 
 ```sh
@@ -132,7 +139,7 @@ services. Duration is bounded to 1–120 seconds; `100%` means one CPU.
 
 Compare headless idle before and after a verified GPU job with GNOME Wayland
 idle. Keep guest CPU separate from host reader spinning and steal time.
-See [the idle diagnostic plan](../../docs/research/idle-and-host-timeline-2026-10-09.md)
+See [the idle diagnostic plan](../../llm/research/idle-and-host-timeline-2026-10-09.md)
 for attribution limits and optional host ioctl timestamps.
 
 CPU-only accounting checks:

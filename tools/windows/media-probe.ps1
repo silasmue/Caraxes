@@ -2,12 +2,12 @@
 # NVENC and NVDEC through ffmpeg: H.264 and HEVC encode of a generated 1080p60 clip, decode of both
 # with -hwaccel cuda and with the cuvid decoders, frame counts checked, fps reported.
 # ffmpeg is not on the image: -Fetch downloads the BtbN win64 GPL build (anonymous GitHub request,
-# needs guest internet; QEMU user networking gives it), or place it at C:\caraxes\ffmpeg\bin first.
+# needs guest internet; QEMU user networking gives it), or place it at C:\leandro\ffmpeg\bin first.
 # Usage: media-probe.ps1 [-Fetch] [-Seconds 10]
 param([switch]$Fetch, [int]$Seconds = 10)
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-$dir = "C:\caraxes"
+$dir = "C:\leandro"
 $bin = "$dir\ffmpeg\bin"
 New-Item -ItemType Directory -Force $dir | Out-Null
 if (-not (Test-Path "$bin\ffmpeg.exe")) {

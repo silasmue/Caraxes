@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 # SPDX-FileCopyrightText: 2026 Universität Stuttgart, IKR
-# Production builds. Acceptance images, probes and provisioning live in Leandro-Test.
+# Production builds. Acceptance images, probes and provisioning live in acceptance-tests.
 set -uo pipefail
 
 error() { printf 'ERROR: %s\n' "$*" >&2; }
@@ -22,7 +22,7 @@ Options: --driver VERSION|auto  --jobs N  --dry-run  --help
   --driver overrides this invocation; it does not rewrite DRIVER_VERSION.
   Only --driver auto and check-driver inspect the running NVIDIA driver.
 
-Images, probes and hardware acceptance commands live in Leandro-Test.
+Images, probes and hardware acceptance commands live in acceptance-tests.
 HELP
 }
 
@@ -256,7 +256,7 @@ $have, point the run at it and re-fetch the headers the catalogue resolves
 against:
      export LEA_DRIVER=$have
      ./tools/build.sh vendor
-     # Follow docs/abi-versions.md to select matching bindings and features.
+     # Follow docs/virtio/abi-versions.md to select matching bindings and features.
 DRIVER_VERSION stays $(lea_want_driver_file): it is what the tree is BUILT for."
         else
             error "host driver differs, and $have has no measured layout.
@@ -302,7 +302,7 @@ while [[ $# -gt 0 ]]; do
         --yes|-y) shift ;;
         -h|--help) usage; exit 0 ;;
         --minimal|--full|--skip-checks)
-            error "$1 is an acceptance option; run ../Leandro-Test/scripts/build.sh directly"
+            error "$1 is an acceptance option; run ../acceptance-tests/scripts/build.sh directly"
             exit 2 ;;
         --*) error "unknown option: $1"; exit 2 ;;
         *)

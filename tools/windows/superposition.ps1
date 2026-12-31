@@ -2,7 +2,7 @@
 # Unigine Superposition 1.1 (free Basic edition) in the signed-in user's session (run44.py
 # upack): installs it once from C:\bench-pack\unigine (silent Inno Setup), runs one preset in
 # benchmark mode on DirectX 11 at 1920x1080 and prints the automation log's Score, FPS, Min FPS
-# and Max FPS; -Seconds N runs it as a fixed-length load instead. The engine flags are the bench pack's (caraxes/tools/bench-pack/run-windows.ps1,
+# and Max FPS; -Seconds N runs it as a fixed-length load instead. The engine flags are the bench pack's (vfio/tools/bench-pack/run-windows.ps1,
 # after the Phoronix Test Suite's pts/unigine-super). -Preset 1080p_medium | 1080p_high.
 param([string]$Preset = "1080p_medium", [string]$BenchPackDir = "C:\bench-pack", [int]$Seconds = 0)
 $ErrorActionPreference = "Continue"

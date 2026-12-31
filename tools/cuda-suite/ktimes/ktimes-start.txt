@@ -1,0 +1,14 @@
+nvidia_unlocked_ioctl
+rmapiFreeWithSecInfo
+_issueRpcAndWait
+osDelayUs
+kgmmuCommitTlbInvalidate_TU102
+kchannelDestruct_IMPL
+kchangrpapiDestruct_IMPL
+vaspaceapiDestruct_IMPL
+deviceDestruct_IMPL
+osSchedule
+os_wait_uninterruptible
+uvm_ioctl
+rmGpuLocksAcquire
+nvidia_close

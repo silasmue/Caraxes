@@ -22,7 +22,7 @@ Add-Type @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
-public static class Caraxes3DMarkUi {
+public static class Leandro3DMarkUi {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -39,7 +39,7 @@ public static class Caraxes3DMarkUi {
 }
 '@
 $shell = New-Object -ComObject WScript.Shell
-$outputDir = 'C:\Users\Public\caraxes'
+$outputDir = 'C:\Users\Public\leandro'
 New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
 
 function Get-3DMarkWindows {
@@ -70,17 +70,17 @@ function Test-OwnedWindow($target, [switch]$Foreground) {
             $process.StartTime.ToUniversalTime().Ticks -ne $target.StartedTicks) {
             $script:OwnedWindowRejection = 'Process name, session or start time changed'; return $false
         }
-        if (-not [Caraxes3DMarkUi]::IsWindow($target.Window)) {
+        if (-not [Leandro3DMarkUi]::IsWindow($target.Window)) {
             $script:OwnedWindowRejection = 'Window no longer exists'; return $false
         }
-        if ([Caraxes3DMarkUi]::Owner($target.Window) -ne $target.ProcessId) {
+        if ([Leandro3DMarkUi]::Owner($target.Window) -ne $target.ProcessId) {
             $script:OwnedWindowRejection = 'Window owner changed'; return $false
         }
         # A PID-bound loading window can change its caption. Input needs readiness below.
-        if ($ExpectedPid -eq 0 -and [Caraxes3DMarkUi]::Title($target.Window) -cne '3DMark') {
+        if ($ExpectedPid -eq 0 -and [Leandro3DMarkUi]::Title($target.Window) -cne '3DMark') {
             $script:OwnedWindowRejection = 'Unbound window title changed'; return $false
         }
-        if ($Foreground -and [Caraxes3DMarkUi]::GetForegroundWindow() -ne $target.Window) {
+        if ($Foreground -and [Leandro3DMarkUi]::GetForegroundWindow() -ne $target.Window) {
             $script:OwnedWindowRejection = 'Foreground window changed'; return $false
         }
         return $true
@@ -93,7 +93,7 @@ function Test-OwnedWindow($target, [switch]$Foreground) {
 
 function Test-InputReadyWindow($target) {
     if (-not (Test-OwnedWindow $target -Foreground)) { return $false }
-    $title = [Caraxes3DMarkUi]::Title($target.Window)
+    $title = [Leandro3DMarkUi]::Title($target.Window)
     if ($title -cne '3DMark') {
         $caption = $title -replace '[\r\n]', ' '
         $script:OwnedWindowRejection = 'Input title not ready: ' + $caption.Substring(0, [Math]::Min(80, $caption.Length))
@@ -135,7 +135,7 @@ function Stop-UiStep([string]$reason, $seen) {
         if ($title.Length -gt 120) { $title = $title.Substring(0, 120) }
         'pid={0}/session={1}/hwnd={2}/title="{3}"' -f $_.ProcessId, $_.Session, $_.Window, $title
     }) -join '; '
-    $foreground = [Caraxes3DMarkUi]::GetForegroundWindow()
+    $foreground = [Leandro3DMarkUi]::GetForegroundWindow()
     try { Save-UiScreenshot '3dmark-ui-step-failure.png' }
     catch { Write-Output ('3DMARK_UI_FAILURE_SCREENSHOT unavailable: ' + $_.Exception.Message) }
     throw "$reason (rejection=$script:OwnedWindowRejection; initial=$initial; session=$session; expected_pid=$ExpectedPid; foreground=$foreground; observed=[$observations])"
@@ -161,9 +161,9 @@ while ($clock.Elapsed.TotalSeconds -lt 10) {
         $candidate = $candidates[0]
         if ($null -eq $selected) { $selected = $candidate }
         if (Test-OwnedWindow $candidate) {
-            $null = [Caraxes3DMarkUi]::ShowWindow($candidate.Window, 9)
+            $null = [Leandro3DMarkUi]::ShowWindow($candidate.Window, 9)
             $null = $shell.AppActivate($candidate.ProcessId)
-            $null = [Caraxes3DMarkUi]::SetForegroundWindow($candidate.Window)
+            $null = [Leandro3DMarkUi]::SetForegroundWindow($candidate.Window)
             if ((Test-OwnedWindow $candidate -Foreground) -and $clock.Elapsed.TotalSeconds -lt 10) {
                 $target = $candidate; break
             }
@@ -177,12 +177,12 @@ if ($null -eq $target) { Stop-UiStep '3DMark UI window/foreground unavailable wi
 if (-not (Test-OwnedWindow $target -Foreground)) { Stop-UiStep 'Owned 3DMark window changed before action; no action taken' $seen }
 if ($Action -ne 'snapshot') {
     if (-not (Test-InputReadyWindow $target)) { Stop-UiStep '3DMark page title not ready for input; no action taken' $seen }
-    if (-not [Caraxes3DMarkUi]::SetCursorPos($X, $Y)) { Stop-UiStep 'Could not position the cursor; no action taken' $seen }
+    if (-not [Leandro3DMarkUi]::SetCursorPos($X, $Y)) { Stop-UiStep 'Could not position the cursor; no action taken' $seen }
     if (-not (Test-InputReadyWindow $target)) { Stop-UiStep 'Owned 3DMark window or page title changed before input; no action taken' $seen }
     if ($Action -eq 'click') {
-        [Caraxes3DMarkUi]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-        [Caraxes3DMarkUi]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-    } else { [Caraxes3DMarkUi]::mouse_event(0x800, 0, 0, $Delta, [UIntPtr]::Zero) }
+        [Leandro3DMarkUi]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+        [Leandro3DMarkUi]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    } else { [Leandro3DMarkUi]::mouse_event(0x800, 0, 0, $Delta, [UIntPtr]::Zero) }
 }
 Start-Sleep -Seconds $WaitSeconds
 if (-not (Test-OwnedWindow $target -Foreground)) { Stop-UiStep 'Owned 3DMark window changed before screenshot' $seen }

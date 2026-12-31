@@ -5,9 +5,9 @@
 # Run the 19 software checks from a writable source checkout; no GPU or VM needed.
 # Usage: tools/check.sh
 # Each check runs even if an earlier check fails. Exit 0 if all pass, 1 otherwise.
-# CARAXES_CHECK_EMU_BOOT=1 adds a 20th, emu-boot: tools/emu-boot-check.sh boots the TU106 in
+# LVFIO_CHECK_EMU_BOOT=1 adds a 20th, emu-boot: tools/emu-boot-check.sh boots the TU106 in
 # pure emulation (no host RM, no reservation, no GPU; a tapless VM, 1 to 2 minutes) to
-# RmInitAdapter and nvidia-smi (docs/caraxes/blackwell-gate.md section 5). It is reported as
+# RmInitAdapter and nvidia-smi (llm/design/vfio/blackwell-gate.md section 5). It is reported as
 # SKIP with the reason when the firmware, the prepared image or Cloud Hypervisor is absent,
 # and as SKIP (not enabled) without the variable.
 set -uo pipefail
@@ -277,13 +277,13 @@ shell_syntax() {
 
     # The benchmark harness picks the guest's libcuda directory by driver, as the gates do
     # (610: /opt/nvrm/lib, 615: the system path; v1 always /opt/nvrm/lib). A fixed
-    # /opt/nvrm/lib gave cuInit 803 in the 615 guest (caraxes/runs/bench-615-2026-09-24/).
-    local b=caraxes/tools/bench-run.sh
+    # /opt/nvrm/lib gave cuInit 803 in the 615 guest (llm/runs/bench-615-2026-09-24/comparison.md).
+    local b=vfio/tools/bench-run.sh
     if ! bash -n "$b"; then echo "syntax error: $b"; rc=1
-    elif [[ $(CARAXES_DRIVER=610 "$b" libdir v2) != /opt/nvrm/lib ||
-            $(CARAXES_DRIVER=615 "$b" libdir v2) != /usr/lib/x86_64-linux-gnu ||
-            $(CARAXES_DRIVER=615 "$b" libdir v1) != /opt/nvrm/lib ]] ||
-            CARAXES_DRIVER=599 "$b" libdir v2 >/dev/null 2>&1; then
+    elif [[ $(LVFIO_DRIVER=610 "$b" libdir v2) != /opt/nvrm/lib ||
+            $(LVFIO_DRIVER=615 "$b" libdir v2) != /usr/lib/x86_64-linux-gnu ||
+            $(LVFIO_DRIVER=615 "$b" libdir v1) != /opt/nvrm/lib ]] ||
+            LVFIO_DRIVER=599 "$b" libdir v2 >/dev/null 2>&1; then
         echo "$b libdir: wrong guest library directory"; rc=1
     fi
 
@@ -298,14 +298,15 @@ shell_syntax() {
     return "$rc"
 }
 
-# Check SPDX identifiers: GPL-2.0-only in guest-module/, MIT elsewhere.
+# Check SPDX identifiers: GPL-2.0-only for kernel modules (guest-module/, host-module/ and the
+# timing module of the CUDA suite), MIT elsewhere.
 licence_headers() {
     local rc=0 f want got
     # Files that cannot carry a comment, or must not: the licence texts
     # themselves, single-token data files read by scripts, cargo- and
     # nix-generated lockfiles, a generated cscope index and a kbuild artifact.
     local -A exempt=(
-        [LICENSE]=1 [guest-module/LICENSE]=1
+        [LICENSE]=1 [guest-module/LICENSE]=1 [host-module/LICENSE]=1
         [LICENSES/MIT.txt]=1 [LICENSES/GPL-2.0-only.txt]=1
         [CH_VERSION]=1 [DRIVER_VERSION]=1
         [Cargo.lock]=1 [crates/vhost-user-nvrm/fuzz/Cargo.lock]=1 [flake.lock]=1
@@ -320,24 +321,22 @@ licence_headers() {
         case "$f" in *.png|*.jpg|*.ppm|*.bin|*.img|*.ico) continue ;; esac
         # JSON has no comment syntax.
         case "$f" in *.json) continue ;; esac
-        # Lab captures (caraxes/reference/<chip>/): the checksum list and the
+        # Lists of kernel functions that suite.sh hands to the module as they are.
+        case "$f" in tools/cuda-suite/ktimes/*.txt) continue ;; esac
+        # Lab captures (vfio/reference/<chip>/): the checksum list and the
         # machine-written XML and CSV dumps are verified by their sums and
         # must stay byte-identical to what the capture kit wrote.
-        case "$f" in caraxes/reference/*/SHA256SUMS|caraxes/reference/*/*.xml|caraxes/reference/*/*.csv) continue ;; esac
+        case "$f" in vfio/reference/*/SHA256SUMS|vfio/reference/*/*.xml|vfio/reference/*/*.csv) continue ;; esac
         # Require a line-leading identifier, not a mention in prose.
         got=$(head -20 "$f" \
-              | grep -oE '^[[:space:]]*(#|//|/\*|\*|<!--|;)?[[:space:]]*SPDX-License-Identifier: [A-Za-z0-9.+-]*' \
+              | grep -oE '^[[:space:]]*(#|//|/\*|\*|<!--|;|rem)?[[:space:]]*SPDX-License-Identifier: [A-Za-z0-9.+-]*' \
               | head -1 | grep -oE '[A-Za-z0-9.+-]*$')
         if [[ -z $got ]]; then echo "no SPDX-License-Identifier: $f"; rc=1; continue; fi
-        case "$f" in guest-module/*) want=GPL-2.0-only ;; *) want=MIT ;; esac
+        case "$f" in guest-module/*|host-module/*|tools/cuda-suite/ktimes/ktimes.c) want=GPL-2.0-only ;; *) want=MIT ;; esac
         if [[ $got != "$want" ]]; then echo "wrong licence: $f has $got, expected $want"; rc=1; fi
     # The fuzz corpus is binary inputs -- no SPDX header is possible, the
     # way the .png/.bin cases above are skipped for their content.
-    # caraxes/runs/ holds captured evidence (guest logs, device traces, tool
-    # output) that a prepended header would alter; the authored files there
-    # (READMEs, scripts, commands.txt) carry headers by convention but are not
-    # checked.
-    done < <(git ls-files | grep -vE '^(vendor/|patches/|caraxes/runs/|crates/vhost-user-nvrm/fuzz/corpus/)')
+    done < <(git ls-files | grep -vE '^(vendor/|patches/|crates/vhost-user-nvrm/fuzz/corpus/)')
     return "$rc"
 }
 
@@ -398,36 +397,35 @@ abi_generated() {
     echo "abi: no diff; $(lea_supported_drivers | wc -l) versions, each alone and all together"
 }
 
-# The recorded GSP ABI baseline (decision D20, docs/caraxes/gsp-abi-615.md): the tables
+# The recorded GSP ABI baseline (decision D20, llm/design/vfio/gsp-abi-615.md): the tables
 # document must be the rendering of the 615.71.09 snapshot, and the snapshot must equal a
 # fresh one of the 615.71.09 tree on the driver side (sizes, layouts, routing, privilege,
-# numbers). The tree is $CARAXES_OGKM_615, else the Leandro checkout beside this repository,
-# else the NAS copy; without one (or without cc and clang) the drift half is skipped with a
+# numbers). The tree is $LVFIO_OGKM_615, else the Leandro checkout beside this repository,
+# without one (or without cc and clang) the drift half is skipped with a
 # note. A changed device answer is reported, not failed: rerun the snapshot to record it.
 gsp_abi_baseline() {
-    local snap=caraxes/abi/gsp-615.71.09 tables=docs/vfio/gsp-abi-615-tables.md tree="" c common
-    python3 caraxes/tools/gsp-abi.py render "$snap" --check "$tables" || return 1
+    local snap=vfio/abi/gsp-615.71.09 tables=llm/design/vfio/gsp-abi-615-tables.md tree="" c common
+    python3 vfio/tools/gsp-abi.py render "$snap" --check "$tables" || return 1
     common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
-    for c in "${CARAXES_OGKM_615:-}" "${common:+$common/../../Leandro/vendor/open-gpu-kernel-modules}" \
-             /mnt/vmstore/caraxes/ogkm-615.71.09; do
+    for c in "${LVFIO_OGKM_615:-}" "${common:+$common/../../Leandro/vendor/open-gpu-kernel-modules}"; do
         if [[ -n $c && -f $c/version.mk ]] && grep -qE '^NVIDIA_VERSION *= *615\.71\.09$' "$c/version.mk"; then
             tree=$c; break
         fi
     done
     if [[ -z $tree ]]; then
-        echo "note: no 615.71.09 tree found (CARAXES_OGKM_615, ../Leandro, /mnt/vmstore) -- drift check skipped"
+        echo "note: no 615.71.09 tree found (LVFIO_OGKM_615, ../Leandro) -- drift check skipped"
         return 0
     fi
     # The class database of every chip is the tree's (directory:chip of the tree).
     for c in tu106:tu106 tu104:tu104 tu106vf:tu106 ga106:ga106 ad106:ad106 ga100:ga100 \
              gh100:gh100 gb206:gb206; do
-        python3 caraxes/tools/gsp-classlist.py --ogkm "$tree" --chip "${c#*:}" \
+        python3 vfio/tools/gsp-classlist.py --ogkm "$tree" --chip "${c#*:}" \
             --check "crates/vfio-user-nvgpu/chips/${c%:*}/chip.toml" || return 1
     done
     for c in cc clang; do
         command -v "$c" >/dev/null 2>&1 || { echo "note: $c not installed -- drift check skipped"; return 0; }
     done
-    python3 caraxes/tools/gsp-abi.py diff --strict "$snap" "$tree"
+    python3 vfio/tools/gsp-abi.py diff --strict "$snap" "$tree"
 }
 
 dangling_refs() {
@@ -444,7 +442,7 @@ dangling_refs() {
     echo "                  the number, the measurement, the date."
     echo "  decorative   -- a date or pointer carrying no claim. Delete it."
     echo "  navigating   -- \"the whole story is in X\". Point at a document"
-    echo "                  that exists (docs/OPEN-QUESTIONS.md), or delete it."
+    echo "                  that exists (llm/design/virtio/open-questions.md), or delete it."
     return 1
 }
 
@@ -489,10 +487,10 @@ do_check() {
     step "no-markers"           no_markers
     # The report collector against its fixture: manifest and redaction, no GPU, no VM.
     step "leandro-report"       tools/leandro-report.sh --self-test
-    if [[ ${CARAXES_CHECK_EMU_BOOT:-0} == 1 ]]; then
+    if [[ ${LVFIO_CHECK_EMU_BOOT:-0} == 1 ]]; then
         step "emu-boot"         tools/emu-boot-check.sh --driver 610 --chip tu106
     else
-        results+=("SKIP  emu-boot  (not enabled: CARAXES_CHECK_EMU_BOOT=1 boots the TU106 in pure emulation)")
+        results+=("SKIP  emu-boot  (not enabled: LVFIO_CHECK_EMU_BOOT=1 boots the TU106 in pure emulation)")
     fi
     echo
     lea_head "check.sh"

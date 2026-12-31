@@ -124,7 +124,7 @@ public static class DrawGate {
   static IntPtr Compile(string entry,string target) {
     byte[] src=System.Text.Encoding.ASCII.GetBytes(Hlsl);IntPtr code=IntPtr.Zero,errors=IntPtr.Zero;
     try {
-      int hr=D3DCompile(src,(UIntPtr)src.Length,"caraxes-draw",IntPtr.Zero,IntPtr.Zero,entry,target,0,0,out code,out errors);
+      int hr=D3DCompile(src,(UIntPtr)src.Length,"leandro-draw",IntPtr.Zero,IntPtr.Zero,entry,target,0,0,out code,out errors);
       if(hr<0 && errors!=IntPtr.Zero) throw new Exception(Marshal.PtrToStringAnsi(Fn<BlobPtr>(errors,3)(errors)));
       Check(hr,"D3DCompile");
       return code;

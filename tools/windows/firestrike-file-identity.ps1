@@ -63,7 +63,7 @@ if ($statusMessage.Length -gt 2048 -or ($null -ne $subject -and $subject.Length 
     throw 'Signature text exceeds bounded probe output'
 }
 $result = [ordered]@{
-    schema = 'caraxes-firestrike-file-identity-v1'
+    schema = 'leandro-firestrike-file-identity-v1'
     observed_utc = [DateTime]::UtcNow.ToString('o')
     path = $after.FullName
     length = [long]$after.Length

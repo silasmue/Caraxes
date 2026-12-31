@@ -46,10 +46,9 @@ class SavedPacketTests(unittest.TestCase):
         backend.write_bytes(b'CPU fixture backend; never executed')
         hypervisor.write_bytes(b'CPU fixture hypervisor; never executed')
         env = {'WIN_HOST_MODE': 'exec', 'WIN_GPU_SERVER': str(backend),
-               'WIN_CH': str(hypervisor), 'CARAXES_PROFILE': profile,
-               'CARAXES_PROFILE_HOST_TIMELINE': profile}
+               'WIN_CH': str(hypervisor), 'LVFIO_PROFILE': profile}
         if profile == '1':
-            env['CARAXES_PROFILE_OUT'] = str(self.results / 'host-profile')
+            env['LVFIO_PROFILE_OUT'] = str(self.results / 'host-profile')
         self.manifest = {'case': 'C900', 'status': 'ROOT_REVIEWED_FROZEN',
                          'env_extra': dict(env), 'policy': {'session_bound_s': 1800},
                          'backend': {'path': str(backend), 'sha256': self.sha(backend)},
@@ -67,7 +66,7 @@ class SavedPacketTests(unittest.TestCase):
             'page_screenshot': str(screenshot), 'page_sha256': self.sha(screenshot),
             'visual_verified_utc': self.utc(4), 'previous_archives': 0})
         self.write(self.results / 'trace-ready.json', {
-            'schema': 'caraxes-process-trace-v1',
+            'schema': 'leandro-process-trace-v1',
             'watchers': ['Win32_ProcessStartTrace', 'Win32_ProcessStopTrace'],
             'self_test_expected_exit_status': 37, 'self_test_direct_exit_status': 37,
             'self_test_trace_exit_status': 37, 'self_test_start_seen': True,
@@ -90,7 +89,7 @@ class SavedPacketTests(unittest.TestCase):
         self.rows = rows
         self.save_rows()
         self.write(self.results / 'trace-finished.json', {
-            'schema': 'caraxes-process-trace-v1', 'ready_written': True,
+            'schema': 'leandro-process-trace-v1', 'ready_written': True,
             'reason': 'stop_marker', 'cleanup_errors': [], 'started_utc': self.utc(0),
             'finished_utc': self.utc(65), 'events_written': len(rows)})
         result, arielle = ET.Element('benchmark'), ET.Element('benchmark')
@@ -158,11 +157,9 @@ class SavedPacketTests(unittest.TestCase):
     def test_no_profile_rejects_undeclared_or_conflicting_flags(self):
         self.fixture('0')
         baseline = dict(self.manifest['env_extra'])
-        variants = [dict(baseline, CARAXES_PROFILE='1'),
-                    dict(baseline, CARAXES_PROFILE_HOST_TIMELINE='1'),
-                    dict(baseline, CARAXES_PROFILE_OUT='unused')]
-        for key in ('CARAXES_PROFILE', 'CARAXES_PROFILE_HOST_TIMELINE'):
-            variants.append({k: v for k, v in baseline.items() if k != key})
+        variants = [dict(baseline, LVFIO_PROFILE='1'),
+                    dict(baseline, LVFIO_PROFILE_OUT='unused')]
+        variants.append({k: v for k, v in baseline.items() if k != 'LVFIO_PROFILE'})
         for env in variants:
             with self.subTest(env=env):
                 self.manifest['env_extra'] = env
@@ -172,7 +169,7 @@ class SavedPacketTests(unittest.TestCase):
                     validator.validate(self.runtime, no_host_profile=True)
         self.manifest['env_extra'] = baseline
         self.save_manifest()
-        self.write(self.run / 'env.json', dict(baseline, CARAXES_PROFILE='1'))
+        self.write(self.run / 'env.json', dict(baseline, LVFIO_PROFILE='1'))
         with self.assertRaisesRegex(validator.Invalid, 'flags differ'):
             validator.validate(self.runtime, no_host_profile=True)
 

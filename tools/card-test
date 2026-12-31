@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# card-test [--guest USER@HOST[:PORT]] [OUTDIR]: the CUDA check and its benchmark on this machine's card, then the same in a running
+# Linux guest. Writes OUTDIR/issue.md and one archive to attach to an issue (docs/new-card.md). Changes no setting, sends nothing.
+# CUCHECK: the program, if it is neither in tools/cuda-check/out nor in bin.
+set -euo pipefail; export LC_ALL=C
+H=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); guest='' out=''
+while [ $# -gt 0 ]; do case $1 in --guest) guest=${2:?--guest USER@HOST[:PORT]}; shift 2;; -*) sed -n '3,5p' "$0"; exit 2;; *) out=$1; shift;; esac; done
+out=${out:-card-test-$(date +%Y%m%d-%H%M)}; cu=${CUCHECK:-$H/cuda-check/out/cucheck}; [ -x "$cu" ] || cu=$H/../bin/cucheck
+[ -x "$cu" ] || { echo "cucheck is missing: run tools/cuda-check/build.sh or set CUCHECK"; exit 1; }
+command -v nvidia-smi > /dev/null || { echo "nvidia-smi is missing"; exit 1; }
+[ ! -e "$out" ] || { echo "$out exists, name another folder"; exit 1; }
+mkdir -p "$out"
+smi() { nvidia-smi -i 0 --query-gpu="$1" --format=csv,noheader; }
+last() { grep -a '^CUCHECK' "$1" | tail -1 || true; }
+echo "without a VM, about 2 minutes ..."
+"$cu" > "$out/native-check.txt" 2>&1 || true
+for i in 1 2; do "$cu" --bench > "$out/native-bench$i.txt" 2>&1 || true; done
+last "$out/native-check.txt"
+columns=("native=$out/native-bench1.txt,$out/native-bench2.txt")
+if [ -n "$guest" ]; then
+  port=22 host=$guest; [[ $guest =~ ^(.+):([0-9]+)$ ]] && host=${BASH_REMATCH[1]} port=${BASH_REMATCH[2]}
+  o=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+  echo "in the guest, about 2 minutes ..."
+  scp -q -P "$port" "${o[@]}" "$cu" "$host:cucheck"
+  g() { ssh -p "$port" "${o[@]}" "$host" "$@"; }
+  g 'uname -sr; nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader' > "$out/guest.txt" 2>&1 || true
+  g ./cucheck > "$out/guest-check.txt" 2>&1 || true
+  for i in 1 2; do g ./cucheck --bench > "$out/guest-bench$i.txt" 2>&1 || true; done
+  last "$out/guest-check.txt"; columns+=("VM=$out/guest-bench1.txt,$out/guest-bench2.txt")
+fi
+{ echo "- Card: $(smi name), PCI $(smi pci.device_id), $(smi memory.total)"
+  echo "- BAR1: $(nvidia-smi -i 0 -q -d MEMORY | awk '/BAR1/{b=1} b&&/Total/{print $3, $4; exit}')"
+  echo "- Host: driver $(smi driver_version), $(uname -sr), $(sed -n 's/^model name.*: //p' /proc/cpuinfo | head -1)"
+  echo "- Leandro: $(git -C "$H" rev-parse --short HEAD 2>/dev/null || cat "$H/../COMMIT" 2>/dev/null || echo unknown)"
+  [ -z "$guest" ] || echo "- Guest: $(paste -sd"|" "$out/guest.txt" | sed "s/|/, /g")"
+  echo "- Check without a VM: $(last "$out/native-check.txt")"
+  [ -z "$guest" ] || echo "- Check in the guest: $(last "$out/guest-check.txt")"
+  echo; grep -ahE '^CASE .* FAIL' "$out"/*-check.txt | sort | uniq -c | sed 's/^/    /' || true
+  echo "Percentages are speeds, the VM against native."
+  echo; python3 "$H/cuda-check/table.py" "${columns[@]}"; } > "$out/issue.md"
+tar -czf "$out.tar.gz" -C "$(dirname "$out")" "$(basename "$out")"
+echo; cat "$out/issue.md"; echo; echo "Paste $out/issue.md into an issue and attach $out.tar.gz"

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # NVENC through the NVENC API directly (nvEncodeAPI64.dll + nvcuda.dll, no ffmpeg), the Windows
-# twin of caraxes/tools/nvenc-probe.c: a CUDA context, an NVENC session on it, P1 ultra-low-latency
+# twin of vfio/tools/nvenc-probe.c: a CUDA context, an NVENC session on it, P1 ultra-low-latency
 # CBR, N frames of the same moving test pattern, one ENC line with the same fields.
 #   -Mode lock : driver input buffers, locked and filled by the CPU per frame (as nvenc-probe.c)
 #   -Mode vram : 8 NV12 frames uploaded once to CUDA device memory, registered, mapped per frame
@@ -13,7 +13,7 @@ param([ValidateSet('lock', 'vram')][string]$Mode = 'lock', [ValidateSet('h264', 
 $ErrorActionPreference = "Stop"
 $src = @'
 using System; using System.Runtime.InteropServices;
-namespace CaraxesNvenc {
+namespace LeandroNvenc {
 public static class Probe {
   [DllImport("nvcuda.dll")] static extern int cuInit(uint flags);
   [DllImport("nvcuda.dll")] static extern int cuDeviceGet(out int dev, int ordinal);
@@ -239,5 +239,5 @@ public static class Probe {
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
-try { [CaraxesNvenc.Probe]::Run($Mode, $Codec, $Frames, $Kbit, $Width, $Height) }
+try { [LeandroNvenc.Probe]::Run($Mode, $Codec, $Frames, $Kbit, $Width, $Height) }
 catch { "RESULT FAIL " + $_.Exception.GetBaseException().Message; exit 1 }

@@ -4,7 +4,7 @@
 # stop closes it and converts it with tracerpt into C:\etw\dxgk.csv (and a summary of event
 # names by count, plus the events whose name mentions a TDR, a timeout or a reset). Admin
 # session (SSH) or SYSTEM. Stock Windows tools only (logman, tracerpt).
-param([ValidateSet('start', 'stop')][string]$Action = 'start', [string]$Name = 'caraxes-dxgk')
+param([ValidateSet('start', 'stop')][string]$Action = 'start', [string]$Name = 'leandro-dxgk')
 $ErrorActionPreference = "Continue"
 $dir = 'C:\etw'
 New-Item -ItemType Directory -Force $dir | Out-Null

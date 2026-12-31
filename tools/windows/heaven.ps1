@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Unigine Heaven 4.0 (free Basic edition) benchmark in the signed-in user's session (run44.py
 # upack): DirectX 11, 1920x1080 windowed, the bench pack's engine flags (PHORONIX runs the
-# benchmark and prints its FPS/Score, then exits; caraxes/tools/bench-pack/run-windows.ps1).
+# benchmark and prints its FPS/Score, then exits; vfio/tools/bench-pack/run-windows.ps1).
 # -Quality MEDIUM | HIGH | ULTRA, -Tessellation NORMAL | EXTREME. Install it first over SSH.
 param([string]$Quality = "HIGH", [string]$Tessellation = "NORMAL")
 $ErrorActionPreference = "Continue"
 $bin = "C:\Program Files (x86)\Unigine\Heaven Benchmark 4.0\bin"
 if (-not (Test-Path "$bin\Heaven.exe")) { "FAIL: $bin\Heaven.exe missing"; exit 1 }
-$out = Join-Path $env:TEMP "caraxes-heaven-out.txt"
+$out = Join-Path $env:TEMP "leandro-heaven-out.txt"
 $a = @("-video_app", "direct3d11", "-data_path", "../", "-sound_app", "null",
        "-engine_config", "../data/heaven_4.0.cfg", "-system_script", "heaven/unigine.cpp",
        "-video_mode", "-1", "-video_fullscreen", "0", "-video_width", "1920", "-video_height", "1080",

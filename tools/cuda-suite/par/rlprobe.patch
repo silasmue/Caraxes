@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+--- a/probe/python/rlprobe.py
++++ b/probe/python/rlprobe.py
+@@ -183,18 +183,24 @@
+         return
+ 
+     # stage 4: training, steady state
++    try:
++        from meet import meet; meet()
++    except ImportError:
++        pass
+     t0 = time.monotonic()
+     rets = []
+     for ep in range(EPISODES):
+         logps, rewards = rollout(env, pol, train=True)
+         update(pol, opt, logps, rewards)
+         rets.append(sum(rewards))
++        if time.monotonic() - t0 > float(os.environ.get("SECS") or 1e9):
++            break
+         if (ep + 1) % 10 == 0:
+             print(f"  ep {ep + 1:4d}  return={rets[-1]:5.0f}  "
+                   f"mean10={np.mean(rets[-10:]):6.1f}")
+     torch.cuda.synchronize()
+     dt = time.monotonic() - t0
+-    print(f"stage4: {EPISODES} episodes in {dt:.1f}s, "
++    print(f"stage4: {len(rets)} episodes in {dt:.1f}s, "
+           f"mean10={np.mean(rets[-10:]):.1f}")
+     print(f"transfers: H2D={H2D} D2H={D2H} (~{(H2D + D2H) / dt:.0f}/s)")
+ 

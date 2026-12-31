@@ -211,13 +211,12 @@ def validate(case_runtime_dir, *, no_host_profile=False):
     expected_env = manifest.get('env_extra')
     require(isinstance(expected_env, dict) and all(env.get(key) == value for key, value in expected_env.items()), 'saved runtime flags differ from manifest')
     if no_host_profile:
-        require(all(flags.get('CARAXES_PROFILE') == '0'
-                    and flags.get('CARAXES_PROFILE_HOST_TIMELINE') == '0'
-                    and 'CARAXES_PROFILE_OUT' not in flags
+        require(all(flags.get('LVFIO_PROFILE') == '0'
+                    and 'LVFIO_PROFILE_OUT' not in flags
                     for flags in (env, expected_env)),
                 'backend profiling is not explicitly disabled')
     else:
-        require(env.get('CARAXES_PROFILE') == '1' and expected_env.get('CARAXES_PROFILE') == '1', 'diagnostic profiling not established')
+        require(env.get('LVFIO_PROFILE') == '1' and expected_env.get('LVFIO_PROFILE') == '1', 'diagnostic profiling not established')
     backend = manifest.get('backend', {})
     require(isinstance(backend, dict) and isinstance(backend.get('sha256'), str) and SHA_RE.fullmatch(backend['sha256']), 'invalid pinned backend digest')
     require(env.get('WIN_GPU_SERVER') == backend.get('path') and start.get('sha256') == backend['sha256'], 'saved backend identity mismatch')
@@ -238,7 +237,7 @@ def validate(case_runtime_dir, *, no_host_profile=False):
     arm_time = timestamp(arm.get('visual_verified_utc', ''))
 
     trace_ready, finished = saved['trace-ready.json'], saved['trace-finished.json']
-    require(trace_ready.get('schema') == finished.get('schema') == 'caraxes-process-trace-v1', 'trace schema mismatch')
+    require(trace_ready.get('schema') == finished.get('schema') == 'leandro-process-trace-v1', 'trace schema mismatch')
     require(trace_ready.get('watchers') == ['Win32_ProcessStartTrace', 'Win32_ProcessStopTrace'], 'trace watcher coverage missing')
     require(all(trace_ready.get(key) == 37 and type(trace_ready.get(key)) is int for key in (
         'self_test_expected_exit_status', 'self_test_direct_exit_status', 'self_test_trace_exit_status')), 'trace exit37 self-test failed')
@@ -332,7 +331,7 @@ def validate(case_runtime_dir, *, no_host_profile=False):
                      'trace-process-events.jsonl': digest(trace_path, 64 * 1024**2),
                      'saved-env.json': digest(run_path / 'env.json', MAX_XML),
                      'saved-start.json': digest(run_path / 'start.json', MAX_XML)})
-    return {'schema': 'caraxes-firestrike-diagnostic-qualification-v1', 'case': case,
+    return {'schema': 'leandro-firestrike-diagnostic-qualification-v1', 'case': case,
             'qualification': 'qualified_instrumented_local_run', 'completion': 'complete',
             'host_profile_enabled': not no_host_profile,
             'scored': False, 'online_validated': False, 'native': False,

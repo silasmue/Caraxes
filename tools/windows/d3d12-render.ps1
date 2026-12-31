@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 $src = @'
 using System;
 using System.Runtime.InteropServices;
-namespace CaraxesD3D12Render {
+namespace LeandroD3D12Render {
 [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IDXGIFactory1 {
   void SetPrivateData(); void SetPrivateDataInterface(); void GetPrivateData(); void GetParent();
@@ -171,7 +171,7 @@ public static class Probe {
       "float4 ps():SV_Target { return tint; }");
     IntPtr code = IntPtr.Zero, errors = IntPtr.Zero;
     try {
-      int hr = D3DCompile(source, (UIntPtr)source.Length, "caraxes-d3d12-render", IntPtr.Zero, IntPtr.Zero, entry, target, 0x800, 0, out code, out errors);
+      int hr = D3DCompile(source, (UIntPtr)source.Length, "leandro-d3d12-render", IntPtr.Zero, IntPtr.Zero, entry, target, 0x800, 0, out code, out errors);
       if (hr < 0 && errors != IntPtr.Zero) throw new Exception("D3DCompile " + entry + ": " + Marshal.PtrToStringAnsi(Fn<BlobPtrFn>(errors, 3)(errors)));
       Check(hr, "D3DCompile " + entry);
       IntPtr result = code; code = IntPtr.Zero; return result;
@@ -390,5 +390,5 @@ public static class Probe {
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
-[CaraxesD3D12Render.Probe]::Run($Binding, [uint32]($FenceTimeoutSeconds * 1000))
-if (-not [CaraxesD3D12Render.Probe]::Passed) { throw 'D3D12 graphics/readback gate failed' }
+[LeandroD3D12Render.Probe]::Run($Binding, [uint32]($FenceTimeoutSeconds * 1000))
+if (-not [LeandroD3D12Render.Probe]::Passed) { throw 'D3D12 graphics/readback gate failed' }

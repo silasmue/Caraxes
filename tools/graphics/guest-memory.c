@@ -3,8 +3,8 @@
 // LD_PRELOAD: a native program with the memory attributes the emulated device gives a guest.
 // GUEST_MEMORY is a comma list, default "volatile":
 //   volatile      every GPU mapping of system memory the driver asked GPU cacheable for gets
-//                 NVOS46_FLAGS_GPU_CACHEABLE_NO (the device with CARAXES_SYSMEM_GPU_CACHE=0);
-//   uncompressed  no allocation asks for compression (the device with CARAXES_COMPRESSION=off).
+//                 NVOS46_FLAGS_GPU_CACHEABLE_NO (the device with LVFIO_SYSMEM_GPU_CACHE=0);
+//   uncompressed  no allocation asks for compression (the device with LVFIO_COMPRESSION=off).
 // Both only take something away: no cache maintenance and no clear becomes missing. Build:
 // cc -O2 -Wall -shared -fPIC -o guest-memory.so guest-memory.c. Counts at exit on stderr.
 #define _GNU_SOURCE

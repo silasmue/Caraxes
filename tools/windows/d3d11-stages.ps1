@@ -69,7 +69,7 @@ VO hs(InputPatch<VO, 3> p, uint i : SV_OutputControlPointID) { return p[i]; }
     byte[] s = System.Text.Encoding.ASCII.GetBytes(Hlsl);
     IntPtr code = IntPtr.Zero, errors = IntPtr.Zero, shader = IntPtr.Zero;
     try {
-      int hr = D3DCompile(s, (UIntPtr)s.Length, "caraxes-stages", IntPtr.Zero, IntPtr.Zero, entry, target, 0, 0, out code, out errors);
+      int hr = D3DCompile(s, (UIntPtr)s.Length, "leandro-stages", IntPtr.Zero, IntPtr.Zero, entry, target, 0, 0, out code, out errors);
       if (hr < 0 && errors != IntPtr.Zero) throw new Exception(Marshal.PtrToStringAnsi(Fn<BlobPtr>(errors, 3)(errors)));
       Check(hr, "D3DCompile " + entry);
       Check(Fn<CreateShader>(dev, slot)(dev, Fn<BlobPtr>(code, 3)(code), Fn<BlobSize>(code, 4)(code), IntPtr.Zero, out shader), "Create " + entry);

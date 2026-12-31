@@ -23,10 +23,10 @@ if (-not (Test-Path -LiteralPath $adapterInfoExe)) {
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$runInput = "C:\ProgramData\UL\3DMark\tmp\caraxes-steel-nomad-$stamp.in.json"
-$output = "C:\ProgramData\UL\3DMark\tmp\caraxes-steel-nomad-$stamp.json"
-$stdout = "C:\ProgramData\UL\3DMark\tmp\caraxes-steel-nomad-$stamp.out.txt"
-$stderr = "C:\ProgramData\UL\3DMark\tmp\caraxes-steel-nomad-$stamp.err.txt"
+$runInput = "C:\ProgramData\UL\3DMark\tmp\leandro-steel-nomad-$stamp.in.json"
+$output = "C:\ProgramData\UL\3DMark\tmp\leandro-steel-nomad-$stamp.json"
+$stdout = "C:\ProgramData\UL\3DMark\tmp\leandro-steel-nomad-$stamp.out.txt"
+$stderr = "C:\ProgramData\UL\3DMark\tmp\leandro-steel-nomad-$stamp.err.txt"
 $inputHash = (Get-FileHash -LiteralPath $WorkloadInput -Algorithm SHA256).Hash.ToLowerInvariant()
 $adapterText = & $adapterInfoExe | Out-String
 # adapter_info's monitor paths contain JSON-invalid single backslashes. Extract only the NVIDIA

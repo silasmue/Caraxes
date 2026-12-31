@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: MIT
-# Showcase screenshots of the stock driver on the device (docs/vfio/showcase.md): Device Manager
+# Showcase screenshots of the stock driver on the device (llm/design/vfio/showcase.md): Device Manager
 # with the display adapters expanded, the GPU's driver tab, Task Manager's GPU page, dxdiag's
 # display tab and, with -Only nvcpl, the NVIDIA Control Panel's System Information (on the 617.14
 # guest of 2026-09-30 the Control Panel exits at start without a window). Each image is the
 # window's visible frame (DWM extended frame bounds), taken from the screen after the other
 # windows are minimised. English and German user interfaces.
-# Run it elevated in the signed-in user's session (caraxes/runs/win-2026-09-30/showcase-hi.sh):
+# Run it elevated in the signed-in user's session (llm/runs/win-2026-09-30/README.md):
 # mmc auto-elevates, and UI Automation from a limited token (run44.py upack) cannot read it.
-# Usage: showcase.ps1 [-Only devmgr,props,taskmgr,dxdiag,nvcpl]   ->  C:\Users\Public\caraxes\showcase
+# Usage: showcase.ps1 [-Only devmgr,props,taskmgr,dxdiag,nvcpl]   ->  C:\Users\Public\leandro\showcase
 param([string]$Only = "devmgr,props,taskmgr,dxdiag")
 $ErrorActionPreference = "Stop"
 # ASCII only: Windows PowerShell 5.1 reads a script without a BOM as ANSI.
-$out = "C:\Users\Public\caraxes\showcase"
+$out = "C:\Users\Public\leandro\showcase"
 New-Item -ItemType Directory -Force $out | Out-Null
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 Add-Type @'

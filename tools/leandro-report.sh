@@ -25,7 +25,7 @@
 # step is time-limited; a failed step is noted in MANIFEST.txt and skipped. E-mail addresses
 # are always replaced and credential lines dropped; the tarball is not written while one
 # remains. Next to OUT: OUT.sha256 and <OUT without .tar.zst>.manifest.txt.
-# Another card needs a capture instead: caraxes/tools/lab-kit.sh
+# Another card needs a capture instead: vfio/tools/lab-kit.sh
 # (docs/wiki/contributing-a-capture.md).
 set -uo pipefail
 export LC_ALL=C
@@ -47,7 +47,7 @@ MAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
 OCTET='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
 IPV4_RE="\\b($OCTET\\.){3}$OCTET\\b"
 # Names that are project accounts or common words in the logs, never redacted as identities.
-COMMON_NAMES=' root user admin guest test leandro caraxes nvidia localhost ubuntu linux debian arch host vm gpu '
+COMMON_NAMES=' root user admin guest test leandro leandro nvidia localhost ubuntu linux debian arch host vm gpu '
 
 # ---- helpers the steps share ------------------------------------------------------------------
 
@@ -162,7 +162,7 @@ host_nvidia() {
 vmm_candidates() {
     local D RUN role pid p
     command -v cloud-hypervisor qemu-system-x86_64 2>/dev/null
-    echo "${LEA_CH:-/mnt/vmstore/leandro/cloud-hypervisor/bin/cloud-hypervisor}"
+    echo "${LEA_CH:-/var/lib/leandro/cloud-hypervisor/bin/cloud-hypervisor}"
     while IFS= read -r D; do
         [[ -n $D ]] || continue
         vm_resolve
@@ -220,7 +220,7 @@ host_resources() {
         echo "== disk (df -hP)"
         {
             while IFS= read -r d; do [[ -n $d && -d $d ]] && echo "$d"; done <<< "$VMS"
-            for d in "${CARAXES_STORE:-/mnt/vmstore/caraxes}" /mnt/vmstore/leandro "$OUTDIR"; do [[ -d $d ]] && echo "$d"; done
+            for d in "${LVFIO_STORE:-/var/lib/leandro/vfio}" /var/lib/leandro "$OUTDIR"; do [[ -d $d ]] && echo "$d"; done
         } | sort -u | while IFS= read -r d; do
             printf '%s: %s\n' "$d" "$(t 10 df -hP "$d" 2>&1 | tail -n 1)"
         done
@@ -582,7 +582,7 @@ run() {
         local vmdir=${LEA_VM_DIR:-}
         [[ -z $vmdir && -f $LEA_ROOT/local.env ]] &&
             vmdir=$(sed -nE 's/.*LEA_VM_DIR:?=([^}"[:space:]]+).*/\1/p' "$LEA_ROOT/local.env" | head -n 1)
-        vmdir=${vmdir:-/mnt/vmstore/leandro/vm}
+        vmdir=${vmdir:-/var/lib/leandro/vm}
         [[ -r $vmdir/id_leandro ]] && KEY=$vmdir/id_leandro
     fi
     OUTDIR=$(dirname "$OUT")
@@ -743,7 +743,7 @@ self_test() {
     check "plain: no e-mail address in the trace" absent "$MAIL_RE" "$tmp/plain.trace"
     check "plain: no credential value" absent 'hunter2' "$tmp/plain"
     check "plain: no auto-logon line" absent 'autoadminlogon' "$tmp/plain"
-    check "plain: doorbell tokens kept" grep -q 'CARAXES_DOORBELL_TOKENS' "$U/vm-1/env.json"
+    check "plain: doorbell tokens kept" grep -q 'LVFIO_DOORBELL_TOKENS' "$U/vm-1/env.json"
     check "plain: host name kept without --redact" grep -rq 'fixturehost' "$U"
 
     collect redacted --redact

@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Start a prepared UEFI VirtIO disk with Leandro VFIO."""
+import argparse
+import fcntl
+import hashlib
+import re
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent/"lib"))
+from guest import firmware  # noqa: E402
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def program(name):
+    """The installed device, which has its capability; the others from the release archive or this checkout first,
+    because a distribution's Cloud Hypervisor has no patches."""
+    ours = [ROOT/"bin"/name, ROOT/"vendor/cloud-hypervisor/target/release"/name, ROOT/"target/release"/name]
+    installed = [shutil.which(name)]
+    places = installed + ours if name == "vfio-user-nvgpu" else ours + installed
+    return next((str(p) for p in places if p and os.access(p, os.X_OK)), name)
+
+
+def port(want, first, held=[]):
+    """`want`, or the first port from `first` on that no program and no other VM's starter holds."""
+    if want is not None and (type(want) is not int or not 1 <= want <= 65535):
+        raise ValueError("ssh_port and rdp_port must be port numbers")
+    for number in [want] if want else range(first, first + 100):
+        mark = socket.socket(socket.AF_UNIX)
+        try:
+            mark.bind(f"\0leandro-port-{number}")  # kept until this program ends; the VMM binds the port later
+            with socket.create_server(("127.0.0.1", number)):
+                held.append(mark)
+                return number
+        except OSError:
+            mark.close()
+    raise ValueError(f"port {want or first} on 127.0.0.1 is taken")
+
+
+def network(cfg, path, run, win, qemu, dry):
+    """The VMM's arguments, and passt for Cloud Hypervisor, which has no user networking of its own."""
+    mode = cfg.get("network", "user")
+    if mode == "none":
+        return ["-nic", "none"] if qemu else [], []
+    mac = "02:" + hashlib.sha256(os.fsencode(path)).digest()[:5].hex(":")
+    model = "e1000e" if win else "virtio-net-pci"
+    if mode == "user":
+        ports = [(port(cfg.get("ssh_port"), 2222), 22)]
+        if win:
+            ports.append((port(cfg.get("rdp_port"), 3389), 3389))
+        for host, guest in ports:
+            print(f"{'SSH' if guest == 22 else 'Remote Desktop'} on 127.0.0.1:{host}", file=sys.stderr)
+        if not qemu:
+            if not shutil.which("passt") and not dry:
+                raise ValueError("network = \"user\" needs passt with Cloud Hypervisor: install it, or use tap:NAME or none")
+            passt = ["passt", "--foreground", "--quiet", "--vhost-user", "--socket", str(run/"net.sock"),
+                     "--tcp-ports", "127.0.0.1/" + ",".join(f"{h}:{g}" for h, g in ports)]
+            return ["--net", f"vhost_user=true,socket={run}/net.sock,mac={mac},pci_device_id=3"], passt
+        net = "user,id=net0" + "".join(f",hostfwd=tcp:127.0.0.1:{h}-:{g}" for h, g in ports)
+    elif isinstance(mode, str) and re.fullmatch(r"tap:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", mode):
+        tap = mode[4:]
+        hint = f"ip tuntap add dev {tap} mode tap user {os.getuid()}"
+        flags = Path("/sys/class/net")/tap/"tun_flags"
+        if not dry and (not flags.is_file() or not int(flags.read_text(), 0) & 2):
+            raise ValueError(f"no TAP device {tap}. Have an administrator run: {hint}")
+        if not qemu:
+            return ["--net", f"tap={tap},mac={mac},pci_device_id=3"], []
+        net = f"tap,id=net0,ifname={tap},script=no,downscript=no"
+    else:
+        raise ValueError("network must be user, tap:<name> or none")
+    return ["-netdev", net, "-device", f"{model},netdev=net0,mac={mac},addr=03.0"], []
+
+
+def commands(args, cfg, run, state, disk):
+    win = cfg.get("guest", "linux") == "windows"
+    cpu, ram = cfg.get("vcpus", 8), cfg.get("memory_mib", 6144)
+    if type(cpu) is not int or type(ram) is not int or not 1 <= cpu <= 255 or not 1 <= ram <= 1048576:
+        raise ValueError("invalid vcpus or memory_mib")
+    if any(c in str(p) for p in (disk, state, run) for c in ",\n"):
+        raise ValueError("paths must not contain commas or newlines")
+    gpu, serial, tpm = (str(run/name) for name in ("gpu.sock", "serial.sock", "tpm.sock"))
+    qemu = cfg.get("vmm", "cloud-hypervisor") == "qemu"
+    virtio = cfg.get("device", "vfio") == "virtio"
+    if virtio and win:
+        raise ValueError('device = "virtio" needs a Linux guest')
+    backend = program("vfio-user-nvgpu")
+    opts = ["--vm", str(args.vm), "--socket", gpu, "--rom-dir", str(args.rom_dir)]
+    if args.gpu:
+        opts += ["--gpu", args.gpu]
+    if args.allow_untested_gpu:
+        opts.append("--allow-untested-gpu")
+    doctor = [backend, "doctor", *opts]
+    device = [backend, "--host-exec", *opts]
+    if virtio:
+        doctor, device = [], [program("vhost-user-nvrm"), "--nvrm", gpu]
+    swtpm = ["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}/tpm",
+             "--ctrl", f"type=unixio,path={tpm}"] if win else []
+    if qemu:
+        code, _ = firmware()
+        model = "host" + (",hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-time,hv-vpindex,hv-synic,hv-stimer" if win else "")
+        vm = ["qemu-system-x86_64", "-name", "leandro,debug-threads=on", "-nodefaults",
+              "-display", "none", "-accel", "kvm", "-cpu", model,
+              "-smp", f"{cpu},sockets=1,cores={cpu},threads=1", "-m", f"{ram}M",
+              "-object", f"memory-backend-memfd,id=ram,size={ram}M,share=on",
+              "-machine", "q35,memory-backend=ram",
+              "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+              "-drive", f"if=pflash,format=raw,file={state}/vars.fd",
+              "-drive", f"if=none,id=os,format=qcow2,file={disk}",
+              "-device", "virtio-blk-pci,drive=os,disable-legacy=on,bootindex=1,addr=02.0",
+              "-serial", f"unix:{serial},server=on,wait=off",
+              "-qmp", f"unix:{run}/control,server=on,wait=off",
+              *(["-chardev", f"socket,id=nvrm,path={gpu}", "-device",
+                 "vhost-user-test-device-pci,chardev=nvrm,virtio-id=38,num_vqs=2,vq_size=256,addr=06.0"] if virtio else
+                ["-device", json.dumps(dict(driver="vfio-user-pci", id="gpu0", addr="06.0",
+                                            rombar=0, socket=dict(type="unix", path=gpu)))])]
+        if win:
+            vm += ["-rtc", "base=localtime", "-chardev", f"socket,id=tpm,path={tpm}",
+                   "-tpmdev", "emulator,id=tpm0,chardev=tpm", "-device", "tpm-crb,tpmdev=tpm0"]
+    else:
+        fw = os.environ.get("CLOUDHV_FD", "/usr/share/cloud-hypervisor/CLOUDHV.fd")
+        vm = [program("cloud-hypervisor"), "--api-socket", str(run/"control"), "--cpus",
+              f"boot={cpu}" + (",kvm_hyperv=on,core_scheduling=off" if win else ""),
+              "--memory", f"size={ram}M,shared=on", "--kernel", fw,
+              "--disk", f"path={disk},image_type=qcow2,backing_files=on,pci_device_id=2",
+              *(["--generic-vhost-user", f"device_type=60,socket={gpu},queue_sizes=[256,256]"] if virtio else
+                ["--user-device", f"socket={gpu},id=gpu0,pci_device_id=6"]),
+              "--serial", f"socket={serial}", "--console", "off"]
+        if win:
+            vm += ["--tpm", f"socket={tpm}"]
+    net, passt = network(cfg, args.vm, run, win, qemu, args.dry)
+    return doctor, device, swtpm, passt, vm + net
+
+
+def powerdown(path, qemu):
+    with socket.socket(socket.AF_UNIX) as ctl:
+        ctl.settimeout(3)
+        ctl.connect(str(path))
+        if qemu:
+            stream = ctl.makefile("rb")
+            for cmd in ("qmp_capabilities", "system_powerdown"):
+                ctl.sendall(json.dumps({"execute": cmd}).encode() + b"\n")
+                while True:
+                    reply = json.loads(stream.readline())
+                    if "error" in reply:
+                        raise ValueError(reply["error"])
+                    if "return" in reply:
+                        break
+        else:
+            ctl.sendall(b"PUT /api/v1/vm.power-button HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            if b" 2" not in ctl.recv(200).split(b"\r\n")[0]:
+                raise ValueError("CH power button failed")
+
+
+def supervise(run, state, device, swtpm, passt, vm):
+    children = []
+
+    def tail(log):
+        lines = (state/log).read_text(errors="replace").splitlines()[-15:]
+        return "\n".join([f"last lines of {state/log}:", *lines])
+
+    def launch(cmd, log, ready=None):
+        with (state/log).open("w") as out:
+            proc = sp.Popen(cmd, start_new_session=True, stdin=sp.DEVNULL, stdout=out, stderr=out)
+        children.append(proc)
+        if ready:
+            deadline = time.monotonic() + 60
+            while not (run/ready).is_socket():
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"{Path(cmd[0]).name} did not start, {tail(log)}")
+                time.sleep(.1)
+        return proc
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
+    guest = None
+    try:
+        if swtpm:
+            launch(swtpm, "tpm.log", "tpm.sock")
+        if passt:
+            launch(passt, "net.log", "net.sock")
+        gpu = launch(device, "gpu.log", "gpu.sock")
+        guest = launch(vm, "ch.log")
+        print(f"Started. Logs: {state}. Console: socat -,raw,echo=0 UNIX-CONNECT:{run}/serial.sock", flush=True)
+        while guest.poll() is None:
+            if gpu.poll() is not None:
+                try:
+                    guest.wait(timeout=5)  # switched off: the VMM closes the device's socket before it ends itself
+                except sp.TimeoutExpired:
+                    raise RuntimeError(f"the device ended while the guest ran, {tail('gpu.log')}") from None
+            time.sleep(.2)
+        if guest.returncode:
+            print(f"{Path(vm[0]).name} ended with {guest.returncode}, {tail('ch.log')}", file=sys.stderr)
+        return guest.returncode
+    except KeyboardInterrupt:
+        if guest and guest.poll() is None:
+            try:
+                powerdown(run/"control", vm[0] == "qemu-system-x86_64")
+                return guest.wait(timeout=60)
+            except (OSError, ValueError, sp.TimeoutExpired) as e:
+                print(f"Guest shutdown failed ({e}), forcing termination", file=sys.stderr)
+        return 130
+    finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        for child in reversed(children):
+            if child.poll() is None:
+                try:
+                    if guest and child is not guest:
+                        child.wait(timeout=5)
+                        continue
+                except sp.TimeoutExpired:
+                    pass
+                child.terminate()
+                try:
+                    child.wait(timeout=10)
+                except sp.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", choices=["run"])
+    parser.add_argument("vm", type=Path)
+    parser.add_argument("--print", action="store_true", dest="dry")
+    parser.add_argument("--gpu")
+    parser.add_argument("--allow-untested-gpu", action="store_true")
+    parser.add_argument("--rom-dir", type=Path, default=Path.home()/".local/share/leandro")
+    args = parser.parse_args()
+    args.vm = args.vm.resolve()
+    cfg = tomllib.loads(args.vm.read_text())
+    if cfg.get("guest", "linux") not in ("linux", "windows") or cfg.get("vmm", "cloud-hypervisor") not in ("cloud-hypervisor", "qemu") or cfg.get("device", "vfio") not in ("vfio", "virtio"):
+        parser.error("invalid guest, vmm or device")
+    disk = (args.vm.parent/cfg.get("disk", "disk.qcow2")).resolve()
+    state = args.vm.with_name(args.vm.name + ".state")
+    os.umask(0o077)
+    os.environ.setdefault("LEA_ROOT", str(Path(__file__).resolve().parents[1]))
+    exports = ["LEA_ROOT"]
+    if cfg.get("device") == "virtio" and "vram_mib" in cfg:
+        os.environ["LEA_VRAM_LIMIT_MIB"] = str(cfg["vram_mib"])
+        exports.append("LEA_VRAM_LIMIT_MIB")
+    with tempfile.TemporaryDirectory(prefix="leandro-", dir="/tmp") as tmp:
+        run = Path(tmp)
+        doctor, device, swtpm, passt, vm = commands(args, cfg, run, state, disk)
+        if args.dry:
+            for name in exports:
+                print(f"export {name}={shlex.quote(os.environ[name])}")
+            for cmd in (doctor, swtpm, passt, device, vm):
+                if cmd:
+                    print(shlex.join(cmd))
+            return 0
+        if doctor:
+            sp.run(doctor, check=True)
+        if not disk.is_file() or not os.access(disk, os.R_OK | os.W_OK):
+            raise ValueError(f"need a writable prepared qcow2 disk at {disk}")
+        state.mkdir(exist_ok=True)
+        with (state/"lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if swtpm:
+                (state/"tpm").mkdir(exist_ok=True)
+            if vm[0] == "qemu-system-x86_64" and not (state/"vars.fd").exists():
+                shutil.copyfile(firmware()[1], state/"vars.new")
+                (state/"vars.new").replace(state/"vars.fd")
+            return supervise(run, state, device, swtpm, passt, vm)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, TypeError, ValueError, sp.CalledProcessError) as error:
+        sys.exit(f"leandro-vm: {error}")

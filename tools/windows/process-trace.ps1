@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Windows PowerShell 5.1. Run as SYSTEM in a dedicated scheduled-task process.
-# Example arguments: -OutputDirectory C:\Users\Public\caraxes\process-trace -DurationSeconds 900
+# Example arguments: -OutputDirectory C:\Users\Public\leandro\process-trace -DurationSeconds 900
 # The output directory must be fresh. Creating its "stop" file requests shutdown.
 param(
     [Parameter(Mandatory = $true)]
@@ -41,7 +41,7 @@ using System.Collections.Concurrent;
 using System.Management;
 using System.Threading;
 
-public sealed class CaraxesProcessEvent {
+public sealed class LeandroProcessEvent {
     public long Sequence;
     public string Kind;
     public string ProcessName;
@@ -54,19 +54,19 @@ public sealed class CaraxesProcessEvent {
     public string Error;
 }
 
-public sealed class CaraxesProcessTrace : IDisposable {
-    private readonly ConcurrentQueue<CaraxesProcessEvent> queue =
-        new ConcurrentQueue<CaraxesProcessEvent>();
+public sealed class LeandroProcessTrace : IDisposable {
+    private readonly ConcurrentQueue<LeandroProcessEvent> queue =
+        new ConcurrentQueue<LeandroProcessEvent>();
     private ManagementEventWatcher startWatcher;
     private ManagementEventWatcher stopWatcher;
     private long sequence;
     private int stopping;
     private int stopped;
 
-    public ConcurrentQueue<CaraxesProcessEvent> Queue { get { return queue; } }
+    public ConcurrentQueue<LeandroProcessEvent> Queue { get { return queue; } }
 
     private void EnqueueError(string kind, Exception error) {
-        queue.Enqueue(new CaraxesProcessEvent {
+        queue.Enqueue(new LeandroProcessEvent {
             Sequence = Interlocked.Increment(ref sequence),
             Kind = kind,
             CallbackReceivedUtc = DateTime.UtcNow,
@@ -77,7 +77,7 @@ public sealed class CaraxesProcessTrace : IDisposable {
     private void Capture(EventArrivedEventArgs args, bool isStop) {
         try {
             ManagementBaseObject e = args.NewEvent;
-            queue.Enqueue(new CaraxesProcessEvent {
+            queue.Enqueue(new LeandroProcessEvent {
                 Sequence = Interlocked.Increment(ref sequence),
                 Kind = isStop ? "stop" : "start",
                 ProcessName = Convert.ToString(e["ProcessName"]),
@@ -150,7 +150,7 @@ function Write-JsonLine {
 }
 
 function Drain-TraceEvents {
-    $item = [CaraxesProcessEvent]$null
+    $item = [LeandroProcessEvent]$null
     while ($script:Sink.Queue.TryDequeue([ref]$item)) {
         if ($item.Kind -eq 'callback_error' -or $item.Kind -eq 'watcher_stopped') {
             Write-JsonLine ([ordered]@{
@@ -227,7 +227,7 @@ function Drain-TraceEvents {
                 $script:SelfTestObservedExitStatus = [uint32]$item.ExitStatus
             }
         }
-        $item = [CaraxesProcessEvent]$null
+        $item = [LeandroProcessEvent]$null
     }
 }
 
@@ -257,7 +257,7 @@ try {
 
     Add-Type -TypeDefinition $traceSinkSource -ReferencedAssemblies @('System.dll', 'System.Management.dll') `
         -ErrorAction Stop
-    $script:Sink = [CaraxesProcessTrace]::new()
+    $script:Sink = [LeandroProcessTrace]::new()
     $script:Sink.Start()
 
     # A successful subscription call alone is insufficient: prove both streams
@@ -309,7 +309,7 @@ try {
     }
 
     $ready = [ordered]@{
-        schema = 'caraxes-process-trace-v1'
+        schema = 'leandro-process-trace-v1'
         ready_utc = [DateTime]::UtcNow.ToString('o')
         deadline_utc = $script:DeadlineUtc.ToString('o')
         watchers = @('Win32_ProcessStartTrace', 'Win32_ProcessStopTrace')
@@ -368,7 +368,7 @@ try {
     if ($null -ne $script:Writer -and $mayWriteStatus) {
         try {
             [IO.File]::WriteAllText($finishedPath, ([ordered]@{
-                schema = 'caraxes-process-trace-v1'
+                schema = 'leandro-process-trace-v1'
                 started_utc = $script:StartedUtc.ToString('o')
                 finished_utc = [DateTime]::UtcNow.ToString('o')
                 ready_written = $readyWritten

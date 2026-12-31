@@ -77,7 +77,7 @@ public static class RenderGate {
     byte[] src=System.Text.Encoding.ASCII.GetBytes("float4 vs(uint i:SV_VertexID):SV_Position { float2 p[3]={float2(-0.75,-0.75),float2(0,0.75),float2(0.75,-0.75)}; return float4(p[i],0,1); } float4 ps():SV_Target { return float4(0.25,0.5,0.75,1); }");
     IntPtr code=IntPtr.Zero,errors=IntPtr.Zero,shader=IntPtr.Zero;
     try {
-      int hr=D3DCompile(src,(UIntPtr)src.Length,"caraxes-render",IntPtr.Zero,IntPtr.Zero,entry,target,0,0,out code,out errors);
+      int hr=D3DCompile(src,(UIntPtr)src.Length,"leandro-render",IntPtr.Zero,IntPtr.Zero,entry,target,0,0,out code,out errors);
       if(hr<0 && errors!=IntPtr.Zero) throw new Exception(Marshal.PtrToStringAnsi(Fn<BlobPtr>(errors,3)(errors)));
       Check(hr,"D3DCompile");
       Check(Fn<CreateShader>(dev,slot)(dev,Fn<BlobPtr>(code,3)(code),Fn<BlobSize>(code,4)(code),IntPtr.Zero,out shader),"CreateShader");

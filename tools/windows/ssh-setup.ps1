@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: MIT
 # The guest side of the Cloud Hypervisor tooling: the OpenSSH server with key authentication only,
-# and a static address on the Caraxes tap NIC. Cloud Hypervisor has no virtio-serial port, so the
+# and a static address on the Leandro VFIO tap NIC. Cloud Hypervisor has no virtio-serial port, so the
 # QEMU guest agent is gone there; the run kits reach the guest over SSH on the tap instead.
 # The NIC is a new device instance under each hypervisor, so the address is not stored once: a
 # SYSTEM task sets it at every boot on the adapter that carries the tap MAC.
 # Run once from a QEMU maintenance boot (guest agent, SYSTEM). Idempotent.
 # Usage: ssh-setup.ps1 -Keys <file with public keys> [-Mac 02-00-00-00-00-47]
-#                      [-Address 192.168.107.2] [-Prefix 24] [-Subnet 192.168.107.0/24]
+#                      [-Address 198.18.107.2] [-Prefix 24] [-Subnet 198.18.107.0/24]
 param([Parameter(Mandatory)][string]$Keys, [string]$Mac = '02-00-00-00-00-47',
-      [string]$Address = '192.168.107.2', [int]$Prefix = 24, [string]$Subnet = '192.168.107.0/24')
+      [string]$Address = '198.18.107.2', [int]$Prefix = 24, [string]$Subnet = '198.18.107.0/24')
 $ErrorActionPreference = 'Stop'
 $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 "OS: $($cv.ProductName) $($cv.DisplayVersion) build $($cv.CurrentBuild).$($cv.UBR)"
@@ -57,18 +57,18 @@ Start-Service sshd
 # 3. Firewall: SSH and ping from the tap subnet only, in every network profile (the tap has
 #    no gateway, so Windows files it as an unidentified public network).
 foreach ($r in @(
-        @{ Name = 'caraxes-sshd'; DisplayName = 'Caraxes sshd (tap)'; Protocol = 'TCP'; LocalPort = 22 },
-        @{ Name = 'caraxes-ping'; DisplayName = 'Caraxes ping (tap)'; Protocol = 'ICMPv4'; IcmpType = 8 })) {
+        @{ Name = 'leandro-sshd'; DisplayName = 'Leandro VFIO sshd (tap)'; Protocol = 'TCP'; LocalPort = 22 },
+        @{ Name = 'leandro-ping'; DisplayName = 'Leandro VFIO ping (tap)'; Protocol = 'ICMPv4'; IcmpType = 8 })) {
     Remove-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue
     New-NetFirewallRule @r -Direction Inbound -Action Allow -Profile Any -RemoteAddress $Subnet | Out-Null
     "firewall rule $($r.Name): $Subnet"
 }
 
 # 4. The tap address at every boot, on the adapter with the tap MAC.
-New-Item -Force -ItemType Directory C:\caraxes | Out-Null
+New-Item -Force -ItemType Directory C:\leandro | Out-Null
 @"
 # Written by ssh-setup.ps1: the static tap address on the adapter with MAC $Mac.
-`$log = 'C:\caraxes\net.log'
+`$log = 'C:\leandro\net.log'
 for (`$i = 0; `$i -lt 180; `$i++) {
     `$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object MacAddress -eq '$Mac'
     if (`$a) { break }
@@ -83,15 +83,15 @@ if (-not (`$have | Where-Object IPAddress -eq '$Address')) {
 }
 Set-NetConnectionProfile -InterfaceIndex `$a.ifIndex -NetworkCategory Private -ErrorAction SilentlyContinue
 "`$(Get-Date -Format s) `$(`$a.Name) (`$(`$a.InterfaceDescription)) `$(`$a.MacAddress): $Address/$Prefix" | Add-Content `$log
-"@ | Set-Content -Encoding ascii C:\caraxes\net.ps1
-$act = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\caraxes\net.ps1'
+"@ | Set-Content -Encoding ascii C:\leandro\net.ps1
+$act = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\leandro\net.ps1'
 $prin = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
 $sets = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries
-Register-ScheduledTask -Force -TaskName caraxes-net -Action $act -Trigger (New-ScheduledTaskTrigger -AtStartup) `
+Register-ScheduledTask -Force -TaskName leandro-net -Action $act -Trigger (New-ScheduledTaskTrigger -AtStartup) `
     -Principal $prin -Settings $sets | Out-Null
-"task caraxes-net registered (at startup, SYSTEM)"
-& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\caraxes\net.ps1
-if (Test-Path C:\caraxes\net.log) { Get-Content C:\caraxes\net.log -Tail 2 }
+"task leandro-net registered (at startup, SYSTEM)"
+& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\leandro\net.ps1
+if (Test-Path C:\leandro\net.log) { Get-Content C:\leandro\net.log -Tail 2 }
 Get-Service sshd | Format-Table Name, Status, StartType -AutoSize | Out-String
 Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue |
     Format-Table LocalAddress, LocalPort -AutoSize | Out-String

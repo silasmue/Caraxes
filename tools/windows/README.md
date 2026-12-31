@@ -23,9 +23,9 @@ C# 5) and run as SYSTEM or in the signed-in session through the owned test runne
 | `d3d11-benchmark.ps1` | Bounded offscreen fill, ALU, depth and memory cases; GPU timestamp/disjoint queries, separate CPU encode/Flush/wait times, JSONL and readback validation. `-ValidateOnly` compiles and checks helpers without opening a GPU; `-DispatchMiB 1\|16` controls memory dispatch granularity. |
 | `d3d12-probe.ps1` | D3D12 device, 100 fence-signal round trips, a compute dispatch of 256 words read back |
 | `cuda-probe.ps1` | deviceQuery, PTX JIT vector add (1 Mi floats), launch cost, pinned copy bandwidth |
-| `nvenc-probe.ps1` | NVENC through the NVENC API (no ffmpeg), the twin of caraxes/tools/nvenc-probe.c: P1 ULL CBR, the same pattern and ENC line; `-Mode lock` (driver input buffers filled by the CPU, as on Linux) or `-Mode vram` (8 frames in CUDA memory, registered and mapped: the encoder alone) |
+| `nvenc-probe.ps1` | NVENC through the NVENC API (no ffmpeg), the twin of vfio/tools/nvenc-probe.c: P1 ULL CBR, the same pattern and ENC line; `-Mode lock` (driver input buffers filled by the CPU, as on Linux) or `-Mode vram` (8 frames in CUDA memory, registered and mapped: the encoder alone) |
 | `media-probe.ps1` | NVENC H.264/HEVC 1080p60 encode, NVDEC with `-hwaccel cuda` and `*_cuvid`, frame counts, fps; `-Fetch` downloads ffmpeg (BtbN win64 GPL build) |
-| `workload.ps1` | the Linux/native compute comparison: `-Stage install` (llama.cpp b10173 CUDA 13.3, Python 3.12.10, torch 2.13.0+cu130, the models, sha256-checked from the host's loopback server at 10.0.2.2:8765), `info`, `llama -Model 1b\|7b [-Ngl n]`, `torch -Tool transformer\|convnet` |
+| `workload.ps1` | the Linux/native compute comparison: `-Stage install` (llama.cpp b10173 CUDA 13.3, Python 3.12.10, torch 2.13.0+cu130, the models, sha256-checked from the host's loopback server at 192.0.2.2:8765), `info`, `llama -Model 1b\|7b [-Ngl n]`, `torch -Tool transformer\|convnet` |
 | `quiet.ps1` | Windows Update state (build, hotfixes, pending servicing); `-Apply` pauses quality and feature updates for `-Days` (7) and takes no drivers from Windows Update, so the stock 617.14 stays |
 | `present-probe.ps1` | D3D11 flip-model swap chain on a window: windowed, exclusive fullscreen, windowed; fps and frame statistics per phase; `-Seconds N` windowed only for N s (signed-in user's session: CH-build `run44.py upack`) |
 | `soak-media.ps1` | the display soak's media load (signed-in session): Edge plays local 1080p60 H.264 and VP9 clips in loops with a dropped-frame overlay, a YouTube video, a WebGL page on ANGLE's Vulkan backend; logs the GPU engines' utilization and nvidia-smi's decoder use; decode seen and no TDR = PASS |
@@ -35,9 +35,12 @@ C# 5) and run as SYSTEM or in the signed-in session through the owned test runne
 | `firestrike-file-identity.ps1` | Fixed installed Fire Strike x64 path, two SHA256 reads, stable file metadata/version and exact Authenticode details; refuses live ICF workloads; starts no benchmark |
 | `validate-firestrike-diagnostic.py` | Host-side qualification of an owned, instrumented Fire Strike packet: fresh archive, four successful process lifetimes, matching preset and driver health |
 | `display-mode.ps1` | the modes EnumDisplaySettings lists, a change to `-Width`x`-Height` and back (signed-in user's session) |
+| `cuda-suite.ps1` | the groups `bench` and `work` of [the CUDA suite](../cuda-suite/README.md) with their output, from a folder with `cucheck.exe`, a Python with PyTorch (`py`), the programs (`work`), `llama` and `model`; installs nothing. A list of names runs those only, `part-allocations` one part of `bench` |
+| `native-pair.ps1` | for native Windows, the yardstick of one and two VMs: Superposition 1080p Medium in a window, one, two at once, two, one (about 15 min), with the card's clock and power; everything in one text file beside the script. `-Collect3DMark` adds the scores of the last two days' 3DMark runs. Needs no administrator rights and changes no setting |
+| [`native/`](native/README.md) | the native run as a whole: `pack.sh` fills a USB stick on Linux, `start.cmd` runs `cuda-suite.ps1` and `native-pair.ps1` on Windows and puts one result file on the stick |
 | `steam-3dmark.ps1` | `-Install` Steam silently, `-Prefer` NVIDIA GPU for 3DMark, `-Collect` result scores |
 | `3dmark-launch.ps1` | Launch installed Steam app 223850 in the signed-in desktop and wait for its 3DMark window; reuse an existing process |
-| `showcase.ps1` | the screenshots of docs/vfio/showcase.md: Device Manager, the GPU's driver tab, Task Manager's GPU page, dxdiag's display tab; elevated in the signed-in session (caraxes/runs/win-2026-09-30/showcase-hi.sh) |
+| `showcase.ps1` | the screenshots of llm/design/vfio/showcase.md: Device Manager, the GPU's driver tab, Task Manager's GPU page, dxdiag's display tab; elevated in the signed-in session (llm/runs/win-2026-09-30/README.md) |
 | `display-name.ps1` | report the single present PCI NVIDIA RTX 2070; `-Apply` sets its Device Manager FriendlyName to `Leandro VFIO RTX 2070`, with a JSON backup; optional `-DriverDescription` also tests its DriverDesc; `-Restore` restores original values and absence |
 
 Run `display-name.ps1` without switches to report names. Elevated `display-name.ps1 -Apply`
@@ -59,7 +62,7 @@ Run the launcher in the signed-in desktop, with a wrapper longer than its
 120-second default wait:
 
 ```sh
-PACK_WAIT_S=180 python caraxes/runs/win11-2026-09-25/run44.py upack 3dmark-launch.ps1
+PACK_WAIT_S=180 python llm/runs/win11-2026-09-25/README.md upack 3dmark-launch.ps1
 ```
 
 Require task exit 0 and the `READY` line, then confirm the requested UI page.
@@ -80,8 +83,8 @@ an owned diagnostic session. Use a fresh output directory and allow the task
 wrapper more time than the collector's duration:
 
 ```sh
-PACK_WAIT_S=660 python caraxes/runs/win11-2026-09-25/run44.py pack process-trace.ps1 \
-  -OutputDirectory 'C:\Users\Public\caraxes\process-trace-01' -DurationSeconds 600
+PACK_WAIT_S=660 python llm/runs/win11-2026-09-25/README.md pack process-trace.ps1 \
+  -OutputDirectory 'C:\Users\Public\leandro\process-trace-01' -DurationSeconds 600
 ```
 
 - Wait for `ready.json`. It proves both WMI subscriptions observed an owned
@@ -124,7 +127,7 @@ render validation.
    Time Spy; `-Collect`.
 
 - Every script prints one `PASS`/`FAIL` line per check and exits non-zero on a failure.
-- Outputs stay in `C:\caraxes` and `C:\Windows\Temp\caraxes-*-out.txt`; copy them into the run folder
+- Outputs stay in `C:\leandro` and `C:\Windows\Temp\leandro-*-out.txt`; copy them into the run folder
   with `run18.py get`.
 - Before the 3DMark step: Time Spy renders at 2560x1440 and the guest has 1 GiB of VRAM
   (`WIN_GPU_FB_MIB=1024`); raise it when the host has room.

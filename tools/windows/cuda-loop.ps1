@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # The CUDA part of the display soak: cuda-probe.ps1 (deviceQuery, PTX JIT vector add, launch
 # cost, pinned bandwidth) again and again for -Minutes; one line per round with its result.
-# Its sibling must sit next to it as caraxes-cuda-probe.ps1 (the pack uploads both).
+# Its sibling must sit next to it as leandro-cuda-probe.ps1 (the pack uploads both).
 param([int]$Minutes = 60)
 $ErrorActionPreference = "Continue"
-$probe = Join-Path $PSScriptRoot 'caraxes-cuda-probe.ps1'
+$probe = Join-Path $PSScriptRoot 'leandro-cuda-probe.ps1'
 if (-not (Test-Path $probe)) { "FAIL: $probe missing"; exit 1 }
 $end = (Get-Date).AddMinutes($Minutes); $n = 0; $failed = 0
 while ((Get-Date) -lt $end) {

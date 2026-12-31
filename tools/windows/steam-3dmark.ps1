@@ -10,7 +10,7 @@
 param([switch]$Install, [switch]$Prefer, [switch]$Collect)
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-$dir = "C:\caraxes"
+$dir = "C:\leandro"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $steamDir = "${env:ProgramFiles(x86)}\Steam"
 

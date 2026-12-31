@@ -10,7 +10,7 @@ param([int]$Mib = 64, [switch]$Managed)
 $ErrorActionPreference = "Stop"
 $src = @'
 using System; using System.Runtime.InteropServices;
-namespace CaraxesCuda {
+namespace LeandroCuda {
 public static class Probe {
   public static bool Passed = false;
   [DllImport("nvcuda.dll")] static extern int cuInit(uint flags);
@@ -256,7 +256,7 @@ DONE:
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
-$summary = [CaraxesCuda.Probe]::Run($Mib, [bool]$Managed)
+$summary = [LeandroCuda.Probe]::Run($Mib, [bool]$Managed)
 "== summary"
 $summary
-if (-not [CaraxesCuda.Probe]::Passed) { throw "CUDA probe failed" }
+if (-not [LeandroCuda.Probe]::Passed) { throw "CUDA probe failed" }

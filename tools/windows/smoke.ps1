@@ -2,12 +2,12 @@
 # Windows smoke checks for the synthetic GPU, as SYSTEM through the guest agent (P18-build/run18.py
 # pack smoke.ps1). Names (nvidia-smi, Device Manager, DXGI, registry), Vulkan enumeration, the D3D11
 # triangle gate, the D3D12 compute gate, display-driver events since the start. One
-# "SMOKE PASS|FAIL|INFO <check>" line each; the siblings are in C:\Windows\Temp as caraxes-*.ps1.
+# "SMOKE PASS|FAIL|INFO <check>" line each; the siblings are in C:\Windows\Temp as leandro-*.ps1.
 param([int]$GateSeconds = 90)
 $ErrorActionPreference = "Continue"
 $ProgressPreference = "SilentlyContinue"
 $start = Get-Date
-$dir = "C:\caraxes"
+$dir = "C:\leandro"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $results = New-Object System.Collections.Generic.List[string]
 function Say([string]$verdict, [string]$what) {
@@ -24,7 +24,7 @@ function Invoke-Bounded([string]$exe, [string]$arguments, [int]$seconds, [string
     return @($p.ExitCode, ((Get-Content $out -Raw) + (Get-Content $err -Raw)))
 }
 function Invoke-Gate([string]$script, [string]$tag) {
-    Invoke-Bounded "powershell.exe" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\Windows\Temp\caraxes-$script" $GateSeconds $tag
+    Invoke-Bounded "powershell.exe" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\Windows\Temp\leandro-$script" $GateSeconds $tag
 }
 
 Write-Output "=== Device Manager"

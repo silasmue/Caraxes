@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
-# The compute workloads of the Linux and native comparison (caraxes/runs/night-2026-09-28), on
-# Windows. Everything lives under C:\caraxes\wl; the host serves the files over QEMU user
+# The compute workloads of the Linux and native comparison (llm/runs/night-2026-09-28/README.md), on
+# Windows. Everything lives under C:\leandro\wl; the host serves the files over QEMU user
 # networking (10.0.2.2 = the host's loopback) and MANIFEST.sha256 checks each one.
 #   install   llama.cpp b10173 CUDA 13.3 + cudart, Python 3.12.10, torch 2.13.0+cu130, the models
-#             (kept in C:\caraxes\wl\dl; a rerun fetches only what is missing or differs)
+#             (kept in C:\leandro\wl\dl; a rerun fetches only what is missing or differs)
 #   info      nvidia-smi -q, the driver's name for the device
 #   llama     llama-bench -ngl <Ngl> -p 512 -n 128 -r 3 on -Model 1b|7b
-#   torch     caraxes/tools/<Tool>.py --seconds <Seconds> (transformer or convnet, batch 32 defaults)
+#   torch     vfio/tools/<Tool>.py --seconds <Seconds> (transformer or convnet, batch 32 defaults)
 # Usage: workload.ps1 -Stage install [-Server http://10.0.2.2:8765]
 #        workload.ps1 -Stage llama -Model 1b [-Ngl 99] | -Stage torch -Tool transformer [-Seconds 60]
 param([Parameter(Mandatory)][ValidateSet('install', 'info', 'llama', 'torch')][string]$Stage,
@@ -15,7 +15,7 @@ param([Parameter(Mandatory)][ValidateSet('install', 'info', 'llama', 'torch')][s
       [int]$Seconds = 60, [int]$TimeoutS = 900)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$W = 'C:\caraxes\wl'
+$W = 'C:\leandro\wl'
 $out = "$W\out"
 New-Item -ItemType Directory -Force $W, $out, "$W\dl" | Out-Null
 $models = @{ '1b' = 'Llama-3.2-1B-Instruct-Q4_K_M.gguf'; '7b' = 'Qwen2.5-7B-Instruct-Q4_K_M.gguf' }

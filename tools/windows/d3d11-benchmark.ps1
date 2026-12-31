@@ -67,7 +67,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-namespace CaraxesD3DBench {
+namespace LeandroD3DBench {
 [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface Factory {
     void SetPrivateData(); void SetPrivateDataInterface(); void GetPrivateData(); void GetParent();
@@ -217,7 +217,7 @@ RWStructuredBuffer<uint> Output : register(u0);
         byte[] source=Encoding.ASCII.GetBytes(Hlsl);
         IntPtr code=IntPtr.Zero,errors=IntPtr.Zero,p=IntPtr.Zero;
         try {
-            int hr=D3DCompile(source,(UIntPtr)source.Length,"caraxes-d3d11-benchmark",IntPtr.Zero,IntPtr.Zero,entry,target,1u<<15,0,out code,out errors);
+            int hr=D3DCompile(source,(UIntPtr)source.Length,"leandro-d3d11-benchmark",IntPtr.Zero,IntPtr.Zero,entry,target,1u<<15,0,out code,out errors);
             if(hr<0&&errors!=IntPtr.Zero) throw new Exception(Marshal.PtrToStringAnsi(Fn<BlobPtrFn>(errors,3)(errors)));
             Check(hr,"D3DCompile "+entry);
             Check(Fn<CreateShaderFn>(dev,slot)(dev,Fn<BlobPtrFn>(code,3)(code),Fn<BlobSizeFn>(code,4)(code),IntPtr.Zero,out p),"CreateShader "+entry);
@@ -475,7 +475,7 @@ RWStructuredBuffer<uint> Output : register(u0);
             for(int i=0;i<entries.Length;i++) {
                 IntPtr code=IntPtr.Zero,errors=IntPtr.Zero;
                 try {
-                    int hr=D3DCompile(source,(UIntPtr)source.Length,"caraxes-d3d11-benchmark-selftest",IntPtr.Zero,IntPtr.Zero,entries[i],targets[i],1u<<15,0,out code,out errors);
+                    int hr=D3DCompile(source,(UIntPtr)source.Length,"leandro-d3d11-benchmark-selftest",IntPtr.Zero,IntPtr.Zero,entries[i],targets[i],1u<<15,0,out code,out errors);
                     if(hr<0&&errors!=IntPtr.Zero) throw new Exception(Marshal.PtrToStringAnsi(Fn<BlobPtrFn>(errors,3)(errors)));
                     Check(hr,"selftest HLSL "+entries[i]);
                 } finally { Release(ref errors);Release(ref code); }
@@ -512,8 +512,8 @@ RWStructuredBuffer<uint> Output : register(u0);
 '@
 Add-Type -TypeDefinition $src -Language CSharp
 if ($ValidateOnly) {
-    $result = [CaraxesD3DBench.Benchmark]::Validate()
+    $result = [LeandroD3DBench.Benchmark]::Validate()
 } else {
-    $result = [CaraxesD3DBench.Benchmark]::Run($Suite,$WorkingSetMiB,$Warmups,$Repetitions,$Draws,$ComputePasses,$DispatchMiB,$TimeoutSeconds,$TotalSeconds,$MaxGpuMilliseconds,$AdapterIndex)
+    $result = [LeandroD3DBench.Benchmark]::Run($Suite,$WorkingSetMiB,$Warmups,$Repetitions,$Draws,$ComputePasses,$DispatchMiB,$TimeoutSeconds,$TotalSeconds,$MaxGpuMilliseconds,$AdapterIndex)
 }
 exit $result
