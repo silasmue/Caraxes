@@ -14,6 +14,9 @@
   area: `SparseArea::fd` on the server, `Region::sparse_area_file()` on the
   client. A client without the capability is only told of the areas in the
   region's own file.
+- The client announces `x_readonly_mmap_fds`: it maps an area read-only when
+  its descriptor refuses a writable mapping. The server offers such an area only
+  to a client that does; others may fail to map it and drop the whole region.
 
 - `Server::add_ioeventfd()` accepts several sub-regions at one offset told
   apart by datamatch, checks that a datamatch fits the access size, and refuses

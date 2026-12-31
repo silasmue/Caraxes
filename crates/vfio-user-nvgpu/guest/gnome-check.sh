@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Guest (root), phase D of docs/caraxes/display-cd.md: start gdm3 (GNOME, Wayland, autologin)
-# on the Caraxes display, wait, and report what came up: sessions, the compositor's log,
+# Guest (root), phase D of llm/design/vfio/display-cd.md: start gdm3 (GNOME, Wayland, autologin)
+# on the Leandro VFIO display, wait, and report what came up: sessions, the compositor's log,
 # the CRTC's framebuffer, page-flip failures, colord.
 # Usage: gnome-check.sh start|status [wait-seconds]
 set -u

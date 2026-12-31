@@ -274,7 +274,7 @@ fn dma_channel_initial_offset_does_not_apply_to_cursor_pio() {
 }
 
 fn tempfile_4k() -> std::fs::File {
-    let path = std::env::temp_dir().join(format!("caraxes-disp-{}", std::process::id()));
+    let path = crate::msgq::tests::own_path("lvfio-disp");
     let f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -313,7 +313,7 @@ fn connector_command_posts_hotplug_events() {
     assert!(disp.connector_command("bogus").is_empty());
 }
 
-// ---- Category D display controls (docs/caraxes/gsp-plan/d-device-model.md 6.5, roadmap R1)
+// ---- Category D display controls (llm/design/vfio/gsp-plan/d-device-model.md 6.5, roadmap R1)
 
 /// The id and generated layout size of a D control of this build's driver version.
 fn d_id(name: &str) -> Option<(u32, usize)> {
@@ -341,7 +341,7 @@ fn hdcp(disp: &mut Display, did: u32, sub: &str, fill: u8) -> (Answer, Vec<u8>) 
 }
 
 /// SPECIFIC_HDCP_CTRL per sub-command: the unplug's DISABLE_AUTHENTICATION (every unplug
-/// sends it, caraxes/runs/display-cd-2026-09-24/d11-unplug/device-trace.txt:16) succeeds
+/// sends it, llm/runs/display-cd-2026-09-24/) succeeds
 /// with err 0, a cipher request succeeds with err UNSUCCESSFUL, the queries return no data,
 /// an unknown cmd or display is an invalid argument; nothing is `unanswered`.
 #[test]
@@ -446,7 +446,7 @@ fn rg_status_reports_unlocked_heads() {
 
 /// DP_SET_WAR_FLAGS (615 only, every plug and unplug, dp_connectorimpl.cpp:8048, :8475) is
 /// acknowledged as the D rule table says and recorded per connector
-/// (docs/caraxes/display-615.md §3.2); the 610 ABI has no such control.
+/// (llm/design/vfio/display-615.md §3.2); the 610 ABI has no such control.
 #[test]
 fn dp_set_war_flags_is_recorded_per_connector() {
     use crate::ver::{GuestAbi, TestGuest};
@@ -643,11 +643,11 @@ fn hotplug_config_names_every_connector() {
     assert_eq!((w(8), w(12), w(16), w(20)), (0, m, m, 0));
 }
 
-/// CARAXES_WIN_DISPLAY_QUERIES=1: the KMD's mux, sideband-I2C and ACPI DOD queries answered.
+/// LVFIO_WIN_DISPLAY_QUERIES=1: the KMD's mux, sideband-I2C and ACPI DOD queries answered.
 #[test]
 fn windows_display_queries() {
     let mut disp = display();
-    if std::env::var("CARAXES_WIN_DISPLAY_QUERIES").is_err() {
+    if std::env::var("LVFIO_WIN_DISPLAY_QUERIES").is_err() {
         let a = disp.control(0x0073_013D, &[0xAAu8; 8]).unwrap();
         assert_ne!(a.status, 0);
         return;
@@ -657,37 +657,6 @@ fn windows_display_queries() {
     p[5] = 1;
     let a = disp.control(0x0073_0285, &p).unwrap();
     assert_eq!((a.status, &a.params[8..12]), (0, &[0xFFu8; 4][..]));
-}
-
-/// The kick page's kick (chan_page.rs): a window channel's `PUT` from the page runs the
-/// same walk as the trapped write and returns `GET`; a page without a channel is `None`.
-#[test]
-fn a_page_kick_is_the_trapped_kick() {
-    let mut disp = display();
-    let mut mem = GuestMemory::new();
-    let f = tempfile_4k();
-    mem.map(0x10_0000, 0x1000, 0, &f).unwrap();
-    // Window 6: SET_PRESENT_CONTROL-like method 0x308 then UPDATE (0x200).
-    let words = [1u32 << 18 | 0x308, 0, 1 << 18 | 0x200, 0];
-    for (i, w) in words.iter().enumerate() {
-        assert!(mem.write(0x10_0000 + 4 * i as u64, &w.to_le_bytes()));
-    }
-    let mut p = vec![0u8; d::PUSHBUFFER_SIZE];
-    put32(&mut p, d::PUSHBUFFER_ADDRESS_SPACE, 1);
-    p[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
-    p[16..24].copy_from_slice(&0xFFFu64.to_le_bytes());
-    put32(&mut p, d::PUSHBUFFER_HCLASS, d::NVC57E_WINDOW_CHANNEL_DMA);
-    put32(&mut p, d::PUSHBUFFER_CHANNEL_INSTANCE, 6);
-    p[d::PUSHBUFFER_VALID] = 1;
-    disp.control(d::CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER, &p);
-    let mut fb = crate::fb::FakeFb::new(1 << 20);
-    let w6 = WIN_USERD + 6 * 0x1000;
-    assert!(disp.page_kick(WIN_USERD + 7 * 0x1000, 16, &mem, &mut fb).is_none());
-    let (get, notes) = disp.page_kick(w6, 16, &mem, &mut fb).unwrap();
-    assert_eq!(get, 16);
-    assert!(notes[0].contains("2 method(s), 1 UPDATE(s)"), "{notes:?}");
-    assert_eq!(disp.read32(w6 + 4), Some(16));
-    assert_eq!(disp.channels[&w6].kicks, 1);
 }
 
 /// A channel page's lower half reads back the assembly state, the upper half (+2048) the
@@ -793,17 +762,17 @@ fn core_pio_blanking_and_scan_line() {
     assert!(n[0].contains("read-only"), "{n:?}");
 }
 
-/// With the exact display page the guest's status reads do not trap, so a scan line past a
+/// With the display page the guest's status reads do not trap, so a scan line past a
 /// tick comes with that tick's status already in the page, however late the display clock is.
 /// Without the page the status read catches up itself, and the scan line read does not.
 #[test]
-fn scan_line_never_runs_ahead_of_the_exact_display_page() {
-    use fe_page::{FePage, Mode};
+fn scan_line_never_runs_ahead_of_the_display_page() {
+    use fe_page::FePage;
     let intr = crate::intr_page::IntrPage::create(
         16 << 20, 0xb8_1000, crate::fixture::rtx2070().chip.data().identity,
         crate::intr::IntrShared::new(), crate::intr_page::Config::default(),
     ).unwrap();
-    let page = FePage::create_with_mode(&intr, Mode::ReadOnlyDisplay, Box::new(|| {})).unwrap();
+    let page = FePage::create_with(&intr, Box::new(|| {})).unwrap();
     let mut fb = FakeFb::new(1 << 20);
     let mem = GuestMemory::new();
     let scan = CORE_USERD + CORE_GET_RG_SCAN_LINE;
@@ -825,7 +794,11 @@ fn scan_line_never_runs_ahead_of_the_exact_display_page() {
             disp.write32(en, engine::LAST_DATA, &mem, &mut fb).unwrap();
         }
         assert_eq!(disp.eng().irq().dispatch(), 0);
-        // The head's last tick lies two and a half periods back: the clock is late.
+        // The head's last tick lies two and a half periods back: the clock is late. The clock
+        // starts with the process and must have come that far.
+        while engine::now_ns() < 50_000_000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         {
             let mut e = disp.eng();
             let period = e.heads[0].period_ns;
@@ -860,8 +833,7 @@ fn a_scan_line_is_of_the_time_the_engine_reached() {
         16 << 20, 0xb8_1000, crate::fixture::rtx2070().chip.data().identity,
         crate::intr::IntrShared::new(), crate::intr_page::Config::default(),
     ).unwrap();
-    let mode = fe_page::Mode::ReadOnlyDisplay;
-    disp.eng().attach_page(fe_page::FePage::create_with_mode(&intr, mode, Box::new(|| {})).unwrap());
+    disp.eng().attach_page(fe_page::FePage::create_with(&intr, Box::new(|| {})).unwrap());
     let mut armed = BTreeMap::new();
     armed.insert(0x300, 0x1 | (8 << 8));
     armed.insert(0x2000 + 0x64, 2200 | (1125 << 16));
@@ -891,7 +863,7 @@ fn auto_dump_writes_new_latches_rate_limited() {
             fb.write(y * 64 + x * 4, &(v | 0xFF00_0000).to_le_bytes());
         }
     }
-    let dir = std::env::temp_dir().join(format!("caraxes-autodump-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lvfio-autodump-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     disp.auto_dump = Some(AutoDump::new(dir.clone()));
     {

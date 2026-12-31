@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The guest-local ZBC clear table (docs/caraxes/gsp-plan/d-device-model.md 6.2, roadmap R3,
+//! The guest-local ZBC clear table (llm/design/vfio/gsp-plan/d-device-model.md 6.2, roadmap R3,
 //! pulled forward: the display gate sends `SET_ZBC_COLOR_CLEAR`,
-//! caraxes/runs/gsp-d-2026-09-24/after/gate-dscan.txt).
+//! llm/runs/gsp-d-2026-09-24/).
 //!
 //! On the real GPU the ZBC table is one per chip, shared by every client: GSP-RM seeds it at
 //! boot and every `SET_ZBC_*` of a client adds an entry (ctrl9096.h:84-123), until
@@ -19,13 +19,13 @@
 //! from the generated D enums (`NV9096_CTRL_ZBC_CLEAR_OBJECT_TYPE_*`, the values of
 //! `NV9096_CTRL_ZBC_CLEAR_TABLE_TYPE`, ctrl9096.h:371-377).
 //!
-//! With real compression per VM slice (`CARAXES_COMPRESSION=slice`, [`SliceZbc`]) the guest's
+//! With real compression per VM slice (`LVFIO_COMPRESSION=slice`, [`SliceZbc`]) the guest's
 //! fast clears run on the host GPU with compressible kinds, which on Turing are exactly the
 //! ZBC kinds (mem_mgr_tu102_base.c:52-53), so the hardware resolves their ZBC indices through
 //! the host's one table. Then the adding setters go to the host's table on the device's own
 //! client, capped per VM ([`DEFAULT_MAX`]), the indexed setter is refused, and the getters
 //! show the defaults and this VM's entries. Without the switch nothing
-//! changes (docs/research/zbc-host-table-2026-09-28.md).
+//! changes (llm/research/zbc-host-table-2026-09-28.md).
 
 use serde::Deserialize;
 
@@ -502,13 +502,13 @@ fn fill_value(b: &mut [u8], st: &str, ty: u32, e: Option<&Entry>) {
 // ---------------------------------------------------------------------------------
 // Real compression per VM slice: the host's table.
 
-/// `CARAXES_COMPRESSION=slice`: real compression per VM slice
-/// (docs/research/compression-isolation-2026-09-28.md). A ZBC fast clear on a compressible
-/// kind stores a table index in the compbits, and the hardware resolves it through the one
-/// table of the host GPU (mem_mgr_gm107.c:516-523 of 615.71.09), so the guest's entries go
-/// to the host's table ([`SliceZbc`]). Anything else keeps this VM's local table. The one
-/// parser of the switch is compslice.rs [`requested`](crate::compslice::requested).
-pub const COMPRESSION_ENV: &str = crate::compslice::ENV;
+// Real compression per VM slice
+// (llm/research/compression-isolation-2026-09-28.md). A ZBC fast clear on a compressible
+// kind stores a table index in the compbits, and the hardware resolves it through the one
+// table of the host GPU (mem_mgr_gm107.c:516-523 of 615.71.09), so the guest's entries go
+// to the host's table ([`SliceZbc`]). Without it this VM keeps its local table. The
+// dispatcher decides by what the guest is told (ctrl.rs `with_layout`).
+
 /// How many entries of each host table (colour, depth, stencil) one VM may use beside the
 /// chip defaults, whether its setter filled the slot or met an equal entry of somebody else:
 /// the answer must not tell the two apart. Each host table has 15 slots, 2-3 of them the chip defaults; at most
@@ -517,7 +517,7 @@ pub const DEFAULT_MAX: u32 = 4;
 
 /// `NV_ERR_INSUFFICIENT_ZBC_ENTRY` (nvstatuscodes.h:157 of 610.57.04 and 615.71.09, "No more
 /// ZBC entry for the client"): what the host answered `SET_ZBC_COLOR_CLEAR` of a new colour on
-/// its full colour table (caraxes/runs/comp-zbc-2026-09-28/zbc-host-probe-full.txt), so the
+/// its full colour table (the comp-zbc experiment), so the
 /// cap answers it too. The local table's full answer (NV_ERR_INSUFFICIENT_RESOURCES, the
 /// header's text, ctrl9096.h:109-111) stays as it was.
 pub const NV_ERR_INSUFFICIENT_ZBC_ENTRY: u32 = 0x80;
@@ -539,12 +539,6 @@ pub const REFUSED_HERE: &str =
 /// D9 label of the guest's ZBC-surface flag.
 pub const REFERENCED: &str =
     "guest (this guest's ZBC-kind surfaces recorded; not forwarded: kernel-privileged on the host)";
-
-/// Whether `CARAXES_COMPRESSION=slice`, by the switch's one parser (compslice.rs; a value
-/// it refuses ends start-up in main.rs before this is read).
-pub fn slice_from_env() -> bool {
-    crate::compslice::requested() == Ok(crate::compslice::Mode::Slice)
-}
 
 /// A host slot this VM's guest set.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -612,7 +606,7 @@ pub struct SliceZbc {
     /// What the guest's getters read.
     pub view: ZbcTable,
     seed: ZbcTable,
-    /// `CARAXES_ZBC_MAX`.
+    /// `LVFIO_ZBC_MAX`.
     pub max: u32,
     /// The host slots this VM's guest set, in order.
     pub refs: Vec<HostRef>,

@@ -4,7 +4,7 @@
 //!
 //! A synthetic image (and `rom.bin`) starts with the 55 AA ROM signature. The real card's
 //! PROM window does not: offset 0 holds an IFR header (`NVGI`), and the chain starts where
-//! the IFR says (RTX 2070: 0x28600, caraxes/reference/rtx2070/prom-window-2026-09-25.md).
+//! the IFR says.
 //! The RM follows the IFR in `s_romImgFindPciHeader_TU102` (kernel_gsp_vbios_tu102.c:202-272):
 //! versions 1 and 2 keep the image offset at `FIXED_DATA_SIZE + 4`, version 3 in the ROM
 //! directory (`RFRD`) 4 KiB after the flash status offset stored at `TOTAL_DATA_SIZE`.
@@ -123,36 +123,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_card_window_is_found_through_its_ifr() {
-        let Some(window) = crate::fixture::rtx2070_prom_window() else {
-            return;
-        };
-        let i = locate(window).unwrap();
-        assert_eq!(i.offset, 0x28600);
+    fn the_window_is_found_through_its_ifr() {
+        let window = crate::fixture::prom_window();
+        let i = locate(&window).unwrap();
+        assert_eq!(i.offset, 0x4000);
         assert_eq!(i.how, Found::Ifr(3));
         assert_eq!(
             (i.vendor, i.device, i.len, i.code_type),
-            (0x10DE, 0x1F02, 0xEC00, 0)
+            (0x10DE, 0x1F02, 512, 0)
         );
-        // BIT at ROM offset 0x1B0 (prom-window-2026-09-25.md, "Tables").
-        assert_eq!(i.bit, Some(0x1B0));
+        assert_eq!(i.bit, Some(0x80));
         // Without the IFR the scan finds the same image.
-        let mut no_ifr = window.to_vec();
+        let mut no_ifr = window.clone();
         no_ifr[..4].fill(0);
         let s = locate(&no_ifr).unwrap();
-        assert_eq!((s.offset, s.how), (0x28600, Found::Scan));
+        assert_eq!((s.offset, s.how), (0x4000, Found::Scan));
         assert_eq!(PciImage { how: i.how, ..s }, i);
     }
 
-    /// The derived info is the same as from `rom.bin` (the window's 0x28600-0x48200, the
-    /// PCI-visible part): the window's slice from the found offset is that image.
     #[test]
     fn the_found_image_is_the_pci_rom() {
-        let Some(window) = crate::fixture::rtx2070_prom_window() else {
-            return;
-        };
-        let i = locate(window).unwrap();
-        let rom = &window[i.offset..0x48200];
+        let window = crate::fixture::prom_window();
+        let i = locate(&window).unwrap();
+        let rom = &window[i.offset..0x4200];
         let r = locate(rom).unwrap();
         assert_eq!(r.how, Found::AtZero);
         assert_eq!(
@@ -163,22 +156,6 @@ mod tests {
             },
             i
         );
-        // rom.bin is not versioned (.gitignore); compare when the checkout has it.
-        let p = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../caraxes/reference/rtx2070/rom.bin"
-        );
-        if let Ok(bin) = std::fs::read(p) {
-            assert_eq!(bin, rom);
-            assert_eq!(
-                PciImage {
-                    how: i.how,
-                    offset: i.offset,
-                    ..locate(&bin).unwrap()
-                },
-                i
-            );
-        }
     }
 
     #[test]

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! GB206 (Blackwell, the RTX 5060 Ti's chip): the tables in `chips/gb206/*.toml`,
 //! compiled into the binary and parsed once, and the FSP firmware-boot model
-//! ([`super::boot_fsp`]). The identity is the lab capture's (caraxes/reference/gb206/,
-//! docs/caraxes/blackwell-gb206.md) for a 610.57.04 guest; no per-card value of the
+//! ([`super::boot_fsp`]). The identity is the lab capture's (vfio/reference/gb206/,
+//! llm/design/vfio/blackwell-gb206.md) for a 610.57.04 guest; no per-card value of the
 //! capture is used.
 
 use std::sync::OnceLock;

@@ -3,7 +3,7 @@
 //! PCI configuration space of the synthetic device.
 //!
 //! Seeded from the real card's `lspci -xxxx` dump (the board's capture,
-//! `caraxes/reference/rtx2070/config-space.txt` for the RTX 2070) so vendor, device,
+//! `vfio/reference/rtx2070/config-space.txt` for the RTX 2070) so vendor, device,
 //! subsystem, class, revision and the capability chain match the card byte for byte;
 //! the PM, MSI and PCIe capabilities are found by walking that chain. The BAR layout
 //! and the ROM BAR size come from the board data (`boards/<board>.toml`). BARs, ROM BAR,
@@ -14,16 +14,15 @@
 //! Windows driver reads them through the BAR0 mirror `NV_PCFG` before any GSP contact
 //! (0x700, and the hidden SR-IOV block's `NV_XVE_SRIOV_CAP_HDR3/5/10/12` at 0xBD8-0xBFC,
 //! `kbifCacheVFInfo_TU102`, kernel_bif_tu102.c:235-282) and stops with Code 43 on zeros
-//! (docs/caraxes/vfio-user.md, "Extended configuration space"). SR-IOV, ARI and the Device
+//! (docs/vfio/vfio-user.md, "Extended configuration space"). SR-IOV, ARI and the Device
 //! Serial Number are unlinked from the chain and zeroed ([`strip_ext`]); a hidden SR-IOV
 //! block (TU106: 0xBCC, not reachable from 0x100) stays, read-only. Writes latch except
 //! capability headers, the SR-IOV and Resizable BAR blocks and the AER logs (read-only)
 //! and the AER status words (RW1C).
 //!
 //! The vfio-user config region serves the same bytes, because Cloud Hypervisor since v55.0
-//! answers the BAR0 mirror from it. Only the first dword reads 0 there unless
-//! [`EXT_CONFIG_ENV`]`=1`: the chain starts at 0x100, so the guest OS finds no extended
-//! capability and does not drive AER, LTR or L1SS on a model that only latches.
+//! answers the BAR0 mirror from it. Only the first dword reads 0 there: the
+//! chain starts at 0x100, so the guest OS finds no extended capability and does not drive AER, LTR or L1SS on a model that only latches.
 
 use anyhow::{bail, Result};
 
@@ -56,15 +55,6 @@ pub const EXT_ID_DSN: u16 = 0x0003;
 pub const EXT_ID_ARI: u16 = 0x000E;
 pub const EXT_ID_SRIOV: u16 = 0x0010;
 pub const EXT_ID_REBAR: u16 = 0x0015;
-/// `CARAXES_EXT_CONFIG=1`: the vfio-user config region (the guest OS's view) shows the
-/// extended capability chain too, not only the bytes behind its first dword.
-pub const EXT_CONFIG_ENV: &str = "CARAXES_EXT_CONFIG";
-
-/// Whether `CARAXES_EXT_CONFIG=1` is set.
-pub fn ext_config_requested() -> bool {
-    std::env::var(EXT_CONFIG_ENV).is_ok_and(|v| v.trim() == "1")
-}
-
 fn dw(bytes: &[u8; SIZE], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
@@ -266,13 +256,13 @@ fn find_cap(bytes: &[u8; SIZE], id: u8) -> Option<usize> {
 /// The vendor-specific capability is always removed: on GB206 it is the PBI mailbox
 /// (blackwell/gb100/dev_pcfg_pf0.h:32-37), and its data dwords in the capture hold part
 /// of the card's UUID, a per-card value no synthetic identity may carry
-/// (docs/caraxes/blackwell-gb206.md 2.5).
+/// (llm/design/vfio/blackwell-gb206.md 2.5).
 pub fn for_board(dump: &str, board: &crate::board::Board) -> Result<ConfigSpace> {
     for_board_with_ids(dump, None, board)
 }
 
 /// The identity words a board may take from another card's capture (`ids_from`, the
-/// costume board of docs/caraxes/costume-5060.md): vendor and device id (0x00-0x03),
+/// costume board of llm/design/vfio/costume-5060.md): vendor and device id (0x00-0x03),
 /// revision and class code (0x08-0x0B), subsystem vendor and id (0x2C-0x2F). Nothing
 /// else: the capability chain stays where the chip's kernel RM reads it at fixed
 /// offsets (Turing: `NV_XVE_LINK_CAPABILITIES` 0x84, `NV_XVE_LINK_CONTROL_STATUS` 0x88,
@@ -299,7 +289,7 @@ pub fn for_board_with_ids(
         overlay_ids(&mut bytes, &parse_dump(ids)?);
     }
     if let Some(ids) = &board.ids {
-        // A costume-ladder board without a capture of its card (docs/caraxes/
+        // A costume-ladder board without a capture of its card (llm/design/vfio/
         // costume-ladder.md): the device id, and the subsystem ids when given.
         bytes[2..4].copy_from_slice(&ids.device.to_le_bytes());
         if let Some(v) = ids.sub_vendor {
@@ -340,7 +330,7 @@ impl PciIds {
 
 /// Parse an `lspci -xxxx` hex dump. Lines that are not `<hex offset>: <bytes>`
 /// are skipped, so the header line and comments are harmless. A byte spelled `xx` was
-/// redacted by the capture kit (per-card values, `caraxes/tools/lab-capture.sh`
+/// redacted by the capture kit (per-card values, `vfio/tools/lab-capture.sh`
 /// `redact_config`) and reads as 0.
 pub fn parse_dump(text: &str) -> Result<[u8; SIZE]> {
     let mut bytes = [0u8; SIZE];
@@ -388,8 +378,6 @@ pub struct ConfigSpace {
     wmask: [u8; SIZE],
     /// Write-1-to-clear bits (the AER status words).
     w1c: [u8; SIZE],
-    /// Whether the config region (the guest OS's view) shows the extended space.
-    ext_visible: bool,
     flr: bool,
     bars: [Bar; 6],
     rom_size: u64,
@@ -454,7 +442,6 @@ impl ConfigSpace {
             bytes,
             wmask,
             w1c,
-            ext_visible: false,
             flr: false,
             bars,
             rom_size,
@@ -548,21 +535,14 @@ impl ConfigSpace {
         }
     }
 
-    /// Show the extended capability chain in the config region ([`EXT_CONFIG_ENV`]).
-    pub fn set_ext_visible(&mut self, on: bool) {
-        self.ext_visible = on;
-    }
-
     /// A read of the vfio-user config region: [`Self::read`], with the head of the extended
-    /// capability chain reading 0 unless it is visible. A client may answer the BAR0 mirror
+    /// capability chain reading 0. A client may answer the BAR0 mirror
     /// from this region, so everything else must read as it does there.
     pub fn region_read(&self, offset: usize, buf: &mut [u8]) {
         self.read(offset, buf);
-        if !self.ext_visible {
-            for (i, b) in buf.iter_mut().enumerate() {
-                if (EXT_START..EXT_START + 4).contains(&(offset + i)) {
-                    *b = 0;
-                }
+        for (i, b) in buf.iter_mut().enumerate() {
+            if (EXT_START..EXT_START + 4).contains(&(offset + i)) {
+                *b = 0;
             }
         }
     }
@@ -627,7 +607,7 @@ impl ConfigSpace {
 mod tests {
     use super::*;
 
-    const DUMP: &str = include_str!("../../../caraxes/reference/rtx2070/config-space.txt");
+    const DUMP: &str = include_str!("../../../vfio/reference/rtx2070/config-space.txt");
 
     const CAP_PM: usize = 0x60;
     const CAP_MSI: usize = 0x68;
@@ -761,12 +741,11 @@ mod tests {
         c.bytes[0x430] = 0x41;
         c.write(0x430, &0x0000_0001u32.to_le_bytes());
         assert_eq!(c.dword(0x430), 0x40);
-        // The head of the chain appears in the config region once it is visible.
+        // The config region does not show the head of the chain.
         let mut b = [0u8; 4];
         c.region_read(0x100, &mut b);
         assert_eq!(b, [0; 4]);
-        c.set_ext_visible(true);
-        c.region_read(0x100, &mut b);
+        c.read(0x100, &mut b);
         assert_eq!(u32::from_le_bytes(b), 0x2501_0002);
     }
 
@@ -785,7 +764,7 @@ mod tests {
         c.write(0xC14, &0xFFFF_FFFFu32.to_le_bytes());
         assert_eq!(c.dword(0xC14), 0, "a stripped capability stays zero");
         let dump =
-            include_str!("../../../caraxes/reference/gb206/gpu-0000_01_00.0/config-space.txt");
+            include_str!("../../../vfio/reference/gb206/gpu-0000_01_00.0/config-space.txt");
         let g = for_board(dump, &crate::board::Board::load("rtx5060ti").unwrap()).unwrap();
         let ids: Vec<u16> = ext_chain(&g.bytes).iter().map(|&(_, id, _)| id).collect();
         assert_eq!(
@@ -808,7 +787,7 @@ mod tests {
     #[test]
     fn gb206_capture_without_msix() {
         let dump =
-            include_str!("../../../caraxes/reference/gb206/gpu-0000_01_00.0/config-space.txt");
+            include_str!("../../../vfio/reference/gb206/gpu-0000_01_00.0/config-space.txt");
         let raw = parse_dump(dump).unwrap();
         assert_eq!(find_cap(&raw, CAP_ID_MSIX), Some(0xB0));
         // The capture kit redacted the DSN serial (0x2F8-0x2FF) to "xx": the header stays.
@@ -881,7 +860,7 @@ mod tests {
     /// given) over the RTX 2070 layout; nothing else of the config space changes.
     #[test]
     fn ladder_ids_over_the_rtx2070_layout() {
-        let dump = include_str!("../../../caraxes/reference/rtx2070/config-space.txt");
+        let dump = include_str!("../../../vfio/reference/rtx2070/config-space.txt");
         let plain = for_board(dump, &crate::board::Board::load("rtx2070").unwrap()).unwrap();
         let g = crate::board::Board::load("rtx3060-on-tu106").unwrap();
         let h = crate::board::Board::load("h100-on-tu106").unwrap();

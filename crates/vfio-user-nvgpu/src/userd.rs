@@ -8,7 +8,10 @@
 pub const USERD_BYTES: usize = 512;
 
 /// Words written by the CPU, from `Nvc46fControl` in `clc46f.h`.
-pub const CPU_FIELDS: [u64; 3] = [0x40, 0x4c, 0x8c];
+pub const CPU_FIELDS: [u64; 3] = [0x40, 0x4c, GP_PUT];
+
+/// The commit word (`NV_RAMUSERD_GP_PUT`).
+pub const GP_PUT: u64 = 0x8c;
 
 /// Words written by the GPU, from `Nvc46fControl` in `clc46f.h`.
 pub const GPU_FIELDS: [u64; 6] = [0x44, 0x48, 0x58, 0x5c, 0x60, 0x88];

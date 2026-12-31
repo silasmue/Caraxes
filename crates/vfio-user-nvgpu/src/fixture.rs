@@ -8,28 +8,30 @@ use crate::chip::{self, Chip};
 use crate::config::ConfigSpace;
 use crate::rpc::StaticIdentity;
 
-const DUMP: &str = include_str!("../../../caraxes/reference/rtx2070/config-space.txt");
+const DUMP: &str = include_str!("../../../vfio/reference/rtx2070/config-space.txt");
 pub const DUMP_GB206: &str =
-    include_str!("../../../caraxes/reference/gb206/gpu-0000_01_00.0/config-space.txt");
+    include_str!("../../../vfio/reference/gb206/gpu-0000_01_00.0/config-space.txt");
 
-/// The host RTX 2070's PROM window (caraxes/reference/rtx2070/prom-window-2026-09-25.md).
-/// The capture is the card's firmware and stays out of the repository: a test that needs it
-/// gets `None` where the file is absent and returns without a verdict.
-pub fn rtx2070_prom_window() -> Option<&'static [u8]> {
-    static WINDOW: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-    WINDOW
-        .get_or_init(|| {
-            let path = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../caraxes/reference/rtx2070/prom-window-2026-09-25.bin"
-            );
-            let window = std::fs::read(path).ok();
-            if window.is_none() {
-                eprintln!("no PROM window capture at {path}: the tests that read it do not run");
-            }
-            window
-        })
-        .as_deref()
+/// Minimal IFR v3 directory and PCI header for the BAR0 and parser tests.
+/// The offsets are arbitrary. There is no executable payload.
+pub fn prom_window() -> Vec<u8> {
+    let mut window = vec![0; 1 << 20];
+    window[..4].copy_from_slice(b"NVGI");
+    window[5] = 3;
+    window[8] = 0x20;
+    window[0x20..0x24].copy_from_slice(&0x1000u32.to_le_bytes());
+    window[0x2000..0x2004].copy_from_slice(b"RFRD");
+    window[0x2008..0x200C].copy_from_slice(&0x4000u32.to_le_bytes());
+    let image = &mut window[0x4000..];
+    image[..2].copy_from_slice(&[0x55, 0xAA]);
+    image[0x18] = 0x40;
+    image[0x40..0x44].copy_from_slice(b"PCIR");
+    image[0x44..0x48].copy_from_slice(&[0xDE, 0x10, 0x02, 0x1F]);
+    image[0x50] = 1;
+    image[0x80..0x86].copy_from_slice(&[0xFF, 0xB8, b'B', b'I', b'T', 0]);
+    window.copy_within(..0x4200, 0x80000);
+    window[0xFFFFC..].fill(0xFF);
+    window
 }
 
 pub struct Fixture {
@@ -58,7 +60,7 @@ pub fn rtx5060ti() -> Fixture {
     }
 }
 
-/// The costume (docs/caraxes/costume-5060.md): the TU106 chip and config layout under the
+/// The costume (llm/design/vfio/costume-5060.md): the TU106 chip and config layout under the
 /// RTX 5060 Ti's PCI ids (board data `rtx5060ti-on-tu106`, ids from the GB206 capture).
 pub fn rtx5060ti_on_tu106() -> Fixture {
     Fixture {

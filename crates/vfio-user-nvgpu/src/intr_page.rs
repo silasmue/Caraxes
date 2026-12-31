@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The interrupt page (on with host execution, docs/caraxes/intr-page.md).
+//! The interrupt page (on with host execution, llm/design/vfio/intr-page.md).
 //!
 //! BAR0 page 0 (`NV_PMC`: boot constants and the latched `NV_PMC_INTR_EN_SET/CLEAR`) and
 //! the page of the VF CPU interrupt tree are offered to the client as sparse mmap areas of
@@ -29,7 +29,7 @@
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,8 @@ pub const TAG: u32 = 1 << 31;
 pub const TRIGGER_IDLE: u32 = 0xFFFF_FFFF;
 /// The top-level subtrees that exist: two leaves each.
 const SUBTREES: u32 = (1 << (LEAVES / 2)) - 1;
+/// The subtree of the engines' non-stall vectors (leaves 0 and 1).
+const NONSTALL_SUBTREE: u32 = 1;
 /// How often (reactor iterations) the spin loop runs the slow checks.
 const TICK_ITERATIONS: u32 = 1024;
 /// Page-0 offsets of the boot constants (bar0.rs).
@@ -62,11 +64,6 @@ pub struct Config {
     pub sleep_ms: i32,
     /// The watchdog period; `None` turns it off.
     pub retrigger: Option<Duration>,
-    /// The tagged display answers the guest's MSI re-arm ([`TAGGED_REARM_ENV`]).
-    pub tagged_rearm: bool,
-    /// The display page drops its marker once the guest's window acks trap
-    /// (display/fe_page.rs `SINGLE_ACK_ENV`).
-    pub display_single_ack: bool,
 }
 
 impl Default for Config {
@@ -74,50 +71,14 @@ impl Default for Config {
         Config {
             sleep_ms: 1,
             retrigger: Some(Duration::from_millis(10)),
-            tagged_rearm: false,
-            display_single_ack: false,
         }
     }
 }
 
-/// The page is on with host execution (every production launcher's `CARAXES_INTR_PAGE=1`
+/// The page is on with host execution (every production launcher's `LVFIO_INTR_PAGE=1`
 /// until 2026-09-30) and off without: pure emulation keeps the trapped interrupt tree.
 pub fn requested(host_exec: bool) -> Option<Config> {
     host_exec.then(Config::default)
-}
-
-/// The direct completion (docs/caraxes/launch-path.md): a raise from the host's event
-/// thread folds the vector into the page and writes the MSI on that thread, instead of
-/// waking the reactor to do it (one hop and, for a blocked reactor, one scheduler wake-up
-/// less). Needs the page, and is on with it unless `0`.
-pub const DIRECT_ENV: &str = "CARAXES_INTR_DIRECT";
-
-/// `CARAXES_INTR_DIRECT`: whether raises complete directly, by default with the page
-/// (`page_on`); an explicit `1` without the page is refused rather than ignored.
-pub fn direct_requested(v: Option<&str>, page_on: bool) -> Result<bool, String> {
-    match v.map(str::trim).filter(|v| !v.is_empty()) {
-        None => Ok(page_on),
-        v => switch_requested(DIRECT_ENV, v, page_on),
-    }
-}
-
-/// The MSI re-arm with the tagged display (docs/vfio/intr-page.md §4): the device sends the
-/// MSI of a vector the guest left pending at the guest's re-arm, as the card and the exact
-/// display do, instead of up to one watchdog period later. Needs the page.
-pub const TAGGED_REARM_ENV: &str = "CARAXES_INTR_TAGGED_REARM";
-
-/// `CARAXES_INTR_TAGGED_REARM`, as [`direct_requested`].
-pub fn tagged_rearm_requested(v: Option<&str>, page_on: bool) -> Result<bool, String> {
-    switch_requested(TAGGED_REARM_ENV, v, page_on)
-}
-
-fn switch_requested(name: &str, v: Option<&str>, page_on: bool) -> Result<bool, String> {
-    match v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("0") {
-        "0" | "off" => Ok(false),
-        "1" | "on" if page_on => Ok(true),
-        "1" | "on" => Err(format!("{name}=1 needs the interrupt page (--host-exec)")),
-        v => Err(format!("{name}={v:?}: 0 or 1")),
-    }
 }
 
 /// The watched words of the tree page: index -> offset within the tree.
@@ -193,7 +154,7 @@ struct ReadOnlyPages {
 
 impl ReadOnlyPages {
     fn new_file(size: u64) -> Result<OwnedFd, String> {
-        memory_file(c"caraxes-bar0-ro", size, libc::MFD_ALLOW_SEALING)
+        memory_file(c"lvfio-bar0-ro", size, libc::MFD_ALLOW_SEALING)
     }
 
     fn seal(fd: &OwnedFd) -> Result<(), String> {
@@ -300,16 +261,12 @@ pub struct Model {
 impl Model {
     /// Pending subtrees, as `IntrTree::top`.
     pub fn top(&self) -> u32 {
-        let mut t = 0;
-        for s in 0..LEAVES / 2 {
-            if (self.leaf[2 * s] & self.leaf_en[2 * s])
-                | (self.leaf[2 * s + 1] & self.leaf_en[2 * s + 1])
-                != 0
-            {
-                t |= 1 << s;
-            }
-        }
-        t
+        self.top_of(&[!0; LEAVES])
+    }
+
+    /// [`Self::top`] of the vectors `of` alone.
+    fn top_of(&self, of: &[u32; LEAVES]) -> u32 {
+        (0..LEAVES).fold(0, |t, i| t | u32::from(self.leaf[i] & self.leaf_en[i] & of[i] != 0) << (i / 2))
     }
 
     /// The word the page shows for watched word `i`; `exact`: the register's own value
@@ -373,6 +330,9 @@ struct State {
     /// store seen since. The page shows them enabled all the same ([`IntrPage::scan`]); only
     /// the re-arm and the watchdog's count ask ([`State::unmasked`]).
     leaf_masked: [u32; LEAVES],
+    /// Tagged display: subtrees the guest has cleared in `TOP_EN_CLEAR` with no set store of
+    /// them seen since (`scan`, the re-arm by a store).
+    top_masked: u32,
     logged: u32,
     /// Trapped stores traced since the last reset or the switch to exact mode (the first
     /// [`STORES_TRACED`] of each, for a driver's (re-)initialisation).
@@ -436,11 +396,11 @@ pub struct Stats {
     /// SET attempts with pending leaf bits but no top-enabled pending subtree.
     pub msi_edge_top_masked: AtomicU64,
     pub msi_watchdog: AtomicU64,
-    /// Watchdog MSIs the guest acknowledged a vector for within [`WATCHDOG_SERVED`]: it had
+    /// Watchdog MSIs the guest acknowledged a vector for within `WATCHDOG_SERVED`: it had
     /// been waiting for them. The others found a guest that was busy or not servicing.
     pub watchdog_served: AtomicU64,
     /// Watchdog MSIs with the tagged display while the guest had masked every pending vector
-    /// ([`State::unmasked`]): repeats the card would not send, nothing was late.
+    /// (`State::unmasked`): repeats the card would not send, nothing was late.
     pub watchdog_masked: AtomicU64,
     pub msi_refused: AtomicU64,
     pub cas_retries: AtomicU64,
@@ -448,7 +408,7 @@ pub struct Stats {
     /// MSIs they sent (at most one per coalesced eventfd wake).
     pub rearms: AtomicU64,
     pub msi_rearm: AtomicU64,
-    /// Tagged display: MSIs sent [`State::retry`] after a re-arm that found the vector
+    /// Tagged display: MSIs sent `State::retry` after a re-arm that found the vector
     /// unserviced again.
     pub msi_retry: AtomicU64,
     /// Host hints withdrawn at a re-arm, and their raises dropped while muted.
@@ -473,20 +433,6 @@ pub struct Scan {
     pub msi: bool,
 }
 
-/// Zero is the existing backend-owned tree. PREPARE retires that owner; there
-/// is deliberately no transition back to it within this backend process.
-const REMOTE_GENERIC: u8 = 0;
-const REMOTE_PREPARED: u8 = 1;
-const REMOTE_ACTIVE: u8 = 2;
-const REMOTE_CLOSED: u8 = 3;
-
-struct RemoteExport {
-    phase: u8,
-    producer: Option<vfio_user::local_irq::QueueProducer>,
-    epoch: u64,
-    msi_enabled: bool,
-}
-
 /// The two pages, their model and the counters.
 pub struct IntrPage {
     fd: OwnedFd,
@@ -506,9 +452,6 @@ pub struct IntrPage {
     exact: AtomicBool,
     /// The reactor polls another page the guest stores to without a trap ([`PageHook`]).
     others_polled: AtomicBool,
-    remote_phase: AtomicU8,
-    /// One serialization point for full pending-bitset drains and controls.
-    remote: Mutex<RemoteExport>,
     pub stats: Stats,
 }
 
@@ -532,7 +475,7 @@ impl IntrPage {
                 "interrupt tree at BAR0 {tree_base:#x}: not a page of its own within BAR0 ({bar0_size:#x})"
             ));
         }
-        let fd = memory_file(c"caraxes-bar0-intr", bar0_size, 0)?;
+        let fd = memory_file(c"lvfio-bar0-intr", bar0_size, 0)?;
         let pmc = Mapping::new(fd.as_raw_fd(), 0).map_err(|e| format!("mmap page 0: {e}"))?;
         let tree = Mapping::new(fd.as_raw_fd(), tree_base)
             .map_err(|e| format!("mmap page {tree_base:#x}: {e}"))?;
@@ -559,6 +502,7 @@ impl IntrPage {
                 unserviced: 0,
                 retry: None,
                 leaf_masked: [0; LEAVES],
+                top_masked: 0,
                 logged: 0,
                 stores_traced: 0,
                 hint: [0; LEAVES],
@@ -570,8 +514,6 @@ impl IntrPage {
             expected: std::array::from_fn(|_| AtomicU32::new(0)),
             exact: AtomicBool::new(false),
             others_polled: AtomicBool::new(false),
-            remote_phase: AtomicU8::new(REMOTE_GENERIC),
-            remote: Mutex::new(RemoteExport { phase: REMOTE_GENERIC, producer: None, epoch: 0, msi_enabled: false }),
             stats: Stats::default(),
         };
         page.reset();
@@ -668,9 +610,10 @@ impl IntrPage {
     /// The RM's MSI re-arm (`kbifRearmMSI_GM107`, kernel_bif_gm107.c:129-150: a write of
     /// `NV_PCFG` + `NV_XVE_CYA_2`, "HW only looks at the offset", at the end of every
     /// interrupt service): the card sends its MSI again while an enabled interrupt is still
-    /// pending. Exact mode does that; the tagged display with [`TAGGED_REARM_ENV`]
-    /// ([`Self::rearm_tagged`]), else it leaves the retrigger to its watchdog. Needs no
-    /// device mutex (docs/caraxes/display-own-clock.md §2.4).
+    /// pending. Exact mode does that, and so does the tagged display (`Self::rearm_tagged`).
+    /// Needs no device mutex (llm/design/vfio/display-own-clock.md §2.4). The model's own tree
+    /// (`IntrTree`) has no enables while the page is attached, so it never has an MSI of its
+    /// own to send at the re-arm.
     ///
     /// Host hints ([`Self::set_hint_vectors`]): the card raises an engine's non-stall vector
     /// only for its own driver's work, while the host engines' non-stall events the device
@@ -678,7 +621,7 @@ impl IntrPage {
     /// guest work waiting). A handler in its reset path neither acknowledges nor masks
     /// them but re-arms, and the re-arm's MSI then livelocks the vCPU (C74, C78: 16-19
     /// million MSIs, the Windows KMD's config save before its FLR never finished). When the
-    /// MSI would be for pending host hints only and the guest re-armed [`HINT_REARMS`]
+    /// MSI would be for pending host hints only and the guest re-armed `HINT_REARMS`
     /// times without acknowledging one, they are withdrawn and muted.
     pub fn rearm(&self) -> bool {
         self.rearm_count(1)
@@ -688,10 +631,6 @@ impl IntrPage {
     /// storm guard, but make only one MSI decision. Zero is no work; both counters saturate
     /// without iterating over the write count. The trapped path uses `rearm`, with count 1.
     pub fn rearm_count(&self, writes: u64) -> bool {
-        if self.remote_owned() {
-            self.remote_violation();
-            return false;
-        }
         if writes == 0 {
             return false;
         }
@@ -699,7 +638,7 @@ impl IntrPage {
             Some(n.saturating_add(writes))
         });
         if !self.exact() {
-            return self.config.tagged_rearm && self.rearm_tagged(Instant::now());
+            return self.rearm_tagged(Instant::now());
         }
         let mut st = self.lock();
         if st.model.top() & st.model.top_en == 0 {
@@ -732,19 +671,13 @@ impl IntrPage {
         msi
     }
 
-    /// Whether the page takes the guest's MSI re-arm in place of the device model. The
-    /// model's own tree (`IntrTree`) has no enables while the page is attached, so it never
-    /// has an MSI of its own to send at the re-arm.
-    pub fn takes_rearm(&self) -> bool {
-        self.exact() || self.config.tagged_rearm
-    }
-
     /// The re-arm with the tagged display. The guest leaves an enabled vector pending when
     /// its handler could not take the RM lock (the release enables the interrupts before it
     /// frees the lock, locks.c `_rmGpuLocksRelease`, so the MSI of that store can come too
     /// early), or when it acknowledged two vectors of one leaf between two scans (the page
-    /// keeps the last store). It services the vector at the next MSI, so the first re-arm
-    /// that finds one sends it at once.
+    /// keeps the last store), or while its nvidia-uvm masks the fault vector to serve a batch.
+    /// It services the vector at the next MSI, so the first re-arm that finds one sends it at
+    /// once; the watchdog alone would come up to 10 ms later.
     ///
     /// The guest's masks are seen late here, so unlike the card's a re-arm's MSI can reach
     /// a handler that has them set and only re-arms again. Further re-arms without an ack
@@ -752,6 +685,7 @@ impl IntrPage {
     /// each time up to the watchdog's period. That also bounds a handler that never
     /// services the vector (the exact display's `withdraw`) to the watchdog's rate.
     fn rearm_tagged(&self, now: Instant) -> bool {
+        crate::flight::note("interrupt re-arm", 0, 0);
         // The acks the guest stored before the re-arm, and what they pend again.
         if self.scan().msi {
             return true;
@@ -796,33 +730,9 @@ impl IntrPage {
     /// device forwards from the host, which [`Self::rearm`] may withdraw.
     pub fn set_hint_vectors(&self, vectors: &[u32]) {
         let mut st = self.lock();
-        if self.remote_owned() {
-            self.remote_scan_locked();
-        }
-        let before = st.hint;
         st.hint = [0; LEAVES];
         for &v in vectors.iter().filter(|&&v| v < 256) {
             st.hint[(v / 32) as usize] |= 1 << (v % 32);
-        }
-        if self.remote_owned() {
-            let remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(producer) = &remote.producer {
-                if st.hint == before {
-                    return;
-                }
-                if remote.phase == REMOTE_PREPARED {
-                    producer.terminal();
-                    return;
-                }
-                match producer.reserve() {
-                    Ok(reservation) => {
-                        if reservation.publish(vfio_user::local_irq::RecordKind::Hints(st.hint)).is_err() {
-                            producer.terminal();
-                        }
-                    }
-                    Err(_) => producer.terminal(),
-                }
-            }
         }
     }
 
@@ -933,18 +843,6 @@ impl IntrPage {
     /// constants, the tree page showing the initial displays.
     pub fn reset(&self) {
         let mut st = self.lock();
-        if self.remote_phase.load(Ordering::Acquire) != REMOTE_GENERIC {
-            // PMC remains backend-owned. The VMM's tree has a different memfd;
-            // neither its state nor pending host causes are reset here.
-            for off in (0..PAGE).step_by(4) {
-                self.pmc.word(off).store(0, Ordering::Relaxed);
-            }
-            for (off, v) in self.boot {
-                self.pmc.word(off).store(v, Ordering::Relaxed);
-            }
-            std::sync::atomic::fence(Ordering::SeqCst);
-            return;
-        }
         let exact = self.exact();
         // Raised and not yet folded: gone with the rest of the interrupt state.
         let dropped = self.shared.reset_pending();
@@ -967,6 +865,7 @@ impl IntrPage {
         st.unserviced = 0;
         st.retry = None;
         st.leaf_masked = [0; LEAVES];
+        st.top_masked = 0;
         st.stores_traced = 0;
         if exact {
             self.shared
@@ -995,189 +894,6 @@ impl IntrPage {
         !self.exact() || self.others_polled.load(Ordering::Relaxed)
     }
 
-    pub fn tree_base(&self) -> u64 {
-        self.tree_base
-    }
-
-    pub fn shares_intr(&self, shared: &Arc<IntrShared>) -> bool {
-        Arc::ptr_eq(&self.shared, shared)
-    }
-
-    pub fn hint_masks(&self) -> [u32; LEAVES] {
-        self.lock().hint
-    }
-
-    pub fn remote_owned(&self) -> bool {
-        self.remote_phase.load(Ordering::Acquire) != REMOTE_GENERIC
-    }
-
-    pub fn remote_active(&self) -> bool {
-        self.remote_phase.load(Ordering::Acquire) == REMOTE_ACTIVE
-    }
-
-    pub fn remote_violation(&self) {
-        let remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(producer) = &remote.producer {
-            producer.terminal();
-        }
-    }
-
-    /// Called only after old producer threads are quiesced and exact readers
-    /// drained. Its state lock closes the race with an old direct/page scan.
-    pub fn prepare_remote(&self, producer: vfio_user::local_irq::QueueProducer) -> Result<(), String> {
-        if !self.shared.page_mode() {
-            return Err("local IRQ needs the interrupt page reactor wake path".into());
-        }
-        let mut st = self.lock();
-        let mut remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-        if remote.phase != REMOTE_GENERIC {
-            return Err("local IRQ tree owner was already prepared".into());
-        }
-        self.shared.begin_remote_owner();
-        self.shared.advance_producer_generation();
-        let dropped = self.shared.reset_pending();
-        if dropped.iter().any(|&bits| bits != 0) {
-            self.shared.note(format!("local IRQ PREPARE discarded pre-barrier pending bits {dropped:x?}"));
-        }
-        st.model = Model::default();
-        st.again = [0; LEAVES];
-        st.stale_since = None;
-        st.muted = [0; LEAVES];
-        st.muted_since = None;
-        // A fresh negotiated owner uses exact register values from boot. The
-        // ordinary page waits for its first trapped write to infer this mode.
-        self.exact.store(true, Ordering::Release);
-        for off in (0..PAGE).step_by(4) {
-            self.tree.word(off).store(0, Ordering::Relaxed);
-        }
-        self.publish(&st.model);
-        remote.epoch = producer.metadata().epoch;
-        remote.msi_enabled = producer.metadata().msi_enabled;
-        remote.producer = Some(producer);
-        remote.phase = REMOTE_PREPARED;
-        self.remote_phase.store(REMOTE_PREPARED, Ordering::Release);
-        Ok(())
-    }
-
-    pub fn commit_remote(&self, token: u64, epoch: u64, ticket: u64) -> Result<(), String> {
-        {
-            let _st = self.lock();
-            let mut remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-            let producer = remote.producer.as_ref().ok_or("no prepared local IRQ queue")?;
-            if remote.phase != REMOTE_PREPARED || producer.metadata().token != token
-                || remote.epoch != epoch || ticket != 0 || producer.published_tail() != 0
-            {
-                return Err("local IRQ COMMIT does not match prepared owner".into());
-            }
-            remote.phase = REMOTE_ACTIVE;
-            self.remote_phase.store(REMOTE_ACTIVE, Ordering::Release);
-        }
-        self.scan();
-        self.check_remote_queue()
-    }
-
-    fn remote_scan_locked(&self) -> Scan {
-        let remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-        self.remote_scan_with(&remote)
-    }
-
-    fn remote_scan_with(&self, remote: &RemoteExport) -> Scan {
-        if remote.phase != REMOTE_ACTIVE || !self.shared.page_raised.load(Ordering::Acquire) {
-            return Scan::default();
-        }
-        let Some(producer) = remote.producer.as_ref() else {
-            // The reply fence diagnoses this invariant failure and closes the
-            // session; no pending leaf is taken without a queue reservation.
-            return Scan::default();
-        };
-        // Reserve before taking the raised flag or any leaf. A full queue closes
-        // the session while all pending causes remain identifiable.
-        let Ok(reservation) = producer.reserve() else {
-            return Scan::default();
-        };
-        if !self.shared.page_raised.swap(false, Ordering::AcqRel) {
-            return Scan::default();
-        }
-        self.shared.page_msi.store(false, Ordering::Release);
-        let pending = std::array::from_fn(|i| self.shared.take_pending(i) & !TAG);
-        let work = pending.iter().any(|&bits| bits != 0);
-        match reservation.publish(vfio_user::local_irq::RecordKind::Fold(pending)) {
-            Ok(ticket) => crate::profile::backend_markers::cause_published(
-                &pending, remote.epoch, ticket, || self.shared.producer_generation(),
-            ),
-            Err(_) => producer.terminal(),
-        }
-        Scan { work, msi: false }
-    }
-
-    pub fn remote_msi_enabled(&self, enabled: bool) -> Result<(), String> {
-        let _st = self.lock();
-        let mut remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-        if !matches!(remote.phase, REMOTE_PREPARED | REMOTE_ACTIVE) {
-            return Err("local IRQ MSI control outside prepared/active phase".into());
-        }
-        if remote.msi_enabled == enabled {
-            return Ok(());
-        }
-        if remote.phase == REMOTE_PREPARED {
-            if let Some(producer) = &remote.producer { producer.terminal(); }
-            return Err("MSI enable changed before local IRQ COMMIT".into());
-        }
-        self.remote_scan_with(&remote);
-        let producer = remote.producer.as_ref().ok_or("active local IRQ owner has no queue")?;
-        let reservation = producer.reserve().map_err(|e| e.to_string())?;
-        reservation.publish(vfio_user::local_irq::RecordKind::MsiEnabled(enabled))
-            .map_err(|e| e.to_string())?;
-        remote.msi_enabled = enabled;
-        Ok(())
-    }
-
-    /// Old sources have already stopped. The generation change and pending
-    /// discard precede the ordered ResetCommit, before fresh sources are built.
-    pub fn remote_reset_commit(&self) -> Result<(), String> {
-        let _st = self.lock();
-        let mut remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-        if remote.phase != REMOTE_ACTIVE {
-            return Err("local IRQ reset outside active phase".into());
-        }
-        let producer = remote.producer.as_ref().ok_or("active local IRQ owner has no queue")?;
-        let reservation = producer.reserve().map_err(|e| e.to_string())?;
-        self.shared.advance_producer_generation();
-        let dropped = self.shared.reset_pending();
-        if dropped.iter().any(|&bits| bits != 0) {
-            self.shared.note(format!("local IRQ reset discarded old-epoch pending bits {dropped:x?}"));
-        }
-        let new_epoch = remote.epoch.checked_add(1).ok_or("local IRQ epoch overflow")?;
-        reservation.publish(vfio_user::local_irq::RecordKind::ResetCommit {
-            new_epoch,
-            reset_ticket: 0,
-        }).map_err(|e| e.to_string())?;
-        remote.epoch = new_epoch;
-        Ok(())
-    }
-
-    pub fn check_remote_queue(&self) -> Result<(), String> {
-        let remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-        if remote.phase != REMOTE_GENERIC && remote.producer.is_none() {
-            return Err("local IRQ owner has no queue".into());
-        }
-        if remote.producer.as_ref().is_some_and(|producer| producer.is_terminal()) {
-            Err("local IRQ queue stopped".into())
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn close_remote(&self) {
-        let _st = self.lock();
-        let mut remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(producer) = &remote.producer {
-            producer.terminal();
-        }
-        remote.phase = REMOTE_CLOSED;
-        self.remote_phase.store(REMOTE_CLOSED, Ordering::Release);
-    }
-
     /// Every watched word shows `model`'s display (the state lock held).
     fn publish(&self, model: &Model) {
         let exact = self.exact();
@@ -1190,10 +906,6 @@ impl IntrPage {
 
     /// A trapped read of the pages (a client that did not map them): the memory.
     pub fn read32(&self, off: u64) -> u32 {
-        if self.remote_owned() && (self.tree_base..self.tree_base + PAGE).contains(&off) {
-            self.remote_violation();
-            return 0;
-        }
         self.word_at(off).load(Ordering::Acquire)
     }
 
@@ -1202,10 +914,6 @@ impl IntrPage {
     /// it (latched values and boot constants, `tick` restores the latter).
     pub fn write(&self, off: u64, data: &[u8]) {
         if (self.tree_base..self.tree_base + PAGE).contains(&off) {
-            if self.remote_owned() {
-                self.remote_violation();
-                return;
-            }
             self.write_tree(off - self.tree_base, data);
             return;
         }
@@ -1342,7 +1050,7 @@ impl IntrPage {
     }
 
     /// The vectors of the chip's kernel table (stall and non-stall; vector 0 counts): the
-    /// leaf enables the page reports from the start (§3 of docs/caraxes/intr-page.md).
+    /// leaf enables the page reports from the start (§3 of llm/design/vfio/intr-page.md).
     pub fn enable_vectors(&self, vectors: &[u32]) {
         {
             let mut st = self.lock();
@@ -1377,9 +1085,6 @@ impl IntrPage {
 
     /// The fast check of one reactor iteration: anything to do?
     pub fn dirty(&self) -> bool {
-        if self.remote_owned() {
-            return self.shared.page_raised.load(Ordering::Acquire);
-        }
         if self.shared.page_raised.load(Ordering::Acquire) {
             return true;
         }
@@ -1401,37 +1106,49 @@ impl IntrPage {
 
     /// Apply the guest's stores and the raised vectors, write the page, then the MSI.
     pub fn scan(&self) -> Scan {
-        self.scan_racing(&mut || {})
+        self.scan_racing(&mut || {}, &mut || {})
     }
 
-    /// `scan` with `between` run after the snapshot and before the write-back (tests: a
-    /// guest store racing the reactor).
-    fn scan_racing(&self, between: &mut dyn FnMut()) -> Scan {
+    /// `scan` with `within` run in the middle of the snapshot and `between` after it, before
+    /// the write-back (tests: a guest store racing the reactor).
+    fn scan_racing(&self, within: &mut dyn FnMut(), between: &mut dyn FnMut()) -> Scan {
         if !self.dirty() {
             return Scan::default();
         }
         let t0 = Instant::now();
         let mut st = self.lock();
-        if self.remote_owned() {
-            return self.remote_scan_locked();
-        }
         bump(&self.stats.scans);
-        let w: [u32; WATCHED] = std::array::from_fn(|i| self.watched(i).load(Ordering::Acquire));
+        // The trigger first: a guest acknowledges a vector and then triggers it, and whoever sees
+        // the trigger must see the acknowledge too. Applied a scan late, it would take the vector
+        // that was just triggered, and the guest would wait for it in vain.
+        let mut w = [0; WATCHED];
+        for (n, i) in std::iter::once(W_TRIGGER).chain(0..W_TRIGGER).enumerate() {
+            w[i] = self.watched(i).load(Ordering::Acquire);
+            if n == WATCHED / 2 {
+                within();
+            }
+        }
         let exp: [u32; WATCHED] = std::array::from_fn(|i| self.expected[i].load(Ordering::Relaxed));
         let changed = |i: usize| w[i] != exp[i];
         // Exact mode: the guest's stores trapped and were applied at once (`write_tree`);
         // the page only folds raises and shows the registers' values.
         let exact = self.exact();
-        let (mut rearm_by_set, mut acked, mut rearm) = (false, false, false);
+        for i in (0..WATCHED).filter(|&i| changed(i)) {
+            crate::flight::note("interrupt store", watched_offset(i), w[i].into());
+        }
+        let (mut acked, mut rearm) = (false, false);
+        // The vectors a set store of the guest may have enabled again.
+        let mut enabled = [0u32; LEAVES];
         if !exact {
-            // 1. Enable stores. The leaf enables are reported, not modelled (docs/caraxes/
+            // 1. Enable stores. The leaf enables are reported, not modelled (llm/design/vfio/
             // intr-page.md §3): the page shows every vector of the kernel table and every bit
             // the guest ever set, because the guest's per-vector enable loops at state load
             // store faster than any scan and lose all but the last value (series B on vm0:
             // LEAF_EN_SET(0) read 0x1 instead of 0xff, the non-stall vectors never showed in
             // TOP, the compositor stalled). Clears are counted and dropped. Every set store is
             // the guest re-enabling (a lock release, intrSetDisplayInterruptEnable,
-            // intrEnableTopNonstall): a re-arm, as the edge of the trapped tree is.
+            // intrEnableTopNonstall): a re-arm of what it may have enabled, as the edge of the
+            // trapped tree is.
             for i in 0..LEAVES {
                 if w[W_EN_CLEAR + i] != 0 {
                     st.leaf_masked[i] |= w[W_EN_CLEAR + i] & !TAG;
@@ -1444,7 +1161,7 @@ impl IntrPage {
                     }
                     st.model.leaf_en[i] |= v & !TAG;
                     st.leaf_masked[i] &= !v;
-                    rearm_by_set = true;
+                    enabled[i] = !0;
                     bump(&self.stats.en_set);
                 } else if changed(W_TOP_EN_SET) {
                     // A lock release enables its leaves as well, and a store of the value
@@ -1454,20 +1171,26 @@ impl IntrPage {
             }
             if w[W_TOP_EN_CLEAR] != 0 {
                 st.model.top_en &= !w[W_TOP_EN_CLEAR];
+                st.top_masked |= w[W_TOP_EN_CLEAR];
                 bump(&self.stats.top_en_clear);
             }
             if changed(W_TOP_EN_SET) {
                 // A lock release stores the stall subtrees and the non-stall one right after
-                // each other (docs/vfio/intr-page.md §4) and the word keeps the last store,
-                // so with the re-arm any store counts for every subtree. One too many costs
+                // each other (llm/design/vfio/intr-page.md §4) and the word keeps the last store,
+                // so any store counts for every subtree. One too many costs
                 // an MSI the guest finds nothing for; one too few masks a vector until the
                 // watchdog.
-                st.model.top_en |= if self.config.tagged_rearm {
-                    SUBTREES
-                } else {
-                    w[W_TOP_EN_SET] & SUBTREES
-                };
-                rearm_by_set = true;
+                st.model.top_en |= SUBTREES;
+                // Windows never masks the non-stall subtree: its lock cycles store every other
+                // one. A vector pending in subtree 0 was enabled all along then, so the store
+                // is no edge for it; the card sends no MSI, and one from here cost the guest a
+                // second handler run for every other interrupt (llm/design/vfio/intr-page.md §3).
+                let set = w[W_TOP_EN_SET] & SUBTREES;
+                let all = (set | st.top_masked) & NONSTALL_SUBTREE != 0;
+                for i in (0..LEAVES).filter(|i| all || set & 1 << (i / 2) != 0) {
+                    enabled[i] = !0;
+                }
+                st.top_masked &= !set;
                 bump(&self.stats.top_en_set);
             }
             // 3. Acks: the word lost the tag, the word is the mask.
@@ -1538,6 +1261,9 @@ impl IntrPage {
                     if newly != 0 {
                         raise_msi = true;
                     } else {
+                        // The guest re-armed without servicing the vector, so no MSI is on its
+                        // way ([`Self::rearm_tagged`]): this raise brings one.
+                        raise_msi |= st.retry.is_some() && st.unmasked();
                         bump(&self.stats.coalesced);
                     }
                 }
@@ -1564,7 +1290,7 @@ impl IntrPage {
             self.expected[i].store(d, Ordering::Relaxed);
         }
         // The re-arm: a set store while an enabled vector is pending.
-        let top = if rearm_by_set && !raise_msi { st.model.top() } else { 0 };
+        let top = if raise_msi { 0 } else { st.model.top_of(&enabled) };
         if top != 0 && top & st.model.top_en == 0 {
             bump(&self.stats.msi_edge_top_masked);
         }
@@ -1574,9 +1300,6 @@ impl IntrPage {
             // The page stores above come first; the eventfd write follows them.
             std::sync::atomic::fence(Ordering::SeqCst);
             msi = self.shared.signal_msi();
-            if msi && raise_msi {
-                crate::launch::msi_for_raise();
-            }
             if msi {
                 bump(if edge {
                     &self.stats.msi_edge
@@ -1608,9 +1331,6 @@ impl IntrPage {
                 let _ = w.compare_exchange(cur, v, Ordering::AcqRel, Ordering::Relaxed);
                 self.odd(&mut st, Odd::BootStore);
             }
-        }
-        if self.remote_owned() {
-            return false;
         }
         // Words of the tree [0, 0x800) that are no register read 0 when trapped.
         for off in (0..0x800u64).step_by(4) {
@@ -1651,11 +1371,7 @@ impl IntrPage {
             }
             Some(t) if now.saturating_duration_since(t) >= retry.unwrap_or(period) => {
                 let masked = !exact && !st.unmasked();
-                // Late, not lost: every subtree enabled again (the tagged display's lost
-                // enables; none are lost with the re-arm, see `scan`), the MSI again.
-                if !exact && !self.config.tagged_rearm {
-                    st.model.top_en |= SUBTREES;
-                }
+                // Late, not lost: the MSI again.
                 let d = st.model.display(W_TOP_EN_SET, self.exact());
                 let w = self.watched(W_TOP_EN_SET);
                 let was = self.expected[W_TOP_EN_SET].load(Ordering::Relaxed);
@@ -1724,19 +1440,15 @@ impl IntrPage {
             if odd.is_empty() { "none".into() } else { odd.join(", ") }
         ) + &if self.shared.direct() {
             format!(
-                "intr page direct: {} raise(s) folded and signalled on the raising thread ({DIRECT_ENV}=1)\n",
+                "intr page direct: {} raise(s) folded and signalled on the raising thread\n",
                 l(&self.shared.direct_scans)
             )
         } else {
             String::new()
-        } + &if self.config.tagged_rearm {
-            format!(
-                "intr page re-arm: {} MSI(s) sent 1 ms or more after a re-arm that found the vector unserviced again ({TAGGED_REARM_ENV}=1)\n",
-                l(&s.msi_retry)
-            )
-        } else {
-            String::new()
-        }
+        } + &format!(
+            "intr page re-arm: {} MSI(s) sent 1 ms or more after a re-arm that found the vector unserviced again\n",
+            l(&s.msi_retry)
+        )
     }
 }
 
@@ -1744,25 +1456,19 @@ impl IntrPage {
 /// millisecond, the wake eventfd that raises write.
 pub struct PageHook {
     page: Arc<IntrPage>,
-    /// The display page (`CARAXES_DISPLAY_PAGE=1`, display/fe_page.rs), scanned first.
-    fe: Option<Arc<crate::display::fe_page::FePage>>,
-    /// The MMU invalidate page (`CARAXES_INVALIDATE_PAGE=1`, inv_page.rs).
+    /// Measure `raise_wake`: the display raises through the tree.
+    display: bool,
+    /// The MMU invalidate page (inv_page.rs).
     inv: Option<(Arc<crate::inv_page::InvPage>, Arc<crate::inv_page::Driver>)>,
-    /// The usermode page (`CARAXES_USERMODE_PAGE=1`, um_page.rs).
+    /// The usermode page (um_page.rs).
     um: Option<(Arc<crate::um_page::UmPage>, Arc<crate::um_page::Driver>)>,
-    /// The display kick page (`CARAXES_DISPLAY_KICK_PAGE=1`, display/chan_page.rs).
-    kicks: Option<(
-        Arc<crate::display::chan_page::ChanPage>,
-        Arc<crate::display::chan_page::Driver>,
-    )>,
-    /// The longest blocking wait while no store of the guest is expected, and whether the
-    /// display lets it (`CARAXES_CLOCK_KICKS=1`, display/engine.rs `Ticker::paced`).
-    relaxed: Option<(i32, Box<dyn Fn() -> bool + Send>)>,
     /// From a display raise to the reactor's wake-up for it (a blocked reactor only).
     pub raise_wake: Arc<Mutex<crate::display::engine::Hist>>,
     wake: File,
     iterations: u32,
     last_tick: Instant,
+    /// The last doorbell taken from the usermode page.
+    rung: Option<Instant>,
 }
 
 impl PageHook {
@@ -1780,15 +1486,14 @@ impl PageHook {
         Ok((
             PageHook {
                 page,
-                fe: None,
+                display: false,
                 inv: None,
                 um: None,
-                kicks: None,
-                relaxed: None,
                 raise_wake: Arc::new(Mutex::new(Default::default())),
                 wake,
                 iterations: 0,
                 last_tick: Instant::now(),
+                rung: None,
             },
             writer,
         ))
@@ -1796,13 +1501,9 @@ impl PageHook {
 }
 
 impl PageHook {
-    /// Scan the display page too, before the tree: a raise it makes after an ack is folded
-    /// into the tree in the same iteration.
-    pub fn with_display(mut self, fe: Arc<crate::display::fe_page::FePage>) -> Self {
-        if !fe.exact_readonly() {
-            self.page.others_polled.store(true, Ordering::Relaxed);
-        }
-        self.fe = Some(fe);
+    /// The display runs: measure its raises to the reactor's wake-up.
+    pub fn with_display(mut self) -> Self {
+        self.display = true;
         self
     }
 
@@ -1815,34 +1516,6 @@ impl PageHook {
         self.page.others_polled.store(true, Ordering::Relaxed);
         self.inv = Some((page, driver));
         self
-    }
-
-    /// Run the display kicks written to the window channels' USERD pages (`driver`).
-    pub fn with_kicks(
-        mut self,
-        page: Arc<crate::display::chan_page::ChanPage>,
-        driver: Arc<crate::display::chan_page::Driver>,
-    ) -> Self {
-        self.page.others_polled.store(true, Ordering::Relaxed);
-        self.kicks = Some((page, driver));
-        self
-    }
-
-    /// Block up to `ms` while no store of the guest is expected and `paced` holds: the
-    /// display clock takes the kicks then.
-    pub fn with_relaxed_wait(mut self, ms: i32, paced: Box<dyn Fn() -> bool + Send>) -> Self {
-        self.relaxed = Some((ms, paced));
-        self
-    }
-
-    /// Whether the guest may be about to store what must be seen within a millisecond: the
-    /// ack or re-enable of a pending vector, a trigger or doorbell in a page, an enable in a
-    /// display page whose stores do not trap.
-    fn expects_a_store(&self) -> bool {
-        self.inv.is_some()
-            || self.um.is_some()
-            || self.page.lock().model.leaf.iter().any(|&l| l != 0)
-            || self.fe.as_ref().is_some_and(|f| f.expects_a_store())
     }
 
     /// Own the usermode page: publish its clock every iteration, scan the channels for
@@ -1861,31 +1534,21 @@ impl PageHook {
 
 impl crate::poll::Hook for PageHook {
     fn poll(&mut self, woken: bool) -> bool {
-        if woken && self.fe.is_some() {
+        if woken && self.display {
             if let Some(t) = crate::display::engine::ticker().take_raise_for_wake() {
                 let us = crate::display::engine::now_ns().saturating_sub(t) / 1000;
                 self.raise_wake.lock().unwrap_or_else(PoisonError::into_inner).add(us);
             }
         }
-        // An outstanding awaken marker keeps a hybrid reactor spinning, so the guest's
-        // CORE_RESET is seen within one iteration (display/fe_page.rs).
-        let mut work = self
-            .fe
-            .as_ref()
-            .is_some_and(|f| f.scan() | f.busy(Instant::now()));
-        work |= self.page.scan().work;
+        let mut work = self.page.scan().work;
         // The invalidate settles an owed BAR2 flush itself (its trigger is a flush point).
         if let Some((p, d)) = &self.inv {
             work |= crate::inv_page::poll(p, d.as_ref(), woken);
         }
         if let Some((p, d)) = &self.um {
-            work |= crate::um_page::poll(p, d.as_ref());
-        }
-        if let Some((p, d)) = &self.kicks {
-            // The driver locks the device before sampling any guest PUT. Relaxed, only for
-            // one that waits, so that a spinning reactor leaves the device to the vCPUs.
-            if self.relaxed.is_none() || p.waiting() {
-                work |= d();
+            if crate::um_page::poll(p, d.as_ref()) {
+                self.rung = Some(Instant::now());
+                work = true;
             }
         }
         self.iterations = self.iterations.wrapping_add(1);
@@ -1894,22 +1557,26 @@ impl crate::poll::Hook for PageHook {
             if now.saturating_duration_since(self.last_tick) >= Duration::from_millis(1) {
                 self.last_tick = now;
                 work |= self.page.tick(now);
-                if let Some((p, _)) = &self.kicks {
-                    p.watchdog(now);
-                }
-                if let Some(f) = &self.fe {
-                    work |= f.tick(now);
-                }
             }
         }
         work
     }
 
     fn max_block_ms(&self) -> i32 {
-        match &self.relaxed {
-            Some((ms, paced)) if paced() && !self.expects_a_store() => *ms,
-            _ => self.page.config.sleep_ms,
-        }
+        self.page.config.sleep_ms
+    }
+
+    fn short_blocks(&self) -> bool {
+        self.um.is_some()
+    }
+
+    fn short_block(&self) -> Option<Duration> {
+        let near = self.rung.is_some_and(|t| t.elapsed() < crate::um_page::STAY_NEAR);
+        near.then_some(crate::um_page::NEAR)
+    }
+
+    fn watched(&self) -> Option<(&AtomicU32, u32)> {
+        self.um.as_ref().map(|(p, _)| p.watched())
     }
 
     fn wake_fd(&self) -> Option<RawFd> {
@@ -1972,86 +1639,6 @@ mod tests {
 
     fn load(p: &IntrPage, reg: u64) -> u32 {
         p.tree.word(reg).load(Ordering::Acquire)
-    }
-
-    #[test]
-    fn local_irq_exports_one_whole_drain_and_orders_reset_generation() {
-        use vfio_user::local_irq::{Metadata, Prepared, QueueConsumer, QueueProducer, RecordKind};
-        let (page, shared, mut old_msi, _wake) = page(Config::default());
-        let hints = page.hint_masks();
-        let metadata = Metadata::fresh(0, BASE, 0x880704, hints, 1000, true).unwrap();
-        let producer = QueueProducer::create(&metadata).unwrap();
-        let prepared = Prepared {
-            metadata: metadata.clone(),
-            queue_fd: producer.queue_fd().unwrap(),
-            event_fd: producer.event_fd().unwrap(),
-        };
-        let mut consumer = QueueConsumer::map(&prepared).unwrap();
-        page.prepare_remote(producer.clone()).unwrap();
-        let old_generation = shared.producer_generation();
-        for vector in [4, 32, 224] {
-            shared.raise(vector);
-        }
-        page.scan();
-        assert_eq!(producer.published_tail(), 0, "PREPARE exports no cause");
-        page.commit_remote(metadata.token, metadata.epoch, 0).unwrap();
-        let records = consumer.drain_through(producer.published_tail()).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].kind, RecordKind::Fold([1 << 4, 1, 0, 0, 0, 0, 0, 1]));
-        let mut b = [0; 8];
-        assert!(std::io::Read::read(&mut old_msi, &mut b).is_err(), "backend MSI FD retired at PREPARE");
-
-        shared.raise(5);
-        page.remote_reset_commit().unwrap();
-        assert!(!shared.raise_in_generation(old_generation, 6));
-        shared.raise(7);
-        page.scan();
-        let records = consumer.drain_through(producer.published_tail()).unwrap();
-        assert_eq!(records.len(), 2);
-        assert!(matches!(records[0].kind, RecordKind::ResetCommit { new_epoch: 2, .. }));
-        assert_eq!(records[1].epoch, 2);
-        assert_eq!(records[1].seq, 1);
-        assert_eq!(records[1].kind, RecordKind::Fold([1 << 7, 0, 0, 0, 0, 0, 0, 0]));
-    }
-
-    #[test]
-    fn local_irq_full_queue_keeps_pending_cause_and_closes_session() {
-        use vfio_user::local_irq::{Metadata, QueueProducer, CAPACITY};
-        let (page, shared, _msi, _wake) = page(Config::default());
-        let metadata = Metadata::fresh(0, BASE, 0x880704, page.hint_masks(), 1000, false).unwrap();
-        let producer = QueueProducer::create(&metadata).unwrap();
-        page.prepare_remote(producer.clone()).unwrap();
-        page.commit_remote(metadata.token, metadata.epoch, 0).unwrap();
-        for _ in 0..CAPACITY {
-            shared.raise(4);
-            page.scan();
-        }
-        assert_eq!(producer.published_tail(), CAPACITY);
-        shared.raise(5);
-        page.scan();
-        assert!(producer.is_terminal());
-        assert_eq!(shared.take_pending(0) & (1 << 5), 1 << 5,
-            "reservation failure cannot consume the pending cause");
-    }
-
-    #[test]
-    fn local_irq_headless_gsp_stall_trigger_uses_owned_pending_fold() {
-        use vfio_user::local_irq::{Metadata, Prepared, QueueConsumer, QueueProducer, RecordKind};
-        let (page, shared, _msi, _wake) = page(Config::default());
-        let metadata = Metadata::fresh(0, BASE, 0x880704, page.hint_masks(), 10_000, false).unwrap();
-        let producer = QueueProducer::create(&metadata).unwrap();
-        let prepared = Prepared { metadata: metadata.clone(),
-            queue_fd: producer.queue_fd().unwrap(), event_fd: producer.event_fd().unwrap() };
-        let mut consumer = QueueConsumer::map(&prepared).unwrap();
-        page.prepare_remote(producer.clone()).unwrap();
-        page.commit_remote(metadata.token, metadata.epoch, 0).unwrap();
-        let mut boot_tree = crate::intr::IntrTree::new(BASE, PAGE).with_shared(shared);
-        boot_tree.trigger(3);
-        assert!(!boot_tree.take_msi(), "retired secondary tree cannot own MSI delivery");
-        page.scan();
-        let records = consumer.drain_through(producer.published_tail()).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].kind, RecordKind::Fold([1 << 3, 0, 0, 0, 0, 0, 0, 0]));
     }
 
     #[test]
@@ -2126,7 +1713,7 @@ mod tests {
         assert_eq!(count(&mut msi), 1);
         assert_eq!(load(&p, TOP), 1);
         assert_eq!(load(&p, LEAF_EN_SET), 0xFF);
-        assert_eq!(load(&p, TOP_EN_SET), 1 | TAG);
+        assert_eq!(load(&p, TOP_EN_SET), SUBTREES | TAG, "any store counts for every subtree");
         // The ack: NVBIT(4), as intrClearLeafVector_TU102 writes it.
         store(&p, LEAF, 0x10);
         assert!(p.dirty());
@@ -2252,13 +1839,53 @@ mod tests {
         store(&p, TOP_EN_SET, 1 << 1);
         p.scan();
         assert_eq!(count(&mut msi), 0, "unrelated subtree enable");
-        assert_eq!(p.stats.msi_edge_top_masked.load(Ordering::Relaxed), 2);
+        assert_eq!(p.stats.msi_edge_top_masked.load(Ordering::Relaxed), 1);
         store(&p, TOP_EN_SET, 1);
         assert!(p.scan().msi);
         assert_eq!(count(&mut msi), 1, "enabling the pending subtree");
         assert_eq!(p.stats.msi_edge.load(Ordering::Relaxed), 1);
-        assert_eq!(p.stats.msi_edge_top_masked.load(Ordering::Relaxed), 2);
-        assert!(!p.rearm(), "tagged-mode explicit re-arm behavior is unchanged");
+        assert_eq!(p.stats.msi_edge_top_masked.load(Ordering::Relaxed), 1);
+        assert!(p.rearm(), "the explicit MSI re-arm still sends while pending");
+        assert_eq!(count(&mut msi), 1);
+    }
+
+    /// Windows' lock cycle leaves the non-stall subtree alone: no second MSI for an engine's
+    /// vector still pending, but one for a vector it did mask. A guest that masks the
+    /// non-stall subtree gets one for both, also when only its last store is seen.
+    #[test]
+    fn a_lock_cycle_rearms_only_what_it_masked() {
+        let (p, shared, mut msi, _) = page(Config::default());
+        p.enable_vectors(&[4, 156, 192]);
+        store(&p, TOP_EN_SET, 1);
+        p.scan();
+        let cycle = |masked: u32, last: u32| {
+            store(&p, LEAF_EN_CLEAR + 8, 0x3);
+            store(&p, TOP_EN_CLEAR, masked);
+            p.scan();
+            store(&p, LEAF_EN_SET + 16, 1 << 28);
+            store(&p, TOP_EN_SET, last);
+            p.scan().msi
+        };
+        assert!(shared.raise(4));
+        assert!(p.scan().msi);
+        assert_eq!(count(&mut msi), 1);
+        assert!(!cycle(0x8, 0xFFFF_FFFE), "vector 4 was enabled all along");
+        assert_eq!(count(&mut msi), 0);
+        assert!(shared.raise(192));
+        assert!(p.scan().msi);
+        assert_eq!(count(&mut msi), 1);
+        assert!(cycle(0x8, 0xFFFF_FFFE), "vector 192 is in the subtree it masked");
+        assert_eq!(count(&mut msi), 1);
+        store(&p, LEAF + 24, 1);
+        p.scan();
+        assert!(cycle(0x1, 0xFFFF_FFFE), "the non-stall subtree masked, its set store lost");
+        assert_eq!(count(&mut msi), 1);
+        assert!(cycle(0x8, 0x9), "the set store names it");
+        assert_eq!(count(&mut msi), 1);
+        // The ack, and nothing is pending any more.
+        store(&p, LEAF, 0x10);
+        p.scan();
+        assert!(!cycle(0x8, 0x9));
         assert_eq!(count(&mut msi), 0);
     }
 
@@ -2548,14 +2175,6 @@ mod tests {
     /// without it and can be turned off; a dropped page falls back to the wake.
     #[test]
     fn direct_completion_orders_the_page_before_the_msi() {
-        assert_eq!(direct_requested(None, false), Ok(false));
-        assert_eq!(direct_requested(None, true), Ok(true), "on with the page");
-        assert_eq!(direct_requested(Some(""), true), Ok(true));
-        assert_eq!(direct_requested(Some("0"), true), Ok(false));
-        assert_eq!(direct_requested(Some("off"), true), Ok(false));
-        assert_eq!(direct_requested(Some("1"), true), Ok(true));
-        assert!(direct_requested(Some("1"), false).unwrap_err().contains("needs"));
-        assert!(direct_requested(Some("2"), true).is_err());
 
         let (p, shared, mut msi, mut wake) = page(Config::default());
         assert!(shared.attach_direct(&p));
@@ -2673,22 +2292,19 @@ mod tests {
         Tagged,
         /// The tree is mapped read-only; the acks trap.
         Exact,
-        /// The VMM owns the tree; the device exports folds (`CARAXES_LOCAL_IRQ=1`).
-        Local,
     }
 
     /// Four threads complete their raises directly while the reactor scans too: in every
     /// delivery mode the guest serves each raise once, none is lost and none comes twice.
     #[test]
     fn direct_completions_of_many_threads_are_served_once_each() {
-        for mode in [Delivery::Tagged, Delivery::Exact, Delivery::Local] {
+        for mode in [Delivery::Tagged, Delivery::Exact] {
             direct_completions_served_once(mode);
         }
     }
 
     fn direct_completions_served_once(mode: Delivery) {
         use std::os::fd::AsRawFd;
-        use vfio_user::local_irq::{Metadata, Prepared, QueueConsumer, QueueProducer, RecordKind};
         const ROUNDS: u64 = 500;
         // One vector per leaf: two acks of one tagged leaf before a scan are one store.
         const VECTORS: [u32; 4] = [4, 36, 76, 228];
@@ -2704,19 +2320,6 @@ mod tests {
             p.write(BASE + TOP_EN_SET, &SUBTREES.to_le_bytes());
         }
         assert!(shared.attach_direct(&p));
-        let mut consumer = (mode == Delivery::Local).then(|| {
-            let m = Metadata::fresh(0, BASE, 0x880704, p.hint_masks(), 10_000, true).unwrap();
-            let producer = QueueProducer::create(&m).unwrap();
-            let prepared = Prepared {
-                metadata: m.clone(),
-                queue_fd: producer.queue_fd().unwrap(),
-                event_fd: producer.event_fd().unwrap(),
-            };
-            let consumer = QueueConsumer::map(&prepared).unwrap();
-            p.prepare_remote(producer).unwrap();
-            p.commit_remote(m.token, m.epoch, 0).unwrap();
-            consumer
-        });
         assert_eq!(p.polled(), mode == Delivery::Tagged);
         let stop = AtomicBool::new(false);
         let served: [AtomicU64; 4] = Default::default();
@@ -2734,22 +2337,9 @@ mod tests {
                     p.scan();
                 }
             });
-            // The guest's interrupt handler, or the VMM that owns the tree.
+            // The guest's interrupt handler.
             s.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
-                    if let Some(c) = &mut consumer {
-                        let tail = c.published_tail().unwrap();
-                        for r in c.drain_through(tail).unwrap() {
-                            let RecordKind::Fold(leaf) = r.kind else { continue };
-                            for (v, n) in VECTORS.iter().zip(&served) {
-                                n.fetch_add(
-                                    u64::from(leaf[*v as usize / 32] >> (v % 32) & 1),
-                                    Ordering::SeqCst,
-                                );
-                            }
-                        }
-                        continue;
-                    }
                     let n = count(&mut msi);
                     if n == 0 {
                         std::thread::yield_now();
@@ -2798,70 +2388,24 @@ mod tests {
         assert_eq!(shared.direct_scans.load(Ordering::Relaxed), 4 * ROUNDS);
     }
 
-    /// The relaxed wait (`CARAXES_CLOCK_KICKS=1`): long only while the display clock paces
-    /// the flips, no vector waits for the guest's ack and the display page's stores trap;
-    /// without the switch it is the page's own millisecond.
+    /// With the doorbell in memory nothing wakes the reactor: it stays near for a while after
+    /// one, and after nothing else.
     #[test]
-    fn the_reactor_sleeps_longer_while_it_expects_no_store() {
-        use crate::display::fe_page::FePage;
+    fn a_reactor_with_the_doorbell_page_sleeps_briefly_after_a_doorbell() {
         use crate::poll::Hook;
-        let (p, shared, _msi, _wake) = page(Config::default());
-        let fe = FePage::create_with(&p, Box::new(|| {})).unwrap();
-        let paced = Arc::new(AtomicBool::new(true));
-        let hook = PageHook::new(p.clone()).unwrap().0;
-        assert_eq!(hook.max_block_ms(), 1, "the switch is off");
-        let on = paced.clone();
-        let hook = hook.with_relaxed_wait(10, Box::new(move || on.load(Ordering::Relaxed)));
-        assert_eq!(hook.max_block_ms(), 10);
-        paced.store(false, Ordering::Relaxed);
-        assert_eq!(hook.max_block_ms(), 1, "no active head, or immediate flips");
-        paced.store(true, Ordering::Relaxed);
-        // A pending vector: its ack is a store nobody signals.
-        shared.raise(4);
-        p.scan();
-        assert_eq!(hook.max_block_ms(), 1);
-        store(&p, LEAF, 0x10);
-        p.scan();
-        assert_eq!(hook.max_block_ms(), 10);
-        // A writable display page: the guest's vblank enable is a store too.
-        let hook = hook.with_display(fe.clone());
-        assert_eq!(hook.max_block_ms(), 1);
-        fe.stats.routed.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(hook.max_block_ms(), 10, "its stores trap");
-        fe.update(|i| i.awaken_win = 1);
-        assert_eq!(hook.max_block_ms(), 1, "a marker waits for its CORE_RESET");
-    }
-
-    /// The relaxed reactor calls the kick driver, which locks the device, only for a flip
-    /// that waits; without the switch at every iteration, as before.
-    #[test]
-    fn a_relaxed_reactor_leaves_the_device_lock_alone_without_a_flip() {
-        use crate::display::chan_page::{ChanPage, BASE as WINDOW};
-        use crate::poll::Hook;
+        use crate::um_page::{Layout, UmPage, NEAR, STAY_NEAR};
         let (p, _shared, _msi, _wake) = page(Config::default());
-        let kicks = ChanPage::create(&p).unwrap();
-        for relaxed in [false, true] {
-            let calls = Arc::new(AtomicU64::new(0));
-            let (c, k) = (calls.clone(), kicks.clone());
-            let mut hook = PageHook::new(p.clone()).unwrap().0.with_kicks(
-                kicks.clone(),
-                Arc::new(move || {
-                    c.fetch_add(1, Ordering::Relaxed);
-                    crate::display::chan_page::poll(&k, |_, put| Some(put))
-                }),
-            );
-            if relaxed {
-                hook = hook.with_relaxed_wait(10, Box::new(|| true));
-            }
-            assert!(!hook.poll(false));
-            assert!(!hook.poll(false));
-            assert_eq!(calls.load(Ordering::Relaxed), if relaxed { 0 } else { 2 });
-            let put = 0x40 + 0x40 * u32::from(relaxed);
-            kicks.write(WINDOW, &put.to_le_bytes());
-            assert!(hook.poll(false));
-            assert_eq!(kicks.read32(WINDOW + 4), put);
-            assert!(!hook.poll(false));
-        }
+        let hook = PageHook::new(p.clone()).unwrap().0;
+        assert!(!hook.short_blocks());
+        let layout = Layout::of(&crate::fixture::rtx2070().chip.data().registers).unwrap();
+        let um = UmPage::create(&p, layout, Instant::now()).unwrap();
+        let mut hook = hook.with_usermode(um, Arc::new(|_| 0));
+        assert!(hook.short_blocks());
+        assert_eq!(hook.short_block(), None);
+        hook.rung = Some(Instant::now());
+        assert_eq!(hook.short_block(), Some(NEAR));
+        hook.rung = Instant::now().checked_sub(STAY_NEAR);
+        assert_eq!(hook.short_block(), None);
     }
 
     /// The leaf enables are reported, not modelled: the guest's per-vector enable loop
@@ -2983,14 +2527,14 @@ mod tests {
         assert!(!p.dirty());
     }
 
-    /// Two TOP_EN_SET stores before one scan lose the first (the stall subtree stays
-    /// disabled); the watchdog brings the pending GSP vector back as a late MSI.
+    /// Two TOP_EN_SET stores before one scan: the word keeps the last, and any store counts
+    /// for every subtree, so the stall subtree is enabled. The watchdog sends the MSI of a
+    /// vector the guest left pending again.
     #[test]
-    fn watchdog_turns_a_lost_enable_into_a_late_interrupt() {
+    fn watchdog_resends_the_msi_of_a_vector_left_pending() {
         let cfg = Config {
             sleep_ms: 1,
             retrigger: Some(Duration::from_millis(10)),
-            ..Config::default()
         };
         let (p, shared, mut msi, _) = page(cfg);
         store(&p, LEAF_EN_SET + 24, 0x1);
@@ -3005,7 +2549,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(p.scan().msi, "the raise's own MSI");
         assert_eq!(count(&mut msi), 1);
-        assert_eq!(p.model().top_en & 0x8, 0, "the lost enable");
+        assert_eq!(p.model().top_en & 0x8, 0x8, "the first store counts too");
         // Suppose the guest dropped that MSI (lock busy): nothing acks.
         assert!(!p.tick(t0));
         assert!(!p.tick(t0 + Duration::from_millis(9)));
@@ -3025,42 +2569,11 @@ mod tests {
         let (q, _, _, _) = page(Config {
             sleep_ms: 1,
             retrigger: None,
-            ..Config::default()
         });
         store(&q, LEAF_EN_SET, 1);
         store(&q, LEAF_TRIGGER, 0);
         q.scan();
         assert!(!q.tick(t0) && !q.tick(t0 + Duration::from_secs(1)));
-    }
-
-    fn tagged_rearm() -> Config {
-        Config { tagged_rearm: true, ..Config::default() }
-    }
-
-    /// Off by default and then without effect; refused without the page.
-    #[test]
-    fn the_tagged_rearm_is_a_switch() {
-        assert_eq!(tagged_rearm_requested(None, false), Ok(false));
-        assert_eq!(tagged_rearm_requested(Some("1"), true), Ok(true));
-        assert!(tagged_rearm_requested(Some("1"), false).unwrap_err().contains(TAGGED_REARM_ENV));
-        assert!(tagged_rearm_requested(Some("yes"), true).is_err());
-        assert!(!requested(true).unwrap().tagged_rearm);
-
-        let (p, shared, mut msi, _) = page(Config::default());
-        assert!(!p.takes_rearm());
-        store(&p, LEAF_EN_SET, 0x10);
-        store(&p, TOP_EN_SET, 1);
-        p.scan();
-        assert!(shared.raise(4));
-        p.scan();
-        assert_eq!(count(&mut msi), 1);
-        assert!(!p.rearm());
-        assert_eq!(count(&mut msi), 0);
-        assert!(!p.summary().contains(TAGGED_REARM_ENV));
-
-        let (p, _, _, _) = page(tagged_rearm());
-        assert!(p.takes_rearm());
-        assert!(p.summary().contains(TAGGED_REARM_ENV));
     }
 
     /// A stall vector (GSP, 192) raised under the RM lock. The lock's holder cleared the
@@ -3070,7 +2583,7 @@ mod tests {
     /// handler sends the next one at once, without the watchdog.
     #[test]
     fn tagged_rearm_delivers_a_vector_raised_while_masked() {
-        let (p, shared, mut msi, _) = page(tagged_rearm());
+        let (p, shared, mut msi, _) = page(Config::default());
         store(&p, LEAF_EN_SET + 24, 1);
         store(&p, TOP_EN_SET, 0xFFFF_FFFE);
         p.scan();
@@ -3097,13 +2610,39 @@ mod tests {
         assert_eq!(p.stats.msi_edge_top_masked.load(Ordering::Relaxed), 0);
     }
 
+    /// nvidia-uvm's fault vector (64) comes once with nothing left to serve: the handler only
+    /// re-arms, and the vector stays pending. The next raise is a new fault, and the guest hears
+    /// of it at once; while an MSI is on its way a raise brings no second one.
+    #[test]
+    fn a_raise_after_an_unserviced_rearm_brings_its_own_msi() {
+        let (p, shared, mut msi, _) = page(Config::default());
+        store(&p, LEAF_EN_SET + 8, 1);
+        store(&p, TOP_EN_SET, 2);
+        p.scan();
+        assert!(shared.raise(64));
+        assert!(p.scan().msi);
+        assert!(shared.raise(64));
+        assert!(!p.scan().msi, "the first MSI is on its way");
+        assert!(p.rearm() && !p.rearm(), "one at once, then the retry");
+        count(&mut msi);
+        assert!(shared.raise(64));
+        assert!(p.scan().msi);
+        assert_eq!(count(&mut msi), 1);
+        // Masked at its leaf, it waits for the enable.
+        assert!(p.rearm() && !p.rearm());
+        store(&p, LEAF_EN_CLEAR + 8, 1);
+        p.scan();
+        assert!(shared.raise(64));
+        assert!(!p.scan().msi);
+    }
+
     /// Windows' lock (LEAF_EN_CLEAR(2) = 3, LEAF_EN_CLEAR(4) = 0xffffffff, TOP_EN_CLEAR = 8)
     /// masks the display vector (156) at its leaf only. While it is masked the re-arm sends
     /// nothing for it, and the watchdog's repeats are counted as such. An enabling store
     /// ends the mask, also one the page cannot show, by the release's TOP_EN_SET.
     #[test]
     fn tagged_rearm_respects_a_leaf_mask() {
-        let (p, shared, mut msi, _) = page(tagged_rearm());
+        let (p, shared, mut msi, _) = page(Config::default());
         store(&p, LEAF_EN_SET, 0x10);
         store(&p, LEAF_EN_SET + 16, 0x3000_0000);
         store(&p, TOP_EN_SET, 1);
@@ -3170,7 +2709,7 @@ mod tests {
     #[test]
     fn tagged_rearm_with_a_raise_between_ack_and_rearm() {
         for raise_seen_first in [true, false] {
-            let (p, shared, mut msi, _) = page(tagged_rearm());
+            let (p, shared, mut msi, _) = page(Config::default());
             store(&p, LEAF_EN_SET, 0x10);
             store(&p, TOP_EN_SET, 1);
             p.scan();
@@ -3196,11 +2735,12 @@ mod tests {
 
     /// Two vectors of one leaf acknowledged one by one between two scans: the word keeps
     /// the second ack, the first vector stays pending and later raises of it coalesce. The
-    /// re-arm brings the guest back for it at once; without, the watchdog does.
+    /// re-arm brings the guest back for it at once; if the guest does not re-arm, the watchdog
+    /// does.
     #[test]
     fn tagged_rearm_recovers_a_lost_ack() {
         for on in [true, false] {
-            let (p, shared, mut msi, _) = page(Config { tagged_rearm: on, ..Config::default() });
+            let (p, shared, mut msi, _) = page(Config::default());
             store(&p, LEAF_EN_SET, 0x30);
             store(&p, TOP_EN_SET, 1);
             p.scan();
@@ -3209,7 +2749,7 @@ mod tests {
             assert_eq!(count(&mut msi), 1);
             store(&p, LEAF, 0x10);
             store(&p, LEAF, 0x20);
-            assert_eq!(p.rearm(), on);
+            assert!(!on || p.rearm());
             p.scan();
             assert_eq!(count(&mut msi), u64::from(on));
             assert_eq!(load(&p, LEAF), 0x10 | TAG);
@@ -3234,7 +2774,7 @@ mod tests {
     /// none after the ack.
     #[test]
     fn tagged_rearm_before_the_ack() {
-        let (p, shared, mut msi, _) = page(tagged_rearm());
+        let (p, shared, mut msi, _) = page(Config::default());
         store(&p, LEAF_EN_SET, 0x10);
         store(&p, TOP_EN_SET, 1);
         p.scan();
@@ -3256,7 +2796,7 @@ mod tests {
     /// off to the watchdog's rate and nothing is withdrawn; the first ack ends the backoff.
     #[test]
     fn tagged_rearm_does_not_storm() {
-        let (p, shared, mut msi, _) = page(tagged_rearm());
+        let (p, shared, mut msi, _) = page(Config::default());
         p.set_hint_vectors(&[4]);
         store(&p, LEAF_EN_SET, 0x10);
         store(&p, TOP_EN_SET, 1);
@@ -3302,7 +2842,7 @@ mod tests {
     /// period then, and does not survive a reset. With MSI off nothing is sent.
     #[test]
     fn tagged_rearm_retry_ends_with_a_mask_or_a_reset() {
-        let (p, shared, mut msi, _) = page(tagged_rearm());
+        let (p, shared, mut msi, _) = page(Config::default());
         let raise_and_retry = || {
             store(&p, LEAF_EN_SET + 24, 1);
             store(&p, TOP_EN_SET, 0xFFFF_FFFE);
@@ -3357,7 +2897,7 @@ mod tests {
         // The first ack is in the snapshot; the second lands after it, before the
         // write-back. The write-back must not overwrite it.
         store(&p, LEAF, 0x10);
-        let s = p.scan_racing(&mut || store(&p, LEAF, 0x20));
+        let s = p.scan_racing(&mut || {}, &mut || store(&p, LEAF, 0x20));
         assert!(s.work);
         assert_eq!(p.stats.cas_retries.load(Ordering::Relaxed), 1);
         assert_eq!(load(&p, LEAF), 0x20, "the racing store is still there");
@@ -3367,6 +2907,29 @@ mod tests {
         assert_eq!(p.model().leaf[0], 0);
         assert_eq!(load(&p, LEAF), TAG);
         assert_eq!(p.stats.acks.load(Ordering::Relaxed), 2);
+    }
+
+    /// The driver's interrupt self test (`_osVerifyInterrupts`, os_sanity.c): acknowledge the
+    /// software vector, enable it, trigger it, then wait 5 s for a handler that finds it pending.
+    /// A snapshot with the trigger and without the acknowledge before it took the vector away.
+    #[test]
+    fn a_trigger_is_never_seen_before_the_ack_that_came_first() {
+        let (p, shared, mut msi, _) = page(Config::default());
+        assert!(shared.raise(5));
+        p.scan();
+        count(&mut msi);
+        store(&p, LEAF_EN_SET + 4, 1); // work for the scan, before the self test
+        p.scan_racing(
+            &mut || {
+                store(&p, LEAF, 0x10);
+                store(&p, LEAF_TRIGGER, 4);
+            },
+            &mut || {},
+        );
+        p.scan();
+        assert!(p.model().leaf[0] & 0x10 != 0, "the vector is gone, the guest waits for nothing");
+        assert_eq!(load(&p, LEAF) & 0x10, 0x10);
+        assert_eq!(count(&mut msi), 1);
     }
 
     #[test]

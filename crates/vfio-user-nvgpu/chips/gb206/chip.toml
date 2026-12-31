@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 #
 # GB206 (Blackwell, the chip of the RTX 5060 Ti). Tables for src/chip (decision D14,
-# docs/caraxes/versatility.md, docs/caraxes/blackwell-gb206.md). Loaded by
+# llm/design/vfio/versatility.md, llm/design/vfio/blackwell-gb206.md). Loaded by
 # src/chip/gb206.rs; selected with `--chip gb206` or the board `rtx5060ti`.
 #
-# Sources: the lab capture caraxes/reference/gb206/ (RTX 5060 Ti, driver 615.71.09,
+# Sources: the lab capture vfio/reference/gb206/ (RTX 5060 Ti, driver 615.71.09,
 # 2026-09-24) for what the host RM reported, and vendor/open-gpu-kernel-modules at
 # 610.57.04 (the guest driver) for everything else. Paths without a prefix are relative
 # to vendor/open-gpu-kernel-modules/src. No value here identifies the captured card
@@ -13,20 +13,12 @@
 # Labels are the provenance labels the answers carry in the trace (decision D9);
 # "synthesized" means chosen by the device, "unverified" means taken from a header
 # whose use by the GB206 HAL has not been confirmed by a guest trace yet (the N gate,
-# docs/caraxes/blackwell-gate.md, confirms or corrects it).
+# llm/design/vfio/blackwell-gate.md, confirms or corrects it).
 
 name = "gb206"
 # rm-tools/lab-rm-query.txt:6 GPU_GET_SHORT_NAME_STRING short="GB206-A" (the host's GSP
 # answer); the device uses the bare chip name as for TU106.
 short_name = "GB206"
-
-# The GSP-RM image the driver loads for this chip: gsp_ga10x.bin. GB20x below GB20B is the
-# chip family GB20X (nv_firmware_get_chip_family, nvidia/arch/nvalloc/common/inc/
-# nv-firmware-chip-family-select.h:33-75 of 615.71.09), and GA10X, AD10X, GH100, GB10X and
-# GB20X load gsp_ga10x (nv_firmware_for_chip_family, nv-firmware.h:86-130 beside it). The
-# controls the image exports are gsp/ga10x-controls-615.71.09.tsv, one table for every chip
-# the image serves (src/chipctl.rs `GspControls`).
-gsp_image = "ga10x"
 
 # rm-tools/lab-rm-query.txt:3 MC_GET_ARCH_INFO: architecture 0x1B0 (GB20x),
 # implementation 0x6, revision 0xA1, chip_id 0x1B6; composed as for TU106
@@ -93,6 +85,7 @@ access_counter_info = 0x00B8_311C
 usermode_time_0 = 0x00BB_0080
 usermode_time_1 = 0x00BB_0084
 usermode_doorbell = 0x00BB_0090
+bar1_usermode_doorbell_pa = 0x30090 # gb202/dev_vm.h:27; nv_gpu_ops.c:5719-5733 maps Hopper usermode through BAR1.
 # L2 cache operations. From GH100 on they are token registers in the XAL aperture: the CPU
 # reads NV_XAL_EP_ZB_UFLUSH_L2_FLUSH_DIRTY to start one and polls _COMPLETED until its
 # token is reached and STATUS is idle (nvidia/src/kernel/gpu/mem_sys/arch/hopper/
@@ -108,12 +101,12 @@ fb_flush = 0x0010_F800
 l2_ops_local = [0x0010_F804, 0x0010_F808, 0x0010_F80C]
 
 # engineCaps: the NV2080_ENGINE_TYPE list of the host's GET_ENGINES_V2
-# (caraxes/reference/gb206/rm-tools/fifo-host-query.txt:4). TU106 also lists HOST
+# (vfio/reference/gb206/rm-tools/fifo-host-query.txt:4). TU106 also lists HOST
 # (0x27); the GB206 host list does not.
 [engine_caps]
 types = ["GR0", "COPY0", "COPY4", "COPY7", "NVDEC0", "NVENC0", "SW", "SEC2", "NVJPEG0", "OFA0"]
 summary = "GR0, CE0/4/7, NVDEC0, NVENC0, SW, SEC2, NVJPG0, OFA0"
-source = "host (GB206 GET_ENGINES_V2, caraxes/reference/gb206/rm-tools/fifo-host-query.txt:4)"
+source = "host (GB206 GET_ENGINES_V2, vfio/reference/gb206/rm-tools/fifo-host-query.txt:4)"
 
 # INTERNAL_GPU_GET_CHIP_INFO regBases per gpuGetRegBaseOffset_GB100
 # (kern_gpu_gb100.c:1804-1822): TIMER = NV_PTIMER0_PRI_BASE 0x9000
@@ -161,6 +154,7 @@ fault_method_buffer_size = { value = 0x8000, label = "synthesized (32 KiB fault 
 mmu_format = "gmmu-v3-57bit"
 fault_buffer_entries = 256
 fault_entry_size = 32
+access_counter_buffers = 1 # g_uvm_nvoc.c:169-179; GB206 has one enabled buffer.
 label = "synthesized (256-entry fault buffers, as TU106)"
 
 # kceSetDecompCeCap is the no-op d44104 for GB206; only GB100/GB102/GB10B/GB110/GB112
@@ -171,13 +165,13 @@ decomp_label = "synthesized (no decompression LCE on GB206, g_kernel_ce_nvoc.c:3
 
 [gr]
 per_subctx_header = { value = true, label = "synthesized (bPerSubcontextContextHeaderSupported TRUE for GB206, g_kernel_graphics_nvoc.c:306-311)" }
-# GeForce: no MIG (gpu-0000_01_00.0/nvidia-smi-q.txt:22-24, MIG Mode N/A).
+# GeForce: no MIG (nvidia-smi -q, MIG Mode N/A).
 mig = false
-smc_label = "host (MIG N/A on the GB206 GeForce, caraxes/reference/gb206/gpu-0000_01_00.0/nvidia-smi-q.txt:22-24)"
+smc_label = "host (MIG N/A on the GB206 GeForce, nvidia-smi -q)"
 # INTERNAL_STATIC_KGR_GET_INFO without a host GR (kgr.rs; before 2026-09-24 hard-coded in
 # chip/physical.rs): MAX_SUBCONTEXT_COUNT 64 (the host's FIFO_GET_INFO,
 # rm-tools/fifo-host-query.txt:22), LITTER_NUM_GPCS 3 and LITTER_NUM_TPC_PER_GPC 6
-# (host-facts.txt:28-32), SM_PER_TPC 2 and SM_VERSION 0x0C00 (compute capability 12.0,
+# (host-facts), SM_PER_TPC 2 and SM_VERSION 0x0C00 (compute capability 12.0,
 # gpu-0000_01_00.0/nvidia-smi-query-gpu.txt:67); the rest 0. Without it pGrInfo stays NULL
 # and the first channel group fails `numMax != 0` (kernel_channel_group_api.c:914; N gate
 # row b7). The value was 0x1200 before 2026-09-24, which decodes as SM 18.0: 12.0 is
@@ -197,12 +191,12 @@ compute = 0xCEC0
 # The class database of the kernel RM for this chip (src/classes.rs), from the open kernel
 # modules alone: the union of the generic list and the GB206 no-engine and engine lists of
 # src/nvidia/generated/g_gpu_class_list.c of 615.71.09 (128 classes), generated by
-# caraxes/tools/gsp-classlist.py (`--chip GB206`; `--check` compares this file). 615.71.09
+# vfio/tools/gsp-classlist.py (`--chip GB206`; `--check` compares this file). 615.71.09
 # is the capture's driver; the lists of the 610.57.04 guest lack only 0x90D0 and 0xD0CD. A
 # GSP_RM_ALLOC of a class outside the table is refused as on TU106 (chips/tu106/chip.toml).
 #
 # The card's own class list (the lab capture's GPU_GET_CLASSLIST, 122 classes,
-# caraxes/reference/gb206/rm-tools/lab-rm-query.txt:7-130) is a subset of it. Six classes
+# vfio/reference/gb206/rm-tools/lab-rm-query.txt:7-130) is a subset of it. Six classes
 # are only in the union (`--capture` prints them), by rules of the open source (paths of
 # 615.71.09 under src/nvidia/src/kernel/gpu):
 #   0x00F2 IO_VASPACE_A, 0x00FC FABRIC_VASPACE_A, 0x506F NV50_CHANNEL_GPFIFO and 0xB0CC
@@ -215,7 +209,7 @@ compute = 0xCEC0
 # The RTX 2070's list (96 of the 101 classes of chips/tu106/chip.toml) lacks the same five;
 # TU106 has no FABRIC_VASPACE_A.
 #
-# The table carries the union, not the card's list (docs/vfio/versatility.md, "The class
+# The table carries the union, not the card's list (llm/design/vfio/versatility.md, "The class
 # database"): the union is derived the same way for every chip and the tool checks it; the
 # card's list is the host kernel RM's view of one board at run time, and a stock guest
 # kernel applies that view itself before an allocation reaches the device.
@@ -354,7 +348,7 @@ ids = [
 
 # The feature families of category E (chips/tu106/chip.toml, src/chipctl.rs). The GB206
 # GeForce has no NVLink, fabric, C2C or MIG and is no vGPU host
-# (caraxes/reference/gb206/gpu-0000_01_00.0/nvidia-smi-q.txt:22-24 "MIG Mode N/A",
+# (nvidia-smi -q "MIG Mode N/A",
 # :62-63 "Virtualization Mode None", :274 "Global Fabric Manager State N/A"), and the
 # device presents it without Confidential Computing, SPDM, CCU or a G-SYNC board. HSHUB is
 # absent with NVLink and C2C; revisit if a GB206 capture answers an HSHUB control.
@@ -363,8 +357,8 @@ ids = [
 # what Blackwell brings. Present: HDMI FRL and DP 2.x (the GB20x display), the later
 # display features (NVC370 SET_SOR_FLUSH_MODE is "NV Display 5.0+ (GB20X+ and T264+)", 615
 # ctrl/ctrlc370/ctrlc370or.h:36-73; shared generic packets from the C8 HAL on), the
-# Ampere-and-later features, row remapping (caraxes/reference/gb206/gpu-0000_01_00.0/
-# nvidia-smi-q.txt:181-183, "Remapped Rows" with counters) and the Blackwell features (DRAM
+# Ampere-and-later features, row remapping (vfio/reference/gb206/gpu-0000_01_00.0/
+# nvidia-smi -q, "Remapped Rows" with counters) and the Blackwell features (DRAM
 # encryption is reported, :148-150 "Disabled", GSP-lite CMC, HES on GB20x per 615
 # src/nvidia/generated/g_kern_hwpm_nvoc.c:244-253, MMU GCC debug). Absent: ECC (:151-153
 # "ECC Mode N/A"), the GA100-GA107 relaxed-ordering HAL, the Hopper/Grace platform (C2C,

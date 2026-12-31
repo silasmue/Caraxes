@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! The controls `nvidia-smi` and `nvidia-smi -q` make the guest kernel send to GSP
-//! (docs/caraxes/phase5-rpcs.md §2, docs/caraxes/nvml.md). Decision D9: telemetry is
+//! (llm/history/phase5-rpcs-610.md §2, llm/design/vfio/nvml.md). Decision D9: telemetry is
 //! forwarded to the host card where the control is public and the layout is the same
 //! on both sides (temperatures, power, clocks, pstate, utilization, fan, ECC, PCIe
 //! link, throttle reasons, encoder/decoder samples); what has no public source is
@@ -46,7 +46,7 @@ pub use crate::ver::common::{
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1F;
 const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1A;
 
-/// What the device owns about itself (docs/caraxes/identity-profile.md, decision D6).
+/// What the device owns about itself (llm/design/vfio/identity-profile.md, decision D6).
 #[derive(Clone, Debug)]
 pub struct Profile {
     /// Guest-visible framebuffer (the profile's `fb_length`).
@@ -165,9 +165,8 @@ fn forward(
     }
 }
 
-/// The params sizes of the controls whose id alone has no public layout: what the host's
-/// GSP-RM takes. The guest list's size is that of its driver; the firmware of the running host
-/// can have another ([`LEGACY_SIZES_620`]) and says so itself.
+/// Recorded request sizes for controls without public layouts. The host and guest
+/// can run different drivers, so accept all observed sizes for the id.
 fn opaque_sizes(cmd: u32) -> impl Iterator<Item = usize> {
     LEGACY
         .iter()
@@ -486,7 +485,7 @@ pub(crate) fn answer_with_diagnostics(
 
 /// FNV-1a over `b`: the request and reply fingerprints of a GSS-legacy forward in the
 /// trace, used to compare sampled legacy requests and answers across calls, processes
-/// and load (docs/vfio/gsp-transport-classes.md §12 question 1).
+/// and load (llm/design/vfio/gsp-transport-classes.md §12 question 1).
 pub fn fnv64(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
         (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -497,86 +496,13 @@ fn legacy_hashes(req: &[u8], reply: &[u8]) -> String {
     format!("; req {:016x} reply {:016x}", fnv64(req), fnv64(reply))
 }
 
-/// `RMCTRL_FLAGS_NON_PRIVILEGED` and `RMCTRL_FLAGS_CACHEABLE` (control.h:205, :257 in both
-/// 610.57.04 and 615.71.09).
-pub const RMCTRL_FLAGS_NON_PRIVILEGED: u32 = 0x0000_0008;
-pub const RMCTRL_FLAGS_CACHEABLE: u32 = 0x0000_0400;
-
-/// Experimental GSS-legacy cache candidates from trace fingerprints (`fnv64`) of the
-/// 610 guest on the 615.71.09 host
-/// (caraxes/runs/rpc-path-2026-09-25/cache-before-610, legacy-forwards.txt): one request
-/// and one answer, NV_OK, over 20 `nvidia-smi -q` before and after a CUDA gate, a
-/// 20-sample dmon and the NVML gate, from nvidia-smi, NVML and libcuda alike. This
-/// sampling does not establish input independence for future requests or other guest
-/// versions: the guest cache uses GPU and command only, bypassing later RPCs. The
-/// option remains off by default. Only table-sized replies (at least 64 bytes). Excluded,
-/// though identical there: the small replies (perf 0x14, 0x60, 0x6e, 0x80, 0x84, clk
-/// 0x01, 0x09, gpu 0x62; 1 to 52 bytes), which could be a live value that only held
-/// still at the states sampled. Never: the commands whose answer changed (clk 0x04,
-/// 0x64, thermal 0x2f, 0x46, perf 0x26, 0x81, 0x97, 0xa8: telemetry or input-keyed) and
-/// every failing one (the guest caches only NV_OK).
-/// GPU 0x59 (0x20808159) is also excluded: the C144 Windows archive has 14 successful
-/// calls with 14 distinct request and reply fingerprints. Their semantic significance
-/// is unknown, so serving the first answer to every request is not established safe.
-pub const LEGACY_CACHEABLE: &[u32] = &[
-    0x2080_852A, // thermal 0x2a, 1784
-    0x2080_852C, // thermal 0x2c, 1440
-    0x2080_852E, // thermal 0x2e, 1432 (output only)
-    0x2080_8542, // thermal 0x42, 504
-    0x2080_9019, // clk 0x19, 12336
-    0x2080_A079, // perf 0x79, 83972 (25 ms per host call)
-    0x2080_A0A4, // perf 0xa4, 67396
-    0x2080_A0A7, // perf 0xa7, 17676
-    0x2080_A612, // pmgr 0x12, 54352
-];
-
-/// The experimental switch that turns the CACHEABLE reply flag on
-/// (`CARAXES_LEGACY_CACHEABLE=1`); off by default, where every GSS-legacy reply carries
-/// rmctrlFlags 0 as before. Disabling it does not invalidate an existing guest cache;
-/// qualification and rollback require a fresh guest boot.
-pub const LEGACY_CACHEABLE_ENV: &str = "CARAXES_LEGACY_CACHEABLE";
-
-/// Whether the CACHEABLE reply flag is switched on (`CARAXES_LEGACY_CACHEABLE=1`; off by
-/// default).
-pub fn legacy_cacheable_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var(LEGACY_CACHEABLE_ENV).is_ok_and(|v| v.trim() == "1"))
-}
-
-/// The `rmctrlFlags` of the reply to GSS-legacy control `cmd` answered with `status`.
-///
-/// The guest kernel caches a GSS-legacy answer when the reply's flags are cacheable and
-/// not by input, the access right is 0 and the control succeeded
-/// (`rpcRmApiControl_GSP`, src/nvidia/src/kernel/vgpu/rpc.c:10894-10905 of 615.71.09,
-/// :10898-10909 of 610.57.04), keyed by GPU and command only, without the request
-/// (`_rmapiControlCacheSet`, rmapi_cache.c:481-535; get :407-472, the same file in both
-/// versions). A later call, whatever its input, then gets the first answer
-/// (rpc.c:10762-10775 of 615), after `rmControlValidateClientPrivilegeAccess`
-/// (rmapi/control.c:678-716) checks the stored flags: without NON_PRIVILEGED a user
-/// process would fail the check and the cache would never serve it. So: CACHEABLE |
-/// NON_PRIVILEGED (the `_LEGACY_NON_PRIVILEGED` categories, ctrl2080base.h) for the
-/// measured candidates on NV_OK when the experimental switch is on, 0 otherwise (the
-/// value the device sent before).
-pub fn legacy_reply_flags(cmd: u32, status: u32) -> u32 {
-    legacy_reply_flags_with(cmd, status, legacy_cacheable_enabled())
-}
-
-/// [`legacy_reply_flags`] with the switch given.
-pub fn legacy_reply_flags_with(cmd: u32, status: u32, enabled: bool) -> u32 {
-    if status == NV_OK && enabled && LEGACY_CACHEABLE.contains(&cmd) {
-        RMCTRL_FLAGS_CACHEABLE | RMCTRL_FLAGS_NON_PRIVILEGED
-    } else {
-        0
-    }
-}
-
 /// A GSS legacy control whose params size depends on the host driver (`hl.legacy`).
 /// No open header of either version defines these layouts (matrix/catalog-610.57.04.md:384,
 /// :419), so a guest buffer of another size cannot be translated field by field: it is
 /// answered NOT_SUPPORTED and not sent (the host would refuse it with 0x1f, as the 610
-/// host did for the 615 guest: caraxes/runs/transport-615-2026-09-24/boot/
+/// host did for the 615 guest: the transport-615 experiment
 /// device-events.txt:735, :1151). What the guest loses is that reading (nvidia-smi shows
-/// N/A: power draw for pmgr 0x18); docs/caraxes/cutover-615.md (d).
+/// N/A: power draw for pmgr 0x18); llm/history/cutover-615-2026-09-24.md (d).
 fn host_sized_legacy(host: &mut Host<'_>, hl: &HostLayouts, cmd: u32, params: &[u8]) -> Answer {
     let n = params.len();
     match hl.legacy_size(cmd) {
@@ -846,38 +772,6 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    /// The reply flags the guest kernel caches by (rpc.c:10899-10905 of 615): CACHEABLE |
-    /// NON_PRIVILEGED only for the measured GSS-legacy candidates and only on NV_OK; every
-    /// entry is a GSS-legacy command of the forwarded list with a table-sized reply, and
-    /// never a command whose answer was seen to change.
-    #[test]
-    fn cacheable_reply_flags_only_for_measured_candidates() {
-        assert_eq!(legacy_reply_flags_with(0x2080_A079, NV_OK, true), 0x408);
-        assert_eq!(legacy_reply_flags_with(0x2080_A079, NV_OK, false), 0, "off by default");
-        assert_eq!(legacy_reply_flags_with(0x2080_A079, NV_ERR_NOT_SUPPORTED, true), 0);
-        for telemetry in [0x2080_9004, 0x2080_9064, 0x2080_852F, 0x2080_8546, 0x2080_A081, 0x2080_A097, 0x2080_A0A8, 0x2080_A026] {
-            assert_eq!(legacy_reply_flags_with(telemetry, NV_OK, true), 0, "{telemetry:#x}");
-        }
-        for &c in LEGACY_CACHEABLE {
-            assert_ne!(c & v::CMD_GSS_LEGACY_BIT, 0, "{c:#x} is GSS legacy (IsGssLegacyCall)");
-            let (_, size, _) = LEGACY.iter().find(|(l, _, _)| *l == c).expect("forwarded");
-            assert!(*size >= 64, "{c:#x}: a table, not a value");
-        }
-        // Not by input (rpc.c:10902 refuses those), no access right, no privilege check
-        // that a user process would fail (rmapi/control.c:678-716).
-        let f = RMCTRL_FLAGS_CACHEABLE | RMCTRL_FLAGS_NON_PRIVILEGED;
-        assert_eq!(f & 0x0002_0000, 0);
-        assert_eq!(fnv64(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv64(b"a"), 0xaf63_dc4c_8601_ec8c);
-    }
-
-    /// C144 Windows observed varying request and reply fingerprints for GPU 0x59.
-    /// Keep normal forwarding, but never promise input-independent guest caching.
-    #[test]
-    fn gpu_8159_is_forwarded_without_guest_cache_flags() {
-        assert!(LEGACY.iter().any(|(cmd, _, _)| *cmd == 0x2080_8159));
-        assert_eq!(legacy_reply_flags_with(0x2080_8159, NV_OK, true), 0);
-    }
     use crate::ver::common::NV01_DEVICE_0;
 
     fn chip() -> &'static ChipData {
@@ -888,8 +782,7 @@ mod tests {
         std::mem::size_of::<T>()
     }
 
-    /// Fingerprints are trace-only: successful forwarding and cache flags are identical
-    /// without them, while failed forwards retain their complete diagnostic note.
+    /// Fingerprints are trace-only: successful forwarding is identical without them, while failed forwards retain their complete diagnostic note.
     #[test]
     fn legacy_diagnostics_preserve_forwarding_and_failures() {
         struct LegacyHost {
@@ -928,12 +821,6 @@ mod tests {
                     (&off.params, off.status, off.label)
                 );
                 assert_eq!(off.params[0], 0x55, "the host still ran");
-                for cache in [true, false] {
-                    assert_eq!(
-                        legacy_reply_flags_with(cmd, on.status, cache),
-                        legacy_reply_flags_with(cmd, off.status, cache)
-                    );
-                }
                 if status == NV_OK {
                     assert_eq!(
                         on.note,

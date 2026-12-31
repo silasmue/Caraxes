@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn every_vm_is_named_apart_in_both_layouts() {
         assert_eq!(
-            name_from_socket("/mnt/vmstore/leandro/vm/desktop2/nvrm.sock"),
+            name_from_socket("/var/lib/leandro/vm/desktop2/nvrm.sock"),
             "desktop2/nvrm"
         );
         let (a, b) = (

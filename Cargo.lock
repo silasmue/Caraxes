@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "dp-sink"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "either"
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "nvrm-abi"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "libc",
  "nvrm-sys",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "nvrm-client"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "libc",
  "nvrm-abi",
@@ -447,11 +447,11 @@ dependencies = [
 
 [[package]]
 name = "nvrm-sys"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "nvrm-trace"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "libc",
  "nvrm-abi",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "nvrm-wire"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "libc",
 ]
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "vfio-user-nvgpu"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "dp-sink",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "vhost-user-nvrm"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "bindgen",

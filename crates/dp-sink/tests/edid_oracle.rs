@@ -158,7 +158,7 @@ fn independent_parser_rederives_the_first_monitor() {
             h_pos: true,
             v_pos: false,
             size_mm: (527, 296),
-            name: "Caraxes DP".into(),
+            name: "Leandro DP".into(),
             range: (56, 61, 30, 70, 150),
             standard: vec![
                 (1280, 720, 60),
@@ -249,7 +249,7 @@ fn edid_decode_accepts_the_first_monitor() {
         "DTD 1:  1920x1080   59.933878 Hz  16:9     66.587 kHz    138.500000 MHz",
         "Hfront   48 Hsync  32 Hback   80 Hpol P",
         "Vfront    3 Vsync   5 Vback   23 Vpol N",
-        "Display Product Name: 'Caraxes DP'",
+        "Display Product Name: 'Leandro DP'",
         "56-61 Hz V, 30-70 kHz H, max dotclock 150 MHz",
     ] {
         assert!(out.contains(needle), "missing {needle:?} in\n{out}");

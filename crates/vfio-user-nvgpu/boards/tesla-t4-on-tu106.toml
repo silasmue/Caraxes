@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
 # A Tesla T4 (TU104, the data-centre Turing board, class 03 02, no display outputs) over
-# the TU106 of the house, for the Windows guest (caraxes/runs/win11-2026-09-25/README.md):
+# the TU106 of the house, for the Windows guest (llm/runs/win11-2026-09-25/README.md):
 # the data-centre driver binds 10de:1eb8 with subsystem 10de:12a2 and runs the card in TCC
 # mode, without the WDDM display path the GeForce driver insists on. Costume: the chip
 # (chips/tu104), the PCI ids and the name. Truth: the RTX 2070 board's config layout
@@ -11,8 +11,8 @@
 name = "Tesla T4"
 chip = "tu104"
 host_chip = "tu106"
-config = "caraxes/runs/win11-2026-09-25/config-space-3d.txt"
-rom = "caraxes/reference/rtx2070/rom.bin"
+config = "vfio/reference/rtx2070/config-space-3d.txt"
+rom = "vfio/reference/rtx2070/rom.bin"
 vbios_version = "90.06.3D.00.76"
 
 bars = [

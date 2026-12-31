@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Messages GSP-RM sends unasked: RPC events and the GMCAPI requests of the GSP-to-CPU
-//! direction (docs/caraxes/gsp-plan/events.md). The boot model sends them on the status
+//! direction (llm/design/vfio/gsp-plan/events.md). The boot model sends them on the status
 //! queue ([`crate::msgq::QueueState::send`] for an event,
 //! [`crate::msgq::QueueState::send_gmcapi_request`] for a GMCAPI request) and raises
 //! GSP IRQSTAT.SWGEN0 as `kgspService_TU102` expects for any message the GSP posts.
@@ -14,7 +14,7 @@
 //! | POST_EVENT 0x1003 | yes | the display model's hotplug (boot.rs `post_display_command`); the 615 operational-event import's callback event after the device wrote a GOE record into its buffer ([`post_event`], gspmem.rs `GspMemory::produce`) |
 //! | RC_TRIGGERED 0x1004, OS_ERROR_LOG 0x1006 | yes | the host RM's error write into the error notifier of a guest channel that runs on a host mirror: the notifier is the guest's own page (the mirror's `hObjectError`, mirror.rs), so only this device's channels can write it; one RC per channel until the guest frees it ([`ChannelWatch`]) |
 //! | GSP_RESUME_DONE (GMCAPI 0x10005) | yes | the device's own resume (boot.rs, B5) |
-//! | Operational event records (615) | yes | a GOE record per RC the device raises (engine error, translation fault for Xid 31) into the import's registered guest buffer, then POST_EVENT; `CARAXES_GOE_SELFTEST=<s>` adds a SIMULATED debug record every `s` seconds for the guest probe |
+//! | Operational event records (615) | yes | a GOE record per RC the device raises (engine error, translation fault for Xid 31) into the import's registered guest buffer, then POST_EVENT |
 //! | MMU_FAULT_QUEUED (GMCAPI 0x40001) | no | a packet in UVM's shadow buffer needs a fault of a UVM-owned channel; per source: the software executor raises no faults (channel.rs); the per-VM mirror faults are of channels UVM does not own (UVM's own channels carry GP100_UVM_SW and stay in software, mirror.rs `eligible`), so they are RCs (Xid 31, R1) with the host's fault record read back from the own mirror channel (`Mirror::mmu_fault_info`) into GET_MMU_FAULT_INFO; the host's fault buffer is host-global and stays out (events.md R3) |
 //! | SEMAPHORE_SCHEDULE_CALLBACK 0x100b | no | needs GF100_DISP_SW (0x9072) methods executed at the display's vblank; the executor does not decode them (events.md R7) |
 //! | TIMED_SEMAPHORE_RELEASE 0x1018 | no | needs GF100_TIMED_SEMAPHORE_SW (0x9074) methods executed against a device timer (R8) |
@@ -91,15 +91,42 @@ fn put32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_le_bytes());
 }
 
+/// `ROBUST_CHANNEL_ERROR_RECOVERY_LEVEL_FATAL` (sdk nverror.h:310).
+pub const RC_LEVEL_FATAL: u32 = 2;
+
+/// The access an MMU-fault RC is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RcFault {
+    pub addr: u64,
+    /// `faultType`, as `NV906F_CTRL_GET_MMU_FAULT_INFO` numbers it.
+    pub kind: u32,
+}
+
 /// An RC of a PF channel (gfid 0) with no journal: what `_kgspRpcRCTriggered`
 /// (kernel_gsp.c:717-840; 610: :585-716) needs to find the channel, write its error
-/// notifier (615) and wake its clients.
-pub fn rc_triggered(layout: RcLayout, nv2080_engine_type: u32, chid: u32, except_type: u32) -> Vec<u8> {
+/// notifier (615) and wake its clients. `bCallbackNeeded` is for a kernel whose OS layer
+/// registered an RC callback (`osRCCallback_v2`, kernel_rc_callback.c:368): Windows tells
+/// the application of a lost channel there and nowhere else, and takes the fault's address
+/// from this message. Linux and nova do not read the field.
+pub fn rc_triggered(
+    layout: RcLayout,
+    nv2080_engine_type: u32,
+    chid: u32,
+    except_type: u32,
+    fault: Option<RcFault>,
+) -> Vec<u8> {
     let mut b = vec![0u8; layout.size];
     put32(&mut b, RC_ENGINE_TYPE, nv2080_engine_type);
     put32(&mut b, RC_CHID, chid);
+    put32(&mut b, RC_EXCEPT_LEVEL, RC_LEVEL_FATAL);
     put32(&mut b, RC_EXCEPT_TYPE, except_type);
     put32(&mut b, RC_SCOPE, RC_SCOPE_CHANNEL);
+    if let Some(f) = fault {
+        put32(&mut b, RC_MMU_FAULT_ADDR_LO, f.addr as u32);
+        put32(&mut b, RC_MMU_FAULT_ADDR_HI, (f.addr >> 32) as u32);
+        put32(&mut b, RC_MMU_FAULT_TYPE, f.kind);
+    }
+    b[RC_CALLBACK_NEEDED] = 1;
     if let Some(o) = layout.channel_info_type {
         put32(&mut b, o, RC_CHANNEL_INFO_TYPE_CHANNEL_INFO);
     }
@@ -210,6 +237,66 @@ pub fn post_event(h_client: u32, h_event: u32) -> Vec<u8> {
     b
 }
 
+/// [`post_event`] for subdevice notifier `index`, with the event's data for every listener on
+/// the notifier's list (`bNotifyList` 1: kernel_gsp.c:709-718 of 620.85.02 hands `eventData` to
+/// `gpuNotifySubDeviceEvent`; `h_event` only names the list).
+pub fn post_notifier(h_client: u32, h_event: u32, index: u32, data: &[u8]) -> Vec<u8> {
+    let mut b = post_event(h_client, h_event);
+    put32(&mut b, 8, index);
+    put32(&mut b, 24, data.len() as u32);
+    b[28] = 1;
+    b.truncate(29);
+    b.extend_from_slice(data);
+    b.resize(b.len().next_multiple_of(4).max(32), 0);
+    b
+}
+
+/// [`post_event`] for notifier `index` of an object that is no subdevice (`bNotifyList` 1:
+/// `osEventNotificationWithInfo` wakes every event on it with `info32` and `info16`).
+pub fn post_object_event(p: &crate::objevents::Post) -> Vec<u8> {
+    let mut b = post_notifier(p.event.0, p.event.1, p.index, &[]);
+    put32(&mut b, 12, p.info32);
+    put32(&mut b, 16, p.info16 as u32);
+    b
+}
+
+/// The guest's event objects on notifiers, from their allocation: `NV0005_ALLOC_PARAMETERS`
+/// {hParentClient @0, hSrcResource @4, hClass @8, notifyIndex @12, data @16}, the index in the
+/// low 16 bits of notifyIndex, flags above (cl0005.h:40-58).
+#[derive(Default, Debug)]
+pub struct Listeners(std::collections::BTreeMap<(u32, u32), u32>);
+
+impl Listeners {
+    /// NV01_EVENT, _KERNEL_CALLBACK, _OS_EVENT, _KERNEL_CALLBACK_EX.
+    const CLASSES: [u32; 4] = [0x05, 0x78, 0x79, 0x7E];
+
+    /// Remember event object `(h_client, h_object)`; the notifier index it listens to.
+    pub fn record(&mut self, h_client: u32, h_object: u32, class: u32, params: &[u8]) -> Option<u32> {
+        self.0.remove(&(h_client, h_object));
+        if !Self::CLASSES.contains(&class) || params.len() < 16 {
+            return None;
+        }
+        let index = u32::from_le_bytes(params[12..16].try_into().unwrap()) & 0xFFFF;
+        self.0.insert((h_client, h_object), index);
+        Some(index)
+    }
+
+    /// `h_object` of `h_client` is freed; the client itself with everything it owns.
+    pub fn forget(&mut self, h_client: u32, h_object: u32) {
+        if h_client == h_object {
+            self.0.retain(|(c, _), _| *c != h_client);
+        } else {
+            self.0.remove(&(h_client, h_object));
+        }
+    }
+
+    /// The event of notifier `index` with `data`, if anyone listens to it.
+    pub fn wake(&self, index: u32, data: &[u8]) -> Option<Unsolicited> {
+        let ((c, e), _) = self.0.iter().find(|(_, i)| **i == index)?;
+        Some(Unsolicited::Event(EV_POST_EVENT, post_notifier(*c, *e, index, data)))
+    }
+}
+
 /// One unsolicited message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsolicited {
@@ -238,9 +325,18 @@ mod tests {
 
     #[test]
     fn rc_triggered_per_layout() {
-        let a = rc_triggered(rc_layout(610), 0x1, 7, 31);
-        let b = rc_triggered(rc_layout(615), 0x1, 7, 31);
-        let c = rc_triggered(rc_layout(620), 0x1, 7, 31);
+        let f = Some(RcFault { addr: 0x1234_5678_9000, kind: 2 });
+        let a = rc_triggered(rc_layout(610), 0x1, 7, 31, f);
+        let b = rc_triggered(rc_layout(615), 0x1, 7, 31, f);
+        let c = rc_triggered(rc_layout(620), 0x1, 7, 31, f);
+        let word = |o: usize| u32::from_le_bytes(c[o..o + 4].try_into().unwrap());
+        assert_eq!(
+            (word(RC_MMU_FAULT_ADDR_LO), word(RC_MMU_FAULT_ADDR_HI), word(RC_MMU_FAULT_TYPE)),
+            (0x5678_9000, 0x1234, 2)
+        );
+        assert_eq!((word(RC_CALLBACK_NEEDED), word(RC_EXCEPT_LEVEL)), (1, RC_LEVEL_FATAL));
+        let none = rc_triggered(rc_layout(620), 0x1, 7, 69, None);
+        assert_eq!(&none[RC_MMU_FAULT_ADDR_LO..RC_CALLBACK_NEEDED], &[0u8; 12]);
         assert_eq!((a.len(), b.len(), c.len()), (48, 64, 68));
         assert_eq!(&a[..44], &b[..44], "the shared prefix");
         assert_eq!(&b[..60], &c[..60], "the shared prefix");
@@ -266,10 +362,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key}"))
         };
         for (g, tsv) in [
-            (GuestAbi::V570, include_str!("../../../caraxes/abi/gsp-570.144/layouts.tsv")),
-            (GuestAbi::V580, include_str!("../../../caraxes/abi/gsp-580.178.04/layouts.tsv")),
-            (GuestAbi::V610, include_str!("../../../caraxes/abi/gsp-610.57.04/layouts.tsv")),
-            (GuestAbi::V615, include_str!("../../../caraxes/abi/gsp-615.71.09/layouts.tsv")),
+            (GuestAbi::V570, include_str!("../../../vfio/abi/gsp-570.144/layouts.tsv")),
+            (GuestAbi::V580, include_str!("../../../vfio/abi/gsp-580.178.04/layouts.tsv")),
+            (GuestAbi::V610, include_str!("../../../vfio/abi/gsp-610.57.04/layouts.tsv")),
+            (GuestAbi::V615, include_str!("../../../vfio/abi/gsp-615.71.09/layouts.tsv")),
         ] {
             let e = os_error_log_for(g, 31, 3, 7, "MMU fault");
             let at = |f: &str| {
@@ -290,6 +386,42 @@ mod tests {
         assert_eq!(b.len(), 32);
         assert_eq!(&b[0..8], &[0x07, 0x00, 0xe0, 0xc1, 0x10, 0x00, 0xf0, 0xca]);
         assert!(b[8..].iter().all(|&x| x == 0), "notifyIndex 0, no data, bNotifyList 0");
+    }
+
+    #[test]
+    fn an_object_event_carries_its_info() {
+        let b = post_object_event(&crate::objevents::Post { event: (1, 2), index: 3, info32: 0x55, info16: 6 });
+        let word = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        assert_eq!([word(0), word(4), word(8), word(12), word(16), word(24)], [1, 2, 3, 0x55, 6, 0]);
+        assert_eq!((b.len(), b[28]), (32, 1));
+    }
+
+    /// An event object is woken by its notifier's index alone, flags aside, until it is freed.
+    #[test]
+    fn a_notifier_wakes_its_listeners() {
+        let params = |index: u32| {
+            let mut p = vec![0u8; 24];
+            p[12..16].copy_from_slice(&index.to_le_bytes());
+            p
+        };
+        let mut l = Listeners::default();
+        assert_eq!(l.record(1, 0x10, 0x78, &params(0x0100_008A)), Some(138));
+        assert_eq!(l.record(1, 0x11, 0x7E, &params(139)), Some(139));
+        assert_eq!(l.record(2, 0x10, 0x79, &params(138)), Some(138));
+        assert_eq!(l.record(1, 0x12, 0x80, &params(138)), None, "no event class");
+        assert_eq!(l.record(1, 0x13, 0x78, &[0; 8]), None, "short parameters");
+        let Some(Unsolicited::Event(EV_POST_EVENT, p)) = l.wake(139, &[7; 8]) else {
+            panic!("a listener");
+        };
+        assert_eq!((p.len(), &p[..4], &p[4..8], p[8]), (40, &[1, 0, 0, 0][..], &[0x11, 0, 0, 0][..], 139));
+        assert_eq!((p[24], p[28], &p[29..37], &p[37..]), (8, 1, &[7; 8][..], &[0; 3][..]));
+        l.forget(1, 0x10);
+        assert!(l.wake(138, &[]).is_some());
+        l.forget(2, 2);
+        assert!(l.wake(138, &[]).is_none() && l.wake(7, &[]).is_none());
+        // A handle allocated again as something else listens no more.
+        l.record(1, 0x11, 0x80, &params(139));
+        assert!(l.wake(139, &[]).is_none());
     }
 
     #[test]

@@ -341,7 +341,7 @@ const SRGB: [(u32, u32); 4] = [
 ];
 
 impl EdidSpec {
-    /// The first Caraxes monitor (briefing section 3.2).
+    /// The first Leandro VFIO monitor (briefing section 3.2).
     pub fn first_monitor() -> Self {
         EdidSpec {
             manufacturer: *b"CRX",
@@ -363,7 +363,7 @@ impl EdidSpec {
                 StandardTiming::new(1600, Aspect::R16x9, 60),
                 StandardTiming::new(1680, Aspect::R16x10, 60),
             ],
-            name: "Caraxes DP".to_string(),
+            name: "Leandro DP".to_string(),
             range: RangeLimits {
                 v_min_hz: 56,
                 v_max_hz: 61,

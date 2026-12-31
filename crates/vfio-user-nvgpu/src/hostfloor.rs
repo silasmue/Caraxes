@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The host VRAM floor (docs/caraxes/host-resources.md): every host allocation the device
+//! The host VRAM floor (llm/design/vfio/host-resources.md): every host allocation the device
 //! makes outside the VM's reservation passes [`HostGuard::admit`] first, in
 //! `HostMemory::alloc_object`, `alloc_object_admin` and `map_dma_fixed` (hostmem.rs).
 //!
-//! - **Floor.** The host keeps at least `CARAXES_HOST_VRAM_FLOOR_MIB` (default
-//!   [`DEFAULT_FLOOR_MIB`], `0` turns the floor off) of free VRAM. The free size is the RM's
+//! - **Floor.** The host keeps at least [`DEFAULT_FLOOR_MIB`] of free VRAM; only maps into a
+//!   shadow VA space may go [`MAP_RESERVE`] below it. The free size is the RM's
 //!   `NV2080_CTRL_CMD_FB_GET_INFO_V2` `HEAP_FREE` (read-only, the same query the reservation
 //!   rule makes at start), cached for [`FREE_TTL`] so the check costs a clock read per
 //!   allocation. Below the floor, or when the free size cannot be read, the allocation is
@@ -13,8 +13,7 @@
 //! - **Back-off.** An RM answer of `NV_ERR_NO_MEMORY` to an allocation or a map
 //!   ([`HostGuard::note_status`]) refuses every further host allocation for [`BACKOFF`]
 //!   without an RM call and drops the cached free size: the device tries once and never
-//!   retries into an exhausted RM (2026-09-25: 11439 host log lines in three bursts of
-//!   refused VA allocations while the desktop froze).
+//!   retries into an exhausted RM.
 //! - **One log line.** The first refusal is logged, then at most one line per
 //!   [`LOG_EVERY`] with the count since; the counters are complete ([`GuardStats`]).
 //!
@@ -23,23 +22,47 @@
 //! whichever is larger).
 //!
 //! **BAR1** (the host's shared 256 MiB aperture) has a guard of its own, the same type
-//! ([`HostGuard::bar1_from_env`]): every BAR1 window of the VRAM store is admitted against
+//! ([`HostGuard::bar1`]): every BAR1 window of the VRAM store is admitted against
 //! `BAR1_AVAIL_SIZE` minus the window, cached like the VRAM figure, and kept above
-//! `CARAXES_HOST_BAR1_FLOOR_MIB` (default 96, bar1pool.rs; checked at start for the pool
-//! until now, 2026-09-25 13:22: a transient BAR1 exhaustion failed the game's
-//! vkCreateDevice). A cached free size is debited by what is admitted and credited by what
+//! [`crate::bar1pool::HOST_BAR1_FLOOR`] (without it a transient BAR1 exhaustion failed the
+//! host's vkCreateDevice, 2026-09-25). A cached free size is debited by what is admitted and credited by what
 //! the device gives back, so a burst inside the TTL is accounted.
 
 use std::cell::Cell;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::time::{Duration, Instant};
+
+/// Devices that start together take their VRAM and BAR1 one after another, so that each one
+/// sees what the others took and is refused if the rest is too small. Held until dropped, and
+/// gone with the process: the name of an abstract socket.
+pub fn start_lock(wait: Duration) -> std::io::Result<UnixListener> {
+    let name = SocketAddr::from_abstract_name("leandro-vfio-start")?;
+    let end = Instant::now() + wait;
+    loop {
+        match UnixListener::bind_addr(&name) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            r => return r,
+        }
+    }
+}
 
 /// The floor: 1024 MiB of free host VRAM. 768 MiB was the host desktop's working headroom
 /// on the 8 GiB card beside a 3 GiB game VM and its own 2.1 GiB (2026-09-25); every
-/// production launcher ran 1024 MiB (`CARAXES_HOST_VRAM_FLOOR_MIB=1024`: Linux B 615,
+/// production launcher ran 1024 MiB (`LVFIO_HOST_VRAM_FLOOR_MIB=1024`: Linux B 615,
 /// nouveau+NVK, the Windows kit) until the variable went on 2026-09-30.
 pub const DEFAULT_FLOOR_MIB: u64 = 1024;
+/// How far maps into a shadow VA space may go below the floor ([`crate::limits::map_reserve`]).
+/// A new channel or context that is refused fails where the guest asked for it. A refused map
+/// cannot: the guest wrote its page table and goes on, and the GPU faults on the hole (host Xid
+/// 31, 2026-12-23: 998 MiB free, a guest of 5376 MiB). So the floor stops what grows first and
+/// leaves the maps of what runs already their page tables. 768 MiB stay with the host.
+pub const MAP_RESERVE: u64 = 256 * MIB;
 /// What sets the VRAM floor, for the log.
 pub const VRAM_FLOOR: &str = "the device's host VRAM floor";
+pub const BAR1_FLOOR: &str = "the device's host BAR1 floor";
 /// How long a read free size stands.
 pub const FREE_TTL: Duration = Duration::from_millis(250);
 /// How long an RM `NV_ERR_NO_MEMORY` stops further host allocations.
@@ -137,21 +160,9 @@ impl HostGuard {
         Self::new(DEFAULT_FLOOR_MIB * MIB)
     }
 
-    /// The host BAR1 guard, its floor from `CARAXES_HOST_BAR1_FLOOR_MIB` (bar1pool.rs; a
-    /// malformed value is reported and the default used).
-    pub fn bar1_from_env() -> Self {
-        let env = crate::bar1pool::HOST_BAR1_FLOOR_ENV;
-        let floor = match crate::bar1pool::host_bar1_floor(std::env::var(env).ok().as_deref()) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!(
-                    "vfio-user-nvgpu: ERROR: {e}; using the default {} MiB",
-                    crate::bar1pool::HOST_BAR1_FLOOR_MIB
-                );
-                crate::bar1pool::HOST_BAR1_FLOOR_MIB * MIB
-            }
-        };
-        Self::with("BAR1", env, floor)
+    /// The host BAR1 guard.
+    pub fn bar1() -> Self {
+        Self::with("BAR1", BAR1_FLOOR, crate::bar1pool::HOST_BAR1_FLOOR)
     }
 
     /// `bytes` the device gave back (an unmapped window): added to the cached free size.
@@ -206,7 +217,20 @@ impl HostGuard {
     /// fails the guest-visible operation. An admitted `need` is debited from the cached
     /// free size.
     pub fn admit(&self, what: &str, need: u64, now: Instant, read: impl Fn() -> Option<u64>) -> Result<(), u32> {
+        self.admit_below(what, need, 0, now, read)
+    }
+
+    /// [`Self::admit`] with a floor `reserve` bytes lower.
+    pub fn admit_below(
+        &self,
+        what: &str,
+        need: u64,
+        reserve: u64,
+        now: Instant,
+        read: impl Fn() -> Option<u64>,
+    ) -> Result<(), u32> {
         let r = self.resource;
+        let floor = self.floor.saturating_sub(reserve);
         if let Some(until) = self.backoff_until.get() {
             if now < until {
                 self.bump(|s| s.backoff += 1);
@@ -219,7 +243,7 @@ impl HostGuard {
             self.bump(|s| s.admitted += 1);
             return Ok(());
         }
-        let fits = |f: u64| f.saturating_sub(need) >= self.floor && f >= need;
+        let fits = |f: u64| f.saturating_sub(need) >= floor && f >= need;
         let mut free = self.free(now, &read);
         if self.estimates && self.debited.get() > 0 && free.is_some_and(|f| !fits(f)) {
             self.refresh();
@@ -241,7 +265,7 @@ impl HostGuard {
                         "host {r}: {what} refused: {} MiB free, {} MiB asked, the floor is {} MiB",
                         f / MIB,
                         need.div_ceil(MIB),
-                        self.floor / MIB
+                        floor / MIB
                     )
                 });
                 Err(NO_MEMORY)
@@ -378,6 +402,30 @@ mod tests {
         assert_eq!(g.admit("map", 0, t + FREE_TTL * 2, read), Ok(()));
     }
 
+    /// Between the floor and the reserve below it a map of a shadow VA space is admitted, a new
+    /// channel is not; below the reserve and in a back-off nothing is.
+    #[test]
+    fn maps_may_use_the_reserve_below_the_floor() {
+        use crate::limits::{map_reserve, vram_need, GR_CHANNEL, GR_GROUP};
+        let g = HostGuard::device();
+        let t = Instant::now();
+        let ask = |what: &str, free: u64, t: Instant| {
+            g.refresh();
+            g.admit_below(what, vram_need(what), map_reserve(what), t, || Some(free))
+        };
+        for what in ["shadow map", "shadow-virtual-fixed", "shadow-virtual-sparse"] {
+            assert_eq!(ask(what, 998 * MIB, t), Ok(()), "{what}");
+            assert_eq!(ask(what, 767 * MIB, t), Err(NO_MEMORY), "{what}");
+        }
+        for what in [GR_GROUP, GR_CHANNEL, "shadow-channel", "shadow-vaspace", "shadow-engine", "gfxp-virtual"] {
+            assert_eq!(ask(what, 998 * MIB, t), Err(NO_MEMORY), "{what}");
+            assert_eq!(ask(what, 2 * GIB, t), Ok(()), "{what}");
+        }
+        g.note_status("shadow map", NO_MEMORY, t);
+        assert_eq!(ask("shadow map", 2 * GIB, t), Err(NO_MEMORY));
+        assert_eq!(MAP_RESERVE, GIB - 768 * MIB);
+    }
+
     #[test]
     fn an_unreadable_free_size_refuses_and_zero_admits_everything() {
         let g = HostGuard::new(768 * MIB);
@@ -448,7 +496,7 @@ mod tests {
     /// floor; admissions inside the TTL are debited, a given-back window is credited.
     #[test]
     fn a_bar1_window_needs_its_size_above_the_floor() {
-        let g = HostGuard::with("BAR1", "CARAXES_HOST_BAR1_FLOOR_MIB", 96 * MIB);
+        let g = HostGuard::with("BAR1", BAR1_FLOOR, 96 * MIB);
         let t = Instant::now();
         let reads = Cell::new(0);
         // 13:22 on 2026-09-25: 98 MiB free with the pool and two windows held.
@@ -468,7 +516,7 @@ mod tests {
         let s = g.stats();
         assert_eq!((s.admitted, s.below_floor), (3, 1));
         assert!(g.lines.borrow()[0].contains("host BAR1: window refused"), "{:?}", g.lines.borrow());
-        assert!(g.lines.borrow()[0].contains("CARAXES_HOST_BAR1_FLOOR_MIB"));
+        assert!(g.lines.borrow()[0].contains(BAR1_FLOOR));
     }
 
     #[test]

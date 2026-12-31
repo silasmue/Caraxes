@@ -1332,6 +1332,12 @@ impl<A: RmAbi> Session<A> {
             ));
         }
 
+        if let Some(reference) =
+            crate::client_policy::reference(dev, req.ioctl_nr, &payload[..inline_len])
+        {
+            self.pool.note_reference(req.target_token, reference);
+        }
+
         // Enforce blocked controls before token lookup. The guest-side table is
         // only an optimization. In particular, SET_SUB_PROCESS_ID must not
         // replace the host-assigned label; see `xlate::blocked_ctrls`.

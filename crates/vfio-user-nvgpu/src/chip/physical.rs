@@ -93,7 +93,7 @@ pub fn device_info2(chip: &ChipData) -> Vec<Entry> {
 pub const CMD_CE_GET_PHYSICAL_CAPS: u32 = 0x2080_2A07;
 
 /// The GB206 copy-engine caps of the lab capture, a chip fact (CE_GET_ALL_CAPS,
-/// caraxes/reference/gb206/rm-tools/host-facts.txt:33-36): `(NV2080_ENGINE_TYPE, caps0,
+/// host-facts): `(NV2080_ENGINE_TYPE, caps0,
 /// caps1)` for CE0 (GRCE, SHARED), CE4 and CE7 (SHARED). Without them the pure-emulation
 /// device answers NOT_SUPPORTED, and UVM's channel manager fails in queryCopyEngines
 /// (kernel_ce.c:564; N gate row b5).
@@ -112,7 +112,7 @@ fn ce_physical_caps(chip: &ChipData, params: &[u8]) -> Option<Answer> {
     Some(Answer {
         status: 0,
         params: out,
-        label: "host (GB206 CE_GET_ALL_CAPS of the lab capture, rm-tools/host-facts.txt:33-36)",
+        label: "host (GB206 CE_GET_ALL_CAPS of the lab capture, rm-tools/host-facts)",
         note: format!("ce physical caps for engine type {ty:#x}: {c0:#04x} {c1:#04x}"),
     })
 }

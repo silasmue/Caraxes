@@ -430,8 +430,8 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_pointer_and_fd_controls_are_blocked_even_with_valid_primary_metadata() {
-        for cmd in [0x127, 0x130, 0x3d08, 0x3d0a, 0x3d0b, 0x3d0c, 0x83de0315] {
+    fn unimplemented_pointer_controls_are_blocked_even_with_valid_primary_metadata() {
+        for cmd in [0x127, 0x130, 0x83de0315] {
             let (req, inline, aux) = control(cmd, 40, 40);
             assert_eq!(check(&req, &inline, &aux).unwrap_err().errno, libc::EPERM);
         }
@@ -470,6 +470,12 @@ mod tests {
         assert!(check(&req, &inline, &aux).is_ok());
         req.aux_fd_field_off = 4;
         assert!(check(&req, &inline, &aux).is_err());
+        // CREATE_EXPORT_OBJECT_FD has its FD last.
+        let (mut req, inline, aux) = control(0x3d0a, 76, 76);
+        assert!(check(&req, &inline, &aux).is_err());
+        req.aux_fd_field_off = 72;
+        req.aux_fd_field_token = 3;
+        assert!(check(&req, &inline, &aux).is_ok());
     }
 
     #[test]

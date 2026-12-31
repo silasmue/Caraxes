@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The profile (`CARAXES_PROFILE=1`, docs/caraxes/coverage-map.md §1): what the device did,
+//! The profile (`LVFIO_PROFILE=1`, llm/design/vfio/coverage-map.md §1): what the device did,
 //! aggregated in memory instead of written line by line as the trace does (trace.rs).
 //!
 //! One row per key, with a count, the device's wall time, the largest single time, a status
@@ -25,7 +25,7 @@
 //! the client lived, other clients' work included.
 //!
 //! Dumped as TSV on SIGUSR2 (`<prefix>.<n>.tsv`) and at exit (`<prefix>.exit.tsv`);
-//! `caraxes/tools/profile-rank.py` ranks and joins the rows. With the profile off every
+//! `vfio/tools/profile-rank.py` ranks and joins the rows. With the profile off every
 //! hook is one relaxed atomic load.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -35,20 +35,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub mod backend_markers;
-mod host_timeline;
-pub mod submission_timeline;
-
 /// The switch.
-pub const PROFILE_ENV: &str = "CARAXES_PROFILE";
+pub const PROFILE_ENV: &str = "LVFIO_PROFILE";
 /// The dump prefix (default: `gpu-profile` beside the trace file, else in the working
 /// directory).
-pub const PROFILE_OUT_ENV: &str = "CARAXES_PROFILE_OUT";
-/// Retain selected host ioctl timestamps and backend observation markers while the
-/// aggregate profile is enabled.
-pub const HOST_TIMELINE_ENV: &str = "CARAXES_PROFILE_HOST_TIMELINE";
-/// Retain bounded backend submission-stage spans on the host timeline clock.
-pub const SUBMISSION_TIMELINE_ENV: &str = "CARAXES_PROFILE_SUBMISSION_TIMELINE";
+pub const PROFILE_OUT_ENV: &str = "LVFIO_PROFILE_OUT";
 /// A gap between two trapped accesses longer than this is idle time, not the cost of the
 /// later access (rpc-cost.py `--idle-ms 2`).
 pub const IDLE_GAP: Duration = Duration::from_millis(2);
@@ -223,7 +214,6 @@ pub struct Profile {
     open: BTreeMap<u32, (u64, HashMap<Key, Cell>)>,
     closed: VecDeque<Lifetime>,
     dropped: u64,
-    host_timeline: Option<host_timeline::Timeline>,
 }
 
 impl Default for Profile {
@@ -242,7 +232,6 @@ impl Profile {
             open: BTreeMap::new(),
             closed: VecDeque::new(),
             dropped: 0,
-            host_timeline: None,
         }
     }
 
@@ -511,24 +500,15 @@ fn global() -> MutexGuard<'static, Option<Profile>> {
     PROFILE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether profiling or its submission diagnostic is requested. `start` validates dependencies.
+/// Whether the profile is requested.
 pub fn requested() -> bool {
     std::env::var(PROFILE_ENV).is_ok_and(|v| v.trim() == "1")
-        || std::env::var(SUBMISSION_TIMELINE_ENV).is_ok_and(|v| v.trim() == "1")
 }
 
 /// Turn the profile on with dumps at `prefix`, install the host ioctl observer, and block
 /// SIGUSR2 in the calling thread (call it before any other thread exists, so that every
 /// thread inherits the mask and only [`spawn_dump_thread`]'s `sigwait` takes the signal).
 pub fn start(prefix: PathBuf) -> std::io::Result<()> {
-    let submission = std::env::var(SUBMISSION_TIMELINE_ENV).is_ok_and(|v| v.trim() == "1");
-    let timeline = std::env::var(HOST_TIMELINE_ENV).is_ok_and(|v| v == "1");
-    if submission && (!std::env::var(PROFILE_ENV).is_ok_and(|v| v.trim() == "1") || !timeline) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "CARAXES_PROFILE_SUBMISSION_TIMELINE=1 requires CARAXES_PROFILE=1 and CARAXES_PROFILE_HOST_TIMELINE=1",
-        ));
-    }
     // SAFETY: sigset manipulation on a local set; pthread_sigmask on the calling thread.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -538,31 +518,14 @@ pub fn start(prefix: PathBuf) -> std::io::Result<()> {
             return Err(std::io::Error::other("pthread_sigmask(SIGUSR2)"));
         }
     }
-    let mut p = Profile::new();
-    if timeline {
-        p.host_timeline = Some(host_timeline::Timeline::new(host_timeline::CAPACITY));
-        if !nvrm_abi::set_ioctl_span_observer(host_ioctl_span) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "host timeline requires the process-wide ioctl observer slot",
-            ));
-        }
-    } else {
-        nvrm_abi::set_ioctl_observer(host_ioctl);
-    }
-    if let Some(t) = &p.host_timeline {
-        backend_markers::start(t.anchor());
-        if submission {
-            submission_timeline::configure(t.anchor());
-        }
-    }
-    *global() = Some(p);
+    nvrm_abi::set_ioctl_observer(host_ioctl);
+    *global() = Some(Profile::new());
     *OUT.lock().unwrap_or_else(PoisonError::into_inner) = Some(prefix);
     ON.store(true, Ordering::Relaxed);
     Ok(())
 }
 
-/// The dump prefix: `CARAXES_PROFILE_OUT`, else `gpu-profile` beside `trace`, else in the
+/// The dump prefix: `LVFIO_PROFILE_OUT`, else `gpu-profile` beside `trace`, else in the
 /// working directory.
 pub fn prefix(trace: Option<&Path>) -> PathBuf {
     if let Ok(p) = std::env::var(PROFILE_OUT_ENV) {
@@ -614,39 +577,14 @@ pub fn dump(tag: &str, reason: &str) -> std::io::Result<PathBuf> {
         .clone()
         .ok_or_else(|| std::io::Error::other("profile off"))?;
     refresh_sources();
-    let (text, timeline) = match global().as_ref() {
-        Some(p) => (
-            p.tsv(reason, Instant::now()),
-            p.host_timeline.as_ref().map(|t| t.tsv(reason)),
-        ),
+    let text = match global().as_ref() {
+        Some(p) => p.tsv(reason, Instant::now()),
         None => return Err(std::io::Error::other("profile off")),
     };
-    // Marker writers never acquire PROFILE. Format this independent ring after
-    // dropping the aggregate guard, avoiding a new nested lock order.
-    let markers = backend_markers::snapshot(reason);
-    let submission = submission_timeline::snapshot(reason);
     let path = PathBuf::from(format!("{}.{tag}.tsv", prefix.display()));
     let tmp = PathBuf::from(format!("{}.{tag}.tsv.tmp", prefix.display()));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)?;
-    if let Some(timeline) = timeline {
-        let timeline_path = PathBuf::from(format!("{}.{tag}.host.tsv", prefix.display()));
-        let timeline_tmp = PathBuf::from(format!("{}.{tag}.host.tsv.tmp", prefix.display()));
-        std::fs::write(&timeline_tmp, timeline)?;
-        std::fs::rename(&timeline_tmp, timeline_path)?;
-    }
-    if let Some(markers) = markers {
-        let markers_path = PathBuf::from(format!("{}.{tag}.markers.tsv", prefix.display()));
-        let markers_tmp = PathBuf::from(format!("{}.{tag}.markers.tsv.tmp", prefix.display()));
-        std::fs::write(&markers_tmp, markers)?;
-        std::fs::rename(&markers_tmp, markers_path)?;
-    }
-    if let Some(submission) = submission {
-        let submission_path = PathBuf::from(format!("{}.{tag}.submission.tsv", prefix.display()));
-        let submission_tmp = PathBuf::from(format!("{}.{tag}.submission.tsv.tmp", prefix.display()));
-        std::fs::write(&submission_tmp, submission)?;
-        std::fs::rename(&submission_tmp, submission_path)?;
-    }
     Ok(path)
 }
 
@@ -946,177 +884,9 @@ fn host_ioctl(nr: u32, key: u32, status: u32, dur: Duration) {
     record(Key::Host { nr, key }, dur, 0, Some(status), "");
 }
 
-fn host_ioctl_span(nr: u32, key: u32, status: u32, begin: Instant, end: Instant) {
-    if !on() {
-        return;
-    }
-    if let Some(p) = global().as_mut() {
-        p.record(
-            Key::Host { nr, key },
-            end.duration_since(begin),
-            0,
-            Some(status),
-            "",
-        );
-        if let Some(t) = &mut p.host_timeline {
-            t.record(nr, key, status, begin, end);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn submission_timeline_requires_profile_before_observer_setup() {
-        const MODE: &str = "NVRM_PROFILE_TEST_SUBMISSION_DEPENDENCIES";
-        if matches!(std::env::var(MODE).as_deref(), Ok("missing-profile" | "missing-host")) {
-            assert!(requested());
-            assert_eq!(
-                start(PathBuf::from("unused-submission-profile")).unwrap_err().kind(),
-                std::io::ErrorKind::InvalidInput
-            );
-            assert!(!on());
-            assert!(global().is_none());
-            assert!(backend_markers::snapshot("rejected").is_none());
-            assert!(submission_timeline::snapshot("rejected").is_none());
-            assert!(nvrm_abi::set_ioctl_observer(|_, _, _, _| {}));
-            return;
-        }
-        for (mode, profile, host) in [("missing-profile", false, true), ("missing-host", true, false)] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", "profile::tests::submission_timeline_requires_profile_before_observer_setup"])
-                .env(MODE, mode)
-                .env(SUBMISSION_TIMELINE_ENV, "1");
-            if profile { child.env(PROFILE_ENV, "1"); } else { child.env_remove(PROFILE_ENV); }
-            if host { child.env(HOST_TIMELINE_ENV, "1"); } else { child.env_remove(HOST_TIMELINE_ENV); }
-            let output = child.output().unwrap();
-            assert!(output.status.success(), "{mode}: stdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr));
-        }
-    }
-
-    #[test]
-    fn host_timeline_opt_in_dump_and_observer_conflict() {
-        const MODE: &str = "NVRM_PROFILE_TEST_HOST_TIMELINE_MODE";
-        let mode = match std::env::var(MODE) {
-            Ok(mode) => mode,
-            Err(_) => {
-                // The observer and profile are process-wide. Each case gets fresh globals.
-                for mode in ["normal", "timeline", "submission", "conflict"] {
-                    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-                    child
-                        .args([
-                            "--exact",
-                            "profile::tests::host_timeline_opt_in_dump_and_observer_conflict",
-                        ])
-                        .env(MODE, mode)
-                        .env(PROFILE_ENV, "1")
-                        .env_remove(HOST_TIMELINE_ENV)
-                        .env_remove(SUBMISSION_TIMELINE_ENV);
-                    if mode != "normal" {
-                        child.env(HOST_TIMELINE_ENV, "1");
-                    }
-                    if mode == "submission" {
-                        child.env(SUBMISSION_TIMELINE_ENV, "1");
-                    }
-                    let output = child.output().unwrap();
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    assert!(
-                        output.status.success() && stdout.contains("1 passed;"),
-                        "{mode}: stdout: {stdout}\nstderr: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-                return;
-            }
-        };
-        let root = std::env::temp_dir().join(format!(
-            "nvgpu-host-timeline-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let prefix = root.join("profile");
-        if mode == "conflict" {
-            assert!(nvrm_abi::set_ioctl_observer(|_, _, _, _| {}));
-            assert_eq!(
-                start(prefix).unwrap_err().kind(),
-                std::io::ErrorKind::AlreadyExists
-            );
-            assert!(!on());
-            assert!(global().is_none());
-            assert!(backend_markers::snapshot("conflict").is_none());
-        } else {
-            assert!(mode == "normal" || mode == "timeline" || mode == "submission");
-            start(prefix.clone()).unwrap();
-            let device = nvrm_abi::NvDevice::open("/dev/null").unwrap();
-            for cmd in [0x2080_a612, 0x2080_a613, 0x2080_0101] {
-                let mut params = nvrm_abi::sys::NVOS54_PARAMETERS::default();
-                params.cmd = cmd;
-                // SAFETY: initialized control parameters. /dev/null rejects the ioctl;
-                // no NVIDIA device, argument pointers or privileged operation is used.
-                assert!(
-                    unsafe { device.ioctl_raw(nvrm_abi::sys::NV_ESC_RM_CONTROL, &mut params) }.is_err()
-                );
-            }
-            {
-                let guard = global();
-                let profile = guard.as_ref().unwrap();
-                for cmd in [0x2080_a612, 0x2080_a613, 0x2080_0101] {
-                    let cell = &profile.rows[&Key::Host { nr: 0x2a, key: cmd }];
-                    assert_eq!(cell.count, 1);
-                    assert_eq!(cell.status, [(u32::MAX, 1)]);
-                }
-                assert_eq!(profile.host_timeline.is_some(), mode != "normal");
-            }
-            if mode == "submission" {
-                let begin = submission_timeline::start().unwrap();
-                submission_timeline::record(
-                    submission_timeline::Stage::PhysicalDoorbell,
-                    submission_timeline::Source::Mirror,
-                    submission_timeline::Ids { chid: Some(7), generation: Some(3) },
-                    begin,
-                );
-            }
-            backend_markers::record(backend_markers::Kind::PhysicalDoorbellWritten, backend_markers::Ids {
-                chid: Some(7), channel_generation: Some(3), ..backend_markers::Ids::default()
-            });
-            assert!(dump("one", "CPU-only test").unwrap().is_file());
-            assert!(dump("two", "CPU-only test").unwrap().is_file());
-            let markers_path = PathBuf::from(format!("{}.one.markers.tsv", prefix.display()));
-            assert_eq!(markers_path.exists(), mode != "normal");
-            if mode != "normal" {
-                let markers = std::fs::read_to_string(markers_path).unwrap();
-                let second = std::fs::read_to_string(format!("{}.two.markers.tsv", prefix.display())).unwrap();
-                assert!(markers.contains("seen=1 retained=1 overflow=0 contention=0 poisoned=0 invalid=0"));
-                assert_eq!(markers.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), second.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>());
-            } else {
-                assert!(backend_markers::snapshot("disabled").is_none());
-            }
-            let path = PathBuf::from(format!("{}.one.host.tsv", prefix.display()));
-            assert_eq!(path.exists(), mode != "normal");
-            if mode != "normal" {
-                let text = std::fs::read_to_string(path).unwrap();
-                assert!(text.contains("seen=2 retained=2 dropped=0 invalid=0"));
-                assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 3);
-            }
-            let submission_path = PathBuf::from(format!("{}.one.submission.tsv", prefix.display()));
-            assert_eq!(submission_path.exists(), mode == "submission");
-            if mode == "submission" {
-                let text = std::fs::read_to_string(submission_path).unwrap();
-                assert!(text.contains("seen=1 retained=1 overflow=0 contention=0 poisoned=0 invalid=0"));
-                assert!(text.contains("physical_doorbell\tmirror\t"));
-                assert!(text.contains("\t7\t3\n"));
-            }
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)

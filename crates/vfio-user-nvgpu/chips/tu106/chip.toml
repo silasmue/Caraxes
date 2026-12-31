@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
 # TU106 (Turing), the chip of the RTX 2070. Tables for src/chip (decision D14,
-# docs/caraxes/versatility.md). Paths below are relative to
-# vendor/open-gpu-kernel-modules at 610.57.04 unless they start with docs/ or caraxes/.
+# llm/design/vfio/versatility.md). Paths below are relative to
+# vendor/open-gpu-kernel-modules at 610.57.04 unless they start with docs/ or vfio/.
 # Labels are the provenance labels the answers carry in the trace (decision D9).
 # Driver enums (engine types, RAM type, ...) are given by name; the driver-version
 # module (src/ver) supplies their numbers.
@@ -11,15 +11,7 @@
 name = "tu106"
 short_name = "TU106"
 
-# The GSP-RM image the driver loads for this chip: gsp_tu10x.bin. Turing up to TU106 is the
-# chip family TU10X (nv_firmware_get_chip_family, src/nvidia/arch/nvalloc/common/inc/
-# nv-firmware-chip-family-select.h:33-75 of 615.71.09), and TU10X, TU11X and GA100 load
-# gsp_tu10x (nv_firmware_for_chip_family, nv-firmware.h:86-130 beside it). The controls the
-# image exports are gsp/tu10x-controls-615.71.09.tsv, one table for every chip the image
-# serves (src/chipctl.rs `GspControls`).
-gsp_image = "tu10x"
-
-# TU106 revision A1 as predicted from `nv_ref.h` (docs/caraxes/environment.md):
+# TU106 revision A1 as predicted from `nv_ref.h`:
 # BOOT_0 = architecture 0x16 in 28:24, implementation 6 in 23:20, major revision A
 # in 7:4, minor 1 in 3:0; BOOT_1 = 0 (VGPU field 17:16 = REAL); BOOT_42 =
 # architecture/implementation in 28:20, major revision in 19:16, minor in 15:12.
@@ -31,15 +23,15 @@ boot_42 = 0x166A_1000
 
 [bar0]
 # NV_PCFG: the PCI config space mirror (4 KiB) the kernel RM reads instead of real
-# config cycles (docs/caraxes/kernel-rm-hw-surface.md).
+# config cycles (llm/design/vfio/kernel-rm-hw-surface.md).
 pcfg = 0x0008_8000
 pcfg_size = 0x1000
-# NV_PROM_DATA: the 1 MiB VBIOS window (docs/caraxes/gsp-boot-turing.md).
+# NV_PROM_DATA: the 1 MiB VBIOS window (llm/design/vfio/gsp-boot-turing.md).
 prom = 0x0030_0000
 prom_size = 0x0010_0000
 
-# The kernel-RM surface outside the firmware boot (docs/caraxes/kernel-rm-hw-surface.md,
-# docs/caraxes/fb-model.md, docs/caraxes/uvm.md).
+# The kernel-RM surface outside the firmware boot (llm/design/vfio/kernel-rm-hw-surface.md,
+# llm/design/vfio/fb-model.md, llm/design/vfio/uvm.md).
 [registers]
 # NV_PBUS_BAR0_WINDOW: BASE[23:0] in 64 KiB units, TARGET[25:24]; the PRAMIN window
 # behind it at 0x700000 (fb-model.md §4c).
@@ -71,7 +63,7 @@ access_counter_info = 0x00B8_311C
 usermode_time_0 = 0x00BB_0080
 usermode_time_1 = 0x00BB_0084
 usermode_doorbell = 0x00BB_0090
-# The L2 cache operations (docs/caraxes/execution.md §6, "L2 cache operations"): the RM
+# The L2 cache operations (llm/design/vfio/execution.md §6, "L2 cache operations"): the RM
 # writes PENDING (bit 0) to start one and polls PENDING|OUTSTANDING (bits 1:0) until
 # both clear (gm200/dev_flush.h:26-54; kmemsysDoCacheOp_GM107). On Turing the sysmem
 # and peer invalidates go through the VF window (kmemsysWriteL2SysmemInvalidateReg_TU102,
@@ -82,7 +74,7 @@ l2_flush_dirty = 0x0007_0010
 l2_sysmem_invalidate = [0x0007_0004, 0x00B8_0F00]
 # NV_UFLUSH_FB_FLUSH (maxwell/gm107/dev_flush.h:30), the sysmembar: "all outstanding
 # writes to the GPU from the PCIE path" reach the GPU (615 kern_bus_gh100.c:2946-2950).
-# A BAR2 memfd sync point (docs/caraxes/bar2-memfd.md §1); no host operation (the host
+# A BAR2 memfd sync point (llm/design/vfio/bar2-memfd.md §1); no host operation (the host
 # issues its own before every cache op).
 fb_flush = 0x0007_0000
 # Completed without a host operation: L2_PEERMEM_INVALIDATE (no peers) and
@@ -93,7 +85,7 @@ l2_ops_local = [0x0007_0008, 0x0007_000C, 0x00B8_0F04]
 # engines (kern_gpu_tu102.c:177-205; cl2080_notification.h).
 # NVDEC1 dropped 2026-09-25: the host (615.71.09, this RTX 2070) lists NVDEC0 only in GET_ENGINES_V2,
 # and a guest that saw NVDEC1 had cuvid put its decoder there, where the guest kernel refused
-# NVC4B0 (NV_ERR_INVALID_CLASS; caraxes/runs/nvenc-2026-09-25/rmlog-610-dec).
+# NVC4B0 (NV_ERR_INVALID_CLASS; llm/runs/nvenc-2026-09-25/).
 [engine_caps]
 types = ["GR0", "COPY0", "COPY1", "COPY2", "COPY3", "COPY4", "COPY5", "COPY6", "COPY7", "COPY8", "NVDEC0", "NVENC0", "SW", "SEC2", "HOST"]
 summary = "GR0, CE0-8, NVDEC0, NVENC0, SW, SEC2, HOST"
@@ -122,11 +114,11 @@ compr_page_shift = 16
 ram_type = "GDDR6"
 ltc_count = 8
 # Host 615.71.09 FB_GET_INFO_V2: active LTCs 8 (mask 0xff), total active LTS 32.
-# caraxes/reference/rtx2070/kmd-controls-2026-09-26.tsv, indices 0x22/0x23/0x2b.
+# vfio/reference/rtx2070/kmd-controls-2026-09-26.tsv, indices 0x22/0x23/0x2b.
 lts_per_ltc_count = 4
 label = "synthesized (TU106: 4 MiB L2, 8 LTC x 4 LTS, GDDR6; host 615.71.09 FB_GET_INFO_V2, 2026-09-26)"
 
-# The card's compression, told to the guest only with CARAXES_COMPRESSION=slice
+# The card's compression, told to the guest only with LVFIO_COMPRESSION=slice
 # (src/compression.rs; without it `disable_compbit_backing` above stands, D16). All values
 # are the RTX 2070's own: host RM 615.71.09 (GSP) answered FB_GET_INFO_V2
 # 1TO1_COMPTAG_ENABLED 1 (recorded-controls.tsv:49) and FB_GET_COMPBIT_STORE_INFO with
@@ -153,11 +145,11 @@ label = "card (RTX 2070 on host RM 615.71.09: 1TO1_COMPTAG 1, COMPBIT_STORE_INFO
 [fifo]
 # INTERNAL_FIFO_GET_NUM_CHANNELS per runlist.
 num_channels = { value = 512, label = "synthesized (512 channels; E4: host FIFO_GET_INFO)" }
-# CE_GET_FAULT_METHOD_BUFFER_SIZE (docs/caraxes/fifo-device-info.md §4a).
+# CE_GET_FAULT_METHOD_BUFFER_SIZE (llm/design/vfio/fifo-device-info.md §4a).
 fault_method_buffer_size = { value = 0x8000, label = "synthesized (32 KiB fault method buffer; fifo-device-info.md §4a)" }
 
 [gmmu]
-# The 610.57.04 49-bit GMMU format, dual PDE at PD0 (fb.rs, docs/caraxes/fb-model.md).
+# The 610.57.04 49-bit GMMU format, dual PDE at PD0 (fb.rs, llm/design/vfio/fb-model.md).
 mmu_format = "gmmu-v2-49bit"
 # INTERNAL_GMMU_GET_STATIC_INFO: 256-entry fault buffers of 32-byte packets
 # (ctrl2080internal.h:1417-1426); the access-counter notify buffer reports the same
@@ -186,12 +178,12 @@ smc_label = "synthesized (SMC/MIG unsupported on TU106)"
 # INTERNAL_STATIC_KGR_GET_INFO without a host GR (pure emulation, kgr.rs): the TU106 facts
 # of the lab capture as [NV0080_CTRL_GR_INFO_INDEX_*, data] (ctrl0080gr.h:102-160), the rest
 # 0. MAX_SUBCONTEXT_COUNT 0x2C = 64 (FIFO_GET_INFO index 3,
-# caraxes/runs/lab-selftest-2026-09-24/lab-capture-tu106-manacor-20260924-075835/rm-tools/
+# llm/runs/lab-selftest-2026-09-24/README.md
 # fifo-host-query.txt:22), LITTER_NUM_GPCS 0x14 = 3 and LITTER_NUM_TPC_PER_GPC 0x17 = 6
-# (host-facts.txt:28-32 of the same capture), SM_PER_TPC 0x20 = 2 and SM_VERSION 0x0C =
-# 0x0705 (compute capability 7.5, caraxes/reference/rtx2070 and costume-5060.md section 4).
+# (host-facts of the same capture), SM_PER_TPC 0x20 = 2 and SM_VERSION 0x0C =
+# 0x0705 (compute capability 7.5, vfio/reference/rtx2070 and costume-5060.md section 4).
 # Without it pGrInfo stays NULL and the scrubber's first channel group fails at module
-# load (kernel_channel_group_api.c:914; docs/caraxes/costume-ladder.md, baseline).
+# load (kernel_channel_group_api.c:914; llm/design/vfio/costume-ladder.md, baseline).
 emulated_info = { entries = [[0x2C, 64], [0x14, 3], [0x17, 6], [0x20, 2], [0x0C, 0x0705]], label = "host (TU106 lab capture: subcontexts, GPC/TPC counts, CC 7.5) + synthesized (rest 0)" }
 
 # The classes the channel emulation executes for this chip (src/channel.rs):
@@ -210,7 +202,7 @@ compute = 0xC5C0
 # src/nvidia/generated/g_allclasses.h. A GSP_RM_ALLOC of a class outside it is refused as
 # GSP-RM refuses it: NV_ERR_NOT_SUPPORTED for a GPU-parented class (alloc_free.c:1393-1398),
 # NV_ERR_INVALID_CLASS under a channel (channel_descendant.c:185-233)
-# (docs/caraxes/gsp-plan/classes.md §5).
+# (llm/design/vfio/gsp-plan/classes.md §5).
 [classes]
 source = "g_gpu_class_list.c:31-55, 286-399 of 615.71.09 (generic, TU106 no-engine and engine lists)"
 ids = [
@@ -317,25 +309,25 @@ ids = [
     0xC5C0, # TURING_COMPUTE_A
 ]
 
-# The feature families of category E (docs/caraxes/gsp-surface.md §3.E): the controls of
+# The feature families of category E (llm/design/vfio/gsp-surface.md §3.E): the controls of
 # each family are listed per driver version in src/ver/v<major>/surface.rs (generated by
-# caraxes/tools/gsp-tables.py); a family named `absent` here has its controls answered
+# vfio/tools/gsp-tables.py); a family named `absent` here has its controls answered
 # NOT_SUPPORTED, "refused (feature absent on this chip)" (src/chipctl.rs). Every family is
 # named in `absent` or `present`; a chip that has one (TU102 NVLink, GA100 MIG) lists it
 # under `present`. TU106 has none of them: no NVLink or NVLink fabric (and so no HSHUB or
-# FLA), no C2C, no MIG (caraxes/reference/rtx2070/nvidia-smi-q.txt:21-23 "MIG Mode N/A",
+# FLA), no C2C, no MIG (nvidia-smi -q "MIG Mode N/A",
 # :228-229 "Fabric N/A"), no Confidential Computing, SPDM or CCU (Hopper and later), no
 # G-SYNC board, and the PF is no vGPU host (:61-63 "Virtualization Mode None"); the RM
 # test and error-injection controls and the INTERNAL controls without a kernel call site
 # are not sent by a stock client.
 #
-# The category D controls the plan moves to E (docs/caraxes/gsp-plan/d-device-model.md §7,
+# The category D controls the plan moves to E (llm/design/vfio/gsp-plan/d-device-model.md §7,
 # d-controls.tsv `reclass`) are families of their own (src/ver/v<major>/dmodel.rs, generated
-# by caraxes/tools/gsp-dtable.py). TU106 on this board has none of them: the Turing C5
+# by vfio/tools/gsp-dtable.py). TU106 on this board has none of them: the Turing C5
 # display HAL has no HDMI FRL, no DP 2.x and no shared generic packets (615
 # src/nvidia-modeset/src/nvkms-evo3.c:7945, :7927), the board is a desktop card without
 # LVDS, DSI or automotive display, no ECC and no row remapping
-# (caraxes/reference/rtx2070/nvidia-smi-q.txt:148-150 "ECC Mode N/A", :166 "Remapped Rows
+# (nvidia-smi -q "ECC Mode N/A", :166 "Remapped Rows
 # N/A"), no MIG, NVLink or SLI bridge, none of the Ampere, Hopper or Blackwell features, and
 # the guest is Linux on a PF that is no vGPU host. Six of these controls the plan answers
 # ACK rather than NOT_SUPPORTED (the kernel asserts on a failure); chipctl.rs answers them
@@ -361,11 +353,10 @@ empty_ok = [
 # answers and the card facts no capture has. The two come together; a chip directory
 # without them gets none of these answers (recorded.rs refuses and never answers from
 # another chip's recording). A costume-ladder chip has its base's, labelled as borrowed where
-# the chip is not the captured one (src/chip/derived.rs, docs/vfio/versatility.md).
+# the chip is not the captured one (src/chip/derived.rs, llm/design/vfio/versatility.md).
 [recorded]
 label = "card (native control trace of the RTX 2070 on 610.57.04, chips/tu106/recorded-controls.tsv)"
 label_chip = "chip (pure emulation: TU106 facts, recorded.rs)"
-label_emu_gr = "card+chip (pure emulation: kgr from the recorded GR controls and TU106 facts, recorded.rs EmuGrHost)"
 # A slot of the Windows KMD's graphics-preemption pool (GR_GFX_POOL_QUERY_SIZE, which the
 # card refuses to a user client): the card's graphics-preemption buffer (engine 0xb,
 # 0x10f300) in 4 KiB pages.
@@ -391,8 +382,6 @@ fb_topology = [[0x04, 4], [0x14, 0xF], [0x2B, 0xFF]]
 # SUSPEND_RESUME_RSVD_SIZE: the card reserves 512 MiB of its 8 GiB for the FB save and
 # restore; the emulated FB gets the same sixteenth.
 fb_suspend_resume_rsvd_div = 16
-# The GV100/TU10x GPC: three PES per GPC and two TPCs per PES (the host capture:
-# numPesInGpc 3, activePesMask 0x7), zcull mask 0xf.
+# The GV100/TU10x GPC: three PES per GPC (the host capture: numPesInGpc 3,
+# activePesMask 0x7).
 pes_per_gpc = 3
-tpcs_per_pes = 2
-zcull_mask = 0xF

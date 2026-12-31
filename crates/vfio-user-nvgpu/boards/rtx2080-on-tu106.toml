@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
-# Costume ladder rung 1 (docs/caraxes/costume-ladder.md): an RTX 2080 (TU104) over the
+# Costume ladder rung 1 (llm/design/vfio/costume-ladder.md): an RTX 2080 (TU104) over the
 # TU106 of the house. Costume: the chip identity (chips/tu104: PMC_BOOT_0/42 of TU104), the
 # PCI device id 10de:1e82 ("NVIDIA GeForce RTX 2080", src/nvidia/generated/
 # g_nv_name_released.h:47 of 610.57.04) and the personality "RTX 2080" of the guest name.
@@ -12,8 +12,8 @@
 name = "RTX 2080"
 chip = "tu104"
 host_chip = "tu106"
-config = "caraxes/reference/rtx2070/config-space.txt"
-rom = "caraxes/reference/rtx2070/rom.bin"
+config = "vfio/reference/rtx2070/config-space.txt"
+rom = "vfio/reference/rtx2070/rom.bin"
 vbios_version = "90.06.3D.00.76"
 
 bars = [

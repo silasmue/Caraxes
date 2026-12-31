@@ -62,26 +62,9 @@ struct Fixture {
     calls: Calls,
     entered: mpsc::Receiver<u32>,
     release: mpsc::Sender<()>,
-    local: Option<(
-        Arc<crate::intr_page::IntrPage>,
-        vfio_user::local_irq::QueueConsumer,
-        File,
-        crate::intr_page::PageHook,
-    )>,
 }
 impl Fixture {
     fn new(tag: &str, asynchronous: bool, blocked: bool, status: u32, panic: bool) -> Self {
-        Self::with_local(tag, asynchronous, blocked, status, panic, false)
-    }
-
-    fn with_local(
-        tag: &str,
-        asynchronous: bool,
-        blocked: bool,
-        status: u32,
-        panic: bool,
-        local_irq: bool,
-    ) -> Self {
         let mut guest = Guest615::boot(tag);
         let f = crate::fixture::rtx2070();
         let empty = crate::boot::BootModel::new(
@@ -119,27 +102,6 @@ impl Fixture {
             Trace::new(None).unwrap(),
         )
         .with_guest_dma_gpa(true);
-        let local = local_irq.then(|| {
-            let source = IntrShared::new();
-            let page = crate::intr_page::IntrPage::create(
-                16 << 20,
-                f.chip.data().registers.intr_tree,
-                f.chip.data().identity,
-                source.clone(),
-                crate::intr_page::Config::default(),
-            )
-            .unwrap();
-            let (hook, wake) = crate::intr_page::PageHook::new(page.clone()).unwrap();
-            source.attach_page(wake);
-            (source, page, hook)
-        });
-        if let Some((source, page, _)) = &local {
-            device.bar0 = device.bar0.with_intr_page(page.clone());
-            device = device
-                .with_intr_shared(source.clone())
-                .with_local_irq(page.clone(), f.chip.data().bar0.pcfg + NV_XVE_CYA_2)
-                .unwrap();
-        }
         // GPA-only fake host fixture. Plain RAM requires no host registrations.
         device.mem.set_table(None);
         let device = Arc::new(Mutex::new(device));
@@ -150,37 +112,15 @@ impl Fixture {
         );
         let board = Board::load("rtx2070").unwrap();
         let path =
-            std::env::temp_dir().join(format!("caraxes-offlock-{tag}-{}.sock", std::process::id()));
+            std::env::temp_dir().join(format!("lvfio-offlock-{tag}-{}.sock", std::process::id()));
         let server = vfio_user::Server::new(&path, true, irqs(), regions(&board)).unwrap();
         let server = std::thread::spawn(move || {
             let _abi = TestGuest::set(GuestAbi::V615);
             let _ = server.run(&mut backend);
         });
-        let mut client = vfio_user::Client::new_with_options(
-            &path,
-            vfio_user::ClientOptions {
-                local_irq_required: local_irq,
-                region_shmem: false,
-            },
-        )
-        .unwrap();
-        let local = local.map(|(source, page, hook)| {
-            let prepared = client.local_irq_prepare().unwrap();
-            let consumer = vfio_user::local_irq::QueueConsumer::map(&prepared).unwrap();
-            client
-                .local_irq_commit(prepared.metadata.token, prepared.metadata.epoch, 0)
-                .unwrap();
-            // CPU fixture replaces only the hardware execution source attachment.
-            // Production with_exec performs this attachment after each reset.
-            device.lock().unwrap().bar0.boot_mut().unwrap().intr = crate::intr::IntrTree::new(
-                f.chip.data().registers.intr_tree,
-                f.chip.data().registers.intr_tree_size,
-            )
-            .with_shared(source);
-            (page, consumer, prepared.event_fd, hook)
-        });
+        let mut client = vfio_user::Client::new(&path).unwrap();
         client
-            .local_irq_liveness_stream()
+            .liveness_stream()
             .unwrap()
             .set_read_timeout(Some(LIMIT))
             .unwrap();
@@ -205,31 +145,6 @@ impl Fixture {
                 });
             }
             d.cfg.write(0x6a, &[1]);
-        }
-        if local_irq {
-            client.region_write(0, HEAD, &0u32.to_le_bytes()).unwrap();
-            for (offset, value) in [
-                (0x110000 + crate::falcon::MAILBOX0, 0x0769_d000u32),
-                (0x110000 + crate::falcon::MAILBOX1, 0),
-                (0x840000 + crate::falcon::MAILBOX0, 0x0769_c000),
-                (0x840000 + crate::falcon::MAILBOX1, 0),
-                (0x840000 + crate::falcon::CPUCTL, 2),
-            ] {
-                client
-                    .region_write(0, offset, &value.to_le_bytes())
-                    .unwrap();
-            }
-            let slot0 = std::fs::read("../../caraxes/runs/guest-driver-2026-09-24/615.71.09/linked/gmcapi-gsp-init-slot0.bin").unwrap();
-            assert!(guest.mem.write(0x88a0_2000, &slot0));
-            client
-                .region_write(0, OUT_TAIL, &0u32.to_le_bytes())
-                .unwrap();
-            client.region_write(0, HEAD, &1u32.to_le_bytes()).unwrap();
-            guest.cpu.read_ptr = 0;
-            let mut head = [0; 4];
-            client.region_read(0, OUT_HEAD, &mut head).unwrap();
-            let qm = QueueMemory::new(&guest.mem, &guest.pages);
-            assert!(guest.cpu.receive(&qm, u32::from_le_bytes(head)).is_some());
         }
         // The ordinary MSI path is registered to an actual eventfd by each IRQ test.
         client
@@ -268,7 +183,6 @@ impl Fixture {
             calls,
             entered,
             release,
-            local,
         }
     }
 
@@ -832,88 +746,6 @@ fn socket_disconnect_drains_actual_host_before_retiring_backend() {
 }
 
 #[test]
-fn local_owner_gets_completion_cause_after_reply_publication_without_guest_access() {
-    let _abi = TestGuest::pin(None);
-    let mut f = Fixture::with_local("local-completion", true, true, 0, false, true);
-    let slot =
-        0x88a0_0000 + 0x42000 + u64::from(f.guest.cpu.read_ptr % f.guest.cpu.hdr.msg_count) * 4096;
-    let before = f.guest.mem.read_u32(slot).unwrap();
-    {
-        let (_, consumer, wake, _) = f.local.as_mut().unwrap();
-        let tail = consumer.published_tail().unwrap();
-        consumer.drain_through(tail).unwrap();
-        let mut n = 0u64;
-        while unsafe { libc::read(wake.as_raw_fd(), (&mut n as *mut u64).cast(), 8) } == 8 {}
-    }
-    f.control(A613, &vec![0x2a; 79936]);
-    f.entered.recv_timeout(LIMIT).unwrap();
-    {
-        let (_, consumer, _, _) = f.local.as_ref().unwrap();
-        assert_eq!(
-            consumer.published_tail().unwrap(),
-            consumer.consumed_ticket(),
-            "no premature cause while host has no answer"
-        );
-    }
-    f.release.send(()).unwrap();
-    f.complete();
-    // The same completion pump published the status bytes then the typed IRQ queue.
-    assert_ne!(f.guest.mem.read_u32(slot), Some(before));
-    let (_, consumer, wake, _) = f.local.as_mut().unwrap();
-    let tail = consumer.published_tail().unwrap();
-    let records = consumer.drain_through(tail).unwrap();
-    let chip = crate::fixture::rtx2070().chip.data();
-    let gsp = crate::ver::common::MC_ENGINE_IDX
-        .iter()
-        .find(|(n, _)| *n == "GSP")
-        .unwrap()
-        .1;
-    let vector = chip
-        .interrupts
-        .entries
-        .iter()
-        .find(|e| e.mc_idx as u32 == gsp)
-        .unwrap()
-        .vector_stall;
-    assert!(records.iter().any(
-        |record| matches!(record.kind, vfio_user::local_irq::RecordKind::Fold(bits)
-        if bits[vector as usize / 32] & (1 << (vector % 32)) != 0)
-    ));
-    let mut n = 0u64;
-    assert_eq!(
-        unsafe { libc::read(wake.as_raw_fd(), (&mut n as *mut u64).cast(), 8) },
-        8
-    );
-    assert!(n > 0);
-    assert!(
-        f.device.lock().unwrap().irq_fds.iter().all(Vec::is_empty),
-        "backend never receives VMM MSI eventfd"
-    );
-    assert_eq!(f.drain().len(), 2);
-}
-
-#[test]
-fn local_owner_worker_fault_closes_cause_queue_and_socket() {
-    let _abi = TestGuest::pin(None);
-    let mut f = Fixture::with_local("local-fault", true, true, 0, true, true);
-    f.control(A612, &vec![0x28; 54352]);
-    f.entered.recv_timeout(LIMIT).unwrap();
-    f.release.send(()).unwrap();
-    assert!(f.completed.recv_timeout(LIMIT).unwrap().is_err());
-    assert!(
-        f.local.as_ref().unwrap().1.published_tail().is_err(),
-        "VMM learns terminal state independently"
-    );
-    assert!(f
-        .device
-        .lock()
-        .unwrap()
-        .terminal_fault
-        .load(Ordering::Acquire));
-    assert!(f.client.region_read(0, OUT_HEAD, &mut [0; 4]).is_err());
-}
-
-#[test]
 fn held_async_batch_is_atomic_and_later_partial_flush_is_terminal() {
     let _abi = TestGuest::pin(None);
     let mut f = Fixture::new("held-batch", true, false, 0, false);
@@ -1031,58 +863,10 @@ fn selected_targets_match_active_legacy_abi_and_narrow_flag_gate() {
             .iter()
             .any(|&(c, s, _)| c == cmd && s == size));
     }
-    assert!(crate::host_control::validate_options(
-        true,
-        |_| true,
-        |_| false,
-        |_| false,
-        false,
-        false
-    )
-    .is_ok());
-    assert!(crate::host_control::validate_options(
-        true,
-        |c| c == A612,
-        |_| false,
-        |_| false,
-        false,
-        false
-    )
-    .is_err());
-    assert!(crate::host_control::validate_options(
-        false,
-        |_| false,
-        |c| c == A613,
-        |_| false,
-        false,
-        false
-    )
-    .is_err());
-    assert!(crate::host_control::validate_options(
-        false,
-        |_| false,
-        |_| false,
-        |c| c == A612,
-        false,
-        false
-    )
-    .is_err());
-    assert!(crate::host_control::validate_options(
-        false,
-        |_| false,
-        |_| false,
-        |_| false,
-        true,
-        false
-    )
-    .is_err());
-    assert!(crate::host_control::validate_options(
-        false,
-        |_| false,
-        |_| false,
-        |_| false,
-        false,
-        true
-    )
-    .is_err());
+    use crate::host_control::validate_options;
+    let none = |_: u32| false;
+    assert!(validate_options(true, |_| true, none, false).is_ok());
+    assert!(validate_options(true, |c| c == A612, none, false).is_err());
+    assert!(validate_options(false, none, |c| c == A612, false).is_err());
+    assert!(validate_options(false, none, none, true).is_err());
 }

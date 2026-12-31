@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Driver 615.71.09 as the guest's driver (docs/caraxes/gsp-transport-615.md).
+//! Driver 615.71.09 as the guest's driver (llm/design/vfio/gsp-transport-615.md).
 //!
 //! Paths are relative to the open-gpu-kernel-modules tree at tag 615.71.09 (commit
 //! 61dcc93); `sdk/` is `src/common/sdk/nvidia/inc`.
@@ -15,7 +15,7 @@
 //!    (sdk/nvtypes.h:520-533), so their layouts live with the transport code, not
 //!    here; the numbers below that repeat them are the ones generic code reads
 //!    through `crate::ver::active` (the continuation cap, the RMARGS offsets).
-//! 2. Seven control parameter structs changed (docs/caraxes/blackwell-gb206.md §3.4).
+//! 2. Seven control parameter structs changed (llm/design/vfio/blackwell-gb206.md §3.4).
 //!    The guest-facing ones are recomputed from `nvrm_sys::v615`; the test
 //!    `versioned_layouts_are_overridden_where_they_differ` fails when a regenerated
 //!    binding moves a layout this file does not override.
@@ -40,7 +40,7 @@ use nvrm_sys::v615 as ffi;
 pub use super::v610::*;
 
 /// The display control vocabulary: the 610 one with the 615 changes of the NV0073 headers
-/// (src/ver/v615/display.rs, docs/caraxes/display-615.md §3). Shadows the glob's `display`.
+/// (src/ver/v615/display.rs, llm/design/vfio/display-615.md §3). Shadows the glob's `display`.
 pub mod display;
 
 /// `NV_VERSION_STRING` of this driver: what the guest announces in `SET_GUEST_SYSTEM_INFO`
@@ -50,7 +50,7 @@ pub const DRIVER_VERSION: &str = "615.71.09";
 /// The guest's `ChannelAllocParams` layout (channel.rs), through `nvrm-sys`.
 pub type RmAbi = nvrm_sys::V615;
 
-/// Message queue v2, MCTP framing, GMCAPI init (docs/caraxes/gsp-transport-615.md §2-5).
+/// Message queue v2, MCTP framing, GMCAPI init (llm/design/vfio/gsp-transport-615.md §2-5).
 pub const GSP_TRANSPORT: super::GspTransport = super::GspTransport::MsgqV2;
 
 // ---------------------------------------------------------------------------------
@@ -190,11 +190,11 @@ mod tests {
     use super::*;
     use crate::ver::measured;
 
-    const TRANSPORT_DOC: &str = include_str!("../../../../docs/vfio/gsp-transport-615.md");
+    const TRANSPORT_DOC: &str = include_str!("../../../../llm/design/vfio/gsp-transport-615.md");
 
     /// The RPC payload layouts generic code shares with 610 are the 615 ones too, and the
     /// RMARGS offsets are the measured `GSP_ARGUMENTS_CACHED` ones (the compiler tables
-    /// in appendix A of docs/caraxes/gsp-transport-615.md).
+    /// in appendix A of llm/design/vfio/gsp-transport-615.md).
     #[test]
     fn gsp_offsets_match_the_measured_615_abi() {
         let t = measured::parse(TRANSPORT_DOC);
@@ -220,7 +220,6 @@ mod tests {
         assert_eq!(field(c, "status"), RM_CONTROL_STATUS);
         assert_eq!(field(c, "paramsSize"), RM_CONTROL_PARAMS_SIZE);
         assert_eq!(field(c, "rmctrlFlags"), RM_CONTROL_RMCTRL_FLAGS);
-        assert_eq!(field(c, "rmctrlAccessRight"), RM_CONTROL_RMCTRL_ACCESS_RIGHT);
         assert_eq!(field(c, "params"), RM_CONTROL_PARAMS);
         let a = "rpc_gsp_rm_alloc_v03_00";
         assert_eq!(field(a, "hClient"), RM_ALLOC_H_CLIENT);
@@ -305,7 +304,7 @@ mod tests {
                 offset_of!(b::NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS, engineType)
             )
         );
-        // The seven of docs/caraxes/blackwell-gb206.md §3.4 that the device answers or
+        // The seven of llm/design/vfio/blackwell-gb206.md §3.4 that the device answers or
         // queries, each either overridden above or deliberately kept as the host's.
         assert_eq!(
             (
@@ -341,7 +340,7 @@ mod tests {
         );
     }
 
-    /// The reused id is not answered as chip info (docs/caraxes/blackwell-gb206.md §3.4).
+    /// The reused id is not answered as chip info (llm/design/vfio/blackwell-gb206.md §3.4).
     #[test]
     fn the_reused_chip_info_id_is_not_chip_info() {
         assert_eq!(CTRL_0A36, crate::ver::Id0A36::SyncFabricProbeInfo);

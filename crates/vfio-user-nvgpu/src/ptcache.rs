@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Incremental walk of one guest GMMU tree (docs/caraxes/mapping.md §1).
+//! Incremental walk of one guest GMMU tree (llm/design/vfio/mapping.md §1).
 //!
 //! The shadow VA space (shadow.rs) mirrors the leaves of a guest root. Before this module
 //! every mapping change re-walked the whole tree through uncached BAR1 reads (about 30 ms
@@ -26,15 +26,66 @@
 //! entries (P17: a PD1 installed as the root, 2 MiB "leaves" of kind 0xff), so a count well
 //! above zero says the root is wrong.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fb::Target;
+use crate::pagemap::{PageMap, PageSet};
 
 /// One present leaf: `(va, target, size, kind)`.
 pub type Leaf = (u64, Target, u64, u8);
 
+/// A table page's copy, line by line: a table of 64 KiB pages has four of the 64 lines, and
+/// nvidia-uvm links and unlinks one whenever a 2 MiB block is split or whole again.
+struct TablePage {
+    words: Box<[u64; 512]>,
+    /// The lines of eight words that were read.
+    have: u64,
+}
+
+impl TablePage {
+    fn empty() -> Self {
+        TablePage { words: Box::new([0; 512]), have: 0 }
+    }
+
+    /// The lines that hold words `[off, off + n)`; `n` is at least one.
+    fn lines(off: usize, n: usize) -> u64 {
+        let (first, last) = (off / 8, (off + n - 1) / 8);
+        (u64::MAX >> (63 - (last - first))) << first
+    }
+
+    /// The words to read before `[off, off + n)` is known: the first and how many.
+    fn missing(&self, off: usize, n: usize) -> Option<(usize, usize)> {
+        Self::span(Self::lines(off, n) & !self.have)
+    }
+
+    /// The words from the first of `lines` to the last.
+    fn span(lines: u64) -> Option<(usize, usize)> {
+        (lines != 0).then(|| {
+            let (first, last) = (lines.trailing_zeros() as usize, 63 - lines.leading_zeros() as usize);
+            (8 * first, 8 * (last - first + 1))
+        })
+    }
+
+    /// `words` were read from word `first` on; a line that was there stays as it is.
+    fn fill(&mut self, first: usize, words: &[u64]) {
+        for (i, line) in words.chunks_exact(8).enumerate().map(|(i, l)| (first / 8 + i, l)) {
+            if self.have & 1 << i == 0 {
+                self.words[8 * i..8 * i + 8].copy_from_slice(line);
+                self.have |= 1 << i;
+            }
+        }
+    }
+
+    fn get(&self, off: usize, n: usize) -> Option<&[u64]> {
+        self.missing(off, n).is_none().then(|| &self.words[off..off + n])
+    }
+}
+
 /// A 2 MiB unit: one PD0 entry.
 pub const UNIT: u64 = 2 << 20;
+
+/// So long a unit's lost leaves are remembered at least, in ns ([`WalkCache::lost_at`]).
+const LOST_FOR: u64 = 1_000_000_000;
 
 /// A generation stamp unique in the process: a cache keyed by stamps from several sources
 /// (the walks, the registry, mirror.rs `SetBStamp`) never mistakes a new source for an old
@@ -186,6 +237,8 @@ struct Unit {
     /// The VAs of its system-memory leaves whose PTE is not volatile, ascending
     /// ([`WalkCache::unit_cached_sys`]).
     cached_sys: Vec<u64>,
+    /// The leaves the guest restricts, ascending by VA ([`WalkCache::unit_protected`]).
+    protected: Vec<(u64, u8)>,
 }
 
 /// Qwords of a directory table of `level`.
@@ -415,7 +468,7 @@ impl Census {
         [self.bytes(false, false), self.bytes(false, true), self.bytes(true, false), self.bytes(true, true)]
     }
 
-    /// Whether a class of [`Self::classes`] appeared, vanished, doubled or halved against `noted`.
+    /// Whether a class of `Self::classes` appeared, vanished, doubled or halved against `noted`.
     pub fn moved(&self, noted: &Census) -> bool {
         self.classes()
             .iter()
@@ -457,8 +510,29 @@ fn malformed_leaf(&(_, t, size, kind): &Leaf) -> bool {
     kind == 0x07 || kind > 0x0f || pa & (size - 1) != 0
 }
 
+/// The first malformed PTEs of the process in the device log: what the guest had there.
+fn note_malformed(pte: u64, va: u64, size: u64) {
+    static LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+    use std::sync::atomic::Ordering::Relaxed;
+    if LEFT.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
+        crate::guest_log!("page tables: malformed PTE {pte:#x} for va {va:#x}, page size {size:#x}: not mapped");
+    }
+}
+
+/// A write to the page faults (NV_MMU_VER2_PTE_READ_ONLY 6:6).
+pub const PROT_READ_ONLY: u8 = 1;
+/// An atomic access to the page faults (NV_MMU_VER2_PTE_ATOMIC_DISABLE 7:7).
+pub const PROT_NO_ATOMICS: u8 = 2;
+
+/// The access a PTE takes away.
+fn prot_of(pte: u64) -> u8 {
+    (pte >> 6 & 3) as u8
+}
+
 /// Add the leaf of `pte` to `leaves` and to `census`, or count it in `bad` when it is
-/// malformed; a system-memory leaf without the volatile bit is noted in `cached_sys`.
+/// malformed; a system-memory leaf without the volatile bit is noted in `cached_sys`, one with
+/// restricted access in `protected`.
+#[allow(clippy::too_many_arguments)]
 fn take_leaf(
     pte: u64,
     va: u64,
@@ -467,13 +541,20 @@ fn take_leaf(
     bad: &mut usize,
     census: &mut [u16; Census::SLOTS],
     cached_sys: &mut Vec<u64>,
+    protected: &mut Vec<(u64, u8)>,
 ) {
     match leaf(pte, va, size) {
-        Some(l) if malformed_leaf(&l) => *bad += 1,
+        Some(l) if malformed_leaf(&l) => {
+            *bad += 1;
+            note_malformed(pte, va, size);
+        }
         Some(l) => {
             census[Census::slot_of(pte, size)] += 1;
             if matches!(l.1, Target::Sys(_)) && pte & 0x8 == 0 {
                 cached_sys.push(va);
+            }
+            if prot_of(pte) != 0 {
+                protected.push((va, prot_of(pte)));
             }
             leaves.push(l)
         }
@@ -486,6 +567,45 @@ fn bytemuck_bytes(a: &mut [u64; 512]) -> &mut [u8; 4096] {
     // SAFETY: [u64; 512] and [u8; 4096] have the same size, u8 has no alignment
     // requirement, and the borrow is carried over.
     unsafe { &mut *(a as *mut [u64; 512] as *mut [u8; 4096]) }
+}
+
+/// [`WalkCache::va_words`]: no table there, no copy of it, a table in guest sysmem. No entry
+/// the hardware takes has these values.
+pub const NO_TABLE: u64 = u64::MAX;
+pub const NO_COPY: u64 = u64::MAX - 1;
+pub const SYS_TABLE: u64 = u64::MAX - 2;
+
+/// Leaves a unit lost: `[lo, hi)` covers them, the last went at `at` ns (CLOCK_MONOTONIC).
+#[derive(Debug, Clone, Copy)]
+struct Lost {
+    at: u64,
+    lo: u64,
+    hi: u64,
+}
+
+/// The leaves of `old` that begin where `new` maps nothing, as `(first VA, end)`.
+fn lost_leaves(old: &[Leaf], new: &[Leaf]) -> Option<(u64, u64)> {
+    if old == new {
+        return None;
+    }
+    // A unit has its big pages before its small ones.
+    let mut new: Vec<(u64, u64)> = new.iter().map(|l| (l.0, l.0 + l.2)).collect();
+    if !new.is_sorted() {
+        new.sort_unstable();
+    }
+    // How many of `new` begin at or before the leaf asked about; it only goes back where the
+    // small pages of `old` begin.
+    let mut n = 0;
+    let mut maps = |va| {
+        if n > 0 && new[n - 1].0 > va {
+            n = 0;
+        }
+        while new.get(n).is_some_and(|l| l.0 <= va) {
+            n += 1;
+        }
+        n > 0 && va < new[n - 1].1
+    };
+    old.iter().filter(|l| !maps(l.0)).map(|l| (l.0, l.0 + l.2)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// What an update did.
@@ -503,6 +623,8 @@ pub struct Update {
     /// before it (every page after a full walk): the BAR1 pool checks only these against
     /// its remaps (bar1pool.rs `Bar1Pool::note_new_table_pages`).
     pub added: Vec<u64>,
+    /// Those of `added` it had not watched at all before (fb.rs `FakeFb::uncompared`).
+    pub new: Vec<u64>,
     /// Whether the cache stopped watching a table page in this update.
     pub dropped: bool,
     /// FB ranges `[start, end)` of the leaves this update removed that no changed unit
@@ -514,7 +636,7 @@ pub struct Update {
     /// victim cache drops their snapshots once no walk reads them (fb.rs `forget_victims`).
     pub left: Vec<u64>,
     /// Nodes whose table lives in guest sysmem, re-read in this update (they cannot be
-    /// watched; [`WalkCache::sys_uses`]).
+    /// watched; `WalkCache::sys_uses`).
     pub sys_nodes: usize,
 }
 
@@ -524,16 +646,11 @@ pub struct WalkCache {
     dirs: BTreeMap<(u8, u64), Dir>,
     units: BTreeMap<u64, Unit>,
     /// FB table page (4 KiB page number) -> the nodes that read it.
-    uses: HashMap<u64, BTreeSet<Use>>,
+    uses: PageMap<BTreeSet<Use>>,
     dirty: BTreeSet<u64>,
     built: bool,
     /// A table of this tree lives in guest sysmem: it cannot be watched.
     pub sys_tables: bool,
-    /// The nodes whose table lives in guest sysmem: every update re-reads them (and follows
-    /// what changed below them), as it re-reads a dirty VRAM table page's nodes. Before
-    /// 2026-09-29 one such table made every update a full walk that re-read every VRAM table
-    /// page too (SotTR under VRAM pressure: 3328 full walks, 6.5 M table reads through the
-    /// BAR1 windows, the loading screen for 20 minutes).
     sys_uses: BTreeSet<Use>,
     leaves: usize,
     /// The units' sparse runs, for the cap.
@@ -551,21 +668,23 @@ pub struct WalkCache {
     census: Census,
     /// Leaves cached at most (a guest cannot make the device hold unbounded state), sparse
     /// runs counted with them; units past the cap are not cached and `truncated` is set. The
-    /// units and directories have caps of their own ([`Self::max_units`], [`Self::max_dirs`]):
+    /// units and directories have caps of their own (`Self::max_units`, `Self::max_dirs`):
     /// tables that name each other in a loop reach 2^28 units without a single leaf.
     pub max_leaves: usize,
     pub truncated: bool,
     reads: usize,
     /// Write-through copies of the watched VRAM table pages: filled by the first read of a
-    /// page and patched with every guest write to it (`note_write`), so an update reads the
-    /// store (an uncached BAR1 read, about 0.8 ms per 4 KiB page) only for pages it has not
-    /// seen. `CARAXES_SHADOW_REREAD=1` drops a dirty page's copy instead (re-read from VRAM).
-    raw: HashMap<u64, Box<[u64; 512]>>,
-    pub reread: bool,
+    /// line and patched with every guest write to it (`note_write`), so an update reads the
+    /// store (over the bus, about 0.4 us a line) only for what it has not seen.
+    raw: PageMap<TablePage>,
     /// Pages that entered `uses` and whether one left it, during the running update.
     added: Vec<u64>,
     dropped: bool,
     /// FB `(start, end)` of every leaf dropped during the running update ([`Update::removed`]).
+    /// The leaves of the units dropped in the running update.
+    gone: Vec<(u64, Vec<Leaf>)>,
+    /// Where units lost leaves lately ([`Self::lost_at`]).
+    lost: BTreeMap<u64, Lost>,
     removed: Vec<(u64, u64)>,
     /// The pages that left `uses` during the running update ([`Update::left`]).
     left: Vec<u64>,
@@ -608,13 +727,28 @@ pub fn merge_ranges(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     out
 }
 
+/// The FB ranges of the leaves of `old` that `new` does not map at the same place. Both are in
+/// the order of [`WalkCache::build_unit`]: the big pages, then the small ones, by VA.
+fn removed_leaves(old: &[Leaf], new: &[Leaf], out: &mut Vec<(u64, u64)>) {
+    let key = |l: &Leaf| (std::cmp::Reverse(l.2), l.0);
+    let mut n = 0;
+    for l in old {
+        while new.get(n).is_some_and(|m| key(m) < key(l)) {
+            n += 1;
+        }
+        if new.get(n).is_none_or(|m| key(m) != key(l) || m.1 != l.1) {
+            out.extend(fb_range(l));
+        }
+    }
+}
+
 impl WalkCache {
     pub fn new(root: Target, max_leaves: usize) -> Self {
         WalkCache {
             root,
             dirs: BTreeMap::new(),
             units: BTreeMap::new(),
-            uses: HashMap::new(),
+            uses: PageMap::default(),
             dirty: BTreeSet::new(),
             built: false,
             sys_tables: false,
@@ -629,9 +763,10 @@ impl WalkCache {
             max_leaves,
             truncated: false,
             reads: 0,
-            raw: HashMap::new(),
-            reread: false,
+            raw: PageMap::default(),
             added: Vec::new(),
+            gone: Vec::new(),
+            lost: BTreeMap::new(),
             removed: Vec::new(),
             left: Vec::new(),
             dropped: false,
@@ -658,13 +793,9 @@ impl WalkCache {
     /// page's copy and mark it dirty.
     pub fn note_write(&mut self, page: u64, pa: u64, data: &[u8]) {
         self.dirty.insert(page);
-        if self.reread {
-            self.raw.remove(&page);
-            return;
-        }
         if let Some(r) = self.raw.get_mut(&page) {
             let base = page << 12;
-            let bytes: &mut [u8; 4096] = bytemuck_bytes(r);
+            let bytes: &mut [u8; 4096] = bytemuck_bytes(&mut r.words);
             let lo = pa.max(base);
             let hi = (pa + data.len() as u64).min(base + 4096);
             if lo < hi {
@@ -683,6 +814,14 @@ impl WalkCache {
     pub fn mark_dirty(&mut self, page: u64) {
         self.dirty.insert(page);
         self.raw.remove(&page);
+    }
+
+    /// [`Self::mark_dirty`] for every table page in `[first, last]`.
+    pub fn mark_range_dirty(&mut self, first: u64, last: u64) {
+        let u = &self.uses;
+        for p in crate::fb::pages_in(first, last, u.len(), |p| u.contains_key(&p), u.keys().copied()) {
+            self.mark_dirty(p);
+        }
     }
 
     /// Whether the next update has work (never built, a dirty page, unwatchable, or a cut tree
@@ -733,8 +872,8 @@ impl WalkCache {
     }
 
     /// The VA ranges `[lo, hi)` the card reads as zero without a fault, merged and
-    /// ascending: the span of every sparse directory entry (a dual PDE as [`sparse_dual`])
-    /// and the sparse PTEs of every unit ([`unit_sparse_runs`]). A leaf never lies in one.
+    /// ascending: the span of every sparse directory entry (a dual PDE as `sparse_dual`)
+    /// and the sparse PTEs of every unit (`unit_sparse_runs`). A leaf never lies in one.
     pub fn sparse_ranges(&self) -> Vec<(u64, u64)> {
         let mut v: Vec<(u64, u64)> = Vec::new();
         for ((level, va), d) in self.dirs.iter().filter(|(_, d)| d.sparse > 0) {
@@ -788,39 +927,61 @@ impl WalkCache {
         dir.chain(unit).min()
     }
 
-    /// The raw cached entries along `va`, root first (diagnostic): `PD3[i]=..` down to the
-    /// dual PD0 entry and the 64 KiB and 4 KiB PTEs; `?` where the cache holds no copy.
-    pub fn describe_va(&self, va: u64) -> String {
-        let mut out = Vec::new();
-        let mut unit = None;
+    /// The raw cached entries along `va`: `PD3`, `PD2`, `PD1`, the two halves of `PD0`, the
+    /// 64 KiB and the 4 KiB PTE; [`NO_TABLE`], [`NO_COPY`] and [`SYS_TABLE`] where there is none.
+    pub fn va_words(&self, va: u64) -> [u64; 7] {
+        let mut out = [NO_TABLE; 7];
         for level in (0..=3u8).rev() {
             let base = if level == 3 { 0 } else { va & !(table_span(level) - 1) };
             let Some(d) = self.dirs.get(&(level, base)) else {
-                out.push(format!("PD{level}: no table"));
-                break;
+                return out;
             };
             let i = ((va - base) / entry_span(level)) as usize;
             if level > 0 {
-                out.push(format!("PD{level}[{i}]={:#x}", d.entries[i]));
+                out[3 - level as usize] = d.entries[i];
             } else {
-                let (lo, hi) = (d.entries[2 * i], d.entries[2 * i + 1]);
-                out.push(format!("PD0[{i}]={lo:#x}/{hi:#x}"));
-                unit = Some((lo, hi));
+                (out[3], out[4]) = (d.entries[2 * i], d.entries[2 * i + 1]);
             }
         }
         let word = |t: Option<Target>, i: u64| match t {
-            Some(Target::Fb(pa)) => match self.raw.get(&(pa >> 12)) {
-                Some(page) => page
-                    .get(((pa & 0xFFF) / 8 + i) as usize)
-                    .map_or("?".into(), |w| format!("{w:#x}")),
-                None => "?".into(),
-            },
-            Some(_) => "? (sysmem table)".into(),
-            None => "no table".into(),
+            Some(Target::Fb(pa)) => {
+                let page = self.raw.get(&(pa >> 12));
+                page.and_then(|p| p.get(((pa & 0xFFF) / 8 + i) as usize, 1)).map_or(NO_COPY, |w| w[0])
+            }
+            Some(_) => SYS_TABLE,
+            None => NO_TABLE,
         };
-        if let Some((lo, hi)) = unit.filter(|(lo, _)| lo & 1 == 0) {
-            out.push(format!("PTE64K={}", word(big_table(lo), (va >> 16) & 31)));
-            out.push(format!("PTE4K={}", word(next_table(hi), (va >> 12) & 511)));
+        if out[3] & 1 == 0 {
+            out[5] = word(big_table(out[3]), (va >> 16) & 31);
+            out[6] = word(next_table(out[4]), (va >> 12) & 511);
+        }
+        out
+    }
+
+    /// [`Self::va_words`] as text (diagnostic): `PD3[i]=..` down to the dual PD0 entry and
+    /// the PTEs; a question mark where the cache holds no copy.
+    pub fn describe_va(&self, va: u64) -> String {
+        let w = self.va_words(va);
+        let mut out = Vec::new();
+        for level in (0..=3u8).rev() {
+            let i = va % table_span(level) / entry_span(level);
+            match (level, w[3 - level as usize]) {
+                (_, NO_TABLE) => {
+                    out.push(format!("PD{level}: no table"));
+                    return out.join(" ");
+                }
+                (0, lo) => out.push(format!("PD0[{i}]={lo:#x}/{:#x}", w[4])),
+                (_, e) => out.push(format!("PD{level}[{i}]={e:#x}")),
+            }
+        }
+        let word = |w| match w {
+            NO_TABLE => "no table".to_string(),
+            NO_COPY => "?".into(),
+            SYS_TABLE => "? (sysmem table)".into(),
+            w => format!("{w:#x}"),
+        };
+        if w[3] & 1 == 0 {
+            out.push(format!("PTE64K={} PTE4K={}", word(w[5]), word(w[6])));
         }
         out.join(" ")
     }
@@ -846,6 +1007,12 @@ impl WalkCache {
         self.units.get(&va).map_or(&[], |u| &u.cached_sys)
     }
 
+    /// The unit's leaves the guest restricts, `(VA, bits)` ascending: [`PROT_READ_ONLY`],
+    /// [`PROT_NO_ATOMICS`].
+    pub fn unit_protected(&self, va: u64) -> &[(u64, u8)] {
+        self.units.get(&va).map_or(&[], |u| &u.protected)
+    }
+
     /// Every unit with at least one leaf.
     pub fn units_with_leaves(&self) -> Vec<u64> {
         self.units
@@ -864,14 +1031,13 @@ impl WalkCache {
                     self.reads += 1;
                     return r.block(t, n);
                 }
-                if !self.raw.contains_key(&page) {
+                let missing = self.raw.get(&page).map_or(TablePage::span(TablePage::lines(off, n)), |c| c.missing(off, n));
+                if let Some((first, words)) = missing {
                     self.reads += 1;
-                    let b = r.block(Target::Fb(page << 12), 512)?;
-                    let mut a = Box::new([0u64; 512]);
-                    a.copy_from_slice(&b);
-                    self.raw.insert(page, a);
+                    let b = r.block(Target::Fb((page << 12) + 8 * first as u64), words)?;
+                    self.raw.entry(page).or_insert_with(TablePage::empty).fill(first, &b);
                 }
-                Some(self.raw[&page][off..off + n].to_vec())
+                self.raw.get(&page)?.get(off, n).map(<[u64]>::to_vec)
             }
             Target::Sys(_) => {
                 self.reads += 1;
@@ -909,7 +1075,7 @@ impl WalkCache {
     }
 
     /// Bring the cache up to date: a full walk when it was never built, when a table is in
-    /// sysmem or when `full` is asked for (the always-resync reference), otherwise only the
+    /// sysmem or when `full` is asked for (the unit tests' reference), otherwise only the
     /// dirty table pages. Returns the units whose leaves may have changed.
     pub fn update(&mut self, r: &dyn TableReader, full: bool) -> Update {
         let tables_before = self.uses_hash;
@@ -919,7 +1085,8 @@ impl WalkCache {
         self.removed.clear();
         self.left.clear();
         let dirty_pages = self.dirty.len();
-        let mut changed = BTreeSet::new();
+        // Put in order at the end; the walk names most of them in order.
+        let mut changed = Vec::new();
         let full = full || !self.built || self.wants_rewalk();
         let sys_nodes = if full { 0 } else { self.sys_uses.len() };
         self.sparse_touched = false;
@@ -934,7 +1101,7 @@ impl WalkCache {
                 .collect();
             self.removed.extend(old);
             self.dirs.clear();
-            self.units.clear();
+            self.gone.extend(std::mem::take(&mut self.units).into_iter().map(|(va, u)| (va, u.leaves)));
             self.dropped |= !self.uses.is_empty();
             self.left.extend(self.uses.keys().copied());
             self.uses.clear();
@@ -971,23 +1138,26 @@ impl WalkCache {
                 })
                 .collect();
             dirs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            let mut rebuilt = BTreeSet::new();
+            let mut rebuilt = Vec::new();
             for (level, va) in dirs {
                 self.refresh_dir(r, level, va, &mut changed, &mut rebuilt);
             }
+            rebuilt.sort_unstable();
             for u in work {
                 if let Use::Unit(va) = u {
-                    if rebuilt.contains(&va) {
+                    if rebuilt.binary_search(&va).is_ok() {
                         continue;
                     }
                     if let Some(unit) = self.units.get(&va) {
                         let (lo, hi) = (unit.lo, unit.hi);
                         self.rebuild_unit(r, va, lo, hi, &mut changed);
-                        rebuilt.insert(va);
                     }
                 }
             }
         }
+        changed.sort_unstable();
+        changed.dedup();
+        self.note_lost();
         self.sys_tables = !self.sys_uses.is_empty();
         if full || !changed.is_empty() {
             self.generation = fresh_generation();
@@ -999,31 +1169,46 @@ impl WalkCache {
             self.sparse_generation = fresh_generation();
         }
         let uses = &self.uses;
-        self.raw.retain(|p, _| uses.contains_key(p));
         let mut added = std::mem::take(&mut self.added);
         added.sort_unstable();
         added.dedup();
         added.retain(|p| uses.contains_key(p));
-        // A dropped leaf that a changed unit maps again (a rebuilt unit, a re-walked
-        // directory) is still in the walk: only the rest is gone from it.
+        // A page dropped and added again in this update was watched before.
+        let mut new = Vec::new();
+        if !added.is_empty() {
+            let was: PageSet = self.left.iter().copied().collect();
+            new.extend(added.iter().copied().filter(|p| !was.contains(p)));
+        }
+        // A dropped leaf that a changed unit maps again (a re-walked directory) is still in the
+        // walk: only the rest is gone from it.
         let mut removed = std::mem::take(&mut self.removed);
         if !removed.is_empty() {
-            let kept: std::collections::HashSet<(u64, u64)> = changed
-                .iter()
-                .flat_map(|va| self.unit_leaves(*va).iter().filter_map(fb_range))
-                .collect();
-            removed.retain(|r| !kept.contains(r));
+            removed.sort_unstable();
+            removed.dedup();
+            let mut kept = vec![false; removed.len()];
+            for r in changed.iter().flat_map(|va| self.unit_leaves(*va)).filter_map(fb_range) {
+                if let Ok(i) = removed.binary_search(&r) {
+                    kept[i] = true;
+                }
+            }
+            let mut kept = kept.into_iter();
+            removed.retain(|_| kept.next() == Some(false));
         }
         let mut left = std::mem::take(&mut self.left);
         left.retain(|p| !uses.contains_key(p));
         left.sort_unstable();
         left.dedup();
+        for p in &left {
+            self.raw.remove(p);
+        }
+        debug_assert!(self.raw.keys().all(|p| uses.contains_key(p)));
         Update {
             full,
-            changed: changed.into_iter().collect(),
+            changed,
             reads: self.reads,
             dirty_pages,
             added,
+            new,
             dropped: self.dropped,
             removed: merge_ranges(removed),
             left,
@@ -1038,7 +1223,7 @@ impl WalkCache {
         level: u8,
         va: u64,
         at: Target,
-        changed: &mut BTreeSet<u64>,
+        changed: &mut Vec<u64>,
     ) {
         if self.dirs.len() >= self.max_dirs() {
             self.truncated = true;
@@ -1073,7 +1258,7 @@ impl WalkCache {
         va: u64,
         entries: &[u64],
         only: Option<usize>,
-        changed: &mut BTreeSet<u64>,
+        changed: &mut Vec<u64>,
     ) {
         if level == 0 {
             for i in 0..256usize {
@@ -1082,7 +1267,9 @@ impl WalkCache {
                 }
                 let uva = va + i as u64 * UNIT;
                 let (lo, hi) = (entries[2 * i], entries[2 * i + 1]);
-                self.build_unit(r, uva, lo, hi, changed);
+                if self.build_unit(r, uva, lo, hi) {
+                    changed.push(uva);
+                }
             }
             return;
         }
@@ -1097,18 +1284,11 @@ impl WalkCache {
         }
     }
 
-    /// Build the unit at `va` from its PD0 dual entry.
-    fn build_unit(
-        &mut self,
-        r: &dyn TableReader,
-        va: u64,
-        lo: u64,
-        hi: u64,
-        changed: &mut BTreeSet<u64>,
-    ) {
+    /// Build the unit at `va` from its PD0 dual entry. Answers whether it has leaves.
+    fn build_unit(&mut self, r: &dyn TableReader, va: u64, lo: u64, hi: u64) -> bool {
         if self.units.len() >= self.max_units() {
             self.truncated |= lo & 1 == 1 || big_table(lo).is_some() || next_table(hi).is_some();
-            return;
+            return false;
         }
         let mut leaves = Vec::new();
         let mut pages = Vec::new();
@@ -1118,14 +1298,15 @@ impl WalkCache {
         let mut sparse_runs = Vec::new();
         let mut census = [0u16; Census::SLOTS];
         let mut cached_sys = Vec::new();
+        let mut protected = Vec::new();
         if lo & 1 == 1 {
             // A 2 MiB page: the low qword is a PTE.
-            take_leaf(lo, va, UNIT, &mut leaves, &mut bad, &mut census, &mut cached_sys);
+            take_leaf(lo, va, UNIT, &mut leaves, &mut bad, &mut census, &mut cached_sys, &mut protected);
         } else {
             let bt = big_table(lo);
             let st = next_table(hi);
             if bt.is_none() && st.is_none() {
-                return;
+                return false;
             }
             let mut small = None;
             let big = bt.and_then(|t| {
@@ -1140,7 +1321,7 @@ impl WalkCache {
             });
             if let Some(b) = &big {
                 for (i, pte) in b.iter().enumerate() {
-                    take_leaf(*pte, va | ((i as u64) << 16), 0x1_0000, &mut leaves, &mut bad, &mut census, &mut cached_sys);
+                    take_leaf(*pte, va | ((i as u64) << 16), 0x1_0000, &mut leaves, &mut bad, &mut census, &mut cached_sys, &mut protected);
                     if sparse_pte(*pte) {
                         sparse[1] += 1;
                         sparse_low = sparse_low.min(va | ((i as u64) << 16));
@@ -1157,12 +1338,16 @@ impl WalkCache {
                 }
                 small = self.read(r, t, 512);
                 if let Some(s) = &small {
+                    leaves.reserve_exact(s.iter().filter(|pte| *pte & 1 == 1).count());
                     for (i, pte) in s.iter().enumerate() {
+                        if *pte == 0 {
+                            continue;
+                        }
                         // A 4 KiB slot under a valid 64 KiB big PTE is hidden.
                         if big.as_ref().is_some_and(|b| b[i >> 4] & 1 == 1) {
                             continue;
                         }
-                        take_leaf(*pte, va | ((i as u64) << 12), 0x1000, &mut leaves, &mut bad, &mut census, &mut cached_sys);
+                        take_leaf(*pte, va | ((i as u64) << 12), 0x1000, &mut leaves, &mut bad, &mut census, &mut cached_sys, &mut protected);
                         if sparse_pte(*pte) {
                             sparse[2] += 1;
                             sparse_low = sparse_low.min(va | ((i as u64) << 12));
@@ -1170,16 +1355,22 @@ impl WalkCache {
                     }
                 }
             }
-            sparse_runs = unit_sparse_runs(va, big.as_deref(), small.as_deref());
+            // What makes a range sparse was counted above.
+            if sparse != [0; 3] {
+                sparse_runs = unit_sparse_runs(va, big.as_deref(), small.as_deref());
+            }
+            debug_assert_eq!(sparse_runs, unit_sparse_runs(va, big.as_deref(), small.as_deref()));
         }
         if self.leaves + self.runs + leaves.len() + sparse_runs.len() > self.max_leaves {
             self.truncated = true;
             leaves.clear();
             census = [0; Census::SLOTS];
             cached_sys.clear();
+            protected.clear();
             sparse_runs.clear();
         }
         cached_sys.sort_unstable();
+        protected.sort_unstable();
         pages.sort_unstable();
         pages.dedup();
         for p in &pages {
@@ -1190,9 +1381,7 @@ impl WalkCache {
             }
             s.insert(Use::Unit(va));
         }
-        if !leaves.is_empty() {
-            changed.insert(va);
-        }
+        let mapped = !leaves.is_empty();
         self.leaves += leaves.len();
         self.runs += sparse_runs.len();
         self.malformed += bad;
@@ -1215,6 +1404,7 @@ impl WalkCache {
                 sparse_runs,
                 census,
                 cached_sys,
+                protected,
             },
         );
         // Every caller drops the unit first; a replaced one still counts as removed.
@@ -1226,27 +1416,57 @@ impl WalkCache {
             }
             self.census.sub(&u.census);
         }
+        mapped
     }
 
-    fn drop_unit(&mut self, va: u64, changed: &mut BTreeSet<u64>) {
+    /// Take the unit at `va` out of the tree and of every count.
+    fn take_unit(&mut self, va: u64) -> Option<Unit> {
         self.sys_uses.remove(&Use::Unit(va));
-        if let Some(u) = self.units.remove(&va) {
-            for p in &u.pages {
-                self.drop_use(*p, Use::Unit(va));
-            }
-            self.removed.extend(u.leaves.iter().filter_map(fb_range));
-            if !u.leaves.is_empty() {
-                changed.insert(va);
-            }
-            self.leaves -= u.leaves.len();
-            self.runs -= u.sparse_runs.len();
-            self.malformed -= u.bad;
-            for (total, n) in self.sparse.ptes.iter_mut().zip(u.sparse) {
-                *total -= n as usize;
-            }
-            self.sparse_touched |= !u.sparse_runs.is_empty();
-            self.census.sub(&u.census);
+        let u = self.units.remove(&va)?;
+        for p in &u.pages {
+            self.drop_use(*p, Use::Unit(va));
         }
+        self.leaves -= u.leaves.len();
+        self.runs -= u.sparse_runs.len();
+        self.malformed -= u.bad;
+        for (total, n) in self.sparse.ptes.iter_mut().zip(u.sparse) {
+            *total -= n as usize;
+        }
+        self.sparse_touched |= !u.sparse_runs.is_empty();
+        self.census.sub(&u.census);
+        Some(u)
+    }
+
+    fn drop_unit(&mut self, va: u64, changed: &mut Vec<u64>) {
+        if let Some(u) = self.take_unit(va).filter(|u| !u.leaves.is_empty()) {
+            self.removed.extend(u.leaves.iter().filter_map(fb_range));
+            changed.push(va);
+            self.gone.push((va, u.leaves));
+        }
+    }
+
+    /// Note which of the units dropped in this update came back without a leaf they had.
+    fn note_lost(&mut self) {
+        if self.gone.is_empty() {
+            return;
+        }
+        let now = crate::uvmhost::now_ns();
+        for (va, old) in std::mem::take(&mut self.gone) {
+            let Some((mut lo, mut hi)) = lost_leaves(&old, self.unit_leaves(va)) else { continue };
+            if let Some(l) = self.lost.get(&va).filter(|l| now - l.at < LOST_FOR) {
+                (lo, hi) = (lo.min(l.lo), hi.max(l.hi));
+            }
+            self.lost.insert(va, Lost { at: now, lo, hi });
+        }
+        if self.lost.len() > 4096 {
+            self.lost.retain(|_, l| now - l.at < LOST_FOR);
+        }
+    }
+
+    /// When the walk last lost a leaf at `va` or around it in its unit, in ns of
+    /// CLOCK_MONOTONIC: an access older than that says nothing about the page now.
+    pub fn lost_at(&self, va: u64) -> Option<u64> {
+        self.lost.get(&(va & !(UNIT - 1))).filter(|l| (l.lo..l.hi).contains(&va)).map(|l| l.at)
     }
 
     fn rebuild_unit(
@@ -1255,26 +1475,36 @@ impl WalkCache {
         va: u64,
         lo: u64,
         hi: u64,
-        changed: &mut BTreeSet<u64>,
+        changed: &mut Vec<u64>,
     ) {
-        let old: Vec<Leaf> = self.unit_leaves(va).to_vec();
-        let old_sparse = self.units.get(&va).map(|u| u.sparse_runs.clone()).unwrap_or_default();
         let touched = self.sparse_touched;
-        let old_cached: Vec<u64> = self.unit_cached_sys(va).to_vec();
-        let mut scratch = BTreeSet::new();
-        self.drop_unit(va, &mut scratch);
-        self.build_unit(r, va, lo, hi, &mut scratch);
-        if self.unit_leaves(va) != old.as_slice() || self.unit_cached_sys(va) != old_cached.as_slice() {
-            changed.insert(va);
-        }
+        let old = self.take_unit(va);
+        self.build_unit(r, va, lo, hi);
+        let new = self.units.get(&va);
         // The same sparse runs as before: nothing for the shadow to list again.
-        if self.units.get(&va).map_or(&[][..], |u| &u.sparse_runs) == old_sparse.as_slice() {
+        if old.as_ref().map_or(&[][..], |u| &u.sparse_runs) == new.map_or(&[][..], |u| &u.sparse_runs) {
             self.sparse_touched = touched;
+        }
+        let Some(old) = old else {
+            if new.is_some_and(|u| !u.leaves.is_empty()) {
+                changed.push(va);
+            }
+            return;
+        };
+        let leaves = new.map_or(&[][..], |u| &u.leaves);
+        if leaves != old.leaves.as_slice() {
+            removed_leaves(&old.leaves, leaves, &mut self.removed);
+            self.gone.push((va, old.leaves));
+            changed.push(va);
+        } else if new.map_or(&[][..], |u| &u.cached_sys) != old.cached_sys.as_slice()
+            || new.map_or(&[][..], |u| &u.protected) != old.protected.as_slice()
+        {
+            changed.push(va);
         }
     }
 
     /// Drop the directory `(level, va)` and everything under it.
-    fn drop_subtree(&mut self, level: u8, va: u64, changed: &mut BTreeSet<u64>) {
+    fn drop_subtree(&mut self, level: u8, va: u64, changed: &mut Vec<u64>) {
         let end = va.saturating_add(table_span(level));
         for l in (0..=level).rev() {
             let keys: Vec<(u8, u64)> = self
@@ -1309,30 +1539,27 @@ impl WalkCache {
         r: &dyn TableReader,
         level: u8,
         va: u64,
-        changed: &mut BTreeSet<u64>,
-        rebuilt: &mut BTreeSet<u64>,
+        changed: &mut Vec<u64>,
+        rebuilt: &mut Vec<u64>,
     ) {
         let Some(d) = self.dirs.get(&(level, va)) else {
             return; // dropped with a parent that changed
         };
         let at = d.at;
-        let old = d.entries.clone();
         let Some(new) = self.read(r, at, entries_of(level)) else {
             return;
         };
-        if new == old {
+        let Some(d) = self.dirs.get_mut(&(level, va)).filter(|d| d.entries != new) else {
             return;
-        }
+        };
         let bad = new.iter().filter(|e| malformed_pde(level, **e)).count();
         let sparse = sparse_entries(level, &new);
-        if let Some(d) = self.dirs.get_mut(&(level, va)) {
-            self.malformed = self.malformed - d.bad + bad;
-            self.sparse.dirs = self.sparse.dirs - d.sparse + sparse;
-            self.sparse_touched |= d.sparse > 0 || sparse > 0;
-            d.entries = new.clone();
-            d.bad = bad;
-            d.sparse = sparse;
-        }
+        self.malformed = self.malformed - d.bad + bad;
+        self.sparse.dirs = self.sparse.dirs - d.sparse + sparse;
+        self.sparse_touched |= d.sparse > 0 || sparse > 0;
+        d.bad = bad;
+        d.sparse = sparse;
+        let old = std::mem::replace(&mut d.entries, new.clone());
         if level == 0 {
             for i in 0..256usize {
                 if new[2 * i] == old[2 * i] && new[2 * i + 1] == old[2 * i + 1] {
@@ -1340,7 +1567,7 @@ impl WalkCache {
                 }
                 let uva = va + i as u64 * UNIT;
                 self.rebuild_unit(r, uva, new[2 * i], new[2 * i + 1], changed);
-                rebuilt.insert(uva);
+                rebuilt.push(uva);
             }
             return;
         }
@@ -1355,7 +1582,7 @@ impl WalkCache {
     }
 
     /// What an engine running in this tree could read (the BAR2 memfd's doorbell rule,
-    /// docs/caraxes/bar2-memfd.md §3): every leaf's memory outside the VA ranges `exclude`
+    /// llm/design/vfio/bar2-memfd.md §3): every leaf's memory outside the VA ranges `exclude`
     /// (sorted or not), as `(start, bytes)`, and every table page (4 KiB page number) the
     /// MMU reads by physical address (NV_RAMIN_PAGE_DIR_BASE and the directory entries,
     /// gm107/dev_ram.h:58-66). `None` when the cache cannot say: never built, or truncated
@@ -1377,12 +1604,6 @@ impl WalkCache {
         Some((pieces, tables))
     }
 
-    /// The keys among `keys` (ascending page keys, [`SYS_KEY`] for guest RAM) that this
-    /// walk's leaves less the VA ranges `exclude` touch, ascending: [`keys_in`] of
-    /// [`Self::observable`]'s pieces, without listing every leaf. A unit whose leaves'
-    /// spans hold none of the keys is skipped (SotTR run F: a doorbell's set, made again
-    /// after every walk change, listed every leaf of the VAS, about 1 ms). `None` as for
-    /// `observable`.
     pub fn observed_keys(&self, exclude: &[(u64, u64)], keys: &[u64]) -> Option<Vec<u64>> {
         if !self.built || self.truncated {
             return None;
@@ -1582,6 +1803,37 @@ mod tests {
         assert_eq!(c.observed_keys(&[], &[0x50]).unwrap(), Vec::<u64>::new());
     }
 
+    /// A unit that lost a leaf says so for the VAs from the first lost one to the last; one that
+    /// only gained or moved pages does not.
+    #[test]
+    fn a_walk_remembers_where_it_lost_leaves() {
+        let m = tree();
+        let mut c = WalkCache::new(Target::Fb(0x10000), 1 << 20);
+        c.update(&m, false);
+        m.w(0x14000 + 8 * 5, pte(0x21000));
+        m.w(0x14000 + 8 * 3, pte(0x23000));
+        c.mark_dirty(0x14);
+        c.update(&m, false);
+        assert_eq!((c.lost_at(0x3000), c.lost_at(0x5000)), (None, None), "gained and moved");
+        let before = crate::uvmhost::now_ns();
+        m.w(0x14000 + 8 * 5, 0);
+        c.mark_dirty(0x14);
+        c.update(&m, false);
+        assert!(c.lost_at(0x5abc).is_some_and(|t| t >= before));
+        assert_eq!((c.lost_at(0x3000), c.lost_at(0x6000), c.lost_at(0x20_5000)), (None, None, None));
+        // The directory above it: every leaf of the unit goes.
+        m.w(0x12000, 0);
+        c.mark_dirty(0x12);
+        c.update(&m, false);
+        assert!(c.lost_at(0x3000).is_some() && c.lost_at(0x10000).is_some());
+        // A full walk that finds them all again loses nothing.
+        let t = c.lost_at(0x3000);
+        m.w(0x12000, vid(0x13000));
+        c.update(&m, true);
+        c.update(&m, true);
+        assert_eq!(c.lost_at(0x3000), t);
+    }
+
     /// The leaves an update took out of the walk, as FB ranges: what the host shadow still
     /// maps until the plan made from the update is applied (bar1-pool.md §14). A leaf that
     /// only moved within a rebuilt unit, or stayed, is not among them.
@@ -1616,6 +1868,24 @@ mod tests {
         c.update(&m, false);
         assert!(c.update(&m, true).removed.is_empty());
         assert_eq!(merge_ranges(vec![(5, 7), (1, 3), (3, 4), (6, 9)]), vec![(1, 4), (5, 9)]);
+    }
+
+    #[test]
+    fn a_table_page_is_read_a_line_at_a_time_and_once() {
+        let mut p = TablePage::empty();
+        assert_eq!(TablePage::lines(0, 512), u64::MAX);
+        assert_eq!(TablePage::lines(32, 32), 0xF0);
+        assert_eq!(TablePage::lines(7, 2), 0b11);
+        assert_eq!((p.missing(32, 32), p.get(32, 1)), (Some((32, 32)), None));
+        p.fill(32, &[7; 32]);
+        assert_eq!((p.missing(32, 32), p.get(63, 1)), (None, Some(&[7u64][..])));
+        assert_eq!(p.missing(33, 2), None);
+        assert_eq!(p.missing(24, 48), Some((24, 48)), "the lines around it");
+        // What a write patched since is newer than what the bus brings.
+        p.words[40] = 9;
+        p.fill(24, &[1; 48]);
+        assert_eq!((p.get(40, 1), p.get(24, 1), p.get(71, 1)), (Some(&[9u64][..]), Some(&[1u64][..]), Some(&[1u64][..])));
+        assert_eq!((p.missing(0, 512), p.have), (Some((0, 512)), 0x1F8));
     }
 
     /// A table in guest sysmem cannot be watched: every update re-reads it and follows

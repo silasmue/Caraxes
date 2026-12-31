@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 /*
- * kmsgrab: readback checks for the Caraxes display gates (docs/caraxes/display-cd.md,
+ * kmsgrab: readback checks for the Leandro VFIO display gates (llm/design/vfio/display-cd.md,
  * testing.md). Everything read here is memory the guest can reach; nothing scans out.
  *
  *   kmsgrab pixel [WxH]      set WxH (default the first mode) on a dumb buffer holding a

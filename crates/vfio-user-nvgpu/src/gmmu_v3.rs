@@ -20,7 +20,7 @@
 //!
 //! Field layouts (src/common/inc/swref/published/hopper/gh100/dev_mmu.h, which the GB20x
 //! format code includes, kern_gmmu_fmt_gh10x.c:28; the same lines in the 615.71.09 tree,
-//! /mnt/vmstore/caraxes/ogkm-615.71.09, checked 2026-09-24; blackwell/gb202/dev_mmu.h
+//! /var/lib/leandro/vfio/ogkm-615.71.09, checked 2026-09-24; blackwell/gb202/dev_mmu.h
 //! carries only kinds):
 //!
 //! - PDE: IS_PTE 0:0, APERTURE 2:1 (0 invalid, 1 video, 2/3 system), PCF 5:3, ADDRESS

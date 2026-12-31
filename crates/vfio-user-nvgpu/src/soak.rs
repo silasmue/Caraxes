@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The soak line (docs/caraxes/host-resources.md): one `key=value` line every
-//! `CARAXES_SOAK_SECS` seconds (default 60, `0` off) while the device serves a guest, and
+//! The soak line (llm/design/vfio/host-resources.md): one `key=value` line every
+//! `LVFIO_SOAK_SECS` seconds (default 60, `0` off) while the device serves a guest, and
 //! once at exit, with what the device holds on the host and what the host has left. A
 //! leak shows as a count or a size that only grows between two lines at the same guest
-//! load; `caraxes/tools/soak-watch.sh` samples the same figures from outside.
+//! load; `vfio/tools/soak-watch.sh` samples the same figures from outside.
 //!
 //! Keys: `rss_kib` (the device's resident set), `vram_used_mib`/`vram_free_mib` (host,
 //! `FB_GET_INFO_V2` total minus `HEAP_FREE`), `bar1_used_mib`/`bar1_free_mib` (host),
@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// The interval in seconds; `0` turns the periodic line off (the exit line stays).
-pub const ENV: &str = "CARAXES_SOAK_SECS";
+pub const ENV: &str = "LVFIO_SOAK_SECS";
 pub const DEFAULT_SECS: u64 = 60;
 
 const MIB: u64 = 1 << 20;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Owned-GFXP slots in the VM's slice (docs/research/gr-preemption-2026-09-29.md, step 2).
+//! Owned-GFXP slots in the VM's slice (llm/research/gr-preemption-2026-09-29.md, step 2).
 //!
 //! A host GR context in graphics-preemption mode GFXP needs five buffers (the GR context
 //! buffer ids 0xb-0xf: preempt, spill, beta CB, page pool, RTV CB). The device keeps them in
@@ -14,7 +14,7 @@
 /// Whether the device carves slots and binds GFXP at all. Off while no GFXP buffer VA design
 /// holds: the buffers need VAs below 2^47 (the context switch keeps 47 bits, run P42: host Xid
 /// 31 at the VAs with bit 47 dropped) that no guest leaf can take, and a base-0 shadow VA space
-/// has the host's own server-RM range on the one range every guest leaves free (docs/research/
+/// has the host's own server-RM range on the one range every guest leaves free (llm/research/
 /// gr-preemption-2026-09-29.md). Off: no carve-out, every host GR context in graphics WFI.
 pub const ENABLED: bool = false;
 
@@ -189,7 +189,7 @@ impl Slots {
 mod tests {
     use super::*;
 
-    /// The RTX 2070's sizes (astra-review-2026-09-26.md:97), 4 KiB aligned.
+    /// The RTX 2070's sizes, 4 KiB aligned.
     const RTX2070: [(u64, u64); 5] = [
         (0x10f300, 0x1000),
         (0xe1000, 0x1000),

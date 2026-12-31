@@ -52,7 +52,7 @@ nix build .#guest-modules
 - The Nix package builds against 6.12 LTS. Newer kernel API changes are
   listed in [guest-modules.nix](../../nix/packages/guest-modules.nix).
 - Kernel compilation and userspace tests do not validate GPU operation.
-  Run the applicable [hardware gates](../../docs/virtio/testing.md) after behavior changes.
+  Run the applicable [hardware gates](../../llm/design/virtio/testing.md) after behavior changes.
 - The guest needs no Rust compiler. Regenerate the checked-in header on the host:
 
 ```sh

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Answers for the RM API RPCs of phase 5 (docs/caraxes/phase5-rpcs.md), one handler
+//! Answers for the RM API RPCs of phase 5 (llm/history/phase5-rpcs-610.md), one handler
 //! per row, each labelled with the provenance of its answer (decision D9): `host`
 //! (forwarded to the host RM as an unprivileged client), `guest` (derived from what
 //! the guest sent), `card` (captured), `synthesized` (a constant chosen here).
@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 mod deferred_context;
 
 use crate::chip::ChipData;
+use crate::latework::{found, Late};
 use crate::rpc::StaticIdentity;
 // Classes, control numbers and parameter layouts of the emulated driver (src/ver).
 use crate::ver::common as v;
@@ -83,6 +84,14 @@ fn put32(b: &mut [u8], off: usize, v: u32) {
 
 fn put64(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// The object an event object listens to, from its `NV0005_ALLOC_PARAMETERS`. The kernel driver
+/// leaves `hSrcResource` empty and makes the event a child of the object (rpc.h
+/// `NV_RM_RPC_ALLOC_EVENT`).
+fn event_source(h_client: u32, h_parent: u32, params: &[u8]) -> (u32, u32) {
+    let or = |v, other| if v == 0 { other } else { v };
+    (or(get32(params, 0), h_client), or(get32(params, 4), h_parent))
 }
 
 fn get32(b: &[u8], off: usize) -> u32 {
@@ -192,6 +201,8 @@ pub struct Dispatcher {
     handle_gen: BTreeMap<u32, u32>,
     client_handle_gen: u32,
     deferred_context: deferred_context::State,
+    /// The guest's event objects by the notifier they listen to (events.rs).
+    pub listeners: crate::events::Listeners,
     /// The new USERD of an UpdateChannelInfo the next control carries (direct, or a deferred
     /// API's bundle), resolved by the boot model from the memory the kernel registered with
     /// GSP (gspmem.rs `registered_target`), with the GPGet the guest left in it.
@@ -223,13 +234,13 @@ pub struct Dispatcher {
     /// The host mirrors of the guest's channels (E5b part 2, mirror.rs), when the device
     /// executes on the physical GPU.
     pub mirror: Option<crate::mirror::Mirror>,
-    /// `CARAXES_MIRROR_DIAG=1`: run the per-doorbell push diagnostic (slow; investigation).
-    mirror_diag: bool,
     /// When the first host doorbell write since the last `take` happened (the mirror's
     /// doorbell counter moved): the end of the ring-to-host-doorbell time the doorbell
-    /// reactor measures (poll.rs, docs/caraxes/doorbell-poll.md).
+    /// reactor measures (poll.rs, llm/design/vfio/doorbell-poll.md).
     pub host_doorbell_at: Option<std::time::Instant>,
-    /// The display engine in the GSP role (display/mod.rs, docs/caraxes/display-ab.md).
+    /// What the doorbells still found to do (latework.rs).
+    pub late: crate::latework::Stats,
+    /// The display engine in the GSP role (display/mod.rs, llm/design/vfio/display-ab.md).
     pub display: crate::display::Display,
     /// The VM's VRAM reservation `[B, E)` (fb.rs `FbLayout`): the filtered forwards of
     /// public.rs pass on only host FB addresses inside it.
@@ -238,6 +249,8 @@ pub struct Dispatcher {
     fb_layout: Option<crate::fb::FbLayout>,
     /// What the guest set on its channels and TSGs (public.rs, gsp-plan/c-guest-state.md).
     pub guest_attrs: crate::public::GuestAttrs,
+    /// The guest's shader debugger sessions (smdebug.rs).
+    pub sm_sessions: crate::smdebug::Sessions,
     /// The guest GR context owner whose ZCULL BIND was just recorded and is not applied to
     /// its host context yet ([`Self::zcull_apply`]).
     zcull_pending: Option<(u32, u32)>,
@@ -256,7 +269,7 @@ pub struct Dispatcher {
     pinned_now: Option<u32>,
 }
 
-/// Counters of the doorbell value resolution (`route_token`; docs/caraxes/doorbell-token-pool.md
+/// Counters of the doorbell value resolution (`route_token`; llm/design/vfio/doorbell-token-pool.md
 /// (e) rule 9, the 2026-09-26 collision).
 #[derive(Default, Debug, Clone)]
 pub struct TokenRouting {
@@ -360,6 +373,7 @@ impl Dispatcher {
             handle_gen: BTreeMap::new(),
             client_handle_gen: 0,
             deferred_context: deferred_context::State::default(),
+            listeners: Default::default(),
             migration_userd: None,
             pci_device_id: id.pci.device_id(),
             pci_sub_device_id: id.pci.sub_device_id(),
@@ -379,15 +393,16 @@ impl Dispatcher {
                 bar1_bytes: id.bar_sizes.get(1).copied().unwrap_or(0),
             },
             video_sessions: Vec::new(),
-            channels: crate::channel::Registry::new(chip.channel),
+            channels: crate::channel::Registry::new(chip.channel).with_runlists(&chip.device_info.engines),
             uvm: crate::uvm::UvmBuffers::default(),
             mirror: None,
-            mirror_diag: std::env::var("CARAXES_MIRROR_DIAG").as_deref() == Ok("1"),
             host_doorbell_at: None,
+            late: Default::default(),
             display: crate::display::Display::new(),
             reservation: None,
             fb_layout: None,
             guest_attrs: Default::default(),
+            sm_sessions: Default::default(),
             zcull_pending: None,
             dstate: crate::dmodel::DState::new(chip),
             families: crate::families::Families::new(chip, id.fb_bytes),
@@ -445,9 +460,18 @@ impl Dispatcher {
     }
 
     pub fn with_layout(mut self, layout: crate::fb::FbLayout) -> Self {
+        self.set_layout(layout);
+        self
+    }
+
+    pub(crate) fn set_layout(&mut self, layout: crate::fb::FbLayout) {
         self.reservation = layout.host_reservation;
         self.fb_layout = Some(layout);
-        self
+        // The guest's fast clears are resolved through the host's ZBC table exactly when the
+        // guest is told about compression.
+        self.dstate.zbc_slice = self
+            .compression()
+            .map(|_| crate::zbc::SliceZbc::new(&self.chip.name, crate::zbc::DEFAULT_MAX));
     }
 
     /// What this VM's guest is told about compression (compression.rs): `None` is D16,
@@ -472,6 +496,9 @@ impl Dispatcher {
     /// channel whose host token it also is (`route_token`). For the BAR2 memfd's doorbell
     /// rule, which must know them before the ring (boot.rs `bar2_doorbell_sync`).
     pub fn doorbell_targets(&self, token: u32) -> Vec<u32> {
+        if self.chip.channel.gpfifo == 0xCA6F {
+            return self.channels.channel_key_for_token(token).into_iter().collect();
+        }
         if let Some(p) = self.channels.tokens.as_ref().filter(|p| p.contains(token)) {
             return p.chid(token).into_iter().collect();
         }
@@ -486,16 +513,18 @@ impl Dispatcher {
     /// The channels with GPFIFO entries published since their last doorbell, which the
     /// token-less doorbell rings ([`Self::doorbell_pending`]).
     pub fn pending_channels(&self, gm: &crate::channel::GpuMem) -> Vec<u32> {
-        let chids: Vec<u32> = self.channels.channels().map(|c| c.chid).collect();
-        chids
-            .into_iter()
-            .filter(|c| self.channels.pending(gm, *c))
-            .collect()
+        self.channels.pending_of(gm, self.channels.channels().map(|c| c.chid))
     }
 
     /// A doorbell write: a channel the mirror takes runs on the physical GPU (created
     /// on first use), every other channel on the software executor.
     pub fn doorbell(&mut self, gm: &mut crate::channel::GpuMem, token: u32) -> Vec<String> {
+        if self.chip.channel.gpfifo == 0xCA6F {
+            let Some(chid) = self.channels.channel_key_for_token(token) else {
+                return vec![format!("doorbell {token:#x}: unsupported Blackwell token; refused")];
+            };
+            return self.doorbell_chid(gm, token, chid, false);
+        }
         // A pool token (tokens.rs) that reached the device as a trapped write: its
         // ioeventfd was not registered. Same channel, same path as through the eventfd.
         let pool_token = |p: &crate::tokens::TokenPool| p.contains(token);
@@ -537,7 +566,7 @@ impl Dispatcher {
         notes
     }
 
-    /// A ring of pool token `token` (docs/caraxes/doorbell-token-pool.md): through its
+    /// A ring of pool token `token` (llm/design/vfio/doorbell-token-pool.md): through its
     /// eventfd (`trapped` false, device.rs `doorbell_tokens`) or as a trapped write. The
     /// pool names the channel; an unassigned token is stale and rings nothing (a doorbell
     /// only makes the engine look at GPPut, so nothing the guest relies on is lost).
@@ -560,7 +589,7 @@ impl Dispatcher {
             )];
         };
         let note = |token: u32, chid: u32| {
-            format!(
+            crate::note!(
                 "doorbell token {token:#x} ({}) -> chid {chid}",
                 if trapped { "trapped" } else { "eventfd" }
             )
@@ -658,12 +687,6 @@ impl Dispatcher {
         };
         let at = at_off(AT);
         let current = gm.read_u32(at);
-        // The token's entry at another index (a client's own
-        // SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX, which the guest RM handles without a GSP
-        // call): found by the RM's signature. SotTR run E: 43273 rings kept their own token
-        // because entry 1 held 0, and 57274 rang their own token after a hand-out to entry 1.
-        // The scan stays inside the notifier's own page and matches only the channel's own
-        // token values with the full signature.
         let base = match notifier {
             Target::Fb(pa) | Target::Sys(pa) => pa,
             _ => 0,
@@ -797,10 +820,19 @@ impl Dispatcher {
                 .as_mut()
                 .is_some_and(|m| m.userd_pending(&self.channels, gm, chid));
             if pending {
+                crate::latework::source(self.poller_source(chid));
                 notes.extend(self.doorbell_chid(gm, chid, chid, false));
             }
         }
         notes
+    }
+
+    /// The late-work source of a ring the poller asks for: a submission that waits for its
+    /// build, its plans or an enable is found again at every poll (latework.rs).
+    fn poller_source(&self, chid: u32) -> crate::latework::Source {
+        use crate::latework::Source;
+        let waits = self.dstate.rc.held.contains(&chid) || self.mirror.as_ref().is_some_and(|m| m.ring_waits(chid));
+        if waits { Source::Repeat } else { Source::Poller }
     }
 
     pub fn poll_shadow_userds(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
@@ -811,6 +843,7 @@ impl Dispatcher {
             .unwrap_or_default();
         let mut notes = Vec::new();
         for chid in pending {
+            crate::latework::source(self.poller_source(chid));
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
         }
         notes
@@ -823,20 +856,18 @@ impl Dispatcher {
     /// never rang is never pending, so no host mirror is created for it. The note reports
     /// the scan so the cost per wakeup is visible in the trace.
     pub fn doorbell_pending(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
-        let t0 = std::time::Instant::now();
-        let chids: Vec<u32> = self.channels.channels().map(|c| c.chid).collect();
-        let pending: Vec<u32> = chids
-            .iter()
-            .copied()
-            .filter(|c| self.channels.pending(gm, *c))
-            .collect();
-        let mut notes = vec![format!(
-            "doorbell (ioeventfd, no token): {} of {} recorded channel(s) pending {pending:?}, scan {} us",
+        let pending = self.pending_channels(gm);
+        self.ring_pending(gm, &pending)
+    }
+
+    /// [`Self::doorbell_pending`] of the channels [`Self::pending_channels`] found.
+    pub fn ring_pending(&mut self, gm: &mut crate::channel::GpuMem, pending: &[u32]) -> Vec<String> {
+        let mut notes = vec![crate::note!(
+            "doorbell (ioeventfd, no token): {} of {} recorded channel(s) pending {pending:?}",
             pending.len(),
-            chids.len(),
-            t0.elapsed().as_micros()
+            self.channels.channels().count(),
         )];
-        for chid in pending {
+        for &chid in pending {
             // A guest token of this channel: ChID in 11:0, runlist 0 (the runlist id only
             // reaches the notes).
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
@@ -856,7 +887,13 @@ impl Dispatcher {
         if let Some(m) = &self.mirror {
             out.extend(m.state_lines(&self.channels));
         }
+        out.extend(self.late_work_line());
         out
+    }
+
+    /// The "late work" line (latework.rs), with host execution only.
+    pub fn late_work_line(&self) -> Option<String> {
+        Some(self.late.line(&self.mirror.as_ref()?.late_work()))
     }
 
     /// The software channels whose blocked semaphore acquire is satisfied now (channel.rs
@@ -876,7 +913,21 @@ impl Dispatcher {
     /// they are enabled again. Called on the RC event path (boot.rs), which has guest
     /// memory at hand.
     pub fn replay_held(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
-        if self.dstate.rc.held.is_empty() {
+        self.replay_held_but(gm, |_, _| false)
+    }
+
+    /// [`Self::replay_held`] for everyone but the slice clock: what the clock continues stays
+    /// held for it.
+    pub fn replay_held_beside_clock(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
+        self.replay_held_but(gm, crate::channel::Registry::clock_continues)
+    }
+
+    fn replay_held_but(
+        &mut self,
+        gm: &mut crate::channel::GpuMem,
+        not: impl Fn(&crate::channel::Registry, u32) -> bool,
+    ) -> Vec<String> {
+        if self.dstate.rc.held.iter().all(|c| not(&self.channels, *c)) {
             return Vec::new();
         }
         let off = self.dstate.rc.disabled_chids(&self.channels);
@@ -885,7 +936,12 @@ impl Dispatcher {
         // guest's invalidates name the walked root again.
         let (run, keep): (Vec<u32>, Vec<u32>) = held
             .into_iter()
-            .partition(|c| !off.contains(c) && self.channels.root_mismatch(*c).is_none());
+            .partition(|c| {
+                !off.contains(c)
+                    && !not(&self.channels, *c)
+                    && !self.channels.still_waits(gm, *c)
+                    && self.root_held(*c).is_none()
+            });
         self.dstate.rc.held = keep.into_iter().collect();
         let mut notes = Vec::new();
         for chid in run {
@@ -895,6 +951,36 @@ impl Dispatcher {
             notes.push(format!(
                 "chid {chid}: enabled again, its held doorbell runs now [guest channel]"
             ));
+            crate::latework::begin();
+            crate::latework::source(crate::latework::Source::Again);
+            notes.extend(self.doorbell_chid(gm, chid, chid, false));
+        }
+        notes
+    }
+
+    /// The software channels that stopped after a fault operation go on (channel.rs
+    /// `take_fault_held`).
+    pub fn continue_after_faults(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
+        let mut notes = Vec::new();
+        for chid in self.channels.take_fault_held() {
+            crate::latework::begin();
+            crate::latework::source(crate::latework::Source::Again);
+            notes.extend(self.doorbell_chid(gm, chid, chid, false));
+        }
+        notes
+    }
+
+    /// The mirrored channels of a TSG the guest enabled again (rc.rs `RcState::resumed`):
+    /// started on the host and rung. Called after the request (boot.rs), with guest memory.
+    pub fn start_resumed(&mut self, gm: &mut crate::channel::GpuMem) -> Vec<String> {
+        let chids = std::mem::take(&mut self.dstate.rc.resumed);
+        let Some(m) = self.mirror.as_mut().filter(|_| !chids.is_empty()) else {
+            return Vec::new();
+        };
+        let (started, mut notes) = m.start_again(&self.channels, gm, &chids);
+        for chid in started {
+            crate::latework::begin();
+            crate::latework::source(crate::latework::Source::Again);
             notes.extend(self.doorbell_chid(gm, chid, chid, false));
         }
         notes
@@ -931,20 +1017,28 @@ impl Dispatcher {
         (notes, refused)
     }
 
+    /// The mismatch that holds channel `chid`: none for a software channel, which fetches nothing
+    /// on the host. nvidia-uvm's own channels have one as soon as a CUDA VA space gets its root in
+    /// the page where theirs was at first.
+    fn root_held(&self, chid: u32) -> Option<((u32, u32), crate::pdbwatch::Mismatch)> {
+        let mismatch = self.channels.root_mismatch(chid)?;
+        (self.mirror.is_some() && !self.stays_software(chid)).then_some(mismatch)
+    }
+
+    /// Whether channel `chid` fetches nothing on the host.
+    pub fn stays_software(&self, chid: u32) -> bool {
+        self.mirror.as_ref().is_none_or(|m| {
+            !m.is_mirrored(chid) && !m.is_shadow(&self.channels, chid) && m.eligible(&self.channels, chid).is_err()
+        })
+    }
+
     /// Fix 2 of run P17 (pdbwatch.rs): a channel bound for the host whose VAS is walked from
     /// a root the guest's own TLB invalidates no longer name runs nothing there (the host
     /// would fetch its GPFIFO through the wrong tables: Xid 31 `FAULT_PDE`). Its doorbell is
     /// held (`replay_held` runs it once the guest names the walked root); one ERROR per
     /// mismatch, a short note for every further held doorbell.
     fn root_hold(&mut self, chid: u32) -> Option<Vec<String>> {
-        let (vas, mm) = self.channels.root_mismatch(chid)?;
-        let m = self.mirror.as_ref()?;
-        let to_host = m.is_mirrored(chid)
-            || m.is_shadow(&self.channels, chid)
-            || m.eligible(&self.channels, chid).is_ok();
-        if !to_host {
-            return None;
-        }
+        let (vas, mm) = self.root_held(chid)?;
         self.dstate.rc.held.insert(chid);
         let watch = self.channels.pdb_watch_mut();
         watch.holds += 1;
@@ -968,9 +1062,6 @@ impl Dispatcher {
         chid: u32,
         via_host_token: bool,
     ) -> Vec<String> {
-        // Every route of a guest doorbell ends here: activity for the host clock boost
-        // (hostboost.rs; one relaxed load while a renewal is owed).
-        crate::hostboost::activity();
         // The device's private pages at the top of the reservation (devce.rs `PRIVATE_AT`:
         // the device CE's and the invalidator's tables and rings) are no guest memory.
         self.channels.software_fb_range = self
@@ -978,39 +1069,27 @@ impl Dispatcher {
             .map_or(self.reservation, |l| l.reservation)
             .map(|(b, e)| (b, e.saturating_sub(crate::devce::PRIVATE_AT).max(b)));
         let software_runs = self.channels.software_runs;
-        let t0 = std::time::Instant::now();
-        crate::dlock::take_spent();
-        let tlb0 = gm.fb.exec_tlb_stats();
-        let maps0 = gm.fb.vram_stats().map_or(0, |v| v.maps);
+        crate::flight::note("ring channel", chid.into(), token.into());
+        let t0 = crate::watch::Watch::start();
+        crate::latework::dispatch();
         let mut notes = self.doorbell_chid_inner(gm, token, chid, via_host_token);
         // L2 maintenance of a software run that no TLB invalidate followed.
         notes.extend(self.mirror.as_mut().and_then(|m| m.forward_guest_l2()));
         notes.extend(self.apply_migrations());
         let spent = t0.elapsed();
-        let [translate, copy, fetch, inv_wait, gp_get] = crate::dlock::take_spent();
-        let tlb1 = gm.fb.exec_tlb_stats();
-        let maps = gm.fb.vram_stats().map_or(0, |v| v.maps) - maps0;
         let software = self.channels.software_runs != software_runs;
-        // The device lock's tags and work table (dlock.rs): what a channel's doorbell cost,
-        // with a software run's translations and CPU copies apart.
+        // A ring that ran nothing here counts for the card when its channel has a host twin.
+        let on_host = !software
+            && self.mirror.as_ref().is_some_and(|m| m.is_mirrored(chid) || m.is_shadow(&self.channels, chid));
+        self.late.end(!on_host, spent);
         let kind = if software { "software" } else { "host" };
-        if spent >= std::time::Duration::from_millis(1) {
-            crate::dlock::tag(|| {
-                format!(
-                    "doorbell chid {chid} ({kind}) {} ms (translate {} ms: {} page hit(s), {} unit walk(s); CPU copy {} ms; fetch {} ms; invalidate wait {} ms; GPGet stores {} ms; {maps} window map(s))",
-                    spent.as_millis(),
-                    translate.as_millis(),
-                    tlb1.0 - tlb0.0,
-                    tlb1.1 - tlb0.1,
-                    copy.as_millis(),
-                    fetch.as_millis(),
-                    inv_wait.as_millis(),
-                    gp_get.as_millis()
-                )
-            });
-        }
-        crate::dlock::work("doorbell", kind.to_string(), spent);
+        crate::dlock::work("doorbell", kind.into(), spent);
         if !software {
+            // Nothing ran because the channel still waits for the shadow worker: the replay
+            // continues it (it took the channel out of `held` for this call).
+            if self.channels.channel(chid).is_some_and(|c| c.waits_for_shadow()) {
+                self.dstate.rc.held.insert(chid);
+            }
             return notes;
         }
         // All software routes (including blocked peers retried by Registry) publish
@@ -1021,7 +1100,7 @@ impl Dispatcher {
                 let xid = crate::ver::Abi::active()
                     .d_enum("ROBUST_CHANNEL_PREEMPTIVE_REMOVAL")
                     .expect("generated RC removal enum");
-                let text = format!("Caraxes software CE chid {}: {failure}", event.chid);
+                let text = format!("Leandro software CE chid {}: {failure}", event.chid);
                 self.dstate.rc.pending.push(crate::rc::RcRequest::Channel {
                     chid: event.chid,
                     engine_type: event.engine_type,
@@ -1029,6 +1108,7 @@ impl Dispatcher {
                     text: text.clone(),
                 });
                 self.dstate.rc.record(Some(event.chid), xid, text.clone());
+                crate::guest_log!("{text}");
                 self.dstate.rc.held.remove(&event.chid);
                 notes.push(format!("{text}; completion withheld, guest RC queued"));
             } else if event.nonstall {
@@ -1037,7 +1117,7 @@ impl Dispatcher {
                     .as_ref()
                     .and_then(|m| m.raise_software_nonstall(event.engine_type))
                 {
-                    Some(vector) => notes.push(format!(
+                    Some(vector) => notes.push(crate::note!(
                         "software chid {}: non-stall vector {vector} raised after completion",
                         event.chid
                     )),
@@ -1077,6 +1157,7 @@ impl Dispatcher {
         let off = self.dstate.rc.disabled_chids(&self.channels);
         if off.contains(&chid) && !self.channels.channel(chid).is_some_and(|c| c.mirrored) {
             self.dstate.rc.held.insert(chid);
+            found(Late::Held, 1);
             return vec![format!(
                 "doorbell chid {chid}: scheduling disabled by the guest; held until enabled (rc.rs) [guest channel]"
             )];
@@ -1088,11 +1169,13 @@ impl Dispatcher {
             .deferred_context
             .target_submission_blocked(&self.channels, chid)
         {
+            found(Late::Held, 1);
             return vec![format!(
                 "deferred target chid {chid}: submission held until context promotion"
             )];
         }
         if let Some(notes) = self.root_hold(chid) {
+            found(Late::Held, 1);
             return notes;
         }
         let Some(m) = self.mirror.as_mut() else {
@@ -1128,26 +1211,19 @@ impl Dispatcher {
                     inv.len()
                 ));
             }
-            // The push diagnostic for GR channels too (`CARAXES_MIRROR_DIAG=1`): the costume
-            // ladder records the method stream libcuda submits for a presented compute class
-            // (docs/caraxes/costume-ladder.md).
-            if self.mirror_diag {
-                notes.extend(self.mirror_push_diag(gm, chid));
-            }
             for (c, h) in committed {
                 notes.extend(self.pin_pool_token(gm, c, h));
             }
             return notes;
         }
-        let eligible = m.is_mirrored(chid) || m.eligible(&self.channels, chid).is_ok();
-        if !eligible {
-            let why = m.eligible(&self.channels, chid).err();
+        let why = if m.is_mirrored(chid) { None } else { m.eligible(&self.channels, chid).err() };
+        if let Some(why) = why {
             // The software executor's TLB invalidates reach the physical GPU's TLBs
             // through the mirror VA spaces (every one, as above). One that names a shadow
             // root (nvidia-uvm's page-table updates of a CUDA VA space end in one) stops its
             // push until the shadow worker applied that root, so UVM's semaphore release
             // after it reaches the guest only once the host mappings exist (channel.rs
-            // `doorbell_holding`, docs/research/shadow-fault-race-2026-09-28.md).
+            // `doorbell_holding`, llm/research/shadow-fault-race-2026-09-28.md).
             let hold = m.memop_hold_roots();
             let mut notes = self.channels.doorbell_holding(
                 gm,
@@ -1159,7 +1235,7 @@ impl Dispatcher {
                     // page table the guest CPU wrote through the area (Windows maps its page
                     // tables into BAR1) reaches the walks as a tracked write before the
                     // invalidate plans the shadow, as at the register invalidate
-                    // (docs/caraxes/bar1-pool.md §13).
+                    // (llm/design/vfio/bar1-pool.md §13).
                     crate::bar1pool::sync_untracked_tables(gm.fb);
                     // The guest's L2 write-backs before its invalidates reach the shadow: the
                     // unmaps they bring follow the write-back, as on the card.
@@ -1168,18 +1244,17 @@ impl Dispatcher {
                     // shadow's re-plan below (mirror.rs `shadow_resync`), as at the register
                     // invalidate (bar2-memfd.md §3 rule 2).
                     let n: usize = inv.iter().map(|_| m.invalidate_tlb(gm.fb, None)).sum();
-                    let mut notes = vec![format!(
+                    let mut notes = vec![crate::note!(
                         "mirror: {} software TLB invalidate(s) -> invalidated on {n} mirror VA space(s) [host]",
                         inv.len()
                     )];
                     notes.extend(l2);
-                    notes.extend(m.software_invalidated(reg, gm, inv));
-                    notes
+                    let (n, wait) = m.software_invalidated(reg, gm, inv);
+                    notes.extend(n);
+                    (notes, wait)
                 },
             );
-            if let Some(why) = why {
-                notes.push(format!("mirror: chid {chid} in software: {why}"));
-            }
+            notes.push(crate::note!("mirror: chid {chid} in software: {why}"));
             return notes;
         }
         self.channels.doorbells += 1;
@@ -1197,6 +1272,7 @@ impl Dispatcher {
         // channel, the host GSP's context promotion) reads what the guest wrote to VRAM.
         gm.fb.flush();
         let fresh = !m.is_mirrored(chid);
+        found(Late::Build, u64::from(fresh));
         match m.ensure_channel(&self.channels, gm, chid) {
             Ok((_, n)) => {
                 notes.extend(n);
@@ -1214,12 +1290,6 @@ impl Dispatcher {
                         notes.push(n)
                     }
                     Err(e) => notes.push(format!("mirror: doorbell chid {chid}: {e}")),
-                }
-                // The per-doorbell push diagnostic (GPGet poll, entry decode, semaphore
-                // read-back) is an investigation aid that serializes and slows the data
-                // path; it is off unless `CARAXES_MIRROR_DIAG=1`.
-                if self.mirror_diag {
-                    notes.extend(self.mirror_push_diag(gm, chid));
                 }
             }
             Err(e) => {
@@ -1244,14 +1314,6 @@ impl Dispatcher {
         notes
     }
 
-    /// After a host RC with a graphics exception (exceptType 13) on mirrored channel `chid`:
-    /// the 2D engine's surface state (FERMI_TWOD_A, cl902d.h: SET_DST_* 0x200-0x224,
-    /// SET_SRC_* 0x230-0x254) at each blit (`PIXELS_FROM_MEMORY_SRC_Y0_INT` 0x8dc) of the
-    /// channel's last 16 GPFIFO entries, each surface VA with the guest's PTE (its kind) and
-    /// whether set B covers it (then the host's own context buffer is mapped there, not the
-    /// guest's page). For the host Xid 13 "2D KIND Violation" of SotTR (2026-09-28). Read-only,
-    /// once per RC. A subchannel whose SET_OBJECT is older than these entries is taken for
-    /// 2D when it is subchannel 3 (the NVIDIA driver's binding), and says so.
     pub fn gr_exception_postmortem(&self, gm: &crate::channel::GpuMem, chid: u32) -> Vec<String> {
         use crate::fb::Target;
         const ENTRIES: u32 = 16;
@@ -1444,13 +1506,6 @@ impl Dispatcher {
         notes
     }
 
-    /// After a host RC of mirrored GR channel `chid` (read only, once per RC): the push the
-    /// host fetched last, the GPFIFO entry at USERD GPGet-1, with its last methods by
-    /// subchannel and whether it launches work: a compute dispatch (SEND_PCAS_A 0x2b4 or
-    /// SEND_SIGNALING_PCAS_B 0x2bc on the compute class) or an MME macro call (0x3800 and up
-    /// on another class: how the NVIDIA driver issues its draws, direct or indirect).
-    /// Subchannel classes come from the SET_OBJECTs of the channel's last 16 entries. For
-    /// the Xid 109 of SotTR (docs/research/gr-preemption-2026-09-29.md, step 0).
     pub fn gr_rc_push_note(
         &self,
         gm: &crate::channel::GpuMem,
@@ -1586,7 +1641,7 @@ impl Dispatcher {
         use crate::fb::Target;
         // Only recent entries are trustworthy: C124 proved that Windows reuses old
         // pushbuffer storage, so a deep post-mortem reinterprets new bytes through stale
-        // GPFIFO references. CARAXES_GR_CAPTURE records exact long-lived state live.
+        // GPFIFO references.
         const SCAN_ENTRIES: u32 = 512;
         const MAX_DWORDS: usize = 1 << 16;
         const KEEP_CB_EVENTS: usize = 32;
@@ -1922,185 +1977,8 @@ impl Dispatcher {
         notes
     }
 
-    /// After the host doorbell of a mirrored channel (read-only, nothing is executed
-    /// here): poll the channel's USERD GPGet through the FB store for up to 20 ms, then
-    /// decode the GPFIFO entry the guest just rang and report every address the physical
-    /// engine dereferences with its translation through the guest's own tables (the raw
-    /// PTE as the GMMU sees it, exec-formats.md §2.2), and the bytes of a CE semaphore
-    /// after the poll. GPGet unchanged means the PBDMA never fetched (scheduling or
-    /// doorbell); GPGet == GPPut with the semaphore unwritten means the engine consumed
-    /// the entry and the work itself did not land (execution.md §6, the CE decision).
-    fn mirror_push_diag(&self, gm: &crate::channel::GpuMem, chid: u32) -> Vec<String> {
-        use crate::fb::Target;
-        const POLL: std::time::Duration = std::time::Duration::from_millis(20);
-        let mut notes = Vec::new();
-        let Some(ch) = self.channels.channel(chid) else {
-            return notes;
-        };
-        let Some(userd) = ch.userd else {
-            return notes;
-        };
-        let at = |t: Target, off: u64| match t {
-            Target::Fb(pa) => Target::Fb(pa + off),
-            Target::Sys(pa) => Target::Sys(pa + off),
-            t => t,
-        };
-        let t0 = std::time::Instant::now();
-        let (get, put) = loop {
-            let get = gm.read_u32(at(userd, 0x88));
-            let put = gm.read_u32(at(userd, 0x8C));
-            if get.is_none() || get == put || t0.elapsed() > POLL {
-                break (get, put);
-            }
-            std::hint::spin_loop();
-        };
-        notes.push(format!(
-            "mirror: chid {chid} USERD GPGet {get:?} GPPut {put:?} after {} us (polled up to 20 ms) [host GPU]",
-            t0.elapsed().as_micros()
-        ));
-        let (Some(put), Some(root)) = (
-            put,
-            self.channels
-                .vas_key_of(ch)
-                .and_then(|k| self.channels.vas_root(k)),
-        ) else {
-            return notes;
-        };
-        let pte_desc = |pte: u64| -> String {
-            if pte == 0 {
-                return "no entry".into();
-            }
-            let ap = (pte >> 1) & 3;
-            format!(
-                "pte {pte:#018x}: valid {} aperture {} ({}) vol {} priv {} ro {} kind {:#04x} comptag {:#x} addr {:#x}",
-                pte & 1,
-                ap,
-                ["VIDEO", "PEER", "SYS_COH", "SYS_NONCOH"][ap as usize],
-                (pte >> 3) & 1,
-                (pte >> 5) & 1,
-                (pte >> 6) & 1,
-                pte >> 56,
-                (pte >> 36) & 0xF_FFFF,
-                ((pte >> 8) & 0x3FFF_FFFF_FFFF) << 12
-            )
-        };
-        let walk = |va: u64| -> String {
-            let (t, pte) = gm.fb.walk_in(Some(gm.sys), root, va);
-            format!("va {va:#x} -> {t:?}; {}", pte_desc(pte))
-        };
-        let entries = ch.gpfifo_entries.max(1);
-        let idx = (put + entries - 1) % entries;
-        let entry_va = ch.gpfifo_va.wrapping_add(8 * idx as u64);
-        let mut e = [0u8; 8];
-        if let Err(err) = gm.read_va(root, entry_va, &mut e) {
-            notes.push(format!(
-                "mirror: chid {chid} gp {idx}: entry unreadable: {err}"
-            ));
-            return notes;
-        }
-        let (e0, e1) = (
-            u32::from_le_bytes(e[0..4].try_into().unwrap()),
-            u32::from_le_bytes(e[4..8].try_into().unwrap()),
-        );
-        let length = ((e1 >> 10) & 0x1F_FFFF) as usize;
-        let pb_va = ((e1 as u64 & 0xFF) << 32) | (e0 as u64 & !3);
-        notes.push(format!(
-            "mirror: chid {chid} gp {idx} (entry {}): pushbuffer va {pb_va:#x} {length} dwords; gpfifo {}; pushbuffer {}",
-            walk(entry_va).split(';').next().unwrap_or(""),
-            walk(entry_va),
-            walk(pb_va)
-        ));
-        if length == 0 || length > 4096 {
-            return notes;
-        }
-        let mut raw = vec![0u8; length * 4];
-        if let Err(err) = gm.read_va(root, pb_va, &mut raw) {
-            notes.push(format!(
-                "mirror: chid {chid} gp {idx}: pushbuffer unreadable: {err}"
-            ));
-            return notes;
-        }
-        let w: Vec<u32> = raw
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        notes.push(format!(
-            "mirror: chid {chid} gp {idx} dwords: {}",
-            w.iter()
-                .take(48)
-                .map(|d| format!("{d:08x}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ));
-        // NVC46F headers (clc46f.h:285-358), CE methods (clc5b5.h): SET_SEMAPHORE_A/B
-        // 0x240/0x244, PAYLOAD 0x248, LAUNCH_DMA 0x300, OFFSET_IN/OUT 0x400-0x40c,
-        // LINE_LENGTH_IN 0x418.
-        let (mut sem, mut payload, mut src, mut dst, mut len) = (0u64, 0u32, 0u64, 0u64, 0u32);
-        let mut objects = [0u32; 8];
-        let mut i = 0usize;
-        while i < w.len() {
-            let hdr = w[i];
-            i += 1;
-            let (end, methods) = diagnostic_push_methods(&w, &mut i, hdr);
-            if end {
-                break;
-            }
-            for (subch, a, d) in methods {
-                match a {
-                    0x000 => objects[subch] = d & 0xFFFF,
-                    0x240 => sem = (sem & 0xFFFF_FFFF) | ((d as u64 & 0x1_FFFF) << 32),
-                    0x244 => sem = (sem & !0xFFFF_FFFF) | d as u64,
-                    0x248 => payload = d,
-                    0x400 => src = (src & 0xFFFF_FFFF) | ((d as u64 & 0x1_FFFF) << 32),
-                    0x404 => src = (src & !0xFFFF_FFFF) | d as u64,
-                    0x408 => dst = (dst & 0xFFFF_FFFF) | ((d as u64 & 0x1_FFFF) << 32),
-                    0x40C => dst = (dst & !0xFFFF_FFFF) | d as u64,
-                    0x418 => len = d,
-                    0x300 => {
-                        let mut parts = vec![format!(
-                            "mirror: chid {chid} LAUNCH_DMA {d:#x} on subch {subch} (class {:#x}): transfer {} sem_type {} flush {} intr {} src_phys {} dst_phys {}",
-                            objects[subch],
-                            d & 3,
-                            (d >> 3) & 3,
-                            (d >> 2) & 1,
-                            (d >> 5) & 3,
-                            (d >> 12) & 1,
-                            (d >> 13) & 1
-                        )];
-                        if d & 3 != 0 {
-                            parts.push(format!(
-                                "  src {} ; dst {} ; {len} bytes",
-                                walk(src),
-                                walk(dst)
-                            ));
-                        }
-                        if (d >> 3) & 3 != 0 {
-                            let mut b = [0u8; 16];
-                            let bytes = match gm.read_va(root, sem, &mut b) {
-                                Ok(()) => b
-                                    .iter()
-                                    .map(|x| format!("{x:02x}"))
-                                    .collect::<Vec<_>>()
-                                    .join(""),
-                                Err(e) => format!("unreadable: {e}"),
-                            };
-                            parts.push(format!(
-                                "  semaphore payload {payload:#x} at {} ; bytes there after the poll: {bytes}",
-                                walk(sem)
-                            ));
-                        }
-                        notes.extend(parts);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        notes
-    }
-
     /// Re-sync the GR shadow VAS from the guest root (called at each guest MMU_INVALIDATE):
-    /// the guest maps set-A pages then invalidates before the GR push touches them. With
-    /// `CARAXES_ALLOC_LAZY=1` the plan waits for the next shadow doorbell (lazy.rs).
+    /// the guest maps set-A pages then invalidates before the GR push touches them.
     pub fn mirror_shadow_resync(
         &mut self,
         gm: &mut crate::channel::GpuMem,
@@ -2195,7 +2073,18 @@ impl Dispatcher {
             gm.fb.unwatch_tables(crate::fb::Target::Fb(r));
         }
         Self::rc_exhausted(m, reg, dstate, notes);
-        m.take_committed()
+        let committed = m.take_committed();
+        // A channel the guest switched off while its host channel was being built.
+        let off: Vec<(u32, u32)> = committed
+            .iter()
+            .filter_map(|(chid, _)| reg.channel(*chid))
+            .map(|c| (c.h_client, c.h_object))
+            .filter(|key| dstate.rc.disabled.contains(key))
+            .collect();
+        if !off.is_empty() {
+            notes.extend(m.set_scheduling(reg, &off, true, false).map(|(_, note)| note));
+        }
+        committed
     }
 
     /// An RC for every channel the host refused or the device stopped.
@@ -2221,8 +2110,28 @@ impl Dispatcher {
             return Vec::new();
         };
         let mut notes = m.guard_graphics();
+        m.settle_object_events(&self.channels, &mut notes);
         Self::rc_exhausted(m, &self.channels, &mut self.dstate, &mut notes);
         notes
+    }
+
+    /// What fired on the guest's compute objects since the last look (objevents.rs).
+    pub fn object_events(&mut self) -> Vec<crate::objevents::Post> {
+        self.mirror.as_mut().map_or(Vec::new(), |m| m.object_events())
+    }
+
+    /// An event object the guest puts on a compute object of a channel: heard on the host, a
+    /// line for the note. `None` for an event on anything else.
+    fn listen_on_object(&mut self, event: (u32, u32), h_parent: u32, params: &[u8]) -> Option<String> {
+        let object = event_source(event.0, h_parent, params);
+        let (chid, generation, class, _) = self.channels.engine_object(object.0, object.1)?;
+        let index = get32(params, 12) & 0xFFFF;
+        let m = self.mirror.as_mut().filter(|_| class == self.chip.channel.compute);
+        let Some(m) = m else {
+            return Some(format!("; event {index} of object {:#x} class {class:#x} [guest]", object.1));
+        };
+        let l = crate::objevents::Listener { event, object, index, chid, generation, host: None };
+        Some(format!("; event {index} of chid {chid}'s compute object{}", m.listen_on_object(&self.channels, l)))
     }
 
     /// The mirror's ring gate, when there is a mirror.
@@ -2391,6 +2300,19 @@ impl Dispatcher {
         };
         let mut note =
             format!("alloc {name} {h_class:#x} object {h_object:#x} under {h_parent:#x}");
+        let mut on_object = None;
+        if h_class == nvrm_sys::NV01_EVENT_OS_EVENT && params.len() >= 16 {
+            on_object = self.listen_on_object((h_client, h_object), h_parent, params);
+        }
+        if let Some(line) = on_object {
+            note.push_str(&line);
+        } else if let Some(index) = self.listeners.record(h_client, h_object, h_class, params) {
+            note.push_str(&format!("; event on notifier {index}"));
+        }
+        if h_class == crate::smdebug::CLASS {
+            let s = self.sm_sessions.alloc(h_client, h_object, params);
+            note.push_str(&self.sm_attach(s));
+        }
         // cl0070.h: NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS is {u64 offset, u64
         // limit (IN/OUT), NvHandle hVASpace}, padded to 24 bytes in both ABIs.
         // Log the existing echo precisely; this diagnostic does not implement or
@@ -2450,19 +2372,34 @@ impl Dispatcher {
         )
     }
 
+    /// The host's shader debugger session for a guest session, as far as its channel is on the
+    /// host already; a line for the note.
+    fn sm_attach(&mut self, s: crate::smdebug::Session) -> String {
+        match self.mirror.as_mut().map(|m| m.sm_attach(&self.channels, s)) {
+            Some(Ok((chid, session))) => format!("; chid {chid}: host session {session:#x} [host]"),
+            Some(Err(why)) => format!("; no host session: {why}"),
+            None => String::new(),
+        }
+    }
+
     /// `FREE`: forget the object; freeing a client forgets everything it owned.
     pub fn free(&mut self, h_client: u32, h_object: u32) -> Answer {
         let class = self.objects.remove(&(h_client, h_object));
         // The host mirrors go first (channels, then TSGs, then VA spaces), while the
         // registry still knows what the handle stood for.
+        let session = self.sm_sessions.free(h_client, h_object);
         let mirror_notes = match self.mirror.as_mut() {
-            Some(m) => m.free_object(&self.channels, h_client, h_object),
+            Some(m) => match session {
+                Some(s) => m.sm_freed(&self.channels, s),
+                None => m.free_object(&self.channels, h_client, h_object),
+            },
             None => Vec::new(),
         };
         let registry_notes = self.channels.record_free(h_client, h_object);
         self.deferred_context.prune(&self.channels);
         self.guest_attrs.free(h_client, h_object);
         self.dstate.rc.forget(h_client, h_object);
+        self.listeners.forget(h_client, h_object);
         self.families.free(h_client, h_object);
         if h_object == h_client {
             self.objects.retain(|(c, _), _| *c != h_client);
@@ -2508,13 +2445,11 @@ impl Dispatcher {
     ) -> Result<Answer, ControlFlow> {
         crate::channel::note_l2_control(cmd);
         let answer = self.control_inner(h_client, h_object, cmd, params, service)?;
-        Ok(self.finish_control(h_client, h_object, cmd, params, answer))
+        Ok(self.finish_control(cmd, answer))
     }
 
     pub(crate) fn finish_host_control(
         &mut self,
-        h_client: u32,
-        h_object: u32,
         request: &crate::nvml::DeferredLegacy,
         result: crate::host_control::Answer,
     ) -> Answer {
@@ -2527,95 +2462,15 @@ impl Dispatcher {
         );
         crate::recorded::record_host(request.cmd, answer.status, &request.params, &answer.params);
         // Real host results never re-enter recorded or diagnostic fallback.
-        self.finish_control(h_client, h_object, request.cmd, &request.params, answer)
+        self.finish_control(request.cmd, answer)
     }
 
-    fn finish_control(
-        &mut self,
-        h_client: u32,
-        h_object: u32,
-        cmd: u32,
-        params: &[u8],
-        mut answer: Answer,
-    ) -> Answer {
+    fn finish_control(&mut self, cmd: u32, mut answer: Answer) -> Answer {
         // Compression per VM slice: the forwarded and replayed FB info is this VM's; without
         // it, the FB info says no compression, as every other answer does (D16).
         match self.compression() {
             Some(view) => crate::compression::finish(&view, cmd, &mut answer),
             None => crate::compression::finish_off(cmd, &mut answer),
-        }
-        const DEFERRED: [u32; 4] = [0x5080_0101, 0x5080_0102, 0x5080_0103, 0x5080_0104];
-        static CAPTURED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        if DEFERRED.contains(&cmd)
-            && std::env::var("CARAXES_DEFERRED_API_CAPTURE").as_deref() == Ok("1")
-            && CAPTURED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
-        {
-            let word = |off: usize| {
-                params
-                    .get(off..off + 4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            };
-            let fields = if cmd == 0x5080_0102 {
-                format!("hApiHandle {:?}", word(0).map(|v| format!("{v:#x}")))
-            } else {
-                format!(
-                    "hApiHandle {:?}, nested cmd {:?}, flags {:?}, hClientVA {:?}, hDeviceVA {:?}",
-                    word(0).map(|v| format!("{v:#x}")),
-                    word(4).map(|v| format!("{v:#x}")),
-                    word(8).map(|v| format!("{v:#x}")),
-                    word(12).map(|v| format!("{v:#x}")),
-                    word(16).map(|v| format!("{v:#x}")),
-                )
-            };
-            let kept = params.len().min(1024);
-            let hex: String = params[..kept]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            answer.note.push_str(&format!(
-                "; deferred API capture: client {h_client:#x}, object {h_object:#x}, cmd {cmd:#x}, input {} byte(s), {fields}, return status {:#x}, bytes[0..{kept}] {hex}{}",
-                params.len(),
-                answer.status,
-                if kept < params.len() { " (truncated)" } else { "" }
-            ));
-        }
-        const GR_CTXSW_PREEMPTION_BIND: u32 = CMD_GR_CTXSW_PREEMPTION_BIND;
-        static SHADOW_CHANNEL_CAPTURED: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
-        if cmd == GR_CTXSW_PREEMPTION_BIND
-            && std::env::var("CARAXES_SHADOW_CHANNEL_DIAG").as_deref() == Ok("1")
-            && SHADOW_CHANNEL_CAPTURED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
-        {
-            let word = |off: usize| {
-                params
-                    .get(off..off + 4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            };
-            let kept = params.len().min(112);
-            let hex: String = params[..kept]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            answer.note.push_str(&format!(
-                "; shadow channel capture: ctrl20801211 input {} byte(s), flags {:?}, hClient {:?}, hChannel {:?}, gfxp {:?}, cilp {:?}, bytes[0..{kept}] {hex}{}",
-                params.len(),
-                word(0).map(|v| format!("{v:#x}")),
-                word(4).map(|v| format!("{v:#x}")),
-                word(8).map(|v| format!("{v:#x}")),
-                word(88).map(|v| format!("{v:#x}")),
-                word(92).map(|v| format!("{v:#x}")),
-                if kept < params.len() { " (truncated)" } else { "" }
-            ));
-            if self.deferred_context.enabled {
-                if let (Some(mirror), Some(client), Some(target)) =
-                    (self.mirror.as_ref(), word(4), word(8))
-                {
-                    let note = mirror
-                        .deferred_context_modes(&self.channels, client, target)
-                        .unwrap_or_else(|e| format!("host context modes unavailable: {e}"));
-                    answer.note.push_str(&format!("; {note}"));
-                }
-            }
         }
         answer
     }
@@ -2708,7 +2563,7 @@ impl Dispatcher {
             return Ok(self.set_default_vaspace(h_client, h_object, params));
         }
         // Compression per VM slice: the compbit-store controls are this VM's, ahead of the
-        // chip table (D16 refusals) and of the recorded CARAXES_WIN_COMPBIT answer, which
+        // chip table (D16 refusals) and of the recorded LVFIO_WIN_COMPBIT answer, which
         // carries the host's store addresses (compression.rs).
         if let Some(view) = self.compression() {
             if let Some(a) = crate::compression::answer(&view, cmd, params) {
@@ -2720,9 +2575,7 @@ impl Dispatcher {
             gpcs: self.gr_info(0x14).unwrap_or(1),
             tpcs_per_gpc: self.gr_info(0x17).unwrap_or(1),
         };
-        if crate::recorded::overrides(cmd)
-            && !(self.host.is_some() && crate::recorded::PREFER_RECORDED.contains(&cmd))
-        {
+        if crate::recorded::overrides(cmd) {
             if let Some(r) = crate::recorded::answer(self.chip, cmd, params, &facts) {
                 return Ok(r);
             }
@@ -2748,15 +2601,15 @@ impl Dispatcher {
                 r.note = format!("{} (was: {} [{}])", r.note, a.note, a.label);
                 r
             }
-            // Diagnostic only (`CARAXES_ACK_UNANSWERED=1`): every control still without an
+            // Diagnostic only (`LVFIO_ACK_UNANSWERED=1`): every control still without an
             // answer gets NV_OK and its request back, to see whether any refusal gates.
-            None if std::env::var("CARAXES_ACK_UNANSWERED").is_ok_and(|v| v == "1")
+            None if std::env::var("LVFIO_ACK_UNANSWERED").is_ok_and(|v| v == "1")
                 && !crate::recorded::excepted(cmd) =>
             {
                 let head: String = params.iter().take(48).map(|b| format!("{b:02x}")).collect();
                 Answer::ok(
                     params.to_vec(),
-                    "diagnostic (CARAXES_ACK_UNANSWERED: NV_OK echo)",
+                    "diagnostic (LVFIO_ACK_UNANSWERED: NV_OK echo)",
                     format!(
                         "{} -> acknowledged (was status {:#x} [{}]); request {head}",
                         a.note, a.status, a.label
@@ -2771,11 +2624,8 @@ impl Dispatcher {
                 if let Some(why) = crate::recorded::no_recording(self.chip) {
                     a.note.push_str(&why);
                 }
-                // What the chip's own firmware has for the control (chipctl.rs).
-                let fw = self.chip.gsp_controls;
-                if let Some(n) =
-                    fw.and_then(|t| t.note(&self.chip.short_name, cmd, params.len()))
-                {
+                // Open RM exports are diagnostic only.
+                if let Some(n) = crate::chipctl::export_note(cmd, params.len()) {
                     a.note.push_str(&n);
                 }
                 a
@@ -2960,34 +2810,12 @@ impl Dispatcher {
                 return Ok(a);
             }
         }
-        // The display controls (docs/caraxes/display-ab.md) live in display/mod.rs.
+        // The display controls (llm/design/vfio/display-ab.md) live in display/mod.rs.
         if let Some(a) = self.display.control(cmd, params) {
             return Ok(a);
         }
-        // Graphics static-info rows (docs/caraxes/phase5-rpcs.md rows 35, 39-52) live in kgr.rs.
-        // Pure emulation with `CARAXES_EMU_GR=1`: a whole GR from the chip's recordings
-        // (the TU106's). A chip without a recording has no stand-in and keeps the fallbacks.
-        let recorded = self
-            .chip
-            .recorded
-            .as_ref()
-            .filter(|_| self.host.is_none() && crate::recorded::emu_gr());
-        let kgr = if let Some(recorded) = recorded {
-            let facts = crate::recorded::Facts {
-                fb_bytes: self.profile.fb_bytes,
-                gpcs: self.gr_info(0x14).unwrap_or(1),
-                tpcs_per_gpc: self.gr_info(0x17).unwrap_or(1),
-            };
-            let mut h: Box<dyn HostRm> = Box::new(crate::recorded::EmuGrHost { facts, recorded });
-            crate::kgr::answer(self.chip, cmd, params, Some(&mut h)).map(|mut a| {
-                a.note = format!("{} [{}]", a.note, a.label);
-                a.label = recorded.facts.label_emu_gr.as_str();
-                a
-            })
-        } else {
-            crate::kgr::answer(self.chip, cmd, params, self.host.as_mut())
-        };
-        if let Some(mut a) = kgr {
+        // Graphics static-info rows (llm/history/phase5-rpcs-610.md rows 35, 39-52) live in kgr.rs.
+        if let Some(mut a) = crate::kgr::answer(self.chip, cmd, params, self.host.as_mut()) {
             // A chip with the MIG model reserves the GR global buffers per GPU instance
             // (families/mig.rs, `global_ctx_buffers`).
             crate::families::mig::global_ctx_buffers(&self.families, cmd, &mut a);
@@ -3006,6 +2834,35 @@ impl Dispatcher {
             }
             return Ok(a);
         }
+        // The shader debugger session of a CUDA context: the mask and the error states go to
+        // the host's session (smdebug.rs).
+        if cmd == crate::smdebug::SET_EXCEPTION_MASK {
+            if let Some(s) = self.sm_sessions.set_mask(h_client, h_object, params) {
+                let note = self.sm_attach(s);
+                return Ok(Answer::ok(
+                    params.to_vec(),
+                    "guest (the mask is recorded and set on the host's session)",
+                    format!("DEBUG_SET_EXCEPTION_MASK {:#x?}{note}", s.mask),
+                ));
+            }
+        }
+        if let (Some(target), Some(s), Some(m)) = (
+            crate::smdebug::target(cmd, params),
+            self.sm_sessions.get(h_client, h_object),
+            self.mirror.as_mut(),
+        ) {
+            match m.sm_control(&self.channels, s, (cmd, target), params) {
+                Ok((status, params, note)) => {
+                    return Ok(Answer {
+                        status,
+                        params,
+                        label: "host (the guest context's own debugger session, its channel in place of the guest's)",
+                        note,
+                    })
+                }
+                Err(why) => crate::guest_log!("sm debugger: control {cmd:#x}: {why}"),
+            }
+        }
         // The CUDA path's synthesized and derived rows (E5c) live in cuda.rs.
         if let Some(a) = crate::cuda::answer_control(
             self.chip,
@@ -3016,7 +2873,7 @@ impl Dispatcher {
         ) {
             return Ok(a);
         }
-        // The controls nvidia-uvm causes (docs/caraxes/uvm.md) live in uvm.rs.
+        // The controls nvidia-uvm causes (llm/design/vfio/uvm.md) live in uvm.rs.
         if let Some(a) = crate::uvm::answer(
             self.chip,
             cmd,
@@ -3044,7 +2901,7 @@ impl Dispatcher {
             .or_else(|| self.objects.get(&(INTERNAL_CLIENT, h_object)))
             .copied()
             .unwrap_or(NV20_SUBDEVICE_0);
-        // The GSP plan's table-driven public controls (public.rs, docs/caraxes/gsp-plan/).
+        // The GSP plan's table-driven public controls (public.rs, llm/design/vfio/gsp-plan/).
         let key = self.channels.resolve((h_client, h_object));
         let mut fwd = self.mirror.as_mut().map(|mirror| crate::public::MirrorFwd {
             mirror,
@@ -3070,7 +2927,7 @@ impl Dispatcher {
         {
             return Ok(a);
         }
-        // nvidia-smi telemetry and identity (docs/caraxes/nvml.md) live in nvml.rs.
+        // nvidia-smi telemetry and identity (llm/design/vfio/nvml.md) live in nvml.rs.
         if let Some(service) = service.filter(|_| self.host.is_some()) {
             match crate::nvml::defer_legacy(service, cmd, params, self.rpc_diagnostics) {
                 Ok(Some(request)) => return Err(ControlFlow::Deferred(request)),
@@ -3100,12 +2957,12 @@ impl Dispatcher {
             return Ok(a);
         }
         // Category E refusals per feature family and the category A chip-data table
-        // (chipctl.rs, docs/caraxes/gsp-surface.md §3).
+        // (chipctl.rs, llm/design/vfio/gsp-surface.md §3).
         if let Some(a) = crate::chipctl::answer(self.chip, cmd, params) {
             return Ok(a);
         }
         // Category D: the models (dmodel.rs, rc.rs, zbc.rs; R2 and the open MODEL rows), then
-        // the rule table (R0), docs/caraxes/gsp-plan/d-device-model.md.
+        // the rule table (R0), llm/design/vfio/gsp-plan/d-device-model.md.
         let mut dmirror = self.mirror.as_mut().map(|mirror| crate::rc::MirrorRef {
             mirror,
             reg: &self.channels,
@@ -3154,7 +3011,7 @@ impl Dispatcher {
                 // ctrl2080fifo.h:535-576: baseIndex, numEntries, bMore, then entries of
                 // engineData[16] (engine_info.h indices), pbdmaIds[2], pbdmaFaultIds[2],
                 // numPbdmas, engineName[16]. The table is the chip's
-                // (chips/<chip>/device-info.toml, docs/caraxes/fifo-device-info.md).
+                // (chips/<chip>/device-info.toml, llm/design/vfio/fifo-device-info.md).
                 // The layout is the guest ABI's (`engineData` has 17 words from 615 on).
                 let table = &self.chip.device_info;
                 let l = &crate::ver::layouts().devinfo;
@@ -3277,7 +3134,11 @@ impl Dispatcher {
                 Answer::ok(params.to_vec(), "guest (RUSD page recorded)", format!("init user shared data: pa {pa:#x}"))
             }
             CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL => Answer::ok(params.to_vec(), "synthesized", "user shared data poll: ok"),
-            CMD_EVENT_SET_NOTIFICATION => Answer::ok(params.to_vec(), "synthesized (event registered, never raised yet)", "event set notification: ok"),
+            CMD_EVENT_SET_NOTIFICATION => Answer::ok(
+                params.to_vec(),
+                "synthesized (event registered)",
+                format!("event set notification: notifier {} action {}", get32(params, 0) & 0xFFFF, get32(params, 4)),
+            ),
             CMD_INTERNAL_GMMU_GET_STATIC_INFO => {
                 // ctrl2080internal.h:1417-1426: four u32 sizes; N entries of the chip's
                 // fault packet size, non-zero.
@@ -3314,6 +3175,10 @@ impl Dispatcher {
             }
             // Row 96 (ctrl2080gsp.h:64-75): gspFeatures @0, bValid @4, bDefaultGspRmGpu @5,
             // firmwareVersion[64] @6. The version string is what nvidia-smi shows.
+            // ctrl2080internal.h, access_cntr_buffer_ctrl.c:37-47; g_uvm_nvoc.c:169-179.
+            0x2080_0a0f if self.chip.gmmu.access_counter_buffers != 0 && n == 1 => {
+                Answer::ok(vec![1], "synthesized (FBHUB access counters enabled)", "UVM access counters enabled")
+            }
             CMD_GSP_GET_FEATURES => {
                 let mut b = vec![0u8; n];
                 // The firmware version string: the served guest ABI's driver.
@@ -3321,11 +3186,13 @@ impl Dispatcher {
                 // gspFeatures bit 0 is UVM_ENABLED (ctrl2080gsp.h). A Linux guest's nvidia-uvm
                 // would need replayable faults, which never reach the guest (the host RM owns
                 // them): libcuda would map through UVM and the first GPU touch of a managed page
-                // kills the context with a host Xid 31 (docs/research/uvm-faults-2026-09-28.md).
+                // kills the context with a host Xid 31 (llm/research/uvm-faults-2026-09-28.md).
                 // So a Unix guest is told the GPU has no UVM (cudaMallocManaged returns 801, as on
-                // NVIDIA vGPU without enable_uvm). A Windows guest keeps 1 as the card answers
+                // NVIDIA vGPU without enable_uvm), unless the device takes its channels' faults
+                // from the card (`LEA_UVM=1`, mirror/faults.rs). A Windows guest keeps 1 as the card answers
                 // (kmd-controls-2026-09-26); WDDM managed memory needs no replayable faults.
-                let uvm = self.guest_os_type == Some(crate::gmcapi::HOST_OS_TYPE_WINDOWS);
+                let uvm = self.guest_os_type == Some(crate::gmcapi::HOST_OS_TYPE_WINDOWS)
+                    || self.mirror.as_ref().is_some_and(|m| m.has_uvm());
                 if n >= v::GSP_FEATURES_SIZE {
                     put32(&mut b, 0, u32::from(uvm));
                     b[v::GSP_FEATURES_VALID] = 1;
@@ -3367,7 +3234,7 @@ impl Dispatcher {
                 Answer::ok(b, "synthesized (no PCIe P2P)", "pcie p2p caps: not supported")
             }
             CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE => {
-                // ctrl2080ce.h:295: {size}; the chip's (docs/caraxes/fifo-device-info.md §4a).
+                // ctrl2080ce.h:295: {size}; the chip's (llm/design/vfio/fifo-device-info.md §4a).
                 let f = &self.chip.fifo.fault_method_buffer_size;
                 let mut b = vec![0u8; n];
                 if n >= v::CE_FAULT_METHOD_BUFFER_SIZE + 4 {
@@ -3988,7 +3855,7 @@ mod tests {
         }
     }
 
-    /// The costume board (docs/caraxes/costume-5060.md): chip info carries the 5060 Ti's
+    /// The costume board (llm/design/vfio/costume-5060.md): chip info carries the 5060 Ti's
     /// PCI ids, the register bases stay the TU106's; the nvidia-smi profile (GET_CHIP_DETAILS
     /// pciDevId) has the costume's device id.
     #[test]
@@ -4196,6 +4063,16 @@ mod tests {
     /// device's subdevice: full cache, sysmem aperture, the operation's flag bit, in the
     /// selected host's flag layout (the per-host words: hostabi.rs
     /// `flush_gpu_cache_per_host`).
+    #[test]
+    fn an_event_listens_to_its_parent_unless_it_names_another_object() {
+        let mut p = [0u8; 24];
+        assert_eq!(event_source(1, 5, &p), (1, 5));
+        p[0] = 2;
+        assert_eq!(event_source(1, 5, &p), (2, 5));
+        p[4] = 6;
+        assert_eq!(event_source(1, 5, &p), (2, 6));
+    }
+
     #[test]
     fn flush_gpu_cache_parameters() {
         use crate::hostabi::{current, L2Flush, FLUSH_GPU_CACHE_FLAGS_OFF};

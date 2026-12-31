@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Rows the CUDA path needs beyond nvidia-smi and nvidia-uvm (experiment E5c,
-//! docs/caraxes/experiments.md; the ordered call list is docs/caraxes/testing.md §8).
+//! llm/history/experiments-2026-09-29.md; the ordered call list is llm/design/vfio/testing.md §8).
 //! Each answer carries its provenance label (decision D9). Host-forwarded CUDA rows
 //! that need no translation are in the `FORWARD` and `LEGACY` lists of `src/ver` and
 //! answered by nvml.rs; this module holds the rows that are synthesized or derived.
@@ -88,11 +88,11 @@ pub fn answer_control(
     Some(match cmd {
         // The guest kernel's copy of its client's PERF_BOOST (cuCtxCreate: BOOST_TO_MAX |
         // CUDA, infinite; the clear at teardown; kern_perf_boost.c:100-122). NV_OK echo as
-        // native; the device's host boost renews with the guest's command and its own
-        // finite duration (hostboost.rs; docs/research/host-boost-2026-09-28.md).
+        // native; the device's own host boost runs without it (hostboost.rs;
+        // llm/research/host-boost-2026-09-28.md).
         v::CMD_INTERNAL_PERF_BOOST_SET_2X => answer(
             params.to_vec(),
-            "synthesized (NV_OK echo; the host boost acts on it with its own duration)",
+            "synthesized (NV_OK echo; the host boost runs by itself)",
             crate::hostboost::guest_request(params),
         ),
         // GPU_PROMOTE_CTX (PRIVILEGED, so not forwardable unprivileged): the golden and
@@ -186,7 +186,7 @@ fn get32(b: &[u8], off: usize) -> Option<u32> {
 
 /// `CE_GET_LCE_SHIM_INFO` (v610.rs `CMD_CE_GET_LCE_SHIM_INFO`), asked by the 615 libcuda
 /// at cuInit for every CE; refusing it makes cuInit fail with 100 (no CUDA-capable device;
-/// caraxes/runs/cutover-615-2026-09-24/v2-615guest/gate-cuda.txt:1-3). The shim layout is
+/// the cutover-615 experiment). The shim layout is
 /// the silicon's: forwarded to the host's subdevice when the host driver has the control
 /// NON_PRIVILEGED (615, `HostLayouts::lce_shim_info_public`), answered from the chip's
 /// shim table (`[ce] lce_shim`) otherwise. The note decodes the answer and names the

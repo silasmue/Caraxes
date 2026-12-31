@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! The parts of the 615 boot exchange beyond the queues and `GSP_INIT`'s static
-//! configuration (docs/caraxes/gsp-plan/boot-exchange.md §3-5): the registry keys the
+//! configuration (llm/design/vfio/gsp-plan/boot-exchange.md §3-5): the registry keys the
 //! device honours (B3), the unstable-interface opt-in (B7), the `GSP_SUSPEND` flags and
 //! the resume arguments (B5).
 //!
@@ -82,10 +82,10 @@ pub fn registry_policy(entries: &[(String, RegValue)]) -> (RegistryPolicy, Vec<S
 }
 
 /// The guest registry keys the device's model depends on: the module options of
-/// docs/caraxes/quickstart.md section 2 step 3, which every Caraxes guest carries in
-/// `/etc/modprobe.d/caraxes.conf`. A guest without them fails `RmInitAdapter` in pure
+/// llm/design/vfio/lab-quickstart.md section 2 step 3, which every Leandro VFIO guest carries in
+/// `/etc/modprobe.d/leandro.conf`. A guest without them fails `RmInitAdapter` in pure
 /// emulation, and the failure looked like a device regression on 2026-09-24
-/// (docs/caraxes/blackwell-gate.md, "Pure emulation regressions of 2026-09-24"). One
+/// (llm/design/vfio/blackwell-gate.md, "Pure emulation regressions of 2026-09-24"). One
 /// warning per key that is absent or has another value; paths in the 610.57.04 tree.
 ///
 /// - `RmDisableGlobalCeUtils` = 1 (`NV_REG_STR_DISABLE_GLOBAL_CE_UTILS_YES`,
@@ -111,7 +111,7 @@ pub fn missing_guest_keys(entries: &[(String, RegValue)]) -> Vec<String> {
         if !ok {
             let have = have.map_or("absent".to_string(), |x| format!("{x}"));
             out.push(format!(
-                "WARNING guest registry {key} is {have}, the device needs {need} (docs/caraxes/quickstart.md section 2): {why}"
+                "WARNING guest registry {key} is {have}, the device needs {need} (llm/design/vfio/lab-quickstart.md section 2): {why}"
             ));
         }
     };
@@ -244,7 +244,7 @@ mod tests {
 
     /// The pure-emulation boots of 2026-09-24 that failed at mem_mgr.c:445 and
     /// kernel_graphics_object.c:192 ran a guest without the three keys; the quickstart's
-    /// registry string gives no warning (docs/caraxes/blackwell-gate.md section 5).
+    /// registry string gives no warning (llm/design/vfio/blackwell-gate.md section 5).
     #[test]
     fn guest_keys_the_device_needs() {
         let w = missing_guest_keys(&[]);

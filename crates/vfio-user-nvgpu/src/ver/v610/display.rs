@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Driver 610.57.04: the display control vocabulary (docs/caraxes/display-adapter.md
-//! section 1.3, docs/caraxes/display-ab.md). Control numbers, parameter sizes and field
+//! Driver 610.57.04: the display control vocabulary (llm/design/vfio/display-adapter.md
+//! section 1.3, llm/design/vfio/display-ab.md). Control numbers, parameter sizes and field
 //! offsets of the NV0073, NV5070, NVC370 and NVC372 controls and of the internal NV2080
 //! display controls the device answers.
 //!
@@ -10,7 +10,7 @@
 //! (`sdk/ctrl/ctrl0073/*.h`, `ctrl5070/*.h`, `ctrlc370/*.h`, `ctrlc372/*.h`,
 //! `ctrl2080/ctrl2080internal.h`, `class/cl5070.h`) and checked in the tests against
 //! the table `display-layouts.txt`, which gcc measured from those headers (x86_64, the
-//! guest ABI; the generator is `caraxes/runs/display-ab-2026-09-23/abi/gen.py`). Every
+//! guest ABI; the generator is `llm/runs/display-ab-2026-09-23/`). Every
 //! display control travels as its flat C struct (no FINN serialization,
 //! display-adapter.md section 1.1).
 

@@ -32,6 +32,9 @@ pub struct PinBudget {
     used: AtomicU64,
     retained_bytes: AtomicU64,
     retained: Mutex<Vec<Arena>>,
+    /// Live OS descriptors of every session by (client, memory): true once a request
+    /// named one that may hold its pages beyond the session that owns it.
+    shared: Mutex<HashMap<(u32, u32), bool>>,
     quarantine: Mutex<Vec<PoolMap>>,
     private_clients: Mutex<HashSet<u32>>,
 }
@@ -46,6 +49,7 @@ impl PinBudget {
             used: AtomicU64::new(0),
             retained_bytes: AtomicU64::new(0),
             retained: Mutex::new(Vec::new()),
+            shared: Mutex::new(HashMap::new()),
             quarantine: Mutex::new(Vec::new()),
             private_clients: Mutex::new(HashSet::new()),
         }))
@@ -112,6 +116,13 @@ impl PinBudget {
         self.retained.lock().unwrap().push(arena);
     }
 
+    /// Mark the descriptors a request names. Unknown handles are not ours to track.
+    fn share(&self, named: impl Fn((u32, u32)) -> bool) {
+        for (key, shared) in self.shared.lock().unwrap().iter_mut() {
+            *shared |= named(*key);
+        }
+    }
+
     fn quarantine(&self, mut pool: PoolMap) {
         pool.quarantined_charge = pool.arena.as_mut().unwrap().detach_charge();
         self.quarantine.lock().unwrap().push(pool);
@@ -137,6 +148,17 @@ impl PinBudget {
             false
         });
     }
+}
+
+/// A request that makes something else hold the pages of an OS descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reference {
+    /// UVM maps `memory` (client, handle) at `base` until UVM_FREE or the end of its file.
+    UvmMap { memory: (u32, u32), base: u64 },
+    /// A duplicate in any client.
+    Dup { memory: (u32, u32) },
+    /// Something that can hold any memory of this client and be passed on.
+    Export { client: u32 },
 }
 
 struct PinLease {
@@ -689,6 +711,10 @@ pub struct PoolState {
     budget: Arc<PinBudget>,
     pools: Vec<PoolMap>,
     osdesc_arenas: HashMap<(u32, u32), Arena>,
+    /// UVM mappings of those arenas in this session, by UVM token and address.
+    osdesc_maps: HashMap<(u32, u32), HashSet<(u64, u64)>>,
+    /// Arenas without their source object that UVM still maps.
+    osdesc_mapped: Vec<(HashSet<(u64, u64)>, Arena)>,
 }
 
 impl Default for PoolState {
@@ -704,6 +730,8 @@ impl PoolState {
             budget,
             pools: Vec::new(),
             osdesc_arenas: HashMap::new(),
+            osdesc_maps: HashMap::new(),
+            osdesc_mapped: Vec::new(),
         }
     }
 
@@ -750,13 +778,53 @@ impl PoolState {
         if let Some(previous) = self.osdesc_arenas.insert((root, hmemory), arena) {
             self.budget.retain(previous);
         }
+        self.budget
+            .shared
+            .lock()
+            .unwrap()
+            .insert((root, hmemory), false);
     }
 
-    /// Source handles may have surviving DUP or export references.
-    pub fn drop_osdesc_arena(&mut self, root: u32, hmemory: u32) {
-        if let Some(arena) = self.osdesc_arenas.remove(&(root, hmemory)) {
-            self.budget.retain(arena);
+    /// Note who else holds an OS descriptor. Call before the request is forwarded: a
+    /// refused one costs at most a later release.
+    pub fn note_reference(&mut self, token: u64, reference: Reference) {
+        match reference {
+            Reference::UvmMap { memory, base } if self.osdesc_arenas.contains_key(&memory) => {
+                self.osdesc_maps
+                    .entry(memory)
+                    .or_default()
+                    .insert((token, base));
+            }
+            Reference::UvmMap { memory, .. } | Reference::Dup { memory } => {
+                self.budget.share(|key| key == memory);
+            }
+            Reference::Export { client } => self.budget.share(|key| key.0 == client),
         }
+    }
+
+    /// The source object is gone. Its pages stay charged while UVM maps them, and for good
+    /// if a duplicate or an export may hold them: nothing reports the end of those.
+    pub fn drop_osdesc_arena(&mut self, root: u32, hmemory: u32) {
+        let key = (root, hmemory);
+        let Some(arena) = self.osdesc_arenas.remove(&key) else {
+            return;
+        };
+        let maps = self.osdesc_maps.remove(&key).unwrap_or_default();
+        if self.budget.shared.lock().unwrap().remove(&key) != Some(false) {
+            self.budget.retain(arena);
+        } else if !maps.is_empty() {
+            self.osdesc_mapped.push((maps, arena));
+        }
+    }
+
+    fn drop_osdesc_maps(&mut self, gone: impl Fn((u64, u64)) -> bool) {
+        for maps in self.osdesc_maps.values_mut() {
+            maps.retain(|map| !gone(*map));
+        }
+        self.osdesc_mapped.retain_mut(|(maps, _)| {
+            maps.retain(|map| !gone(*map));
+            !maps.is_empty()
+        });
     }
 
     pub fn drop_osdesc_client(&mut self, root: u32) {
@@ -883,11 +951,13 @@ impl PoolState {
                 pool.active = false;
             }
         }
+        self.drop_osdesc_maps(|map| map == (token, addr.get()));
         self.cleanup_matching(token, Some(addr))
     }
 
     /// Call before closing the mirrored UVM token. Failed owners stay retryable.
     pub fn close_uvm(&mut self, token: u64) -> Result<()> {
+        self.drop_osdesc_maps(|map| map.0 == token);
         self.cleanup_matching(token, None)
     }
 
@@ -920,8 +990,10 @@ impl Drop for PoolState {
                 self.budget.quarantine(pool);
             }
         }
-        for (_, arena) in self.osdesc_arenas.drain() {
-            self.budget.retain(arena);
+        // The session's clients and UVM descriptors close with it, and their mappings too.
+        let keys: Vec<_> = self.osdesc_arenas.keys().copied().collect();
+        for (client, memory) in keys {
+            self.drop_osdesc_arena(client, memory);
         }
     }
 }
@@ -1506,6 +1578,7 @@ mod tests {
             .arena_for_osdesc(&mem, &[run(REGION_BASE, 0x1000)], glen(0x1000))
             .unwrap();
         first.keep_osdesc_arena(1, 10, arena);
+        first.note_reference(7, Reference::Dup { memory: (1, 10) });
         first.drop_osdesc_arena(1, 10);
         drop(first);
         assert_eq!(budget.used_bytes(), 0x1000);
@@ -1513,6 +1586,99 @@ mod tests {
         assert!(second
             .arena_for_osdesc(&mem, &[run(REGION_BASE, 0x1000)], glen(0x1000))
             .is_err());
+    }
+
+    /// A budget for one page and a session that registered it as memory 10 of client 1.
+    fn one_page_session(mem: &Mem) -> (Arc<PinBudget>, PoolState) {
+        let budget = PinBudget::new(0x1000).unwrap();
+        let mut session = PoolState::with_budget(budget.clone());
+        let (arena, _) = session
+            .arena_for_osdesc(mem, &[run(REGION_BASE, 0x1000)], glen(0x1000))
+            .unwrap();
+        session.keep_osdesc_arena(1, 10, arena);
+        assert_eq!(budget.used_bytes(), 0x1000);
+        (budget, session)
+    }
+
+    #[test]
+    fn unshared_registrations_are_refunded_with_their_source_or_session() {
+        let _x = exclusive();
+        let mem = guest_mem();
+        let (budget, mut session) = one_page_session(&mem);
+        session.drop_osdesc_arena(1, 10);
+        assert_eq!(budget.used_bytes(), 0);
+        let (budget, session) = one_page_session(&mem);
+        drop(session);
+        assert_eq!((budget.used_bytes(), budget.retained_bytes()), (0, 0));
+        assert!(budget.shared.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_uvm_mapping_keeps_the_charge_until_its_range_file_or_session_ends() {
+        let _x = exclusive();
+        let mem = guest_mem();
+        let map = |base| Reference::UvmMap {
+            memory: (1, 10),
+            base,
+        };
+        let ends: [fn(&mut PoolState); 3] = [
+            |s| s.release_uvm_range(7, GuestAddr::new(0x5000)).unwrap(),
+            |s| s.close_uvm(7).unwrap(),
+            |s| *s = PoolState::default(),
+        ];
+        for end in ends {
+            let (budget, mut session) = one_page_session(&mem);
+            session.note_reference(7, map(0x5000));
+            session.drop_osdesc_arena(1, 10);
+            assert_eq!(budget.used_bytes(), 0x1000);
+            // Another range and another file change nothing.
+            session
+                .release_uvm_range(7, GuestAddr::new(0x9000))
+                .unwrap();
+            session.close_uvm(8).unwrap();
+            assert_eq!(budget.used_bytes(), 0x1000);
+            end(&mut session);
+            assert_eq!(budget.used_bytes(), 0);
+        }
+        // The range may also end before the source object.
+        let (budget, mut session) = one_page_session(&mem);
+        session.note_reference(7, map(0x5000));
+        session
+            .release_uvm_range(7, GuestAddr::new(0x5000))
+            .unwrap();
+        session.drop_osdesc_arena(1, 10);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn duplicates_exports_and_foreign_mappings_outlive_the_session() {
+        let _x = exclusive();
+        let mem = guest_mem();
+        for (reference, kept) in [
+            (Reference::Dup { memory: (1, 10) }, true),
+            (Reference::Dup { memory: (1, 11) }, false),
+            (Reference::Export { client: 1 }, true),
+            (Reference::Export { client: 2 }, false),
+            (
+                Reference::UvmMap {
+                    memory: (1, 10),
+                    base: 0x5000,
+                },
+                true,
+            ),
+        ] {
+            let (budget, session) = one_page_session(&mem);
+            let mut other = PoolState::with_budget(budget.clone());
+            other.note_reference(7, reference);
+            drop(session);
+            drop(other);
+            let bytes = if kept { 0x1000 } else { 0 };
+            assert_eq!(
+                (budget.used_bytes(), budget.retained_bytes()),
+                (bytes, bytes),
+                "{reference:?}"
+            );
+        }
     }
 
     #[test]

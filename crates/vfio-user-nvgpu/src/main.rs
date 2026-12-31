@@ -5,14 +5,16 @@
 //! running server from the client side.
 //!
 //! One process serves one VM. The client is Cloud Hypervisor's `--user-device`
-//! (docs/caraxes/vfio-user.md); the run recipe is in docs/caraxes/kickoff.md.
+//! (docs/vfio/vfio-user.md); the run recipe is in llm/history/kickoff-2026-09-23.md.
 
+mod doctor;
+use vfio_user_nvgpu::settings::{self, Vm};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{bail, Context, Result};
-use nvrm_abi::naming::{self, NameFormat};
-use vfio_user::{IdlePollMode, Server};
+use nvrm_abi::naming;
+use vfio_user::Server;
 use vfio_user_nvgpu::bar0::Bar0;
 use vfio_user_nvgpu::board::{Board, BOARDS};
 use vfio_user_nvgpu::boot::BootModel;
@@ -23,13 +25,12 @@ use vfio_bindings::bindings::vfio::VFIO_PCI_BAR0_REGION_INDEX;
 use vfio_user_nvgpu::device::{
     doorbell_token_sub_regions,
     doorbell_value_sub_regions, irqs,
-    msi_rearm_ioeventfd_requested, msi_rearm_sub_region, region_size, regions_with_pages,
+    msi_rearm_sub_region, region_size, regions_with_pages,
     rpc_head_sub_region, rpc_ioeventfd_requested, RPC_IOEVENTFD_ENV,
     spawn_token_reader_hooked, Bar0Areas, Bar1Area, Bar2Region,
-    Device, GuestRam, Routes, SharedDevice, MSI_REARM_IOEVENTFD_ENV,
-    NV_XVE_CYA_2,
+    Device, GuestRam, Routes, SharedDevice, NV_XVE_CYA_2,
 };
-use vfio_user_nvgpu::display::fe_page::{self, FePage};
+use vfio_user_nvgpu::display::fe_page::FePage;
 use vfio_user_nvgpu::fb::FbLayout;
 use vfio_user_nvgpu::hostmem::HostMemory;
 use vfio_user_nvgpu::hostrm::HostRmClient;
@@ -37,7 +38,6 @@ use vfio_user_nvgpu::intr::IntrShared;
 use vfio_user_nvgpu::intr_page::{self, IntrPage, PageHook};
 use vfio_user_nvgpu::privilege::Privilege;
 use vfio_user_nvgpu::profile;
-use vfio_user_nvgpu::profile::submission_timeline::{Ids, Source, Span, Stage};
 use vfio_user_nvgpu::rpc::StaticIdentity;
 use vfio_user_nvgpu::selftest;
 use vfio_user_nvgpu::tokens;
@@ -45,15 +45,15 @@ use vfio_user_nvgpu::trace::Trace;
 use vfio_user_nvgpu::ver;
 
 const USAGE: &str = "\
-vfio-user-nvgpu --socket <path> [--trace <file>] [--board-data <name|file>] [--chip <chip>]
+vfio-user-nvgpu doctor [--vm vm.toml] [--socket path] [--gpu dddd:bb:ss.f] [--allow-untested-gpu] [--rom-dir dir]
+vfio-user-nvgpu [--vm vm.toml] [--gpu dddd:bb:ss.f] [--allow-untested-gpu] [--rom-dir dir] --socket <path> [--trace <file>] [--board-data <name|file>] [--chip <chip>]
                 [--config <dump>] [--rom <rom.bin>] [--vbios <image>] [--vbios-version <v>]
                 [--boot-model] [--fb-mib <n>] [--board <name>] [--host-rm] [--sm-version <m.n>]
                 [--reserve-vram [--reserve-slot <n>]] [--register-guest-ram | --identity-dma-table] [--dma-ranges <file>]
-                [--host-exec] [--profile <size>] [--name-format <legacy|transport>] [--display]
+                [--host-exec] [--profile <size>] [--display]
                 [--guest-abi <570|580|595|610|615|620>] [--bar0-registers <file|none>]
-                [--persist <file>]
+                [--persist <file>] [--fb-slice <device>]
 vfio-user-nvgpu --print-name [--board-data <name|file>] [--board <name>] [--fb-mib <n> | --profile <size>]
-                [--name-format <legacy|transport>]
 vfio-user-nvgpu --selftest <socket> [--board-data <name|file>] [--chip <chip>] [--config <dump>]
 
   --socket   vfio-user socket to create (a stale socket file is removed). When the client closes the
@@ -61,40 +61,40 @@ vfio-user-nvgpu --selftest <socket> [--board-data <name|file>] [--chip <chip>] [
              otherwise the device frees its host state and exits
   --trace    access log file (default: none; the summary always goes to stderr)
   --board-data  board data: a built-in board (rtx2070, rtx5060ti, rtx5060ti-on-tu106: the 5060 Ti's PCI identity
-             and name on the TU106, docs/caraxes/costume-5060.md) or a boards/*.toml-shaped file (default: rtx2070)
+             and name on the TU106, llm/design/vfio/costume-5060.md) or a boards/*.toml-shaped file (default: rtx2070)
   --sm-version  report SM version <major>.<minor> in every GR info answer instead of the chip's (the
-             SM-version rungs of docs/caraxes/costume-ladder.md; the silicon does not change)
+             SM-version rungs of llm/design/vfio/costume-ladder.md; the silicon does not change)
   --chip     the chip to present, tu106 or gb206 (or a costume-ladder chip: tu104, ga106, ad106, gh100) (default: the board's, tu106 for rtx2070, gb206 for rtx5060ti)
-  --config   lspci -xxxx dump of the card (default: the board's, caraxes/reference/rtx2070/config-space.txt)
-  --rom      PCI-visible ROM image for the expansion ROM region (default: the board's, caraxes/reference/rtx2070/rom.bin)
+  --config   lspci -xxxx dump of the card (default: the board's, vfio/reference/rtx2070/config-space.txt)
+  --rom      PCI-visible ROM image for the expansion ROM region (default: the board's, vfio/reference/rtx2070/rom.bin)
   --vbios    image served through the BAR0 PROM window at its own offsets (default: the
              --rom image); it starts with 55 AA or, like the card's window, with an IFR
              header that leads to the PCI image chain
   --vbios-version  VBIOS version NN.NN.NN.NN.NN of the static info (default: the board's, 90.06.3D.00.76)
   --boot-model  attach the boot model (falcons, GFW/fuse/FB-size/WPR2 registers, GSP message queues)
-  --fb-mib   framebuffer size the guest is told, in MiB (default: LEA_VRAM_PROFILE_MIB or 4096)
+  --fb-mib   framebuffer size the guest is told, in MiB (default: 4096)
+  --fb-slice  keep the framebuffer in a slice of the VRAM of a host that runs nova: /dev/nova-slice
+             (llm/design/vfio/nova-host.md; with --boot-model, not with --host-rm)
   --profile  the same as --fb-mib, as a size: 4G, 4GiB, 1333M, 1333MiB or MiB (a vGPU type such as
              4Q is refused: resolve it with nvrm-client --bin vgpuprofile first)
   --board    the personality in the guest name (default: the board's, RTX 2070, giving Leandro VFIO RTX 2070-4G)
-  --name-format  transport (Leandro VFIO RTX 2070-4G) or legacy (Leandro RTX 2070-4G); default:
-             LEA_GPU_NAME_FORMAT or transport. The name comes from nvrm_abi::naming
   --print-name  print the guest-visible name these flags give and exit
   --host-rm  open the host RM (/dev/nvidiactl, unprivileged client) and forward the forwardable RPCs
   --reserve-vram  hold the profile's size of host VRAM at a fixed address at the top of the host FB
              heap for the device's life and give the guest FB addresses inside it (E5b,
-             docs/caraxes/memory-model.md); refused when the host would keep less than 1 GiB free
+             llm/design/vfio/memory-model.md); refused when the host would keep less than 1 GiB free
   --reserve-slot <n>  place the reservation n profile sizes below the top (P20: one slot per
-             VM, 2 MiB aligned; default 0 = the top); refused when the slot leaves the heap
+             VM, 2 MiB aligned) and nowhere else; default: the highest free slot
   --register-guest-ram  register guest RAM with the host RM in 1 GiB chunks at DMA_MAP and translate
              every guest DMA address through the resulting IOVA table (needs CAP_SYS_ADMIN
              permitted: file capability cap_sys_admin+p, or start with sudo -n)
   --identity-dma-table  publish an identity table (IOVA = GPA) instead, without host registration
-  --dma-ranges  file the table is written to, in caraxes_dma_range's ranges= format
-  --host-exec  execute on the physical GPU (E5b part 2, docs/caraxes/execution.md): the FB is the
+  --dma-ranges  file the table is written to, in leandro_dma_range's ranges= format
+  --host-exec  execute on the physical GPU (E5b part 2, llm/design/vfio/execution.md): the FB is the
              reserved VRAM through BAR1 windows, the guest's channels get host mirror channels bound
              to the guest's page tables at their first doorbell, GR0/CE non-stall events become guest
              interrupts; implies --boot-model, --host-rm, --reserve-vram and --register-guest-ram
-  --display  present the display engine (docs/caraxes/display-ab.md): the display fuse reads 0,
+  --display  present the display engine (llm/design/vfio/display-ab.md): the display fuse reads 0,
              the display controls are answered from chips/<chip>/display.toml and the board's
              [display] connectors, each connector backed by a DisplayPort sink model; without
              it the device is headless (fuse 1), as in E0-E5
@@ -108,30 +108,35 @@ vfio-user-nvgpu --selftest <socket> [--board-data <name|file>] [--chip <chip>] [
              every build serves all of them and reads the guest's from its GSP boot (RMARGS
              magic 'GSP ' from 615 on, then the driver version the guest announces; the first
              queue element's frame for 610, 570 or 580;
-             docs/research/one-abi-binary-2026-09-28.md)
+             llm/research/one-abi-binary-2026-09-28.md)
   --bar0-registers  the physical card's captured BAR0 registers (bar0.rs CapturedRegisters),
              answering reads of offsets no model owns and nothing latched, traced `captured`
              (default: the newest bar0-registers-*.txt beside the board's config capture;
              none: no table). A comma-separated list merges several captures, e.g. that file
              and falcon-pmu-sec2-2026-09-25.txt. A missing or malformed file, or one whose NV_PMC_BOOT_0 is not
              the presented chip's, leaves no table (those reads stay 0)
-Configuration: one set for every guest OS. With --host-exec every host channel runs on a
+Configuration: --vm selects guest and VMM defaults for host execution. With --host-exec every host channel runs on a
   shadow VA space, guest DMA addresses are GPAs, and the interrupt page, the hybrid
-  doorbell reactor, the guest-token ioeventfds, a 32 MiB BAR1 pool (2 x 16 MiB windows
-  beside it) and the host clock boost are on; pure emulation keeps the trapped paths.
+  doorbell reactor, the guest-token ioeventfds, a BAR1 pool of 8 to 32 MiB (2 to 8 windows
+  of 4 MiB beside it; both follow the VM's VRAM) and the host clock boost are on; pure emulation keeps the trapped paths.
   The knobs, besides --profile/--fb-mib and --display:
-  CARAXES_COMPRESSION=off|slice  real compression per VM slice (default off, D16b)
-  CARAXES_DOORBELL_POLL=off|hybrid|spin  how the doorbell reactor waits (default hybrid
+  LVFIO_COMPRESSION=off|slice  real compression per VM slice (D16b; default on where
+             the host grants it, slice refuses to start without it)
+  LVFIO_DOORBELL_POLL=off|hybrid|spin  how the doorbell reactor waits (default hybrid
              with --host-exec, off without; off is refused with the interrupt page)
-  CARAXES_BAR1_POOL_MIB=<n>  the BAR1 pool, an even 2-128 MiB, 0 for none (default 32
-             with --host-exec; docs/caraxes/bar1-pool.md)
-  The open switches (kept until an A/B decides them), the diagnostics and the variables
-  removed on 2026-09-30 are listed in src/settings.rs. At start the device logs its
-  effective configuration in one block (\"config:\" lines) and one warning for every
-  removed variable that is still set.
+  LVFIO_BAR1_POOL_MIB=<n>  the BAR1 pool, an even 2-128 MiB, 0 for none (default 32
+             with --host-exec; llm/design/vfio/bar1-pool.md)
+  The open switches (kept until an A/B decides them) and the diagnostics are listed in
+  src/settings.rs. At start the device logs its effective configuration in one block
+  (\"config:\" lines) and rejects unknown LVFIO_ names.
 Paths default relative to LEA_ROOT or the current directory.";
 
 struct Args {
+    vm: Vm,
+    vm_path: Option<PathBuf>,
+    doctor: bool,
+    gpu: Option<String>,
+    allow_untested: bool,
     socket: Option<PathBuf>,
     trace: Option<PathBuf>,
     board_data: Board,
@@ -141,17 +146,17 @@ struct Args {
     vbios: Option<PathBuf>,
     boot_model: bool,
     fb_mib: u64,
+    fb_slice: Option<PathBuf>,
     board: String,
     host_rm: bool,
     display: bool,
     reserve_vram: bool,
-    reserve_slot: u32,
+    reserve_slot: Option<u32>,
     register_guest_ram: bool,
     identity_dma_table: bool,
     dma_ranges: Option<PathBuf>,
     host_exec: bool,
     selftest: Option<PathBuf>,
-    name_format: NameFormat,
     print_name: bool,
     /// The pinned guest ABI (`None`: the guest chooses).
     guest_abi: Option<vfio_user_nvgpu::ver::GuestAbi>,
@@ -167,288 +172,10 @@ fn describe_guest_abi(pin: Option<ver::GuestAbi>) -> String {
     }
 }
 
-const VFIO_IDLE_POLL_ENV: &str = "CARAXES_VFIO_IDLE_POLL";
-/// How long the server spins at most after an access through shared memory, unless
-/// [`VFIO_IDLE_POLL_ENV`] says otherwise. Longer than the gaps inside a burst; twice as
+/// How long the server spins at most after an access through shared memory
+/// (vendor/vfio-user-rs/src/bar_shmem.rs). Longer than the gaps inside a burst; twice as
 /// long only cost CPU time and worse outliers on a busy host.
 const BAR_SHMEM_SPIN: std::time::Duration = std::time::Duration::from_micros(100);
-const GUEST_TOKEN_EXTRAS_ENV: &str = "CARAXES_GUEST_TOKEN_EXTRAS";
-const DISPLAY_WINDOW_RO_ENV: &str = "CARAXES_DISPLAY_WINDOW_RO";
-
-fn parse_display_window_ro(value: Option<&str>) -> std::result::Result<Option<u64>, String> {
-    match value {
-        None | Some("0") => Ok(None),
-        Some(v) => {
-            let instance = v.strip_prefix("window:").filter(|n| {
-                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-            }).and_then(|n| n.parse::<u64>().ok()).filter(|n| *n < 32);
-            instance.map(|n| Some(vfio_user_nvgpu::display::WIN_USERD + n * intr_page::PAGE))
-                .ok_or_else(|| format!("{DISPLAY_WINDOW_RO_ENV}={v:?}: expected 0 or window:0..31"))
-        }
-    }
-}
-
-fn requested_display_window_ro() -> Result<Option<u64>> {
-    let value = match std::env::var(DISPLAY_WINDOW_RO_ENV) {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => bail!("{DISPLAY_WINDOW_RO_ENV} is not Unicode"),
-    };
-    parse_display_window_ro(value.as_deref()).map_err(anyhow::Error::msg)
-}
-
-/// What the read-only display pages need: `mode` is the display page's, `window` the one
-/// window page of `CARAXES_DISPLAY_WINDOW_RO`; `complete` says whether the host execution,
-/// the boot model and the display are on.
-fn check_read_only_display(
-    mode: Option<fe_page::Mode>,
-    window: Option<u64>,
-    complete: bool,
-) -> std::result::Result<(), String> {
-    let all = mode.is_some_and(|m| m.window_pages());
-    let setting = match (all, window) {
-        (false, None) => return Ok(()),
-        (true, None) => format!("{}=ro", fe_page::DISPLAY_PAGE_ENV),
-        (false, Some(_)) => DISPLAY_WINDOW_RO_ENV.to_string(),
-        (true, Some(_)) => {
-            return Err(format!(
-                "{}=ro has every window's page: unset {DISPLAY_WINDOW_RO_ENV}",
-                fe_page::DISPLAY_PAGE_ENV
-            ))
-        }
-    };
-    if !complete {
-        return Err(format!("{setting} needs --host-exec, --boot-model and --display"));
-    }
-    if mode.is_some_and(|m| m.automatic_kicks()) {
-        return Err(format!(
-            "{setting} overlaps the legacy writable display kick page; use {}=ro, exact-ro or 0",
-            fe_page::DISPLAY_PAGE_ENV
-        ));
-    }
-    Ok(())
-}
-
-fn parse_guest_token_extras(value: Option<&str>) -> std::result::Result<Vec<(u32, u32)>, String> {
-    let Some(value) = value.filter(|v| *v != "0") else {
-        return Ok(Vec::new());
-    };
-    let invalid = || format!("{GUEST_TOKEN_EXTRAS_ENV}={value:?}: expected 0 or decimal runlist:chid pairs, separated by commas (runlist 0..127, chid 0..4095)");
-    let mut pairs = Vec::new();
-    for pair in value.split(',') {
-        if pairs.len() >= tokens::MAX_TOKENS {
-            return Err(format!("{GUEST_TOKEN_EXTRAS_ENV}: at most {} pairs", tokens::MAX_TOKENS));
-        }
-        let (runlist, chid) = pair.split_once(':').ok_or_else(&invalid)?;
-        let decimal = |v: &str| -> Option<u32> {
-            (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| v.parse().ok())
-                .flatten()
-        };
-        let runlist = decimal(runlist).filter(|v| *v <= tokens::TOKEN_RUNLIST_MAX).ok_or_else(&invalid)?;
-        let chid = decimal(chid).filter(|v| *v < 1 << tokens::TOKEN_VECTOR_BITS).ok_or_else(&invalid)?;
-        pairs.push((runlist, chid));
-    }
-    Ok(pairs)
-}
-
-fn requested_guest_token_extras() -> Result<Vec<(u32, u32)>> {
-    let value = match std::env::var(GUEST_TOKEN_EXTRAS_ENV) {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            bail!("{GUEST_TOKEN_EXTRAS_ENV} is not Unicode");
-        }
-    };
-    parse_guest_token_extras(value.as_deref()).map_err(anyhow::Error::msg)
-}
-
-fn parse_vfio_idle_poll(value: Option<&str>) -> std::result::Result<IdlePollMode, String> {
-    match value {
-        None | Some("0") => Ok(IdlePollMode::Off),
-        Some("spin") => Ok(IdlePollMode::Spin),
-        Some(v) if v.starts_with("hybrid:") => {
-            let us = &v["hybrid:".len()..];
-            if us.is_empty() || !us.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!("{VFIO_IDLE_POLL_ENV}={v:?}: expected hybrid:1..1000"));
-            }
-            match us.parse::<u64>() {
-                Ok(n @ 1..=1000) => Ok(IdlePollMode::Hybrid(std::time::Duration::from_micros(n))),
-                _ => Err(format!("{VFIO_IDLE_POLL_ENV}={v:?}: expected hybrid:1..1000")),
-            }
-        }
-        Some(v) => Err(format!(
-            "{VFIO_IDLE_POLL_ENV}={v:?}: expected 0, hybrid:1..1000, or spin"
-        )),
-    }
-}
-
-fn requested_vfio_idle_poll() -> Result<IdlePollMode> {
-    let value = match std::env::var(VFIO_IDLE_POLL_ENV) {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(anyhow::anyhow!("{VFIO_IDLE_POLL_ENV} is not Unicode"));
-        }
-    };
-    parse_vfio_idle_poll(value.as_deref()).map_err(anyhow::Error::msg)
-}
-
-/// `CARAXES_BAR_SHMEM`: whether trapped accesses may come through shared memory, and then
-/// for how long the server spins at most after one (vendor/vfio-user-rs/src/bar_shmem.rs).
-fn parse_bar_shmem(
-    value: Option<&str>,
-    idle_poll: IdlePollMode,
-) -> std::result::Result<Option<std::time::Duration>, String> {
-    match (value, idle_poll) {
-        (None | Some("0"), _) => Ok(None),
-        (Some("1"), IdlePollMode::Off) => Ok(Some(BAR_SHMEM_SPIN)),
-        (Some("1"), IdlePollMode::Hybrid(limit)) => Ok(Some(limit)),
-        (Some("1"), IdlePollMode::Spin) => Err(format!(
-            "CARAXES_BAR_SHMEM=1 spins for a bounded time; use {VFIO_IDLE_POLL_ENV}=0 or hybrid:1..1000"
-        )),
-        (Some(other), _) => Err(format!("CARAXES_BAR_SHMEM={other:?}: expected 0 or 1")),
-    }
-}
-
-fn requested_bar_shmem(idle_poll: IdlePollMode) -> Result<Option<std::time::Duration>> {
-    let value = match std::env::var("CARAXES_BAR_SHMEM") {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => bail!("CARAXES_BAR_SHMEM is not Unicode"),
-    };
-    parse_bar_shmem(value.as_deref(), idle_poll).map_err(anyhow::Error::msg)
-}
-
-#[cfg(test)]
-mod vfio_idle_poll_tests {
-    use super::*;
-
-    #[test]
-    fn signal_host_control_drain_finishes_actual_call_before_memory_teardown() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        struct BlockingHost(mpsc::Sender<()>, mpsc::Receiver<()>);
-        impl vfio_user_nvgpu::ctrl::HostRm for BlockingHost {
-            fn control(&mut self, _: u32, _: u32, _: &mut [u8]) -> u32 {
-                self.0.send(()).unwrap();
-                self.1.recv_timeout(Duration::from_secs(5)).unwrap();
-                0
-            }
-        }
-        let (entered, running) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
-        let worker =
-            vfio_user_nvgpu::host_control::Worker::start(Box::new(BlockingHost(entered, blocked)))
-                .unwrap();
-        let service = worker.service();
-        service.submit(0, 0x2080_a612, vec![0; 54352]).unwrap();
-        running.recv_timeout(Duration::from_secs(5)).unwrap();
-        let state = Mutex::new(Some(service.clone()));
-        let (teardown, observed) = mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                drain_signal_host_control(&state).unwrap();
-                teardown.send(()).unwrap(); // The HostMemory shutdown hook is after this barrier.
-            });
-            assert!(observed.recv_timeout(Duration::from_millis(30)).is_err());
-            release.send(()).unwrap();
-            observed.recv_timeout(Duration::from_secs(5)).unwrap();
-        });
-        assert!(service.submit(0, 0x2080_a612, vec![0; 54352]).is_err());
-        worker.stop().unwrap();
-    }
-
-    #[test]
-    fn bar_shmem_is_explicit_and_bounded() {
-        let hybrid = IdlePollMode::Hybrid(std::time::Duration::from_micros(70));
-        for off in [None, Some("0")] {
-            for mode in [IdlePollMode::Off, hybrid, IdlePollMode::Spin] {
-                assert_eq!(parse_bar_shmem(off, mode).unwrap(), None);
-            }
-        }
-        assert_eq!(parse_bar_shmem(Some("1"), IdlePollMode::Off).unwrap(), Some(BAR_SHMEM_SPIN));
-        assert_eq!(
-            parse_bar_shmem(Some("1"), hybrid).unwrap(),
-            Some(std::time::Duration::from_micros(70))
-        );
-        assert!(parse_bar_shmem(Some("1"), IdlePollMode::Spin).is_err());
-        for bad in ["", "on", "true", "2", " 1", "1 "] {
-            assert!(parse_bar_shmem(Some(bad), IdlePollMode::Off).is_err());
-        }
-    }
-
-    #[test]
-    fn read_only_window_selection_excludes_other_display_pages() {
-        assert_eq!(parse_display_window_ro(None).unwrap(), None);
-        assert_eq!(parse_display_window_ro(Some("0")).unwrap(), None);
-        assert_eq!(parse_display_window_ro(Some("window:0")).unwrap(), Some(0x690000));
-        assert_eq!(parse_display_window_ro(Some("window:4")).unwrap(), Some(0x694000));
-        assert_eq!(parse_display_window_ro(Some("window:31")).unwrap(), Some(0x6af000));
-        for bad in ["", "4", "on", "window:", "window:-1", "window:32", "window:0x4", "window:4 ", " window:4", "window:18446744073709551616"] {
-            assert!(parse_display_window_ro(Some(bad)).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn read_only_display_refuses_incomplete_and_conflicting_settings() {
-        use fe_page::Mode::*;
-        let window = Some(0x69_0000);
-        for (mode, window, complete, refused) in [
-            (None, None, false, None),
-            (Some(LegacyTagged), None, false, None),
-            (Some(ReadOnlyDisplay), None, true, None),
-            (Some(ExactReadOnly), window, true, None),
-            (None, window, true, None),
-            (Some(ReadOnlyDisplay), None, false, Some("needs --host-exec")),
-            (None, window, false, Some("needs --host-exec")),
-            (Some(LegacyTagged), window, true, Some("overlaps")),
-            (Some(ReadOnlyDisplay), window, true, Some("unset CARAXES_DISPLAY_WINDOW_RO")),
-        ] {
-            let r = check_read_only_display(mode, window, complete);
-            match refused {
-                None => assert_eq!(r, Ok(()), "{mode:?} {window:?} {complete}"),
-                Some(why) => assert!(r.unwrap_err().contains(why), "{mode:?} {window:?} {complete}"),
-            }
-        }
-    }
-
-    #[test]
-    fn sparse_guest_token_values_are_strict_and_bounded() {
-        assert_eq!(parse_guest_token_extras(None).unwrap(), vec![]);
-        assert_eq!(parse_guest_token_extras(Some("0")).unwrap(), vec![]);
-        assert_eq!(parse_guest_token_extras(Some("0:55,2:56")).unwrap(), vec![(0, 55), (2, 56)]);
-        assert_eq!(parse_guest_token_extras(Some("127:4095")).unwrap(), vec![(127, 4095)]);
-        for bad in ["", "off", "0x0:55", "0:4096", "128:0", "0:-1", "0:55,", "0:55:1", " 0:55", "0:55 ", "4294967296:0"] {
-            assert!(parse_guest_token_extras(Some(bad)).is_err(), "{bad:?}");
-        }
-        let too_many = std::iter::repeat_n("0:55", tokens::MAX_TOKENS + 1).collect::<Vec<_>>().join(",");
-        assert!(parse_guest_token_extras(Some(&too_many)).is_err());
-    }
-
-    #[test]
-    fn opt_in_modes_are_strict_and_hybrid_is_bounded() {
-        assert_eq!(parse_vfio_idle_poll(None).unwrap(), IdlePollMode::Off);
-        assert_eq!(parse_vfio_idle_poll(Some("0")).unwrap(), IdlePollMode::Off);
-        assert_eq!(parse_vfio_idle_poll(Some("spin")).unwrap(), IdlePollMode::Spin);
-        assert_eq!(
-            parse_vfio_idle_poll(Some("hybrid:100")).unwrap(),
-            IdlePollMode::Hybrid(std::time::Duration::from_micros(100))
-        );
-        for bad in [
-            "",
-            "1",
-            "hybrid:",
-            "hybrid:0",
-            "hybrid:1001",
-            "hybrid:-1",
-            "hybrid: 100",
-            "spin ",
-        ] {
-            assert!(parse_vfio_idle_poll(Some(bad)).is_err(), "{bad:?}");
-        }
-    }
-}
 
 fn parse_args() -> Result<Args> {
     let root = std::env::var_os("LEA_ROOT")
@@ -464,7 +191,15 @@ fn parse_args() -> Result<Args> {
     let mut board_data = Board::load(board_name)
         .map_err(|e| anyhow::anyhow!("{e} (built in: {})", BOARDS.join(", ")))?;
     let mut chip_name = board_data.chip.clone();
+    let doctor = args.first().is_some_and(|s| s == "doctor");
+    let mut vm_path = None;
+    let mut rom_dir = None;
     let mut a = Args {
+        vm: Vm::default(),
+        vm_path: None,
+        doctor,
+        gpu: None,
+        allow_untested: false,
         socket: None,
         trace: None,
         config: root.join(&board_data.config),
@@ -473,21 +208,18 @@ fn parse_args() -> Result<Args> {
         chip: chip::by_name(&chip_name).map_err(anyhow::Error::msg)?,
         vbios: None,
         boot_model: false,
-        fb_mib: std::env::var("LEA_VRAM_PROFILE_MIB")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(4096),
+        fb_mib: 4096,
+        fb_slice: None,
         board: board_data.name.clone(),
         host_rm: false,
         display: false,
         reserve_vram: false,
-        reserve_slot: 0,
+        reserve_slot: None,
         register_guest_ram: false,
         identity_dma_table: false,
         dma_ranges: None,
         host_exec: false,
         selftest: None,
-        name_format: NameFormat::from_env()?,
         print_name: false,
         board_data: board_data.clone(),
         guest_abi: None,
@@ -498,13 +230,17 @@ fn parse_args() -> Result<Args> {
             .and_then(vfio_user_nvgpu::bar0::CapturedRegisters::newest_in),
     };
     let mut guest_abi_flag = None;
-    let mut it = args.into_iter();
+    let mut it = args.iter().skip(usize::from(doctor)).cloned();
     while let Some(flag) = it.next() {
         let mut value = || {
             it.next()
                 .with_context(|| format!("{flag} needs a value\n{USAGE}"))
         };
         match flag.as_str() {
+            "--vm" => vm_path = Some(PathBuf::from(value()?)),
+            "--gpu" => a.gpu = Some(value()?),
+            "--allow-untested-gpu" => a.allow_untested = true,
+            "--rom-dir" => rom_dir = Some(PathBuf::from(value()?)),
             "--socket" => a.socket = Some(PathBuf::from(value()?)),
             "--trace" => a.trace = Some(PathBuf::from(value()?)),
             "--board-data" => {
@@ -520,10 +256,11 @@ fn parse_args() -> Result<Args> {
             "--boot-model" => a.boot_model = true,
             "--board" => a.board = value()?,
             "--host-rm" => a.host_rm = true,
+            "--fb-slice" => a.fb_slice = Some(value()?.into()),
             "--display" => a.display = true,
             "--reserve-vram" => a.reserve_vram = true,
             "--reserve-slot" => {
-                a.reserve_slot = value()?.parse().context("--reserve-slot needs a number")?
+                a.reserve_slot = Some(value()?.parse().context("--reserve-slot needs a number")?)
             }
             "--register-guest-ram" => a.register_guest_ram = true,
             "--identity-dma-table" => a.identity_dma_table = true,
@@ -539,18 +276,13 @@ fn parse_args() -> Result<Args> {
                     .map_err(|e| anyhow::anyhow!("--profile: {e}"))?;
                 a.fb_mib = p.fb_mib();
             }
-            "--name-format" => {
-                a.name_format = value()?
-                    .parse()
-                    .map_err(|e| anyhow::anyhow!("--name-format: {e}"))?
-            }
             "--print-name" => a.print_name = true,
             "--sm-version" => {
                 let v = value()?;
                 let sm = vfio_user_nvgpu::kgr::parse_sm_version(&v)
                     .with_context(|| format!("--sm-version {v:?}: expected <major>.<minor>"))?;
                 vfio_user_nvgpu::kgr::set_sm_version_override(sm).map_err(anyhow::Error::msg)?;
-                eprintln!("vfio-user-nvgpu: SM version reported as {v} ({sm:#06x}) in every GR info answer (costume ladder, docs/caraxes/costume-ladder.md)");
+                eprintln!("vfio-user-nvgpu: SM version reported as {v} ({sm:#06x}) in every GR info answer (costume ladder, llm/design/vfio/costume-ladder.md)");
             }
             "--bar0-registers" => {
                 let v = value()?;
@@ -573,7 +305,31 @@ fn parse_args() -> Result<Args> {
     // The costume ladder's class translation for the mirror (board `class_map`).
     vfio_user_nvgpu::board::install_class_map(board_data.class_map.clone());
     a.board_data = board_data;
-    if a.socket.is_none() && a.selftest.is_none() && !a.print_name {
+    a.vm = Vm::load(vm_path.as_deref()).with_context(|| format!("read VM configuration {vm_path:?}"))?;
+    if doctor || a.host_exec || vm_path.is_some() || rom_dir.is_some() {
+        let has = |flag| args.iter().any(|s| s == flag);
+        if !has("--fb-mib") && !has("--profile") {
+            a.fb_mib = a.vm.vram_mib.unwrap_or(4096);
+        }
+        a.display |= a.vm.display.as_deref() != Some("off");
+        if !has("--rom") && board_name == "rtx2070" {
+            let dir = rom_dir.take().or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/leandro")))
+                .context("set HOME or supply --rom-dir")?;
+            // Without the UEFI image: a VM's firmware would start the card's own display driver,
+            // which waits forever for hardware this device does not have.
+            a.rom = dir.join("rom-legacy.bin");
+            a.vbios.get_or_insert_with(|| dir.join("synth-vbios.bin"));
+            let metadata = dir.join("board.toml");
+            if metadata.exists() || doctor || a.host_exec || has("--rom-dir") {
+                a.board_data.import_identity(&metadata, has("--vbios-version"))?;
+                if !has("--board") {
+                    a.board.clone_from(&a.board_data.name);
+                }
+            }
+        }
+    }
+    a.vm_path = vm_path;
+    if !doctor && a.socket.is_none() && a.selftest.is_none() && !a.print_name {
         bail!("{USAGE}");
     }
     // Host execution needs the boot model, the host RM, the VRAM reservation and registered
@@ -585,10 +341,10 @@ fn parse_args() -> Result<Args> {
         a.reserve_vram = true;
         a.register_guest_ram |= !a.identity_dma_table;
     }
-    // The host paths talk to the house card, a TU106 (docs/caraxes/blackwell-gb206.md
+    // The host paths talk to the house card, a TU106 (llm/design/vfio/blackwell-gb206.md
     // section 4): any other chip identity runs in pure emulation, unless the board is a
     // costume-ladder board that presents it over the TU106 (`host_chip = "tu106"` and the
-    // board's own chip, docs/caraxes/costume-ladder.md).
+    // board's own chip, llm/design/vfio/costume-ladder.md).
     let chip_name = &a.chip.data().name;
     let on_tu106 = chip_name == "tu106"
         || (a.board_data.host_chip.as_deref() == Some("tu106") && *chip_name == a.board_data.chip);
@@ -598,11 +354,14 @@ fn parse_args() -> Result<Args> {
     if a.register_guest_ram && a.identity_dma_table {
         bail!("--register-guest-ram and --identity-dma-table exclude each other");
     }
-    if a.reserve_slot != 0 && !a.reserve_vram {
+    if a.reserve_slot.is_some() && !a.reserve_vram {
         bail!("--reserve-slot needs --reserve-vram");
     }
     if a.reserve_vram && !a.boot_model {
         bail!("--reserve-vram needs --boot-model (the FB layout lives in the boot model)");
+    }
+    if a.fb_slice.is_some() && (!a.boot_model || a.host_rm || a.reserve_vram) {
+        bail!("--fb-slice needs --boot-model and excludes --host-rm and --reserve-vram (nova-core has no channels yet)");
     }
     if a.host_exec && !a.register_guest_ram {
         bail!("--host-exec needs registered guest RAM, not --identity-dma-table (the guest's addresses must be the host's before anything runs on the physical GPU)");
@@ -619,35 +378,34 @@ struct ConfigView<'a> {
     pool_mib: Option<u64>,
     doorbell_tokens: Option<usize>,
     guest_tokens: Option<usize>,
-    msi_rearm: bool,
     rpc_ioeventfd: bool,
     intr_page: bool,
     display_page: bool,
-    kick_page: bool,
-    usermode_page: vfio_user_nvgpu::um_page::Mode,
+    usermode_page: bool,
     invalidate_page: bool,
     bar2_memfd: bool,
-    zero_fb: bool,
 }
 
 /// The effective configuration in one block (settings.rs): the mode, the five knobs with
 /// where each value came from, the fast paths in force, the open switches and diagnostics
-/// that are set, and the `CARAXES_` variables the device does not read.
+/// that are set, and the `LVFIO_` variables the device does not read.
 fn config_block(c: &ConfigView) -> Vec<String> {
     use vfio_user_nvgpu::settings::{self, Class};
     let a = c.a;
     let on = |b: bool| if b { "on" } else { "off" };
     let from = |name: &str| {
-        if c.env.iter().any(|(k, _)| k == name) {
+        if c.env.iter().any(|(k, v)| k == name && !v.is_empty()) {
             "set"
         } else {
             "default"
         }
     };
     let mode = if a.host_exec {
+        let slot = a
+            .reserve_slot
+            .map_or("highest free".into(), |n| n.to_string());
         format!(
-            "host execution (boot model, host RM, VRAM reservation slot {}, registered guest RAM)",
-            a.reserve_slot
+            "host execution (boot model, host RM, VRAM reservation slot {slot}, registered guest RAM)"
         )
     } else {
         let mut parts = vec![if a.boot_model { "boot model" } else { "no boot model" }];
@@ -664,7 +422,7 @@ fn config_block(c: &ConfigView) -> Vec<String> {
             describe_guest_abi(a.guest_abi)
         ),
         format!(
-            "knobs: VRAM {} MiB (--fb-mib/--profile, LEA_VRAM_PROFILE_MIB); display {} (--display); {}={} ({}); {}={} ({}); {}={} ({})",
+            "knobs: VRAM {} MiB (--fb-mib/--profile); display {} (--display); {}={} ({}); {}={} ({}); {}={} ({})",
             a.fb_mib,
             on(a.display),
             compslice::ENV,
@@ -680,10 +438,10 @@ fn config_block(c: &ConfigView) -> Vec<String> {
     ];
     let mut paths = Vec::new();
     if a.host_exec {
-        paths.push("every host channel on a shadow VA space, GPA DMA, host boost".to_string());
+        paths.push("every host channel on a shadow VA space, GPA DMA, host boost, zero-based guest FB".to_string());
     }
     if a.reserve_vram {
-        let (w, n) = vfio_user_nvgpu::fb::bar1_budget();
+        let (w, n) = vfio_user_nvgpu::fb::bar1_budget(a.fb_mib << 20);
         paths.push(format!("BAR1 windows {n} x {} MiB", w >> 20));
     }
     paths.push(format!("interrupt page {}", on(c.intr_page)));
@@ -694,33 +452,25 @@ fn config_block(c: &ConfigView) -> Vec<String> {
     ));
     paths.push(format!(
         "MSI re-arm ioeventfd {}, GSP queue head ioeventfd {}",
-        on(c.msi_rearm),
+        on(a.host_exec),
         on(c.rpc_ioeventfd)
     ));
     paths.push(format!(
-        "display page {}, kick page {}, usermode page {}, invalidate page {}",
+        "display page {}, usermode page {}, invalidate page {}",
         on(c.display_page),
-        on(c.kick_page),
-        c.usermode_page.name(),
+        on(c.usermode_page),
         on(c.invalidate_page)
     ));
     paths.push(format!("BAR2 memfd {}", on(c.bar2_memfd)));
-    if c.zero_fb {
-        paths.push("zero-based guest FB".to_string());
-    }
     lines.push(format!("paths: {}", paths.join("; ")));
     lines.push(format!(
-        "chip data: recorded answers: {}; GSP-RM control table: {}",
+        "chip data: recorded answers: {}; open RM exports: {}",
         vfio_user_nvgpu::recorded::describe(a.chip.data()),
-        match a.chip.data().gsp_controls {
-            Some(t) => format!(
-                "gsp_{}.bin, {} controls of driver {}",
-                t.image,
-                t.controls.len(),
-                t.driver
-            ),
-            None => "none".to_string(),
-        }
+        vfio_user_nvgpu::chipctl::GspControls::tables()
+            .iter()
+            .map(|t| format!("{}, {} controls", t.driver, t.controls.len()))
+            .collect::<Vec<_>>()
+            .join(" and ")
     ));
     let or_none = |v: Vec<String>| if v.is_empty() { "none".to_string() } else { v.join(" ") };
     lines.push(format!("open switches: {}", or_none(settings::set_of(c.env, Class::Open))));
@@ -757,15 +507,7 @@ fn config_space(a: &Args) -> Result<ConfigSpace> {
         }
         None => None,
     };
-    let mut cfg = pci_config::for_board_with_ids(&dump, ids.as_deref(), &a.board_data)?;
-    if pci_config::ext_config_requested() {
-        cfg.set_ext_visible(true);
-        eprintln!(
-            "vfio-user-nvgpu: {}=1: the config region shows the extended capabilities",
-            pci_config::EXT_CONFIG_ENV
-        );
-    }
-    Ok(cfg)
+    pci_config::for_board_with_ids(&dump, ids.as_deref(), &a.board_data)
 }
 
 /// One soak line (soak.rs) from the host memory client and, when given, the device's counts.
@@ -805,8 +547,8 @@ fn soak_line(
     }
 }
 
-/// The periodic soak line while the guest runs (`CARAXES_SOAK_SECS`, default 60 s; the
-/// leak watch, docs/caraxes/host-resources.md).
+/// The periodic soak line while the guest runs (`LVFIO_SOAK_SECS`, default 60 s; the
+/// leak watch, llm/design/vfio/host-resources.md).
 fn spawn_soak_thread(
     device: Arc<Mutex<Device>>,
     hm: Option<Arc<Mutex<HostMemory>>>,
@@ -834,7 +576,7 @@ fn spawn_soak_thread(
                 }
                 next += every;
                 let (counts, vectors) = {
-                    let d = device.lock().unwrap_or_else(PoisonError::into_inner);
+                    let d = vfio_user_nvgpu::dlock::lock(&device, "soak line");
                     (d.soak_counts(), d.vector_summary())
                 };
                 let label = format!("{}s", every.as_secs());
@@ -921,86 +663,43 @@ fn spawn_signal_thread(
 
 fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     // Strict policy validation precedes threads and every host RM/VRAM allocation.
-    let vfio_idle_poll = requested_vfio_idle_poll()?;
-    let guest_token_extras = requested_guest_token_extras()?;
-    let ro_window_base = requested_display_window_ro()?;
-    let display_page_asked = fe_page::requested_mode(true, true).map_err(anyhow::Error::msg)?;
-    check_read_only_display(display_page_asked, ro_window_base, a.host_exec && a.boot_model && a.display)
-        .map_err(anyhow::Error::msg)?;
-    if !guest_token_extras.is_empty() && !a.boot_model {
-        bail!("{GUEST_TOKEN_EXTRAS_ENV} needs --boot-model");
+    if a.host_exec && a.display && !a.boot_model {
+        bail!("--display with --host-exec needs --boot-model");
     }
-    if !guest_token_extras.is_empty()
-        && vfio_user_nvgpu::um_page::requested(true, true).map_err(anyhow::Error::msg)?
-            == vfio_user_nvgpu::um_page::Mode::Memory
-    {
-        bail!("{GUEST_TOKEN_EXTRAS_ENV} needs a trapped doorbell, incompatible with {}=1", vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV);
-    }
-    let boost_policy = vfio_user_nvgpu::hostboost::requested_policy().map_err(anyhow::Error::msg)?;
     if !a.host_exec {
-        vfio_user_nvgpu::hostboost::set_off(boost_policy, "no host execution");
-        eprintln!("vfio-user-nvgpu: host boost policy={}: inactive without --host-exec", boost_policy.name());
+        vfio_user_nvgpu::hostboost::set_off("no host execution");
+        eprintln!("vfio-user-nvgpu: host boost: inactive without --host-exec");
     }
-    // The environment against the settings table (settings.rs): a removed variable that is
-    // still set is named at once, so an old wrapper is noticed; the whole configuration
-    // follows in one block before the server starts (`config_block`).
-    let env = vfio_user_nvgpu::settings::environment();
-    for w in vfio_user_nvgpu::settings::removed_warnings(&env) {
-        eprintln!("vfio-user-nvgpu: config: {w}");
-    }
-    let local_irq = match std::env::var("CARAXES_LOCAL_IRQ").as_deref() {
-        Ok("1") => true,
-        Ok("0") | Err(_) => false,
-        Ok(other) => bail!("CARAXES_LOCAL_IRQ={other:?}: expected 0 or 1"),
-    };
-    if local_irq && (!a.host_exec || !a.boot_model || !a.chip.data().short_name.eq_ignore_ascii_case("tu106")) {
-        bail!("CARAXES_LOCAL_IRQ=1 requires fresh TU106 host execution and a boot model");
-    }
-    let bar_shmem = requested_bar_shmem(vfio_idle_poll)?;
+    let env = settings::environment();
     // The datamatch token pool: one eventfd per pool token, so the eventfd names the
-    // channel (docs/caraxes/doorbell-token-pool.md).
-    let doorbell_tokens = tokens::requested().map_err(anyhow::Error::msg)?;
-    // The MSI re-arm write as an ioeventfd, read by the token pool's reactor
-    // (docs/caraxes/intr-page.md §4).
-    let msi_rearm = msi_rearm_ioeventfd_requested();
-    if local_irq && msi_rearm {
-        bail!("CARAXES_LOCAL_IRQ=1 keeps MSI re-arm trapped in the VMM; disable CARAXES_MSI_REARM_IOEVENTFD");
-    }
+    // channel (llm/design/vfio/doorbell-token-pool.md).
+    let doorbell_tokens = a.host_exec.then_some(tokens::DEFAULT_TOKENS);
     // The command-queue head write as an ioeventfd, read by the token pool's reactor
-    // (docs/caraxes/gsp-transport-615.md §11).
-    let rpc_ioeventfd = rpc_ioeventfd_requested();
+    // (llm/design/vfio/gsp-transport-615.md §11).
+    let rpc_ioeventfd = rpc_ioeventfd_requested().map_err(anyhow::Error::msg)?;
+    let rpc_ioeventfd_asked = rpc_ioeventfd == Some(true);
     let host_control_offlock =
         std::env::var(vfio_user_nvgpu::host_control::ENV).is_ok_and(|v| v == "1");
+    let rpc_ioeventfd = rpc_ioeventfd.unwrap_or(a.boot_model && !host_control_offlock);
     if host_control_offlock {
         if !a.host_rm || !a.boot_model || !a.host_exec {
-            bail!("CARAXES_HOST_CONTROL_OFFLOCK=1 requires --host-exec/GPA, --host-rm and --boot-model");
+            bail!("LVFIO_HOST_CONTROL_OFFLOCK=1 requires --host-exec/GPA, --host-rm and --boot-model");
         }
         vfio_user_nvgpu::host_control::validate_options(
-            std::env::var("CARAXES_ACK_UNANSWERED").is_ok_and(|v| v == "1"),
+            std::env::var("LVFIO_ACK_UNANSWERED").is_ok_and(|v| v == "1"),
             vfio_user_nvgpu::recorded::excepted,
-            |cmd| {
-                std::env::var("CARAXES_WIN_ACK_EXTRA").is_ok_and(|values| {
-                    values
-                        .split(',')
-                        .filter_map(|s| {
-                            u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
-                        })
-                        .any(|v| v == cmd)
-                })
-            },
             vfio_user_nvgpu::recorded::overrides,
-            vfio_user_nvgpu::nvml::legacy_cacheable_enabled(),
             rpc_ioeventfd,
         )
         .map_err(anyhow::Error::msg)?;
-        if vfio_user_nvgpu::ver::pinned().is_some_and(|g| g != vfio_user_nvgpu::ver::GuestAbi::V615)
-        {
-            bail!("CARAXES_HOST_CONTROL_OFFLOCK=1 requires the MsgqV2 guest transport");
+        use vfio_user_nvgpu::ver::GuestAbi;
+        if vfio_user_nvgpu::ver::pinned().is_some_and(|g| !matches!(g, GuestAbi::V615 | GuestAbi::V620)) {
+            bail!("LVFIO_HOST_CONTROL_OFFLOCK=1 requires the MsgqV2 guest transport");
         }
     }
     eprintln!("vfio-user-nvgpu: host control offlock: {} (A612/A613 exact host results, trapped MsgqV2 head)", if host_control_offlock { "on" } else { "off" });
 
-    // The guest's own tokens as datamatch ioeventfds (docs/caraxes/doorbell-token-pool.md
+    // The guest's own tokens as datamatch ioeventfds (llm/design/vfio/doorbell-token-pool.md
     // (g)): for guests that never read the notifier entry the pool hands tokens out through.
     // By default the set comes from the engines this device offers, sized to the eventfds
     // one reply can carry beside the pool's and the re-arm and head eventfds. They need the
@@ -1008,7 +707,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     let guest_tokens = if a.boot_model {
         let budget = tokens::MAX_TOKENS
             .saturating_sub(doorbell_tokens.unwrap_or(0))
-            .saturating_sub(msi_rearm as usize + rpc_ioeventfd as usize);
+            .saturating_sub(a.host_exec as usize + rpc_ioeventfd as usize);
         let d = a.chip.data();
         let engines: Vec<(&str, u32, bool)> = d
             .device_info
@@ -1017,36 +716,16 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             .map(|e| (e.name.as_str(), e.runlist, e.host_driven == 1))
             .collect();
         tokens::GuestTokens::auto(&engines, d.fifo.num_channels.value, budget)
-            .map(|base| {
-                tokens::GuestTokenPlan::with_extra_values(
-                    base,
-                    d.fifo.num_channels.value,
-                    budget,
-                    &guest_token_extras,
-                )
-            })
-            .transpose()
-            .map_err(anyhow::Error::msg)?
     } else {
         None
     };
-    if !guest_token_extras.is_empty() && guest_tokens.is_none() {
-        bail!("{GUEST_TOKEN_EXTRAS_ENV}: no automatic guest-token set fits the FD budget");
-    }
     // The pool's reactor reads every datamatch doorbell eventfd, the pool's and the guest
     // tokens'; the MSI re-arm and command-queue head eventfds ride on it.
     let token_reactor_on = doorbell_tokens.is_some() || guest_tokens.is_some();
-    if msi_rearm && !token_reactor_on {
-        bail!(
-            "{MSI_REARM_IOEVENTFD_ENV}=1 needs the token pool's reactor to read its eventfd: {}=N or the guest tokens (--boot-model)",
-            tokens::TOKENS_ENV,
-        );
-    }
     // Fail closed: without the pool's reactor or the boot model the register stays trapped.
-    if rpc_ioeventfd && (!token_reactor_on || !a.boot_model) {
+    if rpc_ioeventfd_asked && (!token_reactor_on || !a.boot_model) {
         bail!(
-            "{RPC_IOEVENTFD_ENV}=1 needs the token pool's reactor to read its eventfd ({}=N or the guest tokens) and the boot model (--boot-model)",
-            tokens::TOKENS_ENV
+            "{RPC_IOEVENTFD_ENV}=1 needs the reactor of the doorbell eventfds and the boot model (--host-exec or --boot-model)"
         );
     }
     // Before any thread: SIGUSR2 must be blocked everywhere except the dump thread.
@@ -1064,100 +743,31 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         );
     }
     let mut rpc_head = None;
-    // How the doorbell eventfds are read (docs/caraxes/doorbell-poll.md): the knob, hybrid
+    // How the doorbell eventfds are read (llm/design/vfio/doorbell-poll.md): the knob, hybrid
     // with host execution unless set.
     let poll = vfio_user_nvgpu::poll::requested(a.host_exec).map_err(anyhow::Error::msg)?;
-    if let Some(hold) = vfio_user_nvgpu::launch::configure_gate().map_err(anyhow::Error::msg)? {
-        eprintln!(
-            "vfio-user-nvgpu: intr gate: host non-stall events held up to {} ms while this device wrote no host doorbell for {} ms ({}, backlog item 5, docs/caraxes/launch-path.md)",
-            hold.as_millis(),
-            (hold * vfio_user_nvgpu::launch::HOT_FACTOR).as_millis(),
-            vfio_user_nvgpu::launch::GATE_ENV
-        );
-    }
     vfio_user_nvgpu::launch::configure_fast();
-    if vfio_user_nvgpu::launch::configure().map_err(anyhow::Error::msg)? {
-        eprintln!(
-            "vfio-user-nvgpu: launch timing on: per-step histograms of the doorbell and completion path in the exit summary ({}=1, docs/caraxes/launch-path.md)",
-            vfio_user_nvgpu::launch::TIMING_ENV
-        );
-    }
     if poll.mode != vfio_user_nvgpu::poll::Mode::Off && !token_reactor_on {
         bail!(
-            "{}={} needs a doorbell eventfd to poll: {}=N or the guest tokens (--boot-model)",
+            "{}={} needs a doorbell eventfd to poll (--host-exec or --boot-model)",
             vfio_user_nvgpu::poll::POLL_ENV,
             poll.mode.name(),
-            tokens::TOKENS_ENV
         );
     }
-    // The interrupt page (docs/caraxes/intr-page.md), on with host execution: the guest's
+    // The interrupt page (llm/design/vfio/intr-page.md), on with host execution: the guest's
     // acks and enable writes land in memory and are seen only by a polling reactor.
-    let mut intr_page_config = intr_page::requested(a.host_exec);
-    let tagged_rearm = intr_page::tagged_rearm_requested(
-        std::env::var(intr_page::TAGGED_REARM_ENV).ok().as_deref(),
-        intr_page_config.is_some(),
-    )
-    .map_err(anyhow::Error::msg)?;
-    if let Some(c) = intr_page_config.as_mut() {
-        c.tagged_rearm = tagged_rearm;
-    }
-    let intr_direct = intr_page::direct_requested(
-        std::env::var(intr_page::DIRECT_ENV).ok().as_deref(),
-        intr_page_config.is_some(),
-    )
-    .map_err(anyhow::Error::msg)?;
-    let clock_kicks = vfio_user_nvgpu::display::engine::clock_kicks_requested(
-        std::env::var(vfio_user_nvgpu::display::engine::KICKS_ENV).ok().as_deref(),
-        intr_page_config.is_some(),
-    )
-    .map_err(anyhow::Error::msg)?;
-    // The display front-end page (display/fe_page.rs): a third area of the same memfd.
-    let display_page_mode =
-        fe_page::requested_mode(intr_page_config.is_some(), a.display).map_err(anyhow::Error::msg)?;
-    let display_single_ack = fe_page::single_ack_requested(
-        std::env::var(fe_page::SINGLE_ACK_ENV).ok().as_deref(),
-        display_page_mode,
-    )
-    .map_err(anyhow::Error::msg)?;
-    if let Some(c) = intr_page_config.as_mut() {
-        c.display_single_ack = display_single_ack;
-    }
-    // The legacy writable FE reactor can finish an old scan after reset and
-    // raise through the ticker in the new epoch. Exact FE callbacks finish
-    // under the current display slot guard; the clock captures its source.
-    if local_irq && display_page_mode.is_some_and(|mode| mode.automatic_kicks()) {
-        bail!("CARAXES_LOCAL_IRQ=1 requires CARAXES_DISPLAY_PAGE=ro, exact-ro or 0");
-    }
-    if ["CARAXES_SHADOW_USERD", "CARAXES_DEFERRED_API_CAPTURE", "CARAXES_DEFERRED_CONTEXT"].iter()
-        .any(|key| std::env::var(key).as_deref() == Ok("1"))
-        && !a.host_exec
-    {
-        bail!("private USERD/deferred API capture needs --host-exec");
-    }
-    if std::env::var("CARAXES_DEFERRED_CONTEXT").as_deref() == Ok("1")
-        && (std::env::var("CARAXES_SHADOW_USERD").as_deref() != Ok("1")
-            || std::env::var("CARAXES_DEFERRED_API_CAPTURE").as_deref() == Ok("1")) {
-        bail!("deferred context execution needs private USERD and capture mode off");
-    }
-    let zero_fb = std::env::var("CARAXES_FB_ZERO_BASED").as_deref() == Ok("1");
-    if zero_fb && !a.host_exec {
-        bail!("CARAXES_FB_ZERO_BASED=1 needs --host-exec");
-    }
-    // D16b (compslice.rs): real compression per VM slice. The reservation is allocated
-    // compressed, and only shadow-only host execution may run on it (invariant (b)).
-    let compression = compslice::requested().map_err(anyhow::Error::msg)?;
-    if compression == compslice::Mode::Slice {
-        if !a.host_exec {
-            bail!("{}=slice needs --host-exec", compslice::ENV);
-        }
-        eprintln!(
-            "vfio-user-nvgpu: compression: {}=slice: the reservation is allocated compressed and the shadow maps compressible guest kinds on its pages (D16b)",
-            compslice::ENV
-        );
+    let intr_page_config = intr_page::requested(a.host_exec);
+    // D16b (compslice.rs): real compression per VM slice. Only shadow-only host execution may
+    // run on such a reservation (invariant (b)).
+    let compression = compslice::requested()
+        .map_err(anyhow::Error::msg)?
+        .on_device(a.host_exec && a.reserve_vram && a.chip.data().compression.is_some());
+    if compression == compslice::Mode::Slice && !a.host_exec {
+        bail!("{}=slice needs --host-exec", compslice::ENV);
     }
     if intr_page_config.is_some() && poll.mode == vfio_user_nvgpu::poll::Mode::Off {
         bail!(
-            "{}=off: host execution runs the interrupt page, whose acks and enable writes only a polling reactor sees (docs/caraxes/intr-page.md §5); use hybrid or spin",
+            "{}=off: host execution runs the interrupt page, whose acks and enable writes only a polling reactor sees (llm/design/vfio/intr-page.md §5); use hybrid or spin",
             vfio_user_nvgpu::poll::POLL_ENV
         );
     }
@@ -1167,16 +777,10 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             .map_err(anyhow::Error::msg)
     };
     let token_reactor = reactor("tokens")?;
-    if token_reactor_on && !a.boot_model {
-        bail!(
-            "{}=N needs --boot-model (the channels live in the boot model)",
-            tokens::TOKENS_ENV,
-        );
-    }
-    // The BAR1 pool (docs/caraxes/bar1-pool.md), on with host execution: every GPU access
+    // The BAR1 pool (llm/design/vfio/bar1-pool.md), on with host execution: every GPU access
     // goes through a translation the device controls, since every host channel runs on a
-    // shadow VA space. CARAXES_BAR1_POOL_MIB sizes it (0: none).
-    let bar1_pool = vfio_user_nvgpu::bar1pool::config(a.host_exec).map_err(anyhow::Error::msg)?;
+    // shadow VA space. LVFIO_BAR1_POOL_MIB sizes it (0: none).
+    let bar1_pool = vfio_user_nvgpu::bar1pool::config(a.host_exec, a.fb_mib << 20).map_err(anyhow::Error::msg)?;
     let cfg = config_space(a)?;
     let rom = std::fs::read(&a.rom).with_context(|| {
         format!(
@@ -1195,8 +799,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             let img = std::fs::read(p).with_context(|| format!("read {}", p.display()))?;
             // Served byte for byte at its PROM offsets. An image that starts with 55 AA
             // is taken as before; otherwise the PCI image chain must be found the way the
-            // RM finds it (the card's window: an IFR header at 0, the chain at 0x28600;
-            // vbios.rs).
+            // RM finds it (vbios.rs).
             let starts = img.len() >= 2 && img[0] == 0x55 && img[1] == 0xAA;
             match vfio_user_nvgpu::vbios::locate(&img) {
                 Some(i) => eprintln!(
@@ -1222,6 +825,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     let chip = a.chip;
     let identity = chip.data().identity;
     let trace = Trace::new(a.trace.as_deref())?;
+    vfio_user_nvgpu::guestlog::set_notes(trace.records_events());
     let mut bar0 = Bar0::new(chip, rom, vbios);
     // The physical card's captured registers for unmodelled offsets; fail closed (no table)
     // on anything wrong with the file.
@@ -1244,12 +848,13 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         },
     }
     // The host driver's ABI, before the first host RM client opens (hostabi.rs,
-    // docs/caraxes/cutover-615.md): CARAXES_HOST_ABI, else the running driver's
+    // llm/history/cutover-615-2026-09-24.md): LVFIO_HOST_ABI, else the running driver's
     // version; any version without measured layouts ends start-up here.
     if a.reserve_vram || a.register_guest_ram || a.host_rm {
         let sel = vfio_user_nvgpu::hostabi::select().map_err(anyhow::Error::msg)?;
-        if host_control_offlock && sel.layouts.version != nvrm_sys::DriverVersion::V615 {
-            bail!("CARAXES_HOST_CONTROL_OFFLOCK=1 requires the qualified 615 host ABI");
+        use nvrm_sys::DriverVersion;
+        if host_control_offlock && !matches!(sel.layouts.version, DriverVersion::V615 | DriverVersion::V620) {
+            bail!("LVFIO_HOST_CONTROL_OFFLOCK=1 requires the qualified 615 or 620 host ABI");
         }
         eprintln!(
             "vfio-user-nvgpu: {} (chosen by {}); guest ABI {}",
@@ -1267,6 +872,13 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             "vfio-user-nvgpu: host memory client open; privilege: {}",
             hm.privilege().describe()
         );
+        if vfio_user_nvgpu::shadow::sys_cache_enabled() {
+            let l2 = hm.l2_writes_through();
+            if l2 != Ok(true) {
+                vfio_user_nvgpu::shadow::refuse_sys_cache();
+                eprintln!("vfio-user-nvgpu: ERROR: LVFIO_SYSMEM_GPU_CACHE stays off: the card does not say that its L2 writes through ({l2:x?})");
+            }
+        }
         let hm = Arc::new(Mutex::new(hm));
         spawn_signal_thread(hm.clone(), signal_host_control.clone())?;
         Some(hm)
@@ -1276,17 +888,16 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     let intr_shared = IntrShared::new();
     let mut layout = FbLayout::plain(a.fb_mib << 20);
     // P21: the dma-buf behind the guest's BAR1 passthrough area, held for the process's
-    // life (docs/caraxes/bar1-passthrough.md §6).
+    // life (llm/design/vfio/bar1-passthrough.md §6).
     let mut bar1_export = None;
-    // CARAXES_BAR2_MEMFD=1 (docs/caraxes/bar2-memfd.md): region 3 from a memfd. A malformed
-    // trap list ends start-up; a memfd that cannot be set up leaves BAR2 trapped.
-    let bar2_config = vfio_user_nvgpu::bar2area::config().map_err(anyhow::Error::msg)?;
     let mut bar2_region = None;
-    if bar2_config.is_some() && !a.boot_model {
-        eprintln!("vfio-user-nvgpu: ERROR: bar2 memfd: needs --boot-model (the FB lives there); starting without the area, BAR2 stays trapped");
-    }
     // Whether the host granted the reservation as compressible backing (compslice.rs `Grant`).
     let mut compression_granted = false;
+    let start = a
+        .reserve_vram
+        .then(|| vfio_user_nvgpu::hostfloor::start_lock(std::time::Duration::from_secs(50)))
+        .transpose()
+        .context("another device has been starting for 50 s")?;
     if a.reserve_vram {
         let hm = host_mem.as_ref().expect("opened above");
         let mut h = hm.lock().unwrap();
@@ -1306,14 +917,15 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         compression_granted = r.compression.is_some();
         layout = FbLayout::reserved(a.fb_mib << 20, r.host_fb_total, r.base, r.end())
             .map_err(anyhow::Error::msg)?;
-        if zero_fb {
+        if a.host_exec {
+            // The guest's FB starts at 0, as on the card: Windows' driver assumes it.
             layout = layout.zero_based().map_err(anyhow::Error::msg)?;
-            eprintln!("vfio-user-nvgpu: experimental zero-based guest FB; host reservation [{:#x}, {:#x}), guest reservation {:?}; shadow execution only", r.base, r.end(), layout.reservation);
+            eprintln!("vfio-user-nvgpu: zero-based guest FB: host reservation [{:#x}, {:#x}), guest reservation {:?}", r.base, r.end(), layout.reservation);
         }
         if let Some(len) = bar1_pool {
             // P21 design H: the pool comes out of the usable FB before the static info is
             // built, so the guest's region table already ends its heap below it.
-            let (wlen, wn) = vfio_user_nvgpu::fb::bar1_budget();
+            let (wlen, wn) = vfio_user_nvgpu::fb::bar1_budget(a.fb_mib << 20);
             vfio_user_nvgpu::bar1pool::check_size(
                 &layout,
                 len,
@@ -1322,28 +934,17 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             )
             .map_err(anyhow::Error::msg)?;
             // The host keeps a floor of its shared BAR1 (bar1pool.rs `check_host_bar1`).
-            let floor = vfio_user_nvgpu::bar1pool::host_bar1_floor(
-                std::env::var(vfio_user_nvgpu::bar1pool::HOST_BAR1_FLOOR_ENV)
-                    .ok()
-                    .as_deref(),
-            )
-            .map_err(anyhow::Error::msg)?;
-            let need = len + (wlen * wn) as u64;
-            let free = if floor == 0 {
-                Err("not read".into())
-            } else {
-                vfio_user_nvgpu::bar1pool::host_bar1_free()
-            };
+            let need = len + vfio_user_nvgpu::fb::bar1_windows(a.fb_mib << 20);
+            let free = vfio_user_nvgpu::bar1pool::host_bar1_free();
             if let Ok(f) = &free {
                 eprintln!(
                     "vfio-user-nvgpu: host BAR1: {} MiB free (nvidia-smi -q -d MEMORY), the pool and its windows need {} MiB, floor {} MiB",
                     f >> 20,
                     need >> 20,
-                    floor >> 20
+                    vfio_user_nvgpu::bar1pool::HOST_BAR1_FLOOR >> 20
                 );
             }
-            vfio_user_nvgpu::bar1pool::check_host_bar1(need, free, floor)
-                .map_err(anyhow::Error::msg)?;
+            vfio_user_nvgpu::bar1pool::check_host_bar1(need, free).map_err(anyhow::Error::msg)?;
             layout = layout.with_pool(len).map_err(anyhow::Error::msg)?;
         }
         // Owned GFXP in the VM's slice (gfxpslot.rs): slots for the host GR contexts' preemption
@@ -1362,7 +963,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                     layout = l;
                     let (lo, hi) = layout.gfxp_range().expect("just carved");
                     eprintln!(
-                        "vfio-user-nvgpu: gfxp slots: {n} x {:#x} bytes at [{lo:#x}, {hi:#x}) of the reservation: {} MiB of the slice ({:.1} % of the profile), reported reserved, device-private; buffers mapped at VAs from {:#x} (docs/research/gr-preemption-2026-09-29.md)",
+                        "vfio-user-nvgpu: gfxp slots: {n} x {:#x} bytes at [{lo:#x}, {hi:#x}) of the reservation: {} MiB of the slice ({:.1} % of the profile), reported reserved, device-private; buffers mapped at VAs from {:#x} (llm/research/gr-preemption-2026-09-29.md)",
                         g.slot,
                         bytes >> 20,
                         bytes as f64 * 100.0 / layout.profile as f64,
@@ -1389,10 +990,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     // Real compression per VM slice (compression.rs): the guest is told about it only when
     // the host holds the reservation as compressible backing (the grant above).
     if compression == compslice::Mode::Slice && !compression_granted {
-        eprintln!(
-            "vfio-user-nvgpu: WARNING {}=slice, but the host did not grant a compressible reservation: the guest is told no compression (D16)",
-            compslice::ENV
-        );
+        bail!("{}=slice needs --reserve-vram", compslice::ENV);
     }
     if compression_granted {
         layout = layout.with_compression(true).map_err(anyhow::Error::msg)?;
@@ -1400,7 +998,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             Some(view) => eprintln!("vfio-user-nvgpu: {}", view.describe()),
             None => eprintln!(
                 "vfio-user-nvgpu: WARNING {}=slice, but chip {} has no compression facts of its own ([compression] of chip.toml): the guest is told no compression (D16)",
-                vfio_user_nvgpu::compression::ENV,
+                compslice::ENV,
                 chip.data().name
             ),
         }
@@ -1412,18 +1010,16 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         board: a.board_data.display.clone(),
     });
     if a.display {
-        use vfio_user_nvgpu::display::engine;
-        let slice = engine::clock_slice_requested(std::env::var(engine::SLICE_ENV).ok().as_deref());
-        engine::ticker().set_slice(slice.map_err(anyhow::Error::msg)?);
         vfio_user_nvgpu::display::set_intr_shared(intr_shared.clone());
         // Connector commands for the display (hotplug with a new EDID, unplug, plug):
-        // `echo edid-alt > <state dir>/display-ctl` (docs/caraxes/display-cd.md).
+        // `echo edid-alt > <state dir>/display-ctl` (llm/design/vfio/display-cd.md).
         if let Some(dir) = socket.parent() {
             vfio_user_nvgpu::display::set_control_file(dir.join("display-ctl"));
         }
         eprintln!("vfio-user-nvgpu: display engine present (fuse 0; board connectors from the board data)");
     }
     let mut host_control_worker = None;
+    let mut uvm = None;
     if a.boot_model {
         let fb_bytes = a.fb_mib << 20;
         let static_identity = StaticIdentity::from_spec(
@@ -1431,11 +1027,19 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             &a.board_data,
             cfg.ids(),
             &StaticIdentity::spec(&a.board, fb_bytes),
-            a.name_format,
             fb_bytes,
         );
         eprintln!("vfio-user-nvgpu: guest name {:?}", static_identity.gpu_name);
         let mut model = BootModel::new(chip, layout, static_identity);
+        if let Some(path) = &a.fb_slice {
+            let (store, info) = vfio_user_nvgpu::novaslice::SliceStore::open(path, fb_bytes)
+                .with_context(|| format!("take {} MiB of VRAM from {}", a.fb_mib, path.display()))?;
+            eprintln!(
+                "vfio-user-nvgpu: framebuffer in a VRAM slice of {} ({} MiB of {} MiB free; free BAR1 {} MiB, chunks of {} KiB)",
+                path.display(), a.fb_mib, info.vram_free >> 20, info.bar1_free >> 20, info.chunk_size >> 10
+            );
+            model.fb = std::mem::take(&mut model.fb).with_store(Box::new(store));
+        }
         if a.host_rm {
             let host = HostRmClient::open().context("open the host RM (decision D10)")?;
             eprintln!("vfio-user-nvgpu: host RM open (unprivileged client, device 0, subdevice 0)");
@@ -1462,32 +1066,35 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         if a.host_exec {
             let hm = host_mem.as_ref().expect("checked in parse_args").clone();
             model = model
-                .with_exec(hm, intr_shared.clone())
+                .with_exec(hm.clone(), intr_shared.clone())
                 .map_err(anyhow::Error::msg)?;
-            let (wlen, wn) = vfio_user_nvgpu::fb::bar1_budget();
+            if std::env::var(vfio_user_nvgpu::uvmhost::ENV).as_deref() == Ok("1") {
+                if std::env::var(vfio_user_nvgpu::owntables::ENV).as_deref() != Ok("1") {
+                    bail!("{}=1 needs {}=1", vfio_user_nvgpu::uvmhost::ENV, vfio_user_nvgpu::owntables::ENV);
+                }
+                let m = vfio_user_nvgpu::uvmhost::Machine::open(&hm.lock().unwrap_or_else(PoisonError::into_inner))
+                    .map_err(|e| anyhow::anyhow!("{}=1: {e}", vfio_user_nvgpu::uvmhost::ENV))?;
+                model.set_uvm(m.clone());
+                uvm = Some(m);
+                eprintln!("vfio-user-nvgpu: managed memory on: the guest's nvidia-uvm serves the page faults of its channels (leandro_uvm)");
+            }
+            let (wlen, wn) = vfio_user_nvgpu::fb::bar1_budget(a.fb_mib << 20);
             eprintln!(
-                "vfio-user-nvgpu: host execution on: FB backed by the reserved VRAM through BAR1 windows (budget {wn} x {} MiB = {} MiB of the host's shared BAR1; CARAXES_BAR1_WINDOWS, CARAXES_BAR1_WINDOW_MIB); guest channels mirrored on the host at their first doorbell; GR0/CE2-CE4 non-stall events forwarded as guest vectors (docs/caraxes/execution.md)",
+                "vfio-user-nvgpu: host execution on: FB backed by the reserved VRAM through BAR1 windows (budget {wn} x {} MiB = {} MiB of the host's shared BAR1); guest channels mirrored on the host at their first doorbell; GR0/CE2-CE4 non-stall events forwarded as guest vectors (llm/design/vfio/execution.md)",
                 wlen >> 20,
                 (wlen >> 20) * wn
             );
             // Highest-P-state hints only (hostboost.rs), not a fixed MHz request.
-            // The default lease is renewed throughout backend lifetime.
             use vfio_user_nvgpu::hostboost;
-            let flags = vfio_user_nvgpu::hostabi::current().perf_boost_flags;
-            match hostboost::start(flags, boost_policy) {
+            match hostboost::start() {
                 Ok(()) => eprintln!(
-                    "vfio-user-nvgpu: host boost on: policy={} ({}) finite PERF_BOOST hints ({} s) on its own unprivileged RM client, renewed at most every {} ms with refusal backoff; P-state hints only, no MHz guarantee; no CUDA/shared hint or guest duration; finite lease after backend termination (docs/research/host-boost-vm-policy.md)",
-                    boost_policy.name(),
-                    match boost_policy {
-                        hostboost::Policy::Vm => "continuous backend lifetime; guest command/flags cannot lower the request",
-                        hostboost::Policy::Activity => "activity-driven; guest command/permitted MULTIMEDIA preserved",
-                    },
+                    "vfio-user-nvgpu: host boost on: finite PERF_BOOST hints ({} s) on its own unprivileged RM client, renewed every {} ms with refusal backoff; P-state hints only, no MHz guarantee; no CUDA/shared hint; finite lease after backend termination (llm/research/host-boost-vm-policy.md)",
                     hostboost::DURATION_S,
                     hostboost::RENEW.as_millis(),
                 ),
                 Err(e) => {
-                    eprintln!("vfio-user-nvgpu: WARNING host boost policy={}: {e}; running without it", boost_policy.name());
-                    hostboost::set_off(boost_policy, &format!("failed to start: {e}"));
+                    eprintln!("vfio-user-nvgpu: WARNING host boost: {e}; running without it");
+                    hostboost::set_off(&format!("failed to start: {e}"));
                 }
             }
         }
@@ -1509,12 +1116,12 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             model.fb.set_bar1_pool(root, pool0, len, usable);
             // The device's own mapping of the pool (the dma-buf's BAR1 range, no extra host
             // BAR1): pool copies and replica merges stop mapping and evicting the FB
-            // store's two LRU windows (docs/caraxes/bar1-pool.md §12). Without the mapping
+            // store's two LRU windows (llm/design/vfio/bar1-pool.md §12). Without the mapping
             // the pool works through the windows.
             match ex.map_self(layout.host_reservation.expect("a reserved layout").0) {
                 Ok(w) => {
                     if model.fb.pin_store_window(Box::new(w)) {
-                        eprintln!("vfio-user-nvgpu: bar1 pool: the device maps the pool through its own dma-buf mapping, outside the FB store's windows (docs/caraxes/bar1-pool.md §12)");
+                        eprintln!("vfio-user-nvgpu: bar1 pool: the device maps the pool through its own dma-buf mapping, outside the FB store's windows (llm/design/vfio/bar1-pool.md §12)");
                     }
                 }
                 Err(e) => eprintln!(
@@ -1522,16 +1129,22 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 ),
             }
             eprintln!(
-                "vfio-user-nvgpu: bar1 pool: guest BAR1 [0, {len:#x}) offered as one sparse mmap area of region 1, backed by a dma-buf of the pool FB [{pool0:#x}, {pool_end:#x}) below the carve-out; the guest's usable FB ends at {:#x} (fbRegionInfo region 0), the pool is reported reserved; every page the guest maps into the area is moved to its pool page; {len:#x} of host BAR1 held while the client maps it ({}={}, docs/caraxes/bar1-pool.md)",
+                "vfio-user-nvgpu: bar1 pool: guest BAR1 [0, {len:#x}) offered as one sparse mmap area of region 1, backed by a dma-buf of the pool FB [{pool0:#x}, {pool_end:#x}) below the carve-out; the guest's usable FB ends at {:#x} (fbRegionInfo region 0), the pool is reported reserved; every page the guest maps into the area is moved to its pool page; {len:#x} of host BAR1 held while the client maps it ({}={}, llm/design/vfio/bar1-pool.md)",
                 usable.1,
                 vfio_user_nvgpu::bar1pool::POOL_MIB_ENV,
                 len >> 20
             );
             bar1_export = Some(ex);
         }
-        if let Some(cfg) = &bar2_config {
+        if a.host_exec {
+            model.fb.hold_windows().map_err(anyhow::Error::msg)?;
+        }
+        drop(start);
+        // Region 3 from a memfd (llm/design/vfio/bar2-memfd.md); one that cannot be set up
+        // leaves BAR2 trapped.
+        if a.host_exec {
             let size = region_size(&a.board_data, 3);
-            let made = vfio_user_nvgpu::bar2area::Bar2Area::create(size, cfg).and_then(|area| {
+            let made = vfio_user_nvgpu::bar2area::Bar2Area::create(size, &Default::default()).and_then(|area| {
                 let r = Bar2Region {
                     fd: area.raw_fd(),
                     areas: area.sparse_areas(),
@@ -1541,14 +1154,8 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             match made {
                 Ok(r) => {
                     eprintln!(
-                        "vfio-user-nvgpu: bar2 memfd: guest BAR2 [0, {size:#x}) offered as {} sparse mmap area(s) of region 3 from a sealed memfd; trapped page(s) {:?}; synced at {}, NV_UFLUSH_FB_FLUSH writes (as a flush read), MMU invalidates, BAR2 binds and GSP doorbells; a channel doorbell syncs the live pages its channel could observe (its VAS leaves less set B, page tables, USERD, instance block) (CARAXES_BAR2_MEMFD=1, docs/caraxes/bar2-memfd.md §3)",
+                        "vfio-user-nvgpu: bar2 memfd: guest BAR2 [0, {size:#x}) offered as {} sparse mmap area(s) of region 3 from a sealed memfd; no BAR2 page traps; synced at every hand-over (MMU invalidate, GSP or channel doorbell) and by the flush clock 1 ms after the last sync, NV_UFLUSH_FB_FLUSH writes (as a flush read), MMU invalidates, BAR2 binds and GSP doorbells; a channel doorbell syncs the live pages its channel could observe (its VAS leaves less set B, page tables, USERD, instance block) (llm/design/vfio/bar2-memfd.md §3)",
                         r.areas.len(),
-                        cfg.traps.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
-                        if cfg.flush_page_memory {
-                            "every hand-over (MMU invalidate, GSP or channel doorbell) and the flush clock 1 ms after the last sync: the flush page is memory, no BAR2 page traps (CARAXES_BAR2_FLUSH_PAGE=memory, docs/caraxes/intr-page.md §12.1)"
-                        } else {
-                            "the first hand-over after a flush read (the next MMU invalidate, GSP or channel doorbell, else the flush clock after 1 ms, docs/caraxes/display-pacing.md)"
-                        },
                     );
                     bar2_region = Some(r);
                 }
@@ -1560,10 +1167,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         if let Some(n) = doorbell_tokens {
             model = model.with_doorbell_tokens(n);
         }
-        if rpc_ioeventfd {
-            let Some(offset) = model.cmd_head_register() else {
-                bail!("{RPC_IOEVENTFD_ENV}=1: this chip's boot model names no command-queue head register");
-            };
+        let head = model.cmd_head_register().filter(|_| rpc_ioeventfd && token_reactor_on);
+        if rpc_ioeventfd_asked && head.is_none() {
+            bail!("{RPC_IOEVENTFD_ENV}=1: this chip's boot model names no command-queue head register");
+        }
+        if let Some(offset) = head {
             let (sub_region, reader) =
                 rpc_head_sub_region(offset).context("command-queue head eventfd")?;
             model = model
@@ -1621,26 +1229,25 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             }
             bar0 = bar0.with_intr_page(page.clone());
             eprintln!(
-                "vfio-user-nvgpu: intr page: BAR0 [0x0, 0x1000) and the interrupt tree [{:#x}, {:#x}) offered as sparse mmap areas of region 0 from a memfd; the reactor applies the guest's stores (sleep bound {} ms, retrigger watchdog {}, tagged re-arm {}) (host execution, docs/caraxes/intr-page.md)",
+                "vfio-user-nvgpu: intr page: BAR0 [0x0, 0x1000) and the interrupt tree [{:#x}, {:#x}) offered as sparse mmap areas of region 0 from a memfd; the reactor applies the guest's stores (sleep bound {} ms, retrigger watchdog {}) (host execution, llm/design/vfio/intr-page.md)",
                 d.registers.intr_tree,
                 d.registers.intr_tree + intr_page::PAGE,
                 cfg.sleep_ms,
                 cfg.retrigger
                     .map_or("off".into(), |p| format!("{} ms", p.as_millis())),
-                if cfg.tagged_rearm { "on" } else { "off" },
             );
             Some(page)
         }
         None => None,
     };
-    let fe = match (&intr_page, display_page_mode) {
-        (Some(page), Some(mode)) => {
-            let fe = FePage::create_mode(page, mode)
-                .map_err(|e| anyhow::anyhow!("{}={}: {e}", fe_page::DISPLAY_PAGE_ENV, mode.name()))?;
+    // The display front-end page (display/fe_page.rs), read-only for the guest.
+    let fe = match intr_page.as_ref().filter(|_| a.display) {
+        Some(page) => {
+            let fe = FePage::create(page).map_err(|e| anyhow::anyhow!("display page: {e}"))?;
             FePage::check(&vfio_user_nvgpu::display::engine::Engine::handles, &|off| {
                 bar0.boot().is_some_and(|b| b.owns_register(off))
             })
-            .map_err(|e| anyhow::anyhow!("{}={}: {e}", fe_page::DISPLAY_PAGE_ENV, mode.name()))?;
+            .map_err(|e| anyhow::anyhow!("display page: {e}"))?;
             // Every display engine from now on keeps its status in the page; the one the
             // boot model already made takes it now.
             vfio_user_nvgpu::display::set_fe_page(fe.clone());
@@ -1650,86 +1257,49 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                     use std::sync::atomic::Ordering::Relaxed;
                     let s = &f.stats;
                     vec![
-                        ("display page: scans with work", s.scans.load(Relaxed)),
                         ("display page: event acks applied", s.evt_acks.load(Relaxed)),
                         ("display page: enable stores applied", s.en_stores.load(Relaxed)),
-                        ("display page: CORE markers", s.markers.load(Relaxed)),
                         ("display page: raises", s.raises.load(Relaxed)),
-                        ("display page: watchdog raises", s.watchdog.load(Relaxed)),
                     ]
                 }));
             }
             match bar0.boot_mut() {
                 Some(b) if b.ctrl.display.enabled => b.ctrl.display.eng().attach_page(fe.clone()),
-                _ => bail!(
-                    "{}={}: the display engine is not present",
-                    fe_page::DISPLAY_PAGE_ENV, mode.name()
-                ),
+                _ => bail!("display page: the display engine is not present"),
             }
             bar0 = bar0.with_fe_page(fe.clone());
-            if fe.exact_readonly() {
-                eprintln!("vfio-user-nvgpu: display page mode={}: BAR0 [{:#x}, {:#x}) ordinary FE values; synchronous trapped W1C/enables; read-only for the guest: its file cannot be mapped writable; no markers/watchdog/kick page", mode.name(), fe_page::FE_PAGE, fe_page::FE_PAGE + intr_page::PAGE);
-            } else {
-            eprintln!(
-                "vfio-user-nvgpu: display page: BAR0 [{:#x}, {:#x}) (the display front-end interrupt status) offered as a third sparse mmap area; the display clock advances the engine at every tick, the reactor applies the guest's acks and enables, window AWAKENs are acknowledged by the CORE marker ({}=1, docs/caraxes/intr-page.md §10)",
-                fe_page::FE_PAGE,
-                fe_page::FE_PAGE + intr_page::PAGE,
-                fe_page::DISPLAY_PAGE_ENV
-            );
-            }
+            let (base, len) = fe.area();
+            eprintln!("vfio-user-nvgpu: display page: BAR0 [{base:#x}, {:#x}) (the display front-end interrupt status) offered read-only; every store traps", base + len);
             Some(fe)
         }
-        _ => None,
+        None => None,
     };
-    // The MMU invalidate page (inv_page.rs, docs/caraxes/intr-page.md §11.3): a fourth area.
-    let inv = if vfio_user_nvgpu::inv_page::requested(intr_page.is_some(), bar0.boot().is_some())
-        .map_err(anyhow::Error::msg)?
-    {
-        let page = intr_page.as_ref().expect("checked by requested");
+    // The MMU invalidate page (inv_page.rs, llm/design/vfio/intr-page.md §11.3): a fourth area.
+    let inv = if let Some(page) = intr_page.as_ref() {
         let d = chip.data();
         let layout = vfio_user_nvgpu::inv_page::Layout::of(&d.registers, d.gmmu.fault_buffer_entries)
-            .map_err(|e| anyhow::anyhow!("{}=1: {e}", vfio_user_nvgpu::inv_page::INVALIDATE_PAGE_ENV))?;
+            .map_err(|e| anyhow::anyhow!("invalidate page: {e}"))?;
         let inv = vfio_user_nvgpu::inv_page::InvPage::create(page, layout)
-            .map_err(|e| anyhow::anyhow!("{}=1: {e}", vfio_user_nvgpu::inv_page::INVALIDATE_PAGE_ENV))?;
+            .map_err(|e| anyhow::anyhow!("invalidate page: {e}"))?;
         inv.check(&|off| bar0.boot().is_some_and(|b| b.owns_register(off)))
-            .map_err(|e| anyhow::anyhow!("{}=1: {e}", vfio_user_nvgpu::inv_page::INVALIDATE_PAGE_ENV))?;
+            .map_err(|e| anyhow::anyhow!("invalidate page: {e}"))?;
         bar0 = bar0.with_inv_page(inv.clone());
+        if let Some(b) = bar0.boot_mut() {
+            b.attach_fault_page(inv.clone());
+        }
         let (base, len) = inv.area();
         eprintln!(
-            "vfio-user-nvgpu: invalidate page: BAR0 [{base:#x}, {:#x}) (the VF MMU invalidate and fault-buffer pointers) offered as a sparse mmap area; the reactor runs each TRIGGER and clears it when done ({}=1, docs/caraxes/intr-page.md §11.3)",
-            base + len,
-            vfio_user_nvgpu::inv_page::INVALIDATE_PAGE_ENV
+            "vfio-user-nvgpu: invalidate page: BAR0 [{base:#x}, {:#x}) (the VF MMU invalidate and fault-buffer pointers) offered as a sparse mmap area; the reactor runs each TRIGGER and clears it when done (llm/design/vfio/intr-page.md §11.3)",
+            base + len
         );
         Some(inv)
     } else {
         None
     };
-    // The display kick page (display/chan_page.rs, docs/caraxes/intr-page.md §12.3), on with
-    // the display page: the window channels' USERD pages.
-    let kicks = if fe.as_ref().is_some_and(|p| p.mode().automatic_kicks()) {
-        let page = intr_page.as_ref().expect("the display page needs the interrupt page");
-        let k = vfio_user_nvgpu::display::chan_page::ChanPage::create(page)
-            .map_err(|e| anyhow::anyhow!("display kick page: {e}"))?;
-        bar0 = bar0.with_chan_page(k.clone())
-            .map_err(|e| anyhow::anyhow!("display kick page: {e}"))?;
-        let (base, len) = k.area();
-        eprintln!(
-            "vfio-user-nvgpu: display kick page: BAR0 [{base:#x}, {:#x}) (the window channels' USERD pages, PUT and GET) offered as a sparse mmap area; the reactor runs the kick of each PUT change and stores GET (with the display page, docs/caraxes/intr-page.md §12.3)",
-            base + len
-        );
-        Some(k)
-    } else {
-        None
-    };
-    let ro_all = display_page_mode.is_some_and(|mode| mode.window_pages());
-    let ro_window = if ro_all || ro_window_base.is_some() {
+    let ro_window = if fe.is_some() {
         use vfio_user_nvgpu::display::ro_chan_page::RoChanPage;
         let intr = intr_page.as_ref().context("read-only window page needs the interrupt memfd")?;
-        let page = match ro_window_base {
-            Some(base) => RoChanPage::create(intr, base),
-            None => RoChanPage::create_all(intr),
-        };
-        let page = Arc::new(page.map_err(anyhow::Error::msg)?);
+        let page = Arc::new(RoChanPage::create_all(intr).map_err(anyhow::Error::msg)?);
         bar0 = bar0.with_ro_chan_page(page.clone()).map_err(anyhow::Error::msg)?;
         let (base, len) = page.area();
         eprintln!("vfio-user-nvgpu: read-only window page: BAR0 [{base:#x}, {:#x}) exact emulated values; incremental publication, every store remains trapped; its file cannot be mapped writable, and every client gets a new one", base + len);
@@ -1737,71 +1307,61 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     } else {
         None
     };
-    // The usermode page (um_page.rs, docs/caraxes/intr-page.md §12.2): a fifth area, the
-    // clock and the doorbell as memory the reactor owns.
-    let um_mode = vfio_user_nvgpu::um_page::requested(intr_page.is_some(), bar0.boot().is_some())
-        .map_err(anyhow::Error::msg)?;
-    let um = if um_mode == vfio_user_nvgpu::um_page::Mode::Memory {
-        let env = vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV;
-        let page = intr_page.as_ref().expect("checked by requested");
-        let layout = vfio_user_nvgpu::um_page::Layout::of(&chip.data().registers)
-            .map_err(|e| anyhow::anyhow!("{env}=1: {e}"))?;
-        let clock = bar0.boot().expect("checked by requested").ctrl.channels.gpu_clock();
-        let um = vfio_user_nvgpu::um_page::UmPage::create_with_clock(page, layout, clock)
-            .map_err(|e| anyhow::anyhow!("{env}=1: {e}"))?;
-        layout.check(&|off| bar0.boot().is_some_and(|b| b.owns_register(off)))
-            .map_err(|e| anyhow::anyhow!("{env}=1: {e}"))?;
-        bar0 = bar0.with_um_page(um.clone());
-        let (base, len) = um.area();
-        eprintln!(
-            "vfio-user-nvgpu: usermode page: BAR0 [{base:#x}, {:#x}) (TIME_0/1 and the doorbell) offered as a sparse mmap area; the reactor publishes the clock every iteration and scans every channel's GPPut after each doorbell written to the page, with a watchdog scan every {} ms; the token pool's ioeventfds are not offered ({env}=1, docs/caraxes/intr-page.md §12.2)",
-            base + len,
-            vfio_user_nvgpu::um_page::WATCHDOG.as_millis()
-        );
-        Some(um)
-    } else {
-        None
+    // The GSP falcon's page (gsppage.rs), where the queues' registers are.
+    let gsp_page_place = match (&intr_page, bar0.boot()) {
+        (Some(intr), Some(boot)) => boot.gsp_page_base().map(|base| (intr, base)),
+        _ => Err("needs the interrupt page and the boot model".to_string()),
     };
-    // Or the card's own usermode page (um_page.rs): a file the VMM maps read-only and the
-    // bytes of BAR0 it answers.
-    let gpu_page = if um_mode == vfio_user_nvgpu::um_page::Mode::Gpu {
-        let env = vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV;
-        let layout = vfio_user_nvgpu::um_page::Layout::of(&chip.data().registers)
-            .map_err(|e| anyhow::anyhow!("{env}=gpu: {e}"))?;
-        let model = bar0.boot_mut().expect("checked by requested");
-        layout.check(&|off| model.owns_register(off))
-            .map_err(|e| anyhow::anyhow!("{env}=gpu: {e}"))?;
-        let mut clock = model.ctrl.channels.gpu_clock();
-        if !clock.is_physical() {
-            // Without host execution every other time path has to move to the card's clock too.
-            clock = vfio_user_nvgpu::gpuclock::GpuClock::physical("/dev/nvidia0")
-                .with_context(|| format!("{env}=gpu"))?;
-            model.set_gpu_clock(clock.clone());
+    let gsp_page = match gsp_page_place {
+        Ok((intr, base)) => {
+            let page = vfio_user_nvgpu::gsppage::GspPage::create(intr, base).map_err(|e| anyhow::anyhow!("GSP page: {e}"))?;
+            bar0 = bar0.with_gsp_page(page.clone()).map_err(|e| anyhow::anyhow!("GSP page: {e}"))?;
+            let (base, len) = page.area();
+            eprintln!("vfio-user-nvgpu: GSP page: BAR0 [{base:#x}, {:#x}) offered read-only; every store traps", base + len);
+            Some(page)
         }
-        let views = vfio_user_nvgpu::um_page::gpu_views(layout, model.time_registers())
-            .map_err(|e| anyhow::anyhow!("{env}=gpu: {e}"))?;
-        let page = clock.page().with_context(|| format!("{env}=gpu"))?;
-        eprintln!(
-            "vfio-user-nvgpu: usermode page: the card's own page offered read-only at BAR0 {:#x} and for the PTIMER words; a VMM with the views capability answers TIME reads from it, stores trap and the doorbell ioeventfds stay ({env}=gpu, docs/caraxes/intr-page.md §12.2)",
-            layout.base
-        );
-        Some((page, views))
-    } else {
-        None
+        Err(e) => {
+            eprintln!("vfio-user-nvgpu: GSP page: trapped ({e})");
+            None
+        }
     };
-    // The reactor's side of the page; from here on raises go through it.
+    // The usermode page (um_page.rs, llm/design/vfio/intr-page.md §12.2): a fifth area, the
+    // clock and the doorbell as memory the reactor owns.
+    let um = match (&intr_page, bar0.boot()) {
+        (Some(page), Some(boot)) => {
+            let layout = vfio_user_nvgpu::um_page::Layout::of(&chip.data().registers)
+                .map_err(|e| anyhow::anyhow!("usermode page: {e}"))?;
+            layout.check(&|off| boot.owns_register(off))
+                .map_err(|e| anyhow::anyhow!("usermode page: {e}"))?;
+            let clock = boot.ctrl.channels.gpu_clock();
+            let um = vfio_user_nvgpu::um_page::UmPage::create_with_clock(page, layout, clock)
+                .map_err(|e| anyhow::anyhow!("usermode page: {e}"))?;
+            bar0 = bar0.with_um_page(um.clone());
+            let (base, len) = um.area();
+            eprintln!(
+                "vfio-user-nvgpu: usermode page: BAR0 [{base:#x}, {:#x}) (TIME_0/1 and the doorbell) offered as a sparse mmap area; the reactor publishes the clock and rings the channel each doorbell names, with a watchdog scan every {} ms; the token pool's ioeventfds are not offered (llm/design/vfio/intr-page.md §12.2)",
+                base + len,
+                vfio_user_nvgpu::um_page::WATCHDOG.as_millis()
+            );
+            Some(um)
+        }
+        _ => None,
+    };
+    // The reactor's side of the page; from here on raises go through it. A flush read wakes
+    // it for the trigger that follows in the invalidate page.
+    let mut flush_wake = None;
     let page_hook: Option<PageHook> = match &intr_page {
         Some(p) => {
             let (hook, wake) = PageHook::new(p.clone()).context("intr page wake eventfd")?;
+            if inv.is_some() {
+                flush_wake = Some(wake.try_clone().context("flush wake eventfd")?);
+            }
             intr_shared.attach_page(wake);
-            if intr_direct && intr_shared.attach_direct(p) {
-                eprintln!(
-                    "vfio-user-nvgpu: intr page: direct completion on ({}): a raise writes the page and then the MSI on the raising thread",
-                    intr_page::DIRECT_ENV
-                );
+            if intr_shared.attach_direct(p) {
+                eprintln!("vfio-user-nvgpu: intr page: direct completion on: a raise writes the page and then the MSI on the raising thread");
             }
             let hook = match &fe {
-                Some(f) => hook.with_display(f.clone()),
+                Some(_) => hook.with_display(),
                 None => hook,
             };
             Some(hook)
@@ -1816,19 +1376,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     };
     // With host execution the guest's DMA addresses are its GPAs: its shadow maps translate
     // registered RAM, and the guest loads no helper (every production launcher set
-    // CARAXES_GUEST_DMA_GPA=1 with host execution until 2026-09-30).
+    // LVFIO_GUEST_DMA_GPA=1 with host execution until 2026-09-30).
     let mut device = Device::new(cfg, bar0, trace)
         .with_guest_dma_gpa(a.host_exec)
         .with_guest_ram(guest_ram, a.dma_ranges.clone())
         .with_intr_shared(intr_shared.clone());
-    if local_irq {
-        let page = intr_page.as_ref().expect("host execution has an interrupt page").clone();
-        let b = &chip.data().bar0;
-        if b.pcfg_size < NV_XVE_CYA_2 + 4 {
-            bail!("CARAXES_LOCAL_IRQ=1: chip has no MSI re-arm register");
-        }
-        device = device.with_local_irq(page, b.pcfg + NV_XVE_CYA_2).map_err(anyhow::Error::msg)?;
-    }
     if let Some(r) = host_mem
         .as_ref()
         .and_then(|h| h.lock().unwrap().reservation().cloned())
@@ -1854,11 +1406,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     });
     let bar0_areas = match &intr_page {
         Some(p) => {
-            let (fe_ro, fe_rw): (Vec<_>, Vec<_>) = fe.iter().partition(|f| f.exact_readonly());
-            let ro_areas: Vec<_> = fe_ro
+            let ro_areas: Vec<_> = fe
                 .iter()
                 .map(|f| f.area())
                 .chain(ro_window.as_ref().map(|p| p.area()))
+                .chain(gsp_page.as_ref().map(|p| p.area()))
                 .collect();
             let read_only = if ro_areas.is_empty() {
                 None
@@ -1870,10 +1422,8 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 areas: p
                     .areas()
                     .into_iter()
-                    .chain(fe_rw.iter().map(|f| f.area()))
                     .chain(inv.as_ref().map(|i| i.area()))
                     .chain(um.as_ref().map(|u| u.area()))
-                    .chain(kicks.as_ref().map(|k| k.area()))
                     .collect(),
                 read_only,
             })
@@ -1884,19 +1434,16 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         a,
         env: &env,
         poll: poll.mode.name(),
-        compression: compression == compslice::Mode::Slice,
+        compression: compression_granted,
         pool_mib: bar1_pool.map(|b| b >> 20),
         doorbell_tokens,
         guest_tokens: guest_tokens.as_ref().map(|g| g.len()),
-        msi_rearm,
-        rpc_ioeventfd,
+        rpc_ioeventfd: rpc_head.is_some(),
         intr_page: intr_page.is_some(),
         display_page: fe.is_some(),
-        kick_page: kicks.is_some(),
-        usermode_page: um_mode,
+        usermode_page: um.is_some(),
         invalidate_page: inv.is_some(),
         bar2_memfd: bar2_region.is_some(),
-        zero_fb,
     }) {
         eprintln!("vfio-user-nvgpu: config: {l}");
     }
@@ -1912,15 +1459,8 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         irqs(),
         regions_with_pages(&a.board_data, bar1_area, bar2_region.as_ref(), bar0_areas),
     );
-    if let Some((page, views)) = &gpu_page {
-        use std::os::fd::AsRawFd;
-        server
-            .add_views(page.as_raw_fd(), vfio_user_nvgpu::gpuclock::ClockPage::SIZE, views.clone())
-            .map_err(|e| anyhow::anyhow!("{}=gpu: {e}", vfio_user_nvgpu::um_page::USERMODE_PAGE_ENV))?;
-    }
-    if let Some(limit) = bar_shmem {
-        server.enable_region_shmem(limit);
-    }
+    // Trapped accesses come through shared memory where the VMM offers it, else the socket.
+    server.enable_region_shmem(BAR_SHMEM_SPIN);
     // The datamatch doorbell eventfds: the pool's first (registered first, so KVM passes
     // them first: Linux's libcuda rings pool tokens), then the guest tokens'. Both only
     // when the reactor reads them; with the usermode page the doorbell is memory, so no
@@ -1942,15 +1482,13 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 readers.push(reader);
             }
             eprintln!(
-                "vfio-user-nvgpu: doorbell tokens: BAR0 {offset:#x}, 4 bytes, {n} sub-region(s) with datamatch {:#x}..={:#x} and one eventfd each, offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS; a channel gets a pool token at its first (trapped) doorbell, written to its work-submit-token notifier entry ({}={n}, docs/caraxes/doorbell-token-pool.md)",
+                "vfio-user-nvgpu: doorbell tokens: BAR0 {offset:#x}, 4 bytes, {n} sub-region(s) with datamatch {:#x}..={:#x} and one eventfd each, offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS; a channel gets a pool token at its first (trapped) doorbell, written to its work-submit-token notifier entry (llm/design/vfio/doorbell-token-pool.md)",
                 tokens::TOKEN_BASE,
                 tokens::TOKEN_BASE + n as u32 - 1,
-                tokens::TOKENS_ENV
             );
         }
         let mut guest = Vec::new();
         if let Some(g) = guest_tokens.as_ref() {
-            let base = g.base();
             let values = g.values();
             let subs = if um.is_some() {
                 Vec::new()
@@ -1964,29 +1502,19 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 guest.push((v, reader));
             }
             eprintln!(
-                "vfio-user-nvgpu: doorbell guest tokens: BAR0 {offset:#x}, 4 bytes, {} sub-region(s) with datamatch runlist << 16 | chid, base runlists {:?} interleaved per ChID then {:?} one by one, base ChIDs 0..{} plus {} sparse values, one eventfd each, offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS; a write of one of them is rung as its trapped write (docs/caraxes/doorbell-token-pool.md (g))",
+                "vfio-user-nvgpu: doorbell guest tokens: BAR0 {offset:#x}, 4 bytes, {} sub-region(s) with datamatch runlist << 16 | chid, runlists {:?} interleaved per ChID then {:?} one by one, ChIDs 0..{}, one eventfd each, offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS; a write of one of them is rung as its trapped write (llm/design/vfio/doorbell-token-pool.md (g))",
                 g.len(),
-                base.hot,
-                base.rest,
-                base.chids,
-                g.extra_values().len(),
+                g.hot,
+                g.rest,
+                g.chids,
             );
-            if !guest_token_extras.is_empty() {
-                let extras: Vec<_> = g.extra_values().iter().map(|v| {
-                    (v >> tokens::TOKEN_RUNLIST_SHIFT, v & ((1 << tokens::TOKEN_VECTOR_BITS) - 1))
-                }).collect();
-                eprintln!(
-                    "vfio-user-nvgpu: sparse guest tokens: requested {guest_token_extras:?}, extra datamatch values {extras:?}, after {} unchanged base entries; already covered values are deduplicated, excess values remain trapped ({GUEST_TOKEN_EXTRAS_ENV})",
-                    base.len(),
-                );
-            }
         }
         Some((offset, readers, guest))
     } else {
         None
     };
     // Trapped accesses served without the device mutex (device.rs `Routes`,
-    // docs/caraxes/display-own-clock.md §2.4): the interrupt page's two pages and, with the
+    // llm/design/vfio/display-own-clock.md §2.4): the interrupt page's two pages and, with the
     // page, the MSI re-arm; with the display, its status registers (display/core_path.rs).
     let display_route = a.display.then(|| vfio_user_nvgpu::device::DisplayRoute {
         slot: device.display_slot(),
@@ -2002,11 +1530,13 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         display: display_route.clone(),
         fe_page: fe.clone(),
     };
-    let rearm = if msi_rearm {
+    // The MSI re-arm write as an ioeventfd, read by the token pool's reactor
+    // (llm/design/vfio/intr-page.md §4).
+    let rearm = if a.host_exec {
         let b = &chip.data().bar0;
         if b.pcfg_size < NV_XVE_CYA_2 + 4 {
             bail!(
-                "{MSI_REARM_IOEVENTFD_ENV}=1: this chip's NV_PCFG mirror ({:#x} bytes at {:#x}) has no NV_XVE_CYA_2",
+                "MSI re-arm ioeventfd: this chip's NV_PCFG mirror ({:#x} bytes at {:#x}) has no NV_XVE_CYA_2",
                 b.pcfg_size,
                 b.pcfg
             );
@@ -2017,7 +1547,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             .add_ioeventfd(VFIO_PCI_BAR0_REGION_INDEX, sub_region)
             .map_err(|e| anyhow::anyhow!("MSI re-arm sub-region: {e}"))?;
         eprintln!(
-            "vfio-user-nvgpu: msi re-arm ioeventfd: BAR0 {offset:#x} (NV_XVE_CYA_2), 4 bytes, no datamatch, offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS and read by the token pool's reactor; a client that does not register it keeps trapping the write ({MSI_REARM_IOEVENTFD_ENV}=1, docs/caraxes/intr-page.md §4)"
+            "vfio-user-nvgpu: msi re-arm ioeventfd: BAR0 {offset:#x} (NV_XVE_CYA_2), 4 bytes, no datamatch, offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS and read by the token pool's reactor; a client that does not register it keeps trapping the write (llm/design/vfio/intr-page.md §4)"
         );
         Some((offset, reader))
     } else {
@@ -2030,7 +1560,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("command-queue head sub-region: {e}"))?;
             device.set_rpc_ioeventfd(offset);
             eprintln!(
-                "vfio-user-nvgpu: rpc ioeventfd: BAR0 {offset:#x} (NV_PGSP_QUEUE_HEAD(0)), 4 bytes, no datamatch, offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS and read by the token pool's reactor and before every trapped access of the GSP page; the head value is taken from the command ring; a client that does not register it keeps trapping the write ({RPC_IOEVENTFD_ENV}=1, docs/caraxes/gsp-transport-615.md §11)"
+                "vfio-user-nvgpu: rpc ioeventfd: BAR0 {offset:#x} (NV_PGSP_QUEUE_HEAD(0)), 4 bytes, no datamatch, offered through VFIO_USER_DEVICE_GET_REGION_IO_FDS and read by the token pool's reactor and before every trapped access of the GSP page; the head value is taken from the command ring; a client that does not register it keeps trapping the write ({RPC_IOEVENTFD_ENV}=1, llm/design/vfio/gsp-transport-615.md §11)"
             );
             Some((offset, reader))
         }
@@ -2093,43 +1623,49 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             }
             None => h,
         };
-        let h = match &kicks {
-            Some(k) => {
-                let d = device.clone();
-                h.with_kicks(
-                    k.clone(),
-                    Arc::new(move || {
-                        d.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .poll_display_kicks()
-                    }),
-                )
-            }
-            None => h,
-        };
-        let h = if clock_kicks {
-            use vfio_user_nvgpu::display::engine::{ticker, RELAXED_WAIT_MS};
-            h.with_relaxed_wait(RELAXED_WAIT_MS, Box::new(|| ticker().paced()))
-        } else {
-            h
-        };
         let h = match &um {
             Some(u) => {
                 let d = device.clone();
+                let page = u.clone();
+                let early = Mutex::new(vfio_user_nvgpu::early::ByToken::new(doorbell_tokens.unwrap_or(0)));
                 h.with_usermode(
                     u.clone(),
-                    Arc::new(move |hint| {
-                        // A doorbell the page's reactor took is a ring of the launch chain
-                        // (launch.rs), from the take to the host doorbell.
-                        if hint.is_some() {
-                            vfio_user_nvgpu::launch::begin(std::time::Instant::now(), false);
+                    Arc::new(move |ask| {
+                        use vfio_user_nvgpu::um_page::Ask;
+                        let mut early = early.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let serve = |early: &mut vfio_user_nvgpu::early::ByToken, ask: Ask| {
+                            let hint = ask.token();
+                            match ask {
+                                Ask::Again(v) => return usize::from(early.ring(v)),
+                                Ask::Look => return 0,
+                                _ => {}
+                            }
+                            if hint.is_some_and(|t| early.ring(t)) {
+                                return 1;
+                            }
+                            let before = vfio_user_nvgpu::early::GATE.count();
+                            let mut dev = vfio_user_nvgpu::dlock::lock(&d, "usermode page reactor");
+                            if let Some(rung) = (ask == Ask::Scan).then(|| early.scan(&mut dev, before)).flatten() {
+                                return rung;
+                            }
+                            early.settle(&mut dev);
+                            let rung = match ask {
+                                Ask::Scan => dev.ring_recent(vfio_user_nvgpu::um_page::IN_USE),
+                                _ => dev.doorbell_from_page(hint),
+                            };
+                            if hint.is_some() {
+                                page.stats.beside.fetch_add(dev.ring_beside() as u64, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            early.renew(&mut dev, before, hint);
+                            rung
+                        };
+                        let rung = serve(&mut early, ask);
+                        if !matches!(ask, Ask::Ring(_) | Ask::Again(_) | Ask::Look) || !early.beside() {
+                            return rung;
                         }
-                        let mut dev = vfio_user_nvgpu::dlock::lock(&d, "usermode page reactor");
-                        vfio_user_nvgpu::launch::mark(vfio_user_nvgpu::launch::Step::Lock);
-                        let rung = dev.doorbell_from_page(hint);
-                        drop(dev);
-                        vfio_user_nvgpu::launch::end();
-                        rung
+                        let more = serve(&mut early, Ask::Scan);
+                        page.stats.beside.fetch_add(more as u64, std::sync::atomic::Ordering::Relaxed);
+                        rung + more
                     }),
                 )
             }
@@ -2145,25 +1681,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         // in memory reads none either).
         // While the device mutex is held (a mirror build, a shadow walk) the tick runs
         // without it, through guest memory and the pinned FB record windows
-        // (display/core_path.rs, docs/caraxes/display-own-clock.md §2.5); what those cannot
+        // (display/core_path.rs, llm/design/vfio/display-own-clock.md §2.5); what those cannot
         // reach waits for the next tick that gets the mutex.
-        if let Some(k) = kicks.as_ref().filter(|_| clock_kicks) {
-            use vfio_user_nvgpu::display::engine::{ticker, Kicks, KICKS_ENV};
-            vfio_user_nvgpu::dlock::lock(&device, "clock kicks").set_clock_kicks();
-            let (page, d) = (k.clone(), device.clone());
-            ticker().set_kicks(Kicks {
-                waiting: Box::new(move || page.waiting()),
-                take: Box::new(move || {
-                    vfio_user_nvgpu::dlock::try_lock(&d, "display clock kicks")
-                        .map(|mut g| g.poll_display_kicks())
-                        .is_some()
-                }),
-            });
-            eprintln!("vfio-user-nvgpu: display kick page: the display clock takes the flips before its tick ({KICKS_ENV}=1)");
-        }
         let d = device.clone();
         let route = display_route.clone();
-        if fe.as_ref().is_some_and(|page| page.exact_readonly()) {
+        if fe.is_some() {
             use vfio_user_nvgpu::display::engine::{ticker, DriverOutcome};
             ticker().set_scoped_driver(Arc::new(move || {
                 match vfio_user_nvgpu::dlock::try_lock(&d, "display clock tick") {
@@ -2184,7 +1706,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
             }));
         }
     }
-    // The held-ring completer (ringgate.rs, docs/caraxes/execution.md §9.1): while doorbells
+    // The held-ring completer (ringgate.rs, llm/design/vfio/execution.md §9.1): while doorbells
     // are held for their root's shadow jobs, it waits for the worker's progress without the
     // device lock and takes the lock briefly to forward the rings that are ready. It also
     // rings the doorbell writes the vfio-user loop posted without the lock (§9.9).
@@ -2201,36 +1723,31 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                         vfio_user_nvgpu::dlock::lock(&d, "posted doorbells").ring_posted(&gate, false);
                     }
                     if gate.has_userd() {
-                        let wait = Span::new(Stage::DeviceLock, Source::PolledUserd, Ids::NONE);
-                        let mut dev = vfio_user_nvgpu::dlock::lock(&d, "shadow USERD rings");
-                        drop(wait);
-                        let _handler = Span::new(Stage::RingHandler, Source::PolledUserd, Ids::NONE);
-                        dev.ring_polled_userds(&gate);
+                        vfio_user_nvgpu::dlock::lock(&d, "shadow USERD rings").ring_polled_userds(&gate);
                     }
                     // A parked batch of BAR1 pool moves holds rings, and no trapped access
-                    // need follow (docs/vfio/bar1-pool.md §17).
+                    // need follow (llm/design/vfio/bar1-pool.md §17).
                     if gate.take_pool_step() {
                         vfio_user_nvgpu::dlock::lock(&d, "BAR1 pool clock").continue_pool();
                     }
                     if gate.waiting() == 0 {
                         continue;
                     }
-                    let wait = Span::new(Stage::DeviceLock, Source::HeldRingCompleter, Ids::NONE);
-                    let mut dev = vfio_user_nvgpu::dlock::lock(&d, "held ring completer");
-                    drop(wait);
-                    let _handler = Span::new(Stage::RingHandler, Source::HeldRingCompleter, Ids::NONE);
-                    dev.complete_held_rings();
+                    vfio_user_nvgpu::dlock::lock(&d, "held ring completer").complete_held_rings();
                 }
             })
             .context("spawn the ring completer")?
     };
     // The BAR2 memfd's flush clock: a flush read's owed sync that no hand-over settled
-    // within the bound (bar2area.rs `DeferredFlush`, docs/caraxes/display-pacing.md).
+    // within the bound (bar2area.rs `DeferredFlush`, llm/design/vfio/display-pacing.md).
     let flush_clock = device
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .bar2_flush_clock();
     if let Some(c) = flush_clock {
+        if let Some(w) = flush_wake {
+            c.announce_to(w);
+        }
         let d = device.clone();
         c.spawn_clock(Box::new(move || {
             vfio_user_nvgpu::dlock::lock(&d, "bar2 flush clock").settle_bar2_flush()
@@ -2276,19 +1793,50 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         let stop = soak_stop.clone();
         Some(std::thread::Builder::new().name("graphics-guard".into()).spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                // Sooner for an event of the guest's compute objects (objevents.rs).
+                vfio_user_nvgpu::objevents::wait(std::time::Duration::from_millis(100));
                 vfio_user_nvgpu::dlock::lock(&d, "graphics guard").guard_graphics();
             }
         }).context("spawn the graphics guard")?)
     } else {
         None
     };
+    // The page faults of the guest's CUDA channels (boot/faults.rs).
+    let uvm_faults = uvm.clone().map(|m| {
+        let (d, stop) = (device.clone(), soak_stop.clone());
+        std::thread::Builder::new().name("uvm-faults".into()).spawn(move || {
+            let _ = vfio_user_nvgpu::poll::wake_promptly(std::time::Duration::from_micros(100));
+            let mut again = None;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                let woken = m.wait(again.unwrap_or(std::time::Duration::from_secs(1))).then(std::time::Instant::now);
+                // A ring that runs just now takes the faults itself. The device is not slept for:
+                // the rings of a repair follow each other closely.
+                let mut dev = None;
+                while let Some(t) = woken.filter(|_| m.waiting()) {
+                    if !vfio_user_nvgpu::um_page::RINGING.load(std::sync::atomic::Ordering::Acquire) {
+                        dev = vfio_user_nvgpu::dlock::try_lock(&d, "page faults");
+                    }
+                    if dev.is_some() || t.elapsed() > vfio_user_nvgpu::uvmhost::TAKEN {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if dev.is_none() && woken.is_some() && !m.waiting() {
+                    again = Some(vfio_user_nvgpu::uvmhost::TAKEN);
+                    continue;
+                }
+                let mut dev = dev.unwrap_or_else(|| vfio_user_nvgpu::dlock::lock(&d, "page faults"));
+                m.looking();
+                again = dev.uvm_service();
+            }
+        })
+    }).transpose().context("spawn the page fault thread")?;
     // Private USERD needs progress even before display initialization or in a headless
     // guest. The host sees guest submissions only after the shadow mapping barrier.
-    let userd_poll = if std::env::var("CARAXES_SHADOW_USERD").as_deref() == Ok("1") {
+    let userd_poll = if a.host_exec {
         let d = device.clone();
         let stop = soak_stop.clone();
-        // Without the device lock (docs/caraxes/execution.md §9.11): USERD GP_GET and GP_PUT
+        // Without the device lock (llm/design/vfio/execution.md §9.11): USERD GP_GET and GP_PUT
         // are plain memory on the card. The poller harvests the GPU-owned words under each
         // channel's own USERD mutex and posts the channels with entries not yet forwarded;
         // the ring completer rings those under the lock. C75: the locked poll held the lock
@@ -2309,11 +1857,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                 let n = watch.len().min(32);
                 for k in 0..n {
                     let (chid, slot) = &watch[(cursor + k) % watch.len()];
-                    let scan = Span::new(Stage::PrivateUserdScan, Source::PolledUserd,
-                        Ids { chid: Some(*chid), generation: None });
-                    let pending = slot.poll(&mem);
-                    drop(scan);
-                    if pending {
+                    if slot.poll(&mem) {
                         gate.post_userd(*chid);
                     }
                 }
@@ -2332,14 +1876,19 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         std::thread::Builder::new()
             .name("ce-slices".into())
             .spawn(move || {
-                let mut pace = vfio_user_nvgpu::channel::SlicePace::from_env();
+                let mut pace = vfio_user_nvgpu::channel::SlicePace::default();
+                vfio_user_nvgpu::channel::set_slice_clock();
+                // Its short waits end on time; without the right to ask, 50 us late.
+                let _ = vfio_user_nvgpu::poll::wake_promptly(std::time::Duration::from_micros(100));
                 // How long the last pass continued a run.
                 let mut took = None;
                 while !stop.load(std::sync::atomic::Ordering::Acquire) {
                     // A run stopped at its budget continues after a short pause (channel.rs
                     // `SlicePace`). The flag is read once per pass: reading it takes it.
-                    std::thread::sleep(pace.pause(took.take()));
-                    if vfio_user_nvgpu::channel::ce_slices_pending() {
+                    // A channel that waits for the shadow worker ends the pause.
+                    std::thread::park_timeout(pace.pause(took.take()));
+                    // One that waits for the device's copy engine is waited for in there.
+                    if vfio_user_nvgpu::channel::ce_work_pending() {
                         let mut d = vfio_user_nvgpu::dlock::lock(&d, "software run continuation");
                         let t0 = std::time::Instant::now();
                         d.continue_ce_slices();
@@ -2349,16 +1898,12 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                     // release is there, as the host re-evaluates an acquire (channel.rs
                     // `AcquireWait`), not at the next doorbell of any channel.
                     if vfio_user_nvgpu::channel::acquire_waits_pending() {
-                        d.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .recheck_acquires();
+                        vfio_user_nvgpu::dlock::lock(&d, "acquire recheck").recheck_acquires();
                     }
                     // Guest RAM registered off the loop joins the table without waiting
                     // for the next access (registrar.rs).
                     if vfio_user_nvgpu::registrar::registrations_done() {
-                        d.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .apply_registrations();
+                        vfio_user_nvgpu::dlock::lock(&d, "registrations").apply_registrations();
                     }
                 }
             })
@@ -2366,7 +1911,6 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     };
     // A live state dump on request: `echo state > <state dir>/device-ctl` prints every
     // channel, host object and the interrupt state into this log (device.rs `state_dump`).
-    // `gr <chid>` prints retained opt-in graphics capture without causing an RC.
     let device_ctl = {
         let d = device.clone();
         let stop = soak_stop.clone();
@@ -2382,31 +1926,21 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     let Ok(cmd) = std::fs::read_to_string(&path) else { continue };
                     let _ = std::fs::remove_file(&path);
-                    let gr = cmd.trim().strip_prefix("gr ").and_then(|s| s.trim().parse::<u32>().ok());
-                    if cmd.trim() != "state" && gr.is_none() {
-                        eprintln!("vfio-user-nvgpu: device-ctl: unknown command {:?} (known: state, gr <chid>)", cmd.trim());
+                    if cmd.trim() != "state" {
+                        eprintln!("vfio-user-nvgpu: device-ctl: unknown command {:?} (known: state)", cmd.trim());
                         continue;
                     }
                     n += 1;
                     let t0 = std::time::Instant::now();
-                    let mut lines = {
-                        let mut device = d.lock().unwrap_or_else(PoisonError::into_inner);
-                        match gr {
-                            Some(chid) => device.gr_capture_dump(chid),
-                            None => device.state_dump(),
-                        }
-                    };
-                    if gr.is_none() {
-                        if let Some(p) = &page {
-                            lines.push(p.state_line());
-                        }
+                    let mut lines = vfio_user_nvgpu::dlock::lock(&d, "device-ctl").state_dump();
+                    if let Some(p) = &page {
+                        lines.push(p.state_line());
                     }
-                    let label = if gr.is_some() { "gr snapshot" } else { "state" };
                     for l in &lines {
-                        eprintln!("vfio-user-nvgpu: {label} {n}: {l}");
+                        eprintln!("vfio-user-nvgpu: state {n}: {l}");
                     }
                     eprintln!(
-                        "vfio-user-nvgpu: {label} {n}: {} line(s) in {} us",
+                        "vfio-user-nvgpu: state {n}: {} line(s) in {} us",
                         lines.len(),
                         t0.elapsed().as_micros()
                     );
@@ -2416,11 +1950,6 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     };
     let mut backend = SharedDevice::new(device.clone(), routes);
     let mut clients = 1u32;
-    if vfio_idle_poll != IdlePollMode::Off {
-        eprintln!(
-            "vfio-user-nvgpu: vfio-user server idle poll {vfio_idle_poll:?} ({VFIO_IDLE_POLL_ENV}); CPU-for-latency diagnostic"
-        );
-    }
     // From here on the device opens by name only what lies in these directories: device-ctl,
     // display-ctl, the DMA table, dumps and the persistent settings.
     let record = std::env::var_os(vfio_user_nvgpu::recorded::RECORD_HOST_ENV).map(PathBuf::from);
@@ -2440,21 +1969,11 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         eprintln!("vfio-user-nvgpu: {l}");
     }
     let result = loop {
-        let r = if vfio_idle_poll == IdlePollMode::Off {
-            server.run(&mut backend)
-        } else {
-            server.run_with_idle_poll(&mut backend, vfio_idle_poll)
-        }
-        .map_err(|e| anyhow::anyhow!("vfio-user server: {e}"));
-        if local_irq && intr_page.as_ref().is_some_and(|page| page.remote_owned()) {
-            // A VMM-owned tree and queue are scoped to one socket session. A
-            // new process creates fresh descriptors, nonce and producer state.
-            break r;
-        }
+        let r = server.run(&mut backend).map_err(|e| anyhow::anyhow!("vfio-user server: {e}"));
         if r.is_err() || !client_waiting(&waiting, RECONNECT_WINDOW) {
             break r;
         }
-        let mut d = device.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut d = vfio_user_nvgpu::dlock::lock(&device, "client change");
         if let Err(e) = d.client_gone() {
             eprintln!(
                 "vfio-user-nvgpu: a new client connected, but the previous client's state was not released ({e}); ending the session"
@@ -2473,6 +1992,10 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     if let Some(t) = userd_poll {
         let _ = t.join();
     }
+    if let (Some(m), Some(t)) = (&uvm, uvm_faults) {
+        m.wake();
+        let _ = t.join();
+    }
     if let Some(t) = graphics_guard {
         let _ = t.join();
     }
@@ -2481,8 +2004,8 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     }
     vfio_user_nvgpu::ringgate::global().stop();
     let _ = completer.join();
-    for l in vfio_user_nvgpu::dlock::summary() {
-        eprintln!("vfio-user-nvgpu: {l}");
+    if let Err(e) = vfio_user_nvgpu::flight::write() {
+        eprintln!("vfio-user-nvgpu: flight recorder: {e}");
     }
     if let Some(worker) = &host_control_worker {
         if let Err(error) = device
@@ -2498,7 +2021,7 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
         pump.join()
             .map_err(|_| anyhow::anyhow!("host-control completion pump panicked"))?;
     }
-    let mut device = device.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut device = vfio_user_nvgpu::dlock::lock(&device, "exit");
     // The soak line at exit, before the teardown (what the guest's session left held), and
     // after it (what survived the teardown: every host object count should be 0).
     eprintln!(
@@ -2542,11 +2065,6 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     if vfio_user_nvgpu::launch::fast() {
         eprint!("{}", vfio_user_nvgpu::launch::fast_summary());
     }
-    if vfio_user_nvgpu::launch::on() {
-        if let Some(c) = vfio_user_nvgpu::launch::chain() {
-            eprint!("{}", c.summary());
-        }
-    }
     if let Some(f) = &fe {
         eprint!("{}", f.summary());
     }
@@ -2555,9 +2073,6 @@ fn serve(a: &Args, socket: &Path, privilege: Privilege) -> Result<()> {
     }
     if let Some(u) = &um {
         eprint!("{}", u.summary());
-    }
-    if let Some(k) = &kicks {
-        eprint!("{}", k.summary());
     }
     if let (Some(w), Some(_)) = (&reactor_wake, &fe) {
         eprintln!(
@@ -2643,25 +2158,82 @@ fn dma_table_alias(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+// Called only during single-threaded startup, before flight, logging or RM.
+fn configure(a: &Args, env: &[(String, String)], argv: &[String]) -> Result<()> {
+    anyhow::ensure!((1..=1048576).contains(&a.fb_mib), "invalid VRAM size");
+    let vm = &a.vm;
+    if !a.doctor {
+        let origin = |file| if file { "file" } else { "default" };
+        let flag = |name| argv.iter().any(|v| v == name);
+        let fb_source = if flag("--fb-mib") || flag("--profile") { "command line" }
+            else { origin(vm.vram_mib.is_some()) };
+        let display_source = if flag("--display") { "command line" } else { origin(vm.display.is_some()) };
+        eprintln!("config: guest={} ({}) vmm={} ({}) display={} ({display_source}) vram_mib={} ({fb_source})",
+            vm.guest.as_deref().unwrap_or("linux"), origin(vm.guest.is_some()),
+            vm.vmm.as_deref().unwrap_or("cloud-hypervisor"), origin(vm.vmm.is_some()),
+            if a.display { "on" } else { "off" }, a.fb_mib);
+        eprintln!("config: network={} ({})", vm.network(), origin(vm.network.is_some()));
+        eprintln!("config: memory_mib={} ({}) vcpus={} ({}) disk={} ({})",
+            vm.ram() >> 20, origin(vm.memory_mib.is_some()), vm.vcpus.unwrap_or(8), origin(vm.vcpus.is_some()),
+            vm.disk.as_deref().unwrap_or(Path::new("disk.qcow2")).display(), origin(vm.disk.is_some()));
+        for (k, v) in env.iter().filter(|(k, _)| settings::lookup(k).is_some()) {
+            eprintln!("config: {k}={v} (environment)");
+        }
+    }
+    for (key, value) in vm.switches(Path::new("/sys/module/leandro_uvm").is_dir()) {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: main has not started any threads yet.
+            unsafe { std::env::set_var(key, &value) };
+            if !a.doctor {
+                let source = if key == "LVFIO_GUEST_RAM_BYTES" && vm.memory_mib.is_some() { "file" } else { "default" };
+                eprintln!("config: {key}={value} ({source})");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(String::as_str) == Some("--dma-table-alias") {
         return dma_table_alias(&argv[2..]);
     }
+    let env = settings::environment();
+    let unknown = settings::unread(&env);
+    for (name, _) in &env {
+        if unknown.contains(name) {
+            bail!("unknown or obsolete variable {name}, remove it and use the LVFIO_ names in settings.rs");
+        }
+        if name == vfio_user_nvgpu::hostabi::ENV && !cfg!(debug_assertions) {
+            bail!("{name} is disabled in release builds");
+        }
+    }
     let a = parse_args()?;
-    if a.print_name {
-        let name = StaticIdentity::guest_name_as(&a.board, a.fb_mib << 20, a.name_format);
+    if a.doctor || a.host_exec {
+        configure(&a, &env, &argv)?;
+    }
+    if a.doctor {
+        // SAFETY: identity query only. Never spawn the query helper as root.
+        anyhow::ensure!(unsafe { libc::geteuid() } != 0, "run doctor as the VM user");
+    }
+    if a.print_name && !a.doctor {
+        let name = StaticIdentity::guest_name(&a.board, a.fb_mib << 20);
         println!("{name}");
         return Ok(());
     }
-    // First, before any thread: reduce the privilege to what D12 allows.
-    let privilege = if a.register_guest_ram {
-        Privilege::init(true)?
-    } else if a.selftest.is_none() {
-        Privilege::init(false)?
-    } else {
+    let privilege = if a.doctor || a.selftest.is_some() {
         Privilege::none()
+    } else {
+        Privilege::init(a.register_guest_ram)?
     };
+    if a.doctor || a.host_rm || a.reserve_vram || a.register_guest_ram {
+        if let Err(e) = doctor::check(&a) {
+            eprintln!("missing {e:#}");
+            std::process::exit(1);
+        }
+        if a.doctor { return Ok(()); }
+    }
+    vfio_user_nvgpu::flight::start();
     if a.selftest.is_none() {
         vfio_user_nvgpu::confine::start().context("confine the process")?;
     }
@@ -2680,4 +2252,44 @@ fn main() -> Result<()> {
         return Ok(());
     }
     serve(&a, a.socket.as_deref().expect("socket is set"), privilege)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_host_control_drain_finishes_actual_call_before_memory_teardown() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        struct BlockingHost(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl vfio_user_nvgpu::ctrl::HostRm for BlockingHost {
+            fn control(&mut self, _: u32, _: u32, _: &mut [u8]) -> u32 {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+                0
+            }
+        }
+        let (entered, running) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let worker =
+            vfio_user_nvgpu::host_control::Worker::start(Box::new(BlockingHost(entered, blocked)))
+                .unwrap();
+        let service = worker.service();
+        service.submit(0, 0x2080_a612, vec![0; 54352]).unwrap();
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        let state = Mutex::new(Some(service.clone()));
+        let (teardown, observed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                drain_signal_host_control(&state).unwrap();
+                teardown.send(()).unwrap(); // The HostMemory shutdown hook is after this barrier.
+            });
+            assert!(observed.recv_timeout(Duration::from_millis(30)).is_err());
+            release.send(()).unwrap();
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        assert!(service.submit(0, 0x2080_a612, vec![0; 54352]).is_err());
+        worker.stop().unwrap();
+    }
 }

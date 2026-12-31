@@ -8,10 +8,10 @@
 //! the call (`src/nvidia/arch/nvalloc/unix/src/escape.c:381`, `os.c:648`,
 //! `kernel-open/nvidia/os-interface.c:389-392`), so a capability in the permitted set
 //! that is effective only for those calls is exactly as much as needed. This is the
-//! scoping of `caraxes/tools/sysmem-iova.rs`, narrower than Leandro v1's
+//! scoping of `vfio/tools/sysmem-iova.rs`, narrower than Leandro v1's
 //! `LEA_ADMIN_PRIV=1`.
 //!
-//! Two ways to start (docs/caraxes/memory-model.md, "Privilege"):
+//! Two ways to start (llm/design/vfio/memory-model.md, "Privilege"):
 //! - **File capability** (preferred, the launcher's way): the binary carries
 //!   `cap_sys_admin+p`. The process runs as the user from the start with
 //!   CAP_SYS_ADMIN permitted and not effective; it never has any other privilege.
@@ -129,7 +129,7 @@ impl Privilege {
         let have = caps_get()?[0].permitted & CAP_SYS_ADMIN_BIT != 0;
         if want_admin && !have {
             bail!(
-                "CAP_SYS_ADMIN is not in the permitted set ({how}); the guest-RAM registration needs it for GET_SURFACE_PHYS_ATTR (D12). Give the binary the file capability (`sudo setcap cap_sys_admin+p <binary>`, as tools/caraxes-vm.sh does) or start it with `sudo -n`"
+                "CAP_SYS_ADMIN is not in the permitted set ({how}); the guest-RAM registration needs it for GET_SURFACE_PHYS_ATTR (D12). Give the binary the file capability (`sudo setcap cap_sys_admin+p <binary>`, as tools/vfio-vm.sh does) or start it with `sudo -n`"
             );
         }
         let keep = if want_admin { CAP_SYS_ADMIN_BIT } else { 0 };

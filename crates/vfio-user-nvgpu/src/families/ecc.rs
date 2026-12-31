@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The `ecc` and `row_remap` families (docs/caraxes/gsp-plan/e-families.md §3.18, §3.19;
-//! docs/caraxes/limits-mig-ecc-vgpu.md §2): the ECC state a data-center board shows, from
+//! The `ecc` and `row_remap` families (llm/design/vfio/gsp-plan/e-families.md §3.18, §3.19;
+//! llm/design/vfio/limits-mig-ecc-vgpu.md §2): the ECC state a data-center board shows, from
 //! the headers of the guest's driver version. Paths are relative to the 610.57.04 tree.
 //!
 //! All controls here are ROUTE_TO_PHYSICAL with no kernel implementation on a GSP client
@@ -52,7 +52,7 @@ pub struct EccData {
     pub remap_banks: u32,
     /// The InfoROM "ECC" object's version and subversion (`GPU_GET_INFOROM_OBJECT_VERSION`):
     /// NVML reports ECC unsupported when the object is missing (2026-09-25,
-    /// caraxes/runs/limits-2026-09-25/ecc/gh100-1).
+    /// llm/runs/limits-2026-09-25/README.md).
     pub inforom_ecc_object: [u8; 2],
     /// Where the facts come from (D9 label of the answers).
     pub label: String,

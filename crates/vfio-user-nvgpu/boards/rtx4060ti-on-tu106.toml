@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
-# Costume ladder rung 3 (docs/caraxes/costume-ladder.md): an RTX 4060 Ti (AD106, Ada) over
+# Costume ladder rung 3 (llm/design/vfio/costume-ladder.md): an RTX 4060 Ti (AD106, Ada) over
 # the TU106 of the house, the same way as rung 2: the Ada identity and classes
 # (chips/ad106), the PCI device id 10de:2803 ("NVIDIA GeForce RTX 4060 Ti",
 # g_nv_name_released.h:756 of 610.57.04), the RTX 2070 board otherwise.
 name = "RTX 4060 Ti"
 chip = "ad106"
 host_chip = "tu106"
-config = "caraxes/reference/rtx2070/config-space.txt"
-rom = "caraxes/reference/rtx2070/rom.bin"
+config = "vfio/reference/rtx2070/config-space.txt"
+rom = "vfio/reference/rtx2070/rom.bin"
 vbios_version = "90.06.3D.00.76"
 
 bars = [

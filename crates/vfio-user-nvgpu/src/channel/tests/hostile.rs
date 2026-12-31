@@ -102,7 +102,7 @@ impl Guest {
 /// An address for a method pair (upper, lower): the mapped pages, a physical address, or any.
 fn address(rng: &mut Rng) -> [u32; 2] {
     let a = match rng.below(8) {
-        0..=3 => VA + rng.below(PAGES << 12) & !3,
+        0..=3 => (VA + rng.below(PAGES << 12)) & !3,
         4 => rng.below(FB),
         5 => 0x4000_0000 + rng.below(0x11_0000),
         6 => PRIVATE[rng.below(2) as usize].0 + rng.below(0x8_0000),
@@ -206,7 +206,7 @@ fn random_rings_run_without_a_panic() {
             let new = 1 + rng.below(4) as u32;
             for i in (0..new).map(|k| ((get + k) % 32) as u64) {
                 let dwords = if rng.one_in(8) { rng.below(1 << 21) } else { rng.below(pb.len() as u64 + 2) };
-                let va = if rng.one_in(8) { VA + rng.below(PAGES << 12) & !3 } else { VA + 0x8000 };
+                let va = if rng.one_in(8) { (VA + rng.below(PAGES << 12)) & !3 } else { VA + 0x8000 };
                 g.entry(i, va, dwords);
                 if rng.one_in(16) {
                     g.fb.write_u64(0x10_0000 + 8 * i, rng.u64());
@@ -220,7 +220,7 @@ fn random_rings_run_without_a_panic() {
                 token,
                 &std::collections::BTreeSet::new(),
                 hold.clone(),
-                &mut |_, _, _| Vec::new(),
+                &mut |_, _, _| (Vec::new(), None),
             );
             assert!(notes.len() < 200_000, "{}", notes.len());
             ran += 1;

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The usermode page as memory (`CARAXES_USERMODE_PAGE=1`, docs/caraxes/intr-page.md §12.2).
+//! The usermode page as memory, with host execution (llm/design/vfio/intr-page.md §12.2).
 //!
 //! BAR0 page 0xBB0000 of TU106 holds the usermode window the guest maps into its clients
 //! (class VOLTA_USERMODE_A): `NV_VIRTUAL_FUNCTION_TIME_0/1` (0xBB0080/84), the PTIMER
 //! nanoseconds the GL/Vulkan stack reads (about 925 reads per second under Mutter, series
 //! D to I), and `NOTIFY_CHANNEL_PENDING` (0xBB0090), the doorbell. The page cannot be split,
-//! so with the switch the whole page is a sparse area of the interrupt page's memfd and the
+//! so the whole page is a sparse area of the interrupt page's memfd and the
 //! reactor owns it:
 //!
 //! - The clock: the reactor stores TIME_0 and TIME_1 as one aligned 64-bit store, at most
@@ -21,127 +21,60 @@
 //!   ([`UmPage::take_doorbell`]: compare-and-swap to [`SENTINEL`]) and rings the channel its
 //!   value names at once, as a trapped write of that value would (boot.rs
 //!   `doorbell_from_page`): O(1) on the critical path, not a read of every channel's GPPut.
-//!   The value is still only a hint: several writes before the reactor looks leave only the
-//!   last. So [`FOLLOW_UP`] later the reactor scans the GPPut of every channel the device
-//!   knows (ctrl.rs `doorbell_pending`) and rings each that advanced unrung; the guest writes
-//!   GPPut before the doorbell and the scan runs after the swap, so a channel is rung only
-//!   with a GPPut that is visible. A watchdog scan every [`WATCHDOG`] catches a doorbell
-//!   whose write the swap could not tell apart (the guest storing the sentinel itself). Both
-//!   scans count each channel they find pending.
+//!   The value is still only a hint: of several writes before the reactor looks only the last
+//!   is left. So at most [`FOLLOW_UP`] later the reactor compares GPGet with GPPut of the
+//!   channels in use (early.rs `ByToken::scan`) and rings each that is behind. No exit orders
+//!   the guest's GPPut and its doorbell, so the last doorbell is rung once more [`AGAIN`]
+//!   later. A watchdog reads GPPut of every channel the device knows each [`WATCHDOG`] (ctrl.rs
+//!   `doorbell_pending`): for the channels without a token, and for a doorbell the swap could
+//!   not tell apart (the guest storing the sentinel itself). Both count what they find.
 //!
 //! Fail closed: the three registers must share the page with TIME_0/TIME_1 as one aligned
-//! qword, no other register model may answer in the page ([`UmPage::check`]), and the
-//! switch needs the interrupt page (its memfd and reactor) and the boot model. A store to
+//! qword, no other register model may answer in the page (`UmPage::check`), and the
+//! page needs the interrupt page (its memfd and reactor) and the boot model. A store to
 //! TIME_0/1 is overwritten at the next publish and counted as an inconsistency.
-//!
-//! # The card's own page (`CARAXES_USERMODE_PAGE=gpu`)
-//!
-//! NVIDIA's driver maps this page of the card into any process that asks
-//! (`MEMDESC_FLAGS_SKIP_REGMEM_PRIV_CHECK`), and the guest's GPU time is the card's already (gpuclock.rs). So the VMM maps the card's page read-only where the guest's
-//! is ([`gpu_views`]): `TIME` reads reach the hardware, nothing is published, no thread runs.
-//! A store still exits, as in every read-only KVM slot, so the doorbell keeps its trap and
-//! its ioeventfds and never reaches the card. The PTIMER words have no page a client may map;
-//! the VMM answers them from the same page. A VMM that does not know the views capability
-//! traps as before.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use vfio_bindings::bindings::vfio::VFIO_PCI_BAR0_REGION_INDEX;
-use vfio_user::RegionView;
-
 use crate::intr_page::{IntrPage, Mapping, PAGE};
 
-/// The switch.
-pub const USERMODE_PAGE_ENV: &str = "CARAXES_USERMODE_PAGE";
 /// The doorbell word between guest writes: no `NV_CTRL_VF_DOORBELL` value (VECTOR 11:0,
 /// RUNLIST_ID 22:16, tu102/dev_ctrl.h:36-37) and no pool token (tokens.rs) has all bits
 /// set.
 pub const SENTINEL: u32 = u32::MAX;
 /// The watchdog scan's period.
 pub const WATCHDOG: Duration = Duration::from_millis(10);
-/// The scan after a doorbell, for the writes its hint did not name (coalesced).
-pub const FOLLOW_UP: Duration = Duration::from_micros(100);
+/// A doorbell written over another before the reactor took it is lost. The scan that finds its
+/// channel runs this long after the first doorbell since the last scan when the reactor looked
+/// at the word all the time,
+pub const FOLLOW_UP: Duration = Duration::from_millis(1);
+/// and this long after a doorbell taken when it had not looked for [`LOOKED_AWAY`].
+pub const FOLLOW_UP_SOON: Duration = Duration::from_micros(50);
+pub const LOOKED_AWAY: Duration = Duration::from_micros(3);
+/// Once the reactor has served a doorbell itself, it looks at once at the channels rung this
+/// lately, and again as long as it finds one, at most this often. The scan finds the others.
+pub const BESIDE: Duration = Duration::from_millis(2);
+pub const BESIDE_ROUNDS: usize = 4;
+/// The guest stores GPPut through a write-combined mapping of the card and then the doorbell to
+/// memory. No exit orders the two, so the reactor can see the doorbell before GPPut is on the
+/// card, which then finds nothing to do. So the last doorbell is rung once more this much later.
+///
+/// From then on it looks for doorbells written over each other (early.rs `ByToken::beside`), each
+/// time after twice the wait, until [`FOLLOW_UP`].
+pub const AGAIN: Duration = Duration::from_micros(1);
+/// Nothing wakes a sleeping reactor when the guest stores a doorbell. So for this long after
+/// the last one it looks each [`NEAR`], and only then once per millisecond.
+pub const STAY_NEAR: Duration = Duration::from_millis(10);
+pub const NEAR: Duration = Duration::from_micros(30);
+/// A channel not rung for this long is left to the watchdog.
+pub const IN_USE: Duration = Duration::from_millis(100);
+/// The card's timer is read this often; between two reads the host's clock carries it on. A read
+/// is several uncached loads, which a doorbell would wait for.
+pub const CARD_READ_EVERY: Duration = Duration::from_millis(1);
 /// Minimum spacing between publications; this does not bound clock freshness.
 pub const TIME_EVERY: Duration = Duration::from_micros(1);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// Every access traps.
-    Off,
-    /// The page is memory the reactor owns.
-    Memory,
-    /// Reads go to the card's page, stores trap.
-    Gpu,
-}
-
-impl Mode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Mode::Off => "off",
-            Mode::Memory => "on",
-            Mode::Gpu => "gpu",
-        }
-    }
-}
-
-/// `CARAXES_USERMODE_PAGE`: off, on with the interrupt page and the boot model, or the card's
-/// page with the boot model.
-pub fn requested(intr_page: bool, boot_model: bool) -> Result<Mode, String> {
-    parse(
-        std::env::var(USERMODE_PAGE_ENV).ok().as_deref(),
-        intr_page,
-        boot_model,
-    )
-}
-
-pub fn parse(v: Option<&str>, intr_page: bool, boot_model: bool) -> Result<Mode, String> {
-    let mode = match v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("0") {
-        "0" | "off" => Mode::Off,
-        "1" | "on" => Mode::Memory,
-        "gpu" => Mode::Gpu,
-        v => return Err(format!("{USERMODE_PAGE_ENV}={v:?}: 0, 1 or gpu")),
-    };
-    if mode == Mode::Memory && !intr_page {
-        return Err(format!(
-            "{USERMODE_PAGE_ENV}=1 needs the interrupt page, which host execution runs (its memfd and its reactor)"
-        ));
-    }
-    if mode != Mode::Off && !boot_model {
-        return Err(format!(
-            "{USERMODE_PAGE_ENV}={} needs the boot model (it rings the channels and owns the clock)",
-            mode.name()
-        ));
-    }
-    Ok(mode)
-}
-
-/// `TIME_0` in the card's usermode page (clc361.h `NVC361_TIME_0`); `TIME_1` follows it.
-const GPU_TIME_0: u64 = 0x80;
-
-/// What of BAR0 the guest reads from the card's page: the usermode page itself and the two
-/// PTIMER words, which show the same time. `time` is boot.rs `time_registers`.
-pub fn gpu_views(layout: Layout, time: [u64; 4]) -> Result<Vec<RegionView>, String> {
-    if layout.time_0 - layout.base != GPU_TIME_0 {
-        return Err(format!(
-            "TIME_0 {:#x} is not where the card's usermode page has it",
-            layout.time_0
-        ));
-    }
-    let view = |offset, size, source| RegionView {
-        target: VFIO_PCI_BAR0_REGION_INDEX,
-        reserved: 0,
-        offset,
-        size,
-        source,
-    };
-    Ok(vec![
-        view(layout.base, PAGE, 0),
-        view(time[0], 4, GPU_TIME_0),
-        view(time[1], 4, GPU_TIME_0 + 4),
-    ])
-}
 
 /// Where the words are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +138,8 @@ pub struct Stats {
     pub watchdog_rung: AtomicU64,
     /// Follow-up scans after a doorbell, and channels they found pending (a doorbell write
     /// the hint did not name).
+    /// Channels rung right after another one, whose doorbells were written over ([`BESIDE`]).
+    pub beside: AtomicU64,
     pub follow_ups: AtomicU64,
     pub follow_up_rung: AtomicU64,
     /// Guest stores to TIME_0/1 (overwritten) and of the sentinel to the doorbell.
@@ -219,8 +154,13 @@ pub struct UmPage {
     clock: Option<crate::gpuclock::GpuClock>,
     pub stats: Stats,
     last_watchdog: std::sync::Mutex<Instant>,
-    /// When the follow-up scan of the last doorbell is due (`None`: none owed).
-    follow_up: std::sync::Mutex<Option<Instant>>,
+    /// When the follow-up scan is due (`None`: none owed), and the reactor's last look.
+    follow_up: std::sync::Mutex<(Option<Instant>, Instant)>,
+    /// The last doorbell until it was rung once more, how long after the last look the next one
+    /// comes, and when that is.
+    again: std::sync::Mutex<Option<(Option<u32>, Duration, Instant)>>,
+    /// The last read of the card's timer (nanoseconds) and when it was over.
+    card: std::sync::Mutex<Option<(u64, Instant)>>,
     /// Nanoseconds since `start` of the last clock publish (the bound's reference).
     last_publish_ns: AtomicU64,
 }
@@ -242,7 +182,9 @@ impl UmPage {
             clock: None,
             stats: Stats::default(),
             last_watchdog: std::sync::Mutex::new(Instant::now()),
-            follow_up: std::sync::Mutex::new(None),
+            follow_up: std::sync::Mutex::new((None, Instant::now())),
+            again: std::sync::Mutex::new(None),
+            card: std::sync::Mutex::new(None),
             last_publish_ns: AtomicU64::new(0),
         };
         p.reset();
@@ -289,7 +231,7 @@ impl UmPage {
     /// (the page held something other than the last publish) and counted.
     pub fn publish_time(&self, now: Instant) {
         let ns = self.clock.as_ref().map_or_else(
-            || now.saturating_duration_since(self.start).as_nanos() as u64, |clock| clock.now_ns());
+            || now.saturating_duration_since(self.start).as_nanos() as u64, |clock| self.card_ns(clock, now));
         let v = time_qword(ns);
         let t = self.time();
         let last = self.stats.publishes.load(Ordering::Relaxed);
@@ -300,6 +242,24 @@ impl UmPage {
             self.stats.time_stores.fetch_add(1, Ordering::Relaxed);
         }
         self.stats.publishes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The card's time at `now`: its last read carried on by the host's clock, at most
+    /// [`CARD_READ_EVERY`] long. Never ahead of the card but for the two clocks' drift in that
+    /// time (parts per million), and never back by it.
+    fn card_ns(&self, clock: &crate::gpuclock::GpuClock, now: Instant) -> u64 {
+        let mut card = self.card.lock().unwrap_or_else(|p| p.into_inner());
+        let carried = card.map(|(ns, at)| (ns + now.saturating_duration_since(at).as_nanos() as u64, at));
+        if let Some((ns, _)) = carried.filter(|(_, at)| now.saturating_duration_since(*at) < CARD_READ_EVERY) {
+            return ns;
+        }
+        let read = clock.now_ns();
+        let ns = match carried {
+            Some((ns, _)) if ns > read && ns - read < CARD_READ_EVERY.as_nanos() as u64 => ns,
+            _ => read,
+        };
+        *card = Some((ns, Instant::now()));
+        ns
     }
 
     /// [`Self::publish_time`] unless the last publish is younger than [`TIME_EVERY`].
@@ -362,6 +322,11 @@ impl UmPage {
         None
     }
 
+    /// The doorbell word and what it holds while no ring is in it.
+    pub fn watched(&self) -> (&AtomicU32, u32) {
+        (self.word(self.layout.doorbell), SENTINEL)
+    }
+
     /// Whether the watchdog's period ran out (and restart it).
     fn watchdog_due(&self, now: Instant) -> bool {
         let mut last = self.last_watchdog.lock().unwrap_or_else(|p| p.into_inner());
@@ -391,7 +356,7 @@ impl UmPage {
         }
         let scans = l(&s.scans);
         format!(
-            "usermode page: BAR0 [{:#x}, {:#x}); {} clock publish(es); {} doorbell word(s) taken, {} ring(s) of the hinted channel ({} rung), ring mean {} us, max {} us; follow-up scans: {} ({} channel(s) a hint did not name); watchdog: {} scan(s), {} channel(s) found pending without a doorbell seen; inconsistencies: {}\n",
+            "usermode page: BAR0 [{:#x}, {:#x}); {} clock publish(es); {} doorbell word(s) taken, {} ring(s) of the hinted channel ({} rung), ring mean {} us, max {} us; {} more channel(s) rung beside them; follow-up scans: {} ({} channel(s) a hint did not name); watchdog: {} scan(s), {} channel(s) found pending without a doorbell seen; inconsistencies: {}\n",
             self.layout.base,
             self.layout.base + PAGE,
             l(&s.publishes),
@@ -400,6 +365,7 @@ impl UmPage {
             l(&s.rung),
             l(&s.scan_us_sum).checked_div(scans).unwrap_or(0),
             l(&s.scan_us_max),
+            l(&s.beside),
             l(&s.follow_ups),
             l(&s.follow_up_rung),
             l(&s.watchdog_scans),
@@ -409,60 +375,91 @@ impl UmPage {
     }
 }
 
-/// The channels a token-less scan rang, from its first note (ctrl.rs `doorbell_pending`:
-/// "doorbell (ioeventfd, no token): N of M recorded channel(s) pending ...").
-pub fn pending_count(note: &str) -> usize {
-    note.split(": ")
-        .nth(1)
-        .and_then(|t| t.split(' ').next())
-        .and_then(|t| t.parse().ok())
-        .unwrap_or(0)
+/// What the reactor asks of the device (main.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Ring the channel this doorbell value names.
+    Ring(u32),
+    /// Ring it once more ([`AGAIN`]).
+    Again(u32),
+    /// Look for lost doorbells where that costs no more than a few reads of RAM.
+    Look,
+    /// Look for lost doorbells of the channels in use (early.rs `ByToken::scan`).
+    Scan,
+    /// Scan every channel and ring those pending.
+    Watchdog,
 }
 
-/// What the reactor runs (main.rs: lock the device, `Device::doorbell_from_page`):
-/// `Some(value)` rings the channel the doorbell value names, `None` scans every channel
-/// and rings those pending. Returns the number of channels it rang.
-pub type Driver = dyn Fn(Option<u32>) -> usize + Send + Sync;
+impl Ask {
+    /// The doorbell value, of a doorbell the guest wrote.
+    pub fn token(self) -> Option<u32> {
+        match self {
+            Ask::Ring(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a doorbell the guest wrote is being served: the thread for page faults does not go
+/// before it (main.rs).
+pub static RINGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns the number of channels rung.
+pub type Driver = dyn Fn(Ask) -> usize + Send + Sync;
 
 /// The reactor's side, every iteration: publish the clock (bounded), take a doorbell and
 /// ring its hint, the follow-up scan when due, and the watchdog's scan. Returns whether a
 /// doorbell was served (work).
-pub fn poll(page: &UmPage, driver: &dyn Fn(Option<u32>) -> usize) -> bool {
-    let now = Instant::now();
-    page.publish_bounded(now);
+pub fn poll(page: &UmPage, driver: &dyn Fn(Ask) -> usize) -> bool {
+    poll_by(page, driver, Instant::now)
+}
+
+/// [`poll`] by the clock `time`.
+fn poll_by(page: &UmPage, driver: &dyn Fn(Ask) -> usize, time: impl Fn() -> Instant) -> bool {
+    let now = time();
     if let Some(v) = page.take_doorbell() {
-        let rung = driver(Some(v)) as u64;
-        let us = now.elapsed().as_micros() as u64;
+        RINGING.store(true, Ordering::Release);
+        let rung = driver(Ask::Ring(v)) as u64;
+        RINGING.store(false, Ordering::Release);
+        let done = time();
+        let us = done.saturating_duration_since(now).as_micros() as u64;
         let s = &page.stats;
         s.scans.fetch_add(1, Ordering::Relaxed);
         s.rung.fetch_add(rung, Ordering::Relaxed);
         s.scan_us_sum.fetch_add(us, Ordering::Relaxed);
         s.scan_us_max.fetch_max(us, Ordering::Relaxed);
         // The writes this hint did not name are found by the follow-up scan.
-        *page.follow_up.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(Instant::now() + FOLLOW_UP);
+        let mut f = page.follow_up.lock().unwrap_or_else(|p| p.into_inner());
+        let away = now.saturating_duration_since(f.1) >= LOOKED_AWAY;
+        let due = now + if away { FOLLOW_UP_SOON } else { FOLLOW_UP };
+        *f = (Some(f.0.map_or(due, |d| d.min(due))), now);
+        *page.again.lock().unwrap_or_else(|p| p.into_inner()) = Some((Some(v), AGAIN, done + AGAIN));
         return true;
     }
+    let again = page.again.lock().unwrap_or_else(|p| p.into_inner()).take_if(|(.., at)| now >= *at);
+    if let Some((v, wait, _)) = again {
+        driver(v.map_or(Ask::Look, Ask::Again));
+        if wait < FOLLOW_UP {
+            *page.again.lock().unwrap_or_else(|p| p.into_inner()) = Some((None, 2 * wait, now + 2 * wait));
+        }
+    }
+    page.publish_bounded(now);
     let follow = {
         let mut f = page.follow_up.lock().unwrap_or_else(|p| p.into_inner());
-        match *f {
-            Some(at) if now >= at => {
-                *f = None;
-                true
-            }
-            _ => false,
-        }
+        f.1 = now;
+        f.0.take_if(|at| now >= *at).is_some()
     };
     if follow {
-        let rung = driver(None) as u64;
+        let rung = driver(Ask::Scan) as u64;
         page.stats.follow_ups.fetch_add(1, Ordering::Relaxed);
         page.stats.follow_up_rung.fetch_add(rung, Ordering::Relaxed);
-        // Restart the watchdog: a scan just ran.
-        *page.last_watchdog.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        // The scan itself is no time looked away: one that made a doorbell wait would call for
+        // the next one at once, and so on.
+        page.follow_up.lock().unwrap_or_else(|p| p.into_inner()).1 = time();
         return rung > 0;
     }
     if page.watchdog_due(now) {
-        let rung = driver(None) as u64;
+        let rung = driver(Ask::Watchdog) as u64;
         page.stats.watchdog_scans.fetch_add(1, Ordering::Relaxed);
         if rung > 0 {
             page.stats.watchdog_rung.fetch_add(rung, Ordering::Relaxed);
@@ -493,46 +490,6 @@ mod tests {
 
     fn layout() -> Layout {
         Layout::of(&crate::fixture::rtx2070().chip.data().registers).unwrap()
-    }
-
-    #[test]
-    fn switch_needs_the_interrupt_page_and_the_boot_model() {
-        assert_eq!(parse(None, false, false), Ok(Mode::Off));
-        assert_eq!(parse(Some("1"), true, true), Ok(Mode::Memory));
-        assert!(parse(Some("1"), false, true).is_err());
-        assert!(parse(Some("1"), true, false).is_err());
-        assert!(parse(Some("fast"), true, true).is_err());
-        assert_eq!(parse(Some("gpu"), false, true), Ok(Mode::Gpu));
-        assert!(parse(Some("gpu"), true, false).is_err());
-    }
-
-    /// The views are exactly the registers the clock's trapped paths answer: the page once,
-    /// and each PTIMER word at the word of the card's page with its half of the time.
-    #[test]
-    fn gpu_views_cover_every_time_register() {
-        let f = crate::fixture::rtx2070();
-        let model = crate::boot::BootModel::new(
-            f.chip,
-            crate::fb::FbLayout::plain(4 << 30),
-            f.identity(4 << 30),
-        );
-        let time = model.time_registers();
-        let views = gpu_views(layout(), time).unwrap();
-        assert!(views.iter().all(|v| v.target == VFIO_PCI_BAR0_REGION_INDEX));
-        for (i, reg) in time.into_iter().enumerate() {
-            let v = views
-                .iter()
-                .find(|v| (v.offset..v.offset + v.size).contains(&reg))
-                .unwrap();
-            assert_eq!(reg - v.offset + v.source, 0x80 + 4 * (i as u64 % 2));
-        }
-        let page = views.iter().find(|v| v.size == PAGE).unwrap();
-        assert_eq!((page.offset, page.source), (0xBB_0000, 0));
-        assert_eq!(views.len(), 3);
-        // A chip with TIME elsewhere in the page would read another register.
-        let mut moved = layout();
-        moved.time_0 += 8;
-        assert!(gpu_views(moved, time).is_err());
     }
 
     /// TU106: the page is 0xBB0000 with TIME at 0x80 and the doorbell at 0x90; the boot
@@ -598,40 +555,74 @@ mod tests {
     fn a_doorbell_rings_its_hint_and_the_follow_up_scan_finds_the_rest() {
         let p = UmPage::create(&intr(), layout(), Instant::now()).unwrap();
         let calls = std::sync::Mutex::new(Vec::new());
-        let driver = |v: Option<u32>| {
+        let driver = |v: Ask| {
             calls.lock().unwrap().push(v);
             2usize
         };
-        assert!(!poll(&p, &driver));
+        // A clock of its own: on a busy host more than FOLLOW_UP passes between two lines.
+        let now = std::cell::Cell::new(Instant::now());
+        let later = |d: Duration| now.set(now.get() + d);
+        let look = || poll_by(&p, &driver, || now.get());
+        assert!(!look());
         p.write(0xBB_0090, &5u32.to_le_bytes());
         p.write(0xBB_0090, &7u32.to_le_bytes());
-        assert!(poll(&p, &driver));
-        assert_eq!(calls.lock().unwrap().as_slice(), &[Some(7)]);
+        assert!(look());
+        assert_eq!(calls.lock().unwrap().as_slice(), &[Ask::Ring(7)]);
         assert_eq!(p.read32(0xBB_0090), SENTINEL);
+        let due = p.follow_up.lock().unwrap().0;
         // The same value again is seen: the take left the sentinel.
         p.write(0xBB_0090, &7u32.to_le_bytes());
-        assert!(poll(&p, &driver));
+        assert!(look());
         assert_eq!(calls.lock().unwrap().len(), 2);
         assert_eq!(p.stats.doorbells.load(Ordering::Relaxed), 2);
         assert_eq!(p.stats.rung.load(Ordering::Relaxed), 4);
-        // The follow-up scan: not before FOLLOW_UP, once after it.
-        poll(&p, &driver);
-        assert_eq!(calls.lock().unwrap().len(), 2);
-        std::thread::sleep(FOLLOW_UP + Duration::from_micros(50));
-        assert!(poll(&p, &driver));
-        assert_eq!(calls.lock().unwrap().as_slice(), &[Some(7), Some(7), None]);
+        // The follow-up scan: FOLLOW_UP after the first doorbell, however many follow; soon
+        // after one that waited while the reactor looked away.
+        assert_eq!(p.follow_up.lock().unwrap().0, due);
+        later(LOOKED_AWAY);
+        p.write(0xBB_0090, &7u32.to_le_bytes());
+        assert!(look());
+        assert!(p.follow_up.lock().unwrap().0 < due);
+        calls.lock().unwrap().pop();
+        later(FOLLOW_UP);
+        assert!(look());
+        assert_eq!(calls.lock().unwrap().as_slice(), &[Ask::Ring(7), Ask::Ring(7), Ask::Again(7), Ask::Scan]);
         assert_eq!(p.stats.follow_up_rung.load(Ordering::Relaxed), 2);
-        poll(&p, &driver);
-        assert_eq!(calls.lock().unwrap().len(), 3);
+        look();
+        assert_eq!(calls.lock().unwrap().len(), 4);
+        // The last doorbell is rung once more AGAIN later, only once.
+        p.write(0xBB_0090, &9u32.to_le_bytes());
+        assert!(look());
+        later(AGAIN);
+        look();
+        look();
+        assert_eq!(calls.lock().unwrap()[4..], [Ask::Ring(9), Ask::Again(9)]);
         // The watchdog: a scan after its period with nothing taken; a channel it finds
         // pending is a doorbell nobody saw.
-        *p.last_watchdog.lock().unwrap() = Instant::now() - WATCHDOG;
-        assert!(poll(&p, &driver));
-        assert_eq!(calls.lock().unwrap().last(), Some(&None));
+        *p.last_watchdog.lock().unwrap() = now.get() - WATCHDOG;
+        assert!(look());
+        assert_eq!(calls.lock().unwrap().last(), Some(&Ask::Watchdog));
         assert_eq!(p.stats.watchdog_rung.load(Ordering::Relaxed), 2);
         assert!(p
             .summary()
             .contains("1 doorbell(s) found only by the watchdog"));
+        // After the second ring it looks for others, after twice the wait each time.
+        p.write(0xBB_0090, &9u32.to_le_bytes());
+        assert!(look());
+        later(AGAIN);
+        look();
+        let looks = || calls.lock().unwrap().iter().filter(|c| **c == Ask::Look).count();
+        let before = looks();
+        for n in 1..=10 {
+            later(AGAIN);
+            look();
+            assert_eq!(looks() - before, usize::from(n >= 2) + usize::from(n >= 6), "after {n} us");
+        }
+        for _ in 0..20 {
+            later(FOLLOW_UP);
+            look();
+        }
+        assert_eq!(looks() - before, 10, "2 us to 1024 us");
     }
 
     /// The clock's bound: a publish younger than TIME_EVERY is skipped, an older one not.
@@ -653,9 +644,19 @@ mod tests {
         assert!(p.publish_bounded(now));
         value.store(0x20, Ordering::Relaxed); // native timer wraps/resets, interval does not
         assert!(!p.publish_bounded(now + TIME_EVERY / 2));
+        // Carried on by the host's clock until the card is read again, then the card's word.
         assert!(p.publish_bounded(now + TIME_EVERY));
+        assert!(p.time().load(Ordering::Acquire) >= time_qword(1_791_558_986_000_000_000));
+        assert!(p.publish_bounded(now + CARD_READ_EVERY * 2));
         assert_eq!(p.time().load(Ordering::Acquire), 0x20);
-        assert_eq!(p.read32(layout().time_0), 0x20);
+        // A card behind the carried time by less than a read's period holds the clock.
+        let held = Instant::now() + CARD_READ_EVERY * 4;
+        value.store(1_791_558_986_000_000_000, Ordering::Relaxed);
+        p.publish_time(held);
+        *p.card.lock().unwrap() = Some((1_791_558_986_000_900_000, held));
+        value.store(1_791_558_986_001_800_000, Ordering::Relaxed);
+        p.publish_time(held + CARD_READ_EVERY);
+        assert_eq!(p.time().load(Ordering::Acquire), time_qword(1_791_558_986_001_900_000));
     }
 
 }

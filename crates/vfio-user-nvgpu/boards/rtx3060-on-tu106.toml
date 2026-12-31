@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
-# Costume ladder rung 2 (docs/caraxes/costume-ladder.md): an RTX 3060 (GA106, Ampere)
+# Costume ladder rung 2 (llm/design/vfio/costume-ladder.md): an RTX 3060 (GA106, Ampere)
 # over the TU106 of the house. Costume: the chip (chips/ga106: PMC_BOOT_0/42, the Ampere
 # class database and channel classes), the PCI device id 10de:2503 ("NVIDIA GeForce RTX
 # 3060", g_nv_name_released.h:641 of 610.57.04) and the personality. Truth: the RTX 2070
@@ -11,8 +11,8 @@
 name = "RTX 3060"
 chip = "ga106"
 host_chip = "tu106"
-config = "caraxes/reference/rtx2070/config-space.txt"
-rom = "caraxes/reference/rtx2070/rom.bin"
+config = "vfio/reference/rtx2070/config-space.txt"
+rom = "vfio/reference/rtx2070/rom.bin"
 vbios_version = "90.06.3D.00.76"
 
 bars = [

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
-# The card's answers, first match wins: (1) caraxes/reference/rtx2070/kmd-controls-2026-09-26.tsv (host RM 615.71.09,
+# The card's answers, first match wins: (1) vfio/reference/rtx2070/kmd-controls-2026-09-26.tsv (host RM 615.71.09,
 # the Windows KMD's adapter-start block replayed on the RTX 2070 by an unprivileged client); (2) the host RM's answers the
-# device passed on in the headless host-RM run Y25 of the Windows loop (CARAXES_RECORD_HOST); (3) the native control traces
-# of 610.57.04 (caraxes/tools/recorded-controls.py). A buffer written <len>:<hex> is <hex> followed by zeros up to <len>.
+# device passed on in the headless host-RM run Y25 of the Windows loop (LVFIO_RECORD_HOST); (3) the native control traces
+# of 610.57.04 (vfio/tools/recorded-controls.py). A buffer written <len>:<hex> is <hex> followed by zeros up to <len>.
 # cmd	status	request	answer	source
 0x20800aaf	0x56	3:	3:	NV2080_CTRL_CMD_INTERNAL_GET_ENABLED_SEC2_CLASSES (host RM 615.71.09, RTX 2070)
 0x800292	0x0	804:	804:600000000001000001010000020000008000000005000000780000007e0000007900000076000000810000003e00000071000000000000004100000001000000802000000f0000006f900000cc900000de83000090000000ccb10000ccb200000e9000002000000092000000ce900000b10000008200000083000000c20000003f0000000400000081200000822000008f200000f1300000db0000002c40000010900000bca00000bda0000050000000cd900000e0000000fe000000d0900000da000000ceb00000cdb0000074c5000065c30000679000002d900000f19000004c84000072900000e7900000e6900000749000009690000076c000006ca0000080a0000040a100008f00000069c30000600000004000000070000000730000007d00000080500000a05000003b5000003c50000081a0000084a0000071c3000072c30000b0c40000b7c4000070c5000073c500007ac500007bc500007dc500007ec50000de00000097c500006fc40000c0c50000b5c5000061c400006fc3000061c3	NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 (host RM 615.71.09, RTX 2070)

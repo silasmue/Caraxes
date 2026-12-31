@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 /*
- * kmsflip: a libdrm-free KMS pacing probe for the Caraxes display (docs/caraxes/display-cd.md).
+ * kmsflip: a libdrm-free KMS pacing probe for the Leandro VFIO display (llm/design/vfio/display-cd.md).
  * Sets a mode on the first connected connector with two dumb buffers (legacy SETCRTC), then
  * issues page flips with events back to back and reports the spacing of the completions:
  * mean rate, min/max interval and the jitter against the mode's period. With a vblank-paced

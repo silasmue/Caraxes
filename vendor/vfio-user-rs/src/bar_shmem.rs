@@ -1,4 +1,4 @@
-// Copyright © 2026 Caraxes contributors
+// Copyright © 2026 Leandro VFIO contributors
 // SPDX-License-Identifier: Apache-2.0
 
 //! `VFIO_USER_REGION_READ` and `VFIO_USER_REGION_WRITE` of 1, 2, 4 or 8 bytes through

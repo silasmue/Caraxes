@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Host memory the device process holds for its VM (E5b part 1,
-//! docs/caraxes/memory-model.md): the fixed-address VRAM reservation (decision D11,
-//! docs/caraxes/host-facts.md §3) and guest RAM registered as OS descriptors in 1 GiB
-//! chunks, whose IOVAs form the guest DMA table (D13, docs/caraxes/sysmem-iova.md §4).
+//! llm/design/vfio/memory-model.md): the fixed-address VRAM reservation (decision D11,
+//! llm/design/vfio/host-facts.md §3) and guest RAM registered as OS descriptors in 1 GiB
+//! chunks, whose IOVAs form the guest DMA table (D13, llm/design/vfio/sysmem-iova.md §4).
 //!
 //! Its own host RM client, next to the forwarding client of `hostrm.rs`, in the same
 //! process (D10: one device process per VM, which the host's `nvidia-smi` shows as the
@@ -35,7 +35,7 @@ use crate::ver::common as v;
 const NV_ESC_RM_GET_EVENT_DATA: u32 = 0x52;
 
 /// A CPU window onto part of the VRAM reservation, mapped through the host's BAR1
-/// (E5b part 2, docs/caraxes/execution.md): `RM_MAP_MEMORY` of the reservation on a
+/// (E5b part 2, llm/design/vfio/execution.md): `RM_MAP_MEMORY` of the reservation on a
 /// fresh `/dev/nvidia0` fd registered to the client, then `mmap` of that fd
 /// (host-exec.rs `map_window`; nvrm-client `map_doorbell`). Write-combined: a write is
 /// only in VRAM once a read of the window came back, which [`Window::write`] does.
@@ -55,19 +55,20 @@ pub struct Window {
     pub len: usize,
 }
 
-/// One page of the device's own memory under an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`
+/// Pages of the device's own memory under an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`
 /// ([`HostMemory::device_page_object`]): the error notifier of a host mirror channel whose
 /// guest notifier the host cannot reach (one in guest VRAM). Without it the host RM's RC
 /// of that channel fails to write any notifier ("krcErrorWriteNotifier ... Requested
 /// object not found", 2026-09-28) and the guest learns of the RC only by a fence timeout.
-/// The device reads the page (boot.rs `scan_channel_errors`). Unmapped on drop; the RM
-/// pins the page by its page array, so a drop after a failed descriptor free is safe.
+/// The device reads the page (boot.rs `scan_channel_errors`). Also the buffer of the page
+/// reader (pageread.rs), [`HostMemory::device_pages_object`]. Unmapped on drop; the RM pins
+/// the pages by their page array, so a drop after a failed descriptor free is safe.
 pub struct DevicePage {
     ptr: *mut u8,
+    len: usize,
 }
 
-// SAFETY: the page is this value's own anonymous mapping; the device only reads it
-// (volatile), the GPU writes it through the host RM.
+// SAFETY: the pages are this value's own anonymous mapping, shared with the GPU only.
 unsafe impl Send for DevicePage {}
 unsafe impl Sync for DevicePage {}
 
@@ -76,17 +77,51 @@ impl DevicePage {
 
     /// The first `out.len()` bytes of the page.
     pub fn read(&self, out: &mut [u8]) {
-        for (i, b) in out.iter_mut().take(Self::LEN).enumerate() {
-            // SAFETY: `i < LEN`, inside the live mapping.
+        for (i, b) in out.iter_mut().take(self.len).enumerate() {
+            // SAFETY: `i < len`, inside the live mapping.
             *b = unsafe { std::ptr::read_volatile(self.ptr.add(i)) };
         }
+    }
+
+    fn at(&self, off: u64, len: usize) -> *mut u8 {
+        let end = usize::try_from(off).ok().and_then(|o| o.checked_add(len));
+        assert!(end.is_some_and(|e| e <= self.len), "{off:#x} (+{len:#x}) outside {:#x} bytes", self.len);
+        // SAFETY: inside the live mapping, checked above.
+        unsafe { self.ptr.add(off as usize) }
+    }
+
+    /// The aligned dword at `off`, which the GPU may write at any time.
+    pub fn read_u32(&self, off: u64) -> u32 {
+        assert_eq!(off % 4, 0);
+        // SAFETY: `at` checked the range; aligned.
+        unsafe { std::ptr::read_volatile(self.at(off, 4).cast()) }
+    }
+
+    /// Store the aligned dword at `off`, which the GPU may read at any time.
+    pub fn write_u32(&self, off: u64, value: u32) {
+        assert_eq!(off % 4, 0);
+        // SAFETY: `at` checked the range; aligned.
+        unsafe { std::ptr::write_volatile(self.at(off, 4).cast(), value) }
+    }
+
+    /// Store `data` at `off`. The GPU must not read there meanwhile.
+    pub fn write(&self, off: u64, data: &[u8]) {
+        // SAFETY: `at` checked the range; `data` is another allocation.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.at(off, data.len()), data.len()) }
+    }
+
+    /// The bytes `[off, off + len)`. Nothing writes there while the borrow lives: the caller
+    /// saw the GPU's last write to them complete and starts none.
+    pub fn bytes(&self, off: u64, len: usize) -> &[u8] {
+        // SAFETY: `at` checked the range; not written per the caller's contract.
+        unsafe { std::slice::from_raw_parts(self.at(off, len), len) }
     }
 }
 
 impl Drop for DevicePage {
     fn drop(&mut self) {
-        // SAFETY: the mapping made in `device_page_object`, unmapped once.
-        unsafe { libc::munmap(self.ptr.cast(), Self::LEN) };
+        // SAFETY: the mapping made in `device_pages_object`, unmapped once.
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
     }
 }
 
@@ -97,6 +132,10 @@ pub struct HostUserd {
     handle: u32,
     gpu_addr: u64,
     window: Window,
+    /// The card has the stores to this page before the doorbell behind them (devce.rs
+    /// `in_order`), so a submission reads nothing back: each read is a bus round trip of
+    /// 1.6 us, and the three words and the flush took four.
+    in_order: bool,
 }
 
 impl HostUserd {
@@ -113,6 +152,7 @@ impl HostUserd {
                 offset: 0,
                 len: 4096,
             },
+            in_order: true,
         }
     }
 
@@ -136,6 +176,31 @@ impl HostUserd {
 
     pub fn flush(&self) {
         self.window.flush();
+    }
+
+    /// The CPU's words for the submission whose doorbell follows, GPPut last and behind a
+    /// fence of its own.
+    pub fn submit(&self, cpu: &crate::userd::CpuState) {
+        if !self.in_order {
+            cpu.publish(|off, value| self.write_u32(off, value));
+            return self.flush();
+        }
+        cpu.publish(|off, value| {
+            if off == crate::userd::GP_PUT {
+                store_fence();
+            }
+            self.window.post(off, &value.to_le_bytes());
+        });
+        store_fence();
+    }
+}
+
+/// The stores so far leave the CPU's write-combining buffers before the next ones.
+fn store_fence() {
+    // SAFETY: SSE is part of x86-64, and sfence has no operands.
+    #[allow(unused_unsafe)]
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
     }
 }
 
@@ -183,7 +248,7 @@ impl Window {
             let mut i = 0;
             // Bulk reads (whole table pages, the shadow walk): streaming 16-byte loads
             // (`movntdqa`) fetch full lines from the write-combined BAR1 mapping instead of
-            // one bus round trip per qword (docs/caraxes/mapping.md §1).
+            // one bus round trip per qword (llm/design/vfio/mapping.md §1).
             if buf.len() >= 64 && (at % 16) == 0 && std::is_x86_feature_detected!("sse4.1") {
                 i = stream_read(self.ptr.add(at), buf);
             }
@@ -204,19 +269,19 @@ impl Window {
         }
     }
 
-    /// Store `data`. The BAR1 mapping is write-combined, so the store only reaches VRAM
-    /// when the WC buffer drains; [`Window::flush`] forces that before the GPU is told to
-    /// read (the host doorbell, a TLB invalidate). A per-write read-back keeps the common
-    /// read-after-write of the software executor coherent.
-    pub fn write(&self, off: u64, data: &[u8]) {
-        assert!(
-            self.covers(off, data.len()),
-            "BAR1 write at reservation offset {off:#x} (+{:#x}) is outside window {:#x} (+{:#x})",
-            data.len(),
-            self.offset,
-            self.len
-        );
-        let at = (off - self.offset) as usize;
+    /// The dwords at `offs`: loads right behind each other, of which the CPU has several under
+    /// way at a time.
+    pub fn read_dwords(&self, offs: &[u64], out: &mut [u32]) {
+        assert!(offs.iter().all(|&o| o % 4 == 0 && self.covers(o, 4)));
+        for (o, d) in offs.iter().zip(out) {
+            // SAFETY: bounds and alignment checked above; volatile as in read.
+            *d = unsafe { std::ptr::read_volatile(self.ptr.add((o - self.offset) as usize) as *const u32) };
+        }
+    }
+
+    /// The stores of [`Self::write`] at `at` bytes into the window, without its read-back.
+    fn store(&self, at: usize, data: &[u8]) {
+        assert!(at <= self.len && data.len() <= self.len - at);
         // SAFETY: as in read; dword stores where aligned keep register-sized writes
         // (USERD GPPut, page-table entries) atomic on the bus.
         unsafe {
@@ -231,6 +296,66 @@ impl Window {
                     i += 1;
                 }
             }
+        }
+    }
+
+    /// [`Self::write`] of the bytes of `data` that `mask` marks, with one read-back behind the
+    /// last of them: the read is a bus round trip of about a microsecond, and a page-table
+    /// update has hundreds of runs. The fence drains the write-combining buffers of every
+    /// line stored to, the read then follows them on the bus.
+    pub fn write_masked(&self, off: u64, data: &[u8], mask: &[bool]) {
+        assert!(
+            self.covers(off, data.len()) && mask.len() == data.len(),
+            "BAR1 write at reservation offset {off:#x} (+{:#x}, mask {:#x}) is outside window {:#x} (+{:#x})",
+            data.len(),
+            mask.len(),
+            self.offset,
+            self.len
+        );
+        let at = (off - self.offset) as usize;
+        let mut last = None;
+        for (a, b) in crate::fb::marked_runs(mask) {
+            self.store(at + a, &data[a..b]);
+            last = Some(at + b - 1);
+        }
+        if let Some(last) = last {
+            // SAFETY: SSE is part of x86-64; `last` lies in the window, as in read.
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+                std::ptr::read_volatile(self.ptr.add(last));
+            }
+        }
+    }
+
+    /// Store `data` at reservation offset `off`, without a read-back: [`Self::flush`] brings
+    /// the stores since the last one to the card.
+    pub fn post(&self, off: u64, data: &[u8]) {
+        assert!(
+            self.covers(off, data.len()),
+            "BAR1 write at reservation offset {off:#x} (+{:#x}) is outside window {:#x} (+{:#x})",
+            data.len(),
+            self.offset,
+            self.len
+        );
+        self.store((off - self.offset) as usize, data);
+    }
+
+    /// Store `data`. The BAR1 mapping is write-combined, so the store only reaches VRAM
+    /// when the WC buffer drains; [`Window::flush`] forces that before the GPU is told to
+    /// read (the host doorbell, a TLB invalidate). A per-write read-back keeps the common
+    /// read-after-write of the software executor coherent.
+    pub fn write(&self, off: u64, data: &[u8]) {
+        assert!(
+            self.covers(off, data.len()),
+            "BAR1 write at reservation offset {off:#x} (+{:#x}) is outside window {:#x} (+{:#x})",
+            data.len(),
+            self.offset,
+            self.len
+        );
+        let at = (off - self.offset) as usize;
+        self.store(at, data);
+        // SAFETY: as in read.
+        unsafe {
             if !data.is_empty() {
                 std::ptr::read_volatile(self.ptr.add(at + data.len() - 1));
             }
@@ -337,6 +462,40 @@ mod window_bounds_tests {
         })
     }
 
+    /// The marked bytes and nothing else, at every alignment, up to the window's last byte.
+    #[test]
+    fn a_masked_store_writes_the_marked_bytes_only() {
+        let mut mem = vec![0u8; 256];
+        let w = std::mem::ManuallyDrop::new(Window {
+            _fd: Box::new(()),
+            unmap: None,
+            ptr: mem.as_mut_ptr(),
+            offset: 0x1000,
+            len: mem.len(),
+        });
+        let data: Vec<u8> = (0..=255).map(|i: u8| i ^ 0x5A).collect();
+        for (at, n, every) in [(0usize, 256usize, 1usize), (0, 256, 3), (5, 251, 2), (17, 100, 7), (255, 1, 1), (8, 0, 1)] {
+            w.write(0x1000, &[0xEE; 256]);
+            let mask: Vec<bool> = (0..n).map(|i| i % 8 < 4 || i % every == 0).collect();
+            w.write_masked(0x1000 + at as u64, &data[..n], &mask);
+            let mut got = [0u8; 256];
+            w.read(0x1000, &mut got);
+            for (i, g) in got.iter().enumerate() {
+                let marked = i >= at && i < at + n && mask[i - at];
+                assert_eq!(*g, if marked { data[i - at] } else { 0xEE }, "byte {i} of {at}+{n}");
+            }
+        }
+        w.write(0x1000, &[0xEE; 256]);
+        w.write_masked(0x1000, &data, &[false; 256]);
+        assert!(mem.iter().all(|b| *b == 0xEE));
+    }
+
+    #[test]
+    #[should_panic(expected = "is outside window")]
+    fn a_masked_store_outside_the_window_is_refused() {
+        window().write_masked(0x1008, &[0; 16], &[false; 16]);
+    }
+
     #[test]
     fn covers_rejects_ranges_that_wrap_or_leave_the_mapping() {
         let w = window();
@@ -436,28 +595,41 @@ pub struct ReservationMapper {
     device: u32,
     subdevice: u32,
     handle: u32,
-    /// The host BAR1 floor (hostfloor.rs `HostGuard::bar1_from_env`): every window is
+    /// The host BAR1 floor (hostfloor.rs `HostGuard::bar1`): every window is
     /// admitted against the host's free BAR1 first.
     bar1: crate::hostfloor::HostGuard,
+    /// Bytes mapped now, and the most so far: a window that replaces another one is no growth
+    /// and passes the floor.
+    held: std::cell::Cell<(u64, u64)>,
 }
 
 impl ReservationMapper {
     /// A BAR1 window of `len` bytes at reservation offset `offset`, admitted by the host
     /// BAR1 floor first (`NV_ERR_NO_MEMORY` when refused, no RM call).
     pub fn map(&self, offset: u64, len: usize) -> Result<Window, Status> {
-        self.bar1
-            .admit("BAR1 window", len as u64, Instant::now(), || self.bar1_free())?;
+        let (held, most) = self.held.get();
+        let grows = held + len as u64 > most;
+        if grows {
+            self.bar1
+                .admit("BAR1 window", len as u64, Instant::now(), || self.bar1_free())?;
+        }
         let r = map_window(&self.ctl, &self.gpu, self.root, self.device, self.handle, offset, len);
         if let Err(st) = r {
             self.bar1.note_status("BAR1 window", st, Instant::now());
-            self.bar1.credit(len as u64);
+            if grows {
+                self.bar1.credit(len as u64);
+            }
+        } else {
+            let held = held + len as u64;
+            self.held.set((held, most.max(held)));
         }
         r
     }
 
     /// A window of `len` bytes was unmapped: its BAR1 is free again.
     pub fn released(&self, len: usize) {
-        self.bar1.credit(len as u64);
+        let (held, most) = self.held.get();
+        self.held.set((held.saturating_sub(len as u64), most));
     }
 
     /// The host BAR1 guard's counters.
@@ -485,7 +657,7 @@ impl ReservationMapper {
     }
 }
 
-/// P21 (docs/caraxes/bar1-passthrough.md): a dma-buf of one piece of the reservation,
+/// P21 (llm/design/vfio/bar1-passthrough.md): a dma-buf of one piece of the reservation,
 /// exported with mmap allowed, which the device hands to the VMM as the mmap descriptor
 /// of the guest's BAR1 region. Why a dma-buf and not the `RM_MAP_MEMORY` fd of
 /// [`Window`]: its mmap accepts a non-zero page offset (nv-dmabuf.c `nv_dma_buf_mmap`),
@@ -509,7 +681,7 @@ impl Bar1Export {
     }
 
     /// The device's own CPU mapping of the exported range, as a window at reservation
-    /// offset `fb - reservation_base` (docs/caraxes/bar1-pool.md §12). `nv_dma_buf_mmap`
+    /// offset `fb - reservation_base` (llm/design/vfio/bar1-pool.md §12). `nv_dma_buf_mmap`
     /// maps the host BAR1 range the dma-buf already holds (`nv_dma_buf_get_phys_addresses`
     /// is refcounted), so this costs no host BAR1 beyond the export, and no RM call per
     /// access: the BAR1 pool's copies and merges then never map or evict one of the FB
@@ -627,27 +799,32 @@ pub enum Armed {
 }
 
 impl OsEvent {
-    /// Drain the records queued on the event fd (`NV_ESC_RM_GET_EVENT_DATA`); returns
-    /// `(hObject, notifyIndex, info32, info16)` per record.
+    /// [`drain_events`] of its file.
     pub fn drain(&self) -> Vec<(u32, u32, u32, u16)> {
-        let mut out = Vec::new();
-        for _ in 0..64 {
-            let mut ev = sys::NvUnixEvent::default();
-            let mut p = sys::NVOS41_PARAMETERS::default();
-            p.pEvent = &mut ev as *mut _ as usize as sys::NvP64;
-            // SAFETY: NVOS41 with a pointer to one NvUnixEvent record.
-            if unsafe { self.ctl.ioctl_raw(NV_ESC_RM_GET_EVENT_DATA, &mut p) }.is_err()
-                || p.status as u32 != sys::NV_OK
-            {
-                break;
-            }
-            out.push((ev.hObject, ev.NotifyIndex, ev.info32, ev.info16));
-            if p.MoreEvents == 0 {
-                break;
-            }
-        }
-        out
+        drain_events(&self.ctl)
     }
+}
+
+/// Drain the records queued on an event fd (`NV_ESC_RM_GET_EVENT_DATA`); returns
+/// `(hObject, notifyIndex, info32, info16)` per record, `hObject` being the event.
+pub fn drain_events(ctl: &NvDevice) -> Vec<(u32, u32, u32, u16)> {
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        let mut ev = sys::NvUnixEvent::default();
+        let mut p = sys::NVOS41_PARAMETERS::default();
+        p.pEvent = &mut ev as *mut _ as usize as sys::NvP64;
+        // SAFETY: NVOS41 with a pointer to one NvUnixEvent record.
+        if unsafe { ctl.ioctl_raw(NV_ESC_RM_GET_EVENT_DATA, &mut p) }.is_err()
+            || p.status as u32 != sys::NV_OK
+        {
+            break;
+        }
+        out.push((ev.hObject, ev.NotifyIndex, ev.info32, ev.info16));
+        if p.MoreEvents == 0 {
+            break;
+        }
+    }
+    out
 }
 
 /// The status of an RM call made after the teardown (`NV_ERR_INVALID_STATE`): answered
@@ -669,37 +846,6 @@ pub const RAM_FLOOR: u64 = 4 * GIB;
 pub const CHUNK: u64 = GIB;
 /// Where each chunk's IOVA is read besides offset 0 and the last page.
 const SAMPLE_STEP: u64 = 128 * MIB;
-/// The P20 pattern record's two magic words (caraxes/tools/p20-patprobe.c).
-const P20_MAGIC: (u32, u32) = (0xCA7A_5E5A, 0x50A7_7E2D);
-/// Sampling of [`HostMemory::scan_reservation`]: one 2 MiB BAR1 window every 16 MiB, of
-/// which the first 64 KiB are read.
-const SCAN_STEP: u64 = 16 * MIB;
-const SCAN_READ: usize = 64 * 1024;
-
-/// Count, in `buf`, the 16-byte-aligned P20 pattern records and the non-zero dwords.
-pub fn count_pattern(buf: &[u8]) -> (u64, u64) {
-    let (mut records, mut nonzero) = (0u64, 0u64);
-    for (i, w) in buf.chunks_exact(4).enumerate() {
-        let d = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-        if d != 0 {
-            nonzero += 1;
-        }
-        if i % 4 == 0 && d == P20_MAGIC.0 && buf.len() >= i * 4 + 8 {
-            let e = u32::from_le_bytes(buf[i * 4 + 4..i * 4 + 8].try_into().unwrap());
-            if e == P20_MAGIC.1 {
-                records += 1;
-            }
-        }
-    }
-    (records, nonzero)
-}
-
-/// `=0`: an uncompressed slot is not cleared by the device ([`HostMemory::clear_slice`]).
-pub const SLOT_CLEAR_ENV: &str = "CARAXES_SLOT_CLEAR";
-
-fn slot_clear(set: Option<&str>) -> bool {
-    set != Some("0")
-}
 
 /// The host driver's options, readable by everyone.
 const HOST_PARAMS: &str = "/proc/driver/nvidia/params";
@@ -733,7 +879,7 @@ fn host_scrubs(text: &str) -> Result<Option<String>, String> {
     }))
 }
 
-/// The BAR1 windows of the slice clear (`HostMemory::clear_slice`, D16b invariant (d)):
+/// The BAR1 windows of the slice clear (`HostMemory::clear_slice`):
 /// `[0, size)` in back-to-back pieces of at most `step` bytes, every byte once.
 fn clear_windows(size: u64, step: u64) -> impl Iterator<Item = (u64, usize)> {
     let step = step.max(HUGE);
@@ -765,12 +911,6 @@ fn clear_pieces(
 #[cfg(test)]
 mod clear_tests {
     use super::*;
-
-    #[test]
-    fn the_slot_is_cleared_unless_switched_off() {
-        assert!(slot_clear(None) && slot_clear(Some("1")) && slot_clear(Some("")));
-        assert!(!slot_clear(Some("0")));
-    }
 
     /// The host's options as `/proc/driver/nvidia/params` prints them.
     #[test]
@@ -851,6 +991,30 @@ pub fn slot_range(
     }
 }
 
+/// How far the small BAR1 maps of a running VM (USERD pages, page tables) may go below the
+/// floor. What a VM is refused at its start is its windows; these come later.
+const BAR1_RESERVE: u64 = 16 * MIB;
+
+/// The step of [`places`]: fine enough that VMs of different sizes stack without gaps.
+const PLACE_STEP: u64 = 256 * MIB;
+
+/// Where a reservation of `s` bytes may go: slot `slot` alone, or without one every place
+/// from the top of the heap region down. The host RM refuses a place that is taken, so
+/// devices started at the same time need no other arbiter.
+fn places(
+    heap_base: u64,
+    region_end: u64,
+    s: u64,
+    slot: Option<u32>,
+) -> Result<Vec<u64>, String> {
+    let (top, _) = slot_range(heap_base, region_end, s, slot.unwrap_or(0))?;
+    if slot.is_some() {
+        return Ok(vec![top]);
+    }
+    let step = PLACE_STEP.min(s);
+    Ok((0..=(top - heap_base) / step).map(|n| top - n * step).collect())
+}
+
 /// The fixed-address VRAM range held for the VM.
 #[derive(Clone, Debug)]
 pub struct Reservation {
@@ -865,9 +1029,12 @@ pub struct Reservation {
     pub heap_free: u64,
     pub smi_free: u64,
     pub alloc_ms: u128,
-    /// What the host granted when the reservation was allocated compressed
-    /// (`CARAXES_COMPRESSION=slice`, compslice.rs); `None`: uncompressed (D16).
+    /// The host's rules for compressed pages, applied to this reservation
+    /// (`LVFIO_COMPRESSION=slice`, compslice.rs); `None`: no compression (D16).
     pub compression: Option<crate::compslice::Grant>,
+    /// The small compressed object those rules were read from. While it lives, the host
+    /// counts a ZBC surface and keeps the VM's clear colours.
+    pub compressed_mark: Option<u32>,
 }
 
 impl Reservation {
@@ -906,6 +1073,12 @@ fn retire_ram_descriptors<E>(
     Ok(log)
 }
 
+/// `{powerState, writeMode, bypassMode, rcmState}` (ctrl2080fb.h:826) of an L2 that is on and
+/// writes through.
+fn l2_info_writes_through(p: &[u8; 16]) -> bool {
+    p[..8].iter().all(|&b| b == 0)
+}
+
 /// Write the card's L2 back, then invalidate it, each with its own status. One invalidate would
 /// do both, but the host RM then returns the invalidate's status alone and hides a write-back
 /// that timed out (kern_mem_sys_gm200.c:92-112).
@@ -920,7 +1093,17 @@ fn write_back_and_invalidate(flush: impl Fn(crate::hostabi::L2Flush) -> Status) 
 /// Evict the card's L2 (`evict`) before a descriptor is freed, tried twice; `evicts` counts the
 /// calls and the failed ones. An error means the lines may still be there: the descriptor
 /// must then stay, and with it the IOVAs and the pins those lines would be written to.
-fn evict_before_free(evicts: &mut (u64, u64), mut evict: impl FnMut() -> Status) -> Result<()> {
+fn evict_before_free(evicts: &mut (u64, u64), evict: impl FnMut() -> Status) -> Result<()> {
+    evict_twice(evicts, evict).map_err(|st| anyhow::anyhow!("L2 evict before the free: status {st:#x}, twice; the descriptor stays"))
+}
+
+/// The same before guest pages get a new address on the card: with the old lines left, they
+/// must keep the one they have.
+fn evict_before_reuse(evicts: &mut (u64, u64), evict: impl FnMut() -> Status) -> Result<()> {
+    evict_twice(evicts, evict).map_err(|st| anyhow::anyhow!("L2 evict before the gather: status {st:#x}, twice"))
+}
+
+fn evict_twice(evicts: &mut (u64, u64), mut evict: impl FnMut() -> Status) -> std::result::Result<(), Status> {
     let mut last = sys::NV_OK;
     for _ in 0..2 {
         last = evict();
@@ -930,7 +1113,7 @@ fn evict_before_free(evicts: &mut (u64, u64), mut evict: impl FnMut() -> Status)
         }
         evicts.1 += 1;
     }
-    bail!("L2 evict before the free: status {last:#x}, twice; the descriptor stays")
+    Err(last)
 }
 
 #[cfg(test)]
@@ -981,7 +1164,18 @@ mod ram_retirement_tests {
         assert_eq!(ds.iter().map(|d| d.handle).collect::<Vec<_>>(), vec![2, 3]);
     }
 
-    /// CARAXES_SYSMEM_GPU_CACHE: a refused evict is tried once more, and a second refusal
+    /// Only an L2 that is on and writes through may hold guest RAM.
+    #[test]
+    fn only_a_write_through_l2_keeps_guest_ram() {
+        let info = |power: u8, write: u8| {
+            let mut p = [0u8; 16];
+            (p[0], p[4], p[8]) = (power, write, 1);
+            l2_info_writes_through(&p)
+        };
+        assert_eq!([info(0, 0), info(0, 1), info(1, 0)], [true, false, false]);
+    }
+
+    /// LVFIO_SYSMEM_GPU_CACHE: a refused evict is tried once more, and a second refusal
     /// keeps the descriptor, so a dirty line still has its guest page behind it.
     #[test]
     fn a_failed_l2_evict_keeps_the_descriptor() {
@@ -1029,7 +1223,7 @@ mod ram_retirement_tests {
 
 /// A hole filler: `len` bytes of VA at `va` backed by one 2 MiB memfd page mapped over
 /// and over, registered as a descriptor so the IOVA allocator places the next chunk
-/// below it (docs/caraxes/mapping.md §5).
+/// below it (llm/design/vfio/mapping.md §5).
 pub struct Filler {
     pub handle: u32,
     pub gpa: u64,
@@ -1048,7 +1242,7 @@ impl Filler {
         const PIECE: usize = 2 << 20;
         let len = len as usize;
         // SAFETY: memfd_create with a static name; the fd is owned by the File below.
-        let fd = unsafe { libc::memfd_create(c"caraxes-filler".as_ptr(), libc::MFD_CLOEXEC) };
+        let fd = unsafe { libc::memfd_create(c"lvfio-filler".as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             bail!("memfd_create: {}", std::io::Error::last_os_error());
         }
@@ -1114,24 +1308,26 @@ pub struct HostMemory {
     /// pair names the same pinned page as long as its descriptor is registered.
     gather_keys: std::collections::HashMap<u32, Vec<(u32, u64)>>,
     /// Gather descriptors the shadow freed, kept for a later gather of exactly the same pages
-    /// in the same order ([`GATHER_CACHE_MAX`], oldest first; docs/research/
+    /// in the same order ([`GATHER_CACHE_MAX`], oldest first; llm/research/
     /// ctxcreate-2026-09-29.md): the guest's page allocator hands the same scattered pages
     /// to every other CUDA context. Freed for good when evicted, before a guest-RAM mapping
     /// change (`check_gpa_mapping_update`) and at the teardown (`free_mirrors`).
     gather_cache: GatherCache,
+    /// The gathers, live or in the cache, that were made for GPU cacheable maps.
+    gathers_cached: std::collections::HashSet<u32>,
     /// Gathers taken from the cache, made anew, and evicted from it.
     pub gather_cache_stats: [u64; 3],
     /// GPU cacheable maps of guest RAM made since the card's L2 was last known to hold
     /// none of it ([`Self::l2_may_hold_guest_ram`]).
     cacheable_maps: std::sync::atomic::AtomicU64,
-    /// L2 evicts before a descriptor free ([`Self::free_descriptor`]), and the failed ones.
+    /// L2 evicts before a descriptor free (`Self::free_descriptor`), and the failed ones.
     pub l2_evicts: (u64, u64),
     /// Guest RAM zones mapped by the client but not registered yet (the linear
-    /// registration waits for all of them, `CARAXES_GUEST_RAM_BYTES`).
+    /// registration waits for all of them, `LVFIO_GUEST_RAM_BYTES`).
     pending: Vec<(u64, u64, usize)>,
     /// The mirror objects of E5b part 2 (`(parent, handle, what)`, allocation order):
     /// freed LIFO before the descriptors, so no host channel can still use an IOVA
-    /// when its pages are unpinned (docs/caraxes/memory-model.md §4).
+    /// when its pages are unpinned (llm/design/vfio/memory-model.md §4).
     live: Vec<(u32, u32, &'static str)>,
     /// GPA registration currently supports firmware RAM-map churn only. Once a
     /// GPU object can cache descriptor handles, mappings stay fixed for this VM.
@@ -1139,6 +1335,8 @@ pub struct HostMemory {
     /// Guest RAM registration off the loop (registrar.rs): the shadow's descriptor snapshot
     /// waits for it (mirror.rs `descs`).
     registrar: Option<std::sync::Arc<crate::registrar::Registrar>>,
+    /// Page tables of our own for the shadow VA spaces (owntables.rs), once in use.
+    own_tables: Option<crate::owntables::Machine>,
     /// `nr_foll_pin_acquired`/`_released` when the client opened (host-wide counters).
     pins_at_open: (u64, u64),
     shut: bool,
@@ -1185,8 +1383,7 @@ pub enum TeardownOutcome {
     /// Everything freed.
     Clean,
     /// Fail closed (P20 item 4a, the upstream rule "if ownership or completion is
-    /// uncertain, keep the affected VRAM and channels out of the allocators",
-    /// nova-vgpu-upstream.md §3.5): a free failed, so nothing after it was freed
+    /// uncertain, keep the affected VRAM and channels out of the allocators"): a free failed, so nothing after it was freed
     /// explicitly. `descriptors_kept` guest RAM chunks stay pinned, the reservation stays
     /// held when `reservation_kept`; the process exits non-zero and the close of
     /// `/dev/nvidiactl` lets the RM free the client in its own dependency order.
@@ -1490,6 +1687,7 @@ impl HostMemory {
             gathers: Vec::new(),
             gather_keys: std::collections::HashMap::new(),
             gather_cache: GatherCache::new(GATHER_CACHE_MAX),
+            gathers_cached: Default::default(),
             gather_cache_stats: [0; 3],
             cacheable_maps: std::sync::atomic::AtomicU64::new(0),
             l2_evicts: (0, 0),
@@ -1497,6 +1695,7 @@ impl HostMemory {
             live: Vec::new(),
             gpa_mappings_frozen: false,
             registrar: None,
+            own_tables: None,
             pins_at_open: foll_pins(),
             shut: false,
             closed: false,
@@ -1504,7 +1703,7 @@ impl HostMemory {
             fail_closed: None,
             guard: crate::hostfloor::HostGuard::device(),
             limits: crate::limits::HostLimits::default(),
-            userd_bar1: crate::hostfloor::HostGuard::bar1_from_env(),
+            userd_bar1: crate::hostfloor::HostGuard::bar1(),
         })
     }
 
@@ -1658,8 +1857,8 @@ impl HostMemory {
         if what == crate::limits::GR_GROUP {
             self.guard.refresh();
         }
-        let need = crate::limits::vram_need(what);
-        self.guard.admit(what, need, Instant::now(), || self.heap_free())
+        let (need, reserve) = (crate::limits::vram_need(what), crate::limits::map_reserve(what));
+        self.guard.admit_below(what, need, reserve, Instant::now(), || self.heap_free())
     }
 
     /// The host's `HEAP_FREE` in bytes (read-only `FB_GET_INFO_V2`), `None` when the
@@ -1769,6 +1968,7 @@ impl HostMemory {
             size,
             page_bytes,
             force_align,
+            false,
             "shadow-virtual-fixed",
         )
     }
@@ -1777,9 +1977,18 @@ impl HostMemory {
     /// as `gfxp-virtual`: the teardown fails closed while one is live (its context may still
     /// reference the slot's pages in the reservation).
     pub fn alloc_gfxp_virtual(&mut self, vaspace: u32, va: u64, size: u64) -> Result<u32, Status> {
-        self.alloc_virtual_fixed_as(vaspace, va, size, Some(0x1000), false, "gfxp-virtual")
+        self.alloc_virtual_fixed_as(vaspace, va, size, Some(0x1000), false, false, "gfxp-virtual")
     }
 
+    /// A placeholder that only holds `[va, va + size)` and is never mapped: 4 KiB pages, on any
+    /// 4 KiB boundary, and lazy, so the RM makes no page tables for it
+    /// (`gvaspaceAlloc_IMPL`, gpu_vaspace.c:1274 of 620.85.02). Otherwise it reserves the
+    /// tables of the whole range at the allocation and clears every entry at the free.
+    pub fn alloc_placeholder(&mut self, vaspace: u32, va: u64, size: u64) -> Result<u32, Status> {
+        self.alloc_virtual_fixed_as(vaspace, va, size, Some(0x1000), true, true, "shadow-virtual-fixed")
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn alloc_virtual_fixed_as(
         &mut self,
         vaspace: u32,
@@ -1787,6 +1996,7 @@ impl HostMemory {
         size: u64,
         page_bytes: Option<u64>,
         force_align: bool,
+        lazy: bool,
         what: &'static str,
     ) -> Result<u32, Status> {
         let (page_attr, attr2) = match page_bytes {
@@ -1803,6 +2013,9 @@ impl HostMemory {
         if force_align {
             p.flags |= sys::NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
             p.alignment = page_bytes.unwrap_or(0x1000);
+        }
+        if lazy {
+            p.flags |= sys::NVOS32_ALLOC_FLAGS_LAZY;
         }
         p.attr = nvos32_attr::LOCATION.set(sys::NVOS32_ATTR_LOCATION_PCI as u32)
             | nvos32_attr::PAGE_SIZE.set(page_attr);
@@ -2027,6 +2240,25 @@ impl HostMemory {
         self.cacheable_maps.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 
+    /// Guest RAM is about to be mapped GPU cacheable by page tables of ours. The host RM evicts
+    /// the L2 at such a map (`kmemsysNeedInvalidateGpuCacheOnMap_GV100`) and does not see this
+    /// one: without the evict the card could read a line from the page's last use.
+    pub fn before_own_cacheable_map(&self) -> Status {
+        self.cacheable_maps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        evict_twice(&mut (0, 0), || self.flush_gpu_cache(crate::hostabi::L2Flush::Invalidate)).err().unwrap_or(sys::NV_OK)
+    }
+
+    /// Whether the card's L2 writes through (`NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO`): on, and
+    /// `writeMode` 0. The discrete chips do, the integrated ones write back
+    /// (g_kern_mem_sys_nvoc.c `l2WriteMode`).
+    pub fn l2_writes_through(&self) -> Result<bool, Status> {
+        let mut p = [0u8; 16];
+        match self.control(self.subdevice, crate::ver::common::CMD_FB_GET_GPU_CACHE_INFO, &mut p) {
+            sys::NV_OK => Ok(l2_info_writes_through(&p)),
+            st => Err(st),
+        }
+    }
+
     /// `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` on the device's own subdevice: the whole cache,
     /// system-memory aperture, write-back or invalidate (which the host RM promotes to
     /// write-back plus invalidate, kern_mem_sys_gm200.c:83-112). NON_PRIVILEGED (hostabi.rs
@@ -2091,6 +2323,29 @@ impl HostMemory {
                 .push(format!("host {what} {handle:#x}: status {st:#x}"));
         }
         r
+    }
+
+    /// Have object `handle` outlive every other one in [`Self::free_live`], which frees the
+    /// newest first: the card walks the page tables in it as long as a channel lives.
+    pub(crate) fn free_last(&mut self, handle: u32) {
+        if let Some(i) = self.live.iter().rposition(|(_, h, _)| *h == handle) {
+            self.live[..=i].rotate_right(1);
+        }
+    }
+
+    pub(crate) fn own_tables(&self) -> Option<&crate::owntables::Machine> {
+        self.own_tables.as_ref()
+    }
+
+    pub(crate) fn own_tables_slot(&mut self) -> &mut Option<crate::owntables::Machine> {
+        &mut self.own_tables
+    }
+
+    /// Admit a BAR1 window of `len` bytes for page tables.
+    pub(crate) fn admit_table_window(&self, len: u64) -> Result<(), Status> {
+        self.userd_bar1.admit_below("page table BAR1 window", len, BAR1_RESERVE, Instant::now(), || {
+            self.fb_info(&[FB_INFO_BAR1_AVAIL_SIZE]).ok().map(|v| v[0] * KIB)
+        })
     }
 
     /// Host frees that failed so far (each makes the teardown fail closed).
@@ -2163,11 +2418,16 @@ impl HostMemory {
     /// A zeroed page of the device's own memory as an OS descriptor under the device
     /// ([`DevicePage`]). Not guest RAM, so it does not freeze the guest's GPA mappings.
     pub fn device_page_object(&mut self, what: &'static str) -> Result<(u32, DevicePage)> {
+        self.device_pages_object(what, DevicePage::LEN)
+    }
+
+    /// [`Self::device_page_object`] of `len` bytes, whole pages.
+    pub fn device_pages_object(&mut self, what: &'static str, len: usize) -> Result<(u32, DevicePage)> {
         // SAFETY: a fresh anonymous shared mapping; checked below.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                DevicePage::LEN,
+                len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
                 -1,
@@ -2177,63 +2437,10 @@ impl HostMemory {
         if p == libc::MAP_FAILED {
             bail!("device page: mmap: {}", std::io::Error::last_os_error());
         }
-        let page = DevicePage { ptr: p.cast() };
-        let h = self.os_descriptor(page.ptr, DevicePage::LEN as u64)?;
+        let page = DevicePage { ptr: p.cast(), len };
+        let h = self.os_descriptor(page.ptr, len as u64)?;
         self.live.push((self.device, h, what));
         Ok((h, page))
-    }
-
-    /// A sampled read of the whole reservation through BAR1 (P20 item 4b): every 16 MiB
-    /// a 2 MiB window, its first 64 KiB read; counts the P20 pattern records and the
-    /// non-zero dwords. Only with `CARAXES_P20_SCAN=1` (at the reservation and before its
-    /// free). Read-only; the windows are dropped before returning.
-    pub fn scan_reservation(&mut self, when: &str) -> Option<String> {
-        if std::env::var("CARAXES_P20_SCAN").as_deref() != Ok("1") {
-            return None;
-        }
-        let r = self.reservation.clone()?;
-        let t = Instant::now();
-        let (mut records, mut nonzero, mut bytes, mut windows, mut refused) = (0u64, 0u64, 0u64, 0u32, 0u32);
-        let mut hit_offsets = Vec::new();
-        let mut buf = vec![0u8; SCAN_READ];
-        let mut off = 0;
-        while off < r.size {
-            match self.map_reservation(off, (2 * MIB) as usize) {
-                Ok(w) => {
-                    windows += 1;
-                    w.read(off, &mut buf);
-                    let (rec, nz) = count_pattern(&buf);
-                    if rec > 0 && hit_offsets.len() < 8 {
-                        hit_offsets.push(off);
-                    }
-                    records += rec;
-                    nonzero += nz;
-                    bytes += SCAN_READ as u64;
-                }
-                Err(_) => refused += 1,
-            }
-            off += SCAN_STEP;
-        }
-        Some(format!(
-            "P20 scan {when}: reservation [{:#x}, {:#x}) sampled {} KiB in {windows} window(s) ({refused} refused): {records} pattern record(s), {nonzero} non-zero dword(s) of {}{} in {} ms",
-            r.base,
-            r.end(),
-            bytes / KIB,
-            bytes / 4,
-            if hit_offsets.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " (records at offsets {})",
-                    hit_offsets
-                        .iter()
-                        .map(|o| format!("{o:#x}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )
-            },
-            t.elapsed().as_millis()
-        ))
     }
 
     /// A BAR1 window onto `len` bytes at `offset` of another vidmem object of this client
@@ -2252,6 +2459,32 @@ impl HostMemory {
             offset,
             len,
         )
+    }
+
+    /// A compressed object of one compression page, and what the host granted for it. In 1:1
+    /// mode that holds for every page of the card (compslice.rs).
+    fn compressed_mark(&mut self) -> std::result::Result<(u32, crate::compslice::Grant), String> {
+        use crate::compslice as c;
+        let mut p = sys::NV_MEMORY_ALLOCATION_PARAMS::default();
+        p.owner = OWNER_TAG;
+        p.type_ = sys::NVOS32_TYPE_IMAGE;
+        p.attr = nvos32_attr::LOCATION.set(sys::NVOS32_ATTR_LOCATION_VIDMEM)
+            | nvos32_attr::PHYSICALITY.set(sys::NVOS32_ATTR_PHYSICALITY_CONTIGUOUS)
+            | nvos32_attr::PAGE_SIZE.set(sys::NVOS32_ATTR_PAGE_SIZE_BIG)
+            | c::ATTR_COMPR_DISABLE_PLC_ANY << c::ATTR_COMPR_SHIFT;
+        // `ZBC_SKIP_ZBCREFCOUNT` stays `_NO`: it counts as a ZBC surface.
+        debug_assert_eq!(p.attr2 & c::ATTR2_ZBC_SKIP_ZBCREFCOUNT, 0);
+        p.size = c::COMPR_PAGE;
+        let h = self.rm.next_handle();
+        // SAFETY: NV_MEMORY_ALLOCATION_PARAMS matches NV01_MEMORY_LOCAL_USER; no pointers.
+        unsafe { self.rm.alloc(self.device, h, v::NV01_MEMORY_LOCAL_USER, Some(&mut p)) }
+            .map_err(|e| format!("the host gave no compressed page ({e})"))?;
+        let g = self.query_grant(h, p.offset, c::COMPR_PAGE, p.attr, p.attr2, p.format);
+        if let Err(why) = g.verdict() {
+            let _ = self.rm.free(h);
+            return Err(format!("the host's grant does not isolate a slice ({why}); {}", g.describe()));
+        }
+        Ok((h, g))
     }
 
     /// Read back what the host granted for the compressed vidmem object `handle` at host
@@ -2301,26 +2534,15 @@ impl HostMemory {
         g
     }
 
-    /// D16b invariant (d), the device's part: write zeros over the whole compressed slice
-    /// through its own BAR1 windows, one window at a time. The windows carry the
-    /// reservation's kind 0x09 with physically based comptags, the kind the host scrubber
-    /// writes with (compslice.rs), so every 64 KiB page ends up uncompressed zeros whatever
-    /// its compbits said before. An uncompressed slot is cleared the same way in its own kind
-    /// (unless [`SLOT_CLEAR_ENV`] is 0): the host scrubs what it frees, but not what was never
-    /// freed since its driver loaded. The host's scrub-on-free does the same at the free; this
-    /// is the device's own guarantee, after the allocation, before the free and between two
-    /// clients of one process. `Err` when a window is refused.
+    /// Write zeros over the whole slot through BAR1 windows, one at a time: the host scrubs what it frees, but not what was never freed
+    /// since its driver loaded. This is the device's own guarantee, after the allocation,
+    /// before the free and between two clients of one process. The windows are uncompressed:
+    /// the comptags of the slot are the host's to clear, at its free (compslice.rs).
+    /// `Err` when a window is refused.
     pub fn clear_slice(&mut self, when: &str) -> Result<String, String> {
         let r = self.reservation.clone().ok_or("no reservation")?;
-        let (name, kind) = match r.compression {
-            Some(_) => ("compression: cleared the slice", " (kind 0x09, the slice's own comptag lines)"),
-            None if !slot_clear(std::env::var(SLOT_CLEAR_ENV).ok().as_deref()) => {
-                return Ok(format!("slot: not cleared {when} ({SLOT_CLEAR_ENV}=0)"));
-            }
-            None => ("slot: cleared", ""),
-        };
         let t = Instant::now();
-        let step = crate::fb::bar1_budget().0 as u64;
+        let step = crate::fb::CLEAR_WINDOW as u64;
         let windows = clear_pieces(r.size, step, |off, len| {
             self.map_reservation(off, len).map(|w| w.fill_zero(off, len))
         })
@@ -2331,7 +2553,7 @@ impl HostMemory {
             )
         })?;
         Ok(format!(
-            "{name} [{:#x}, {:#x}) {when}: zeros through {windows} BAR1 window(s) of {} MiB{kind} in {} ms",
+            "slot: cleared [{:#x}, {:#x}) {when}: zeros through {windows} BAR1 window(s) of {} MiB in {} ms",
             r.base,
             r.end(),
             step / MIB,
@@ -2370,13 +2592,14 @@ impl HostMemory {
     /// address is 40 bits and 512-byte aligned (`NV_PPBDMA_USERD_{HI_,}ADDR`), so an RM
     /// reply outside that range is freed and refused. The object is tracked in `live` and
     /// must be consumed by [`Self::free_host_userd`] before HostMemory teardown.
-    pub fn alloc_host_userd(&mut self) -> Result<HostUserd, Status> {
+    pub fn alloc_host_userd(&mut self, gpfifo_class: u32) -> Result<HostUserd, Status> {
         const PAGE: u64 = 4096;
         self.guard
             .admit("host-userd", PAGE, Instant::now(), || self.heap_free())?;
-        if let Err(st) = self.userd_bar1.admit(
+        if let Err(st) = self.userd_bar1.admit_below(
             "host USERD BAR1 window",
             PAGE,
+            BAR1_RESERVE,
             Instant::now(),
             || self.fb_info(&[FB_INFO_BAR1_AVAIL_SIZE]).ok().map(|v| v[0] * KIB),
         ) {
@@ -2440,7 +2663,7 @@ impl HostMemory {
                 return Err(status);
             }
         };
-        Ok(HostUserd { handle, gpu_addr: p.offset, window })
+        Ok(HostUserd { handle, gpu_addr: p.offset, window, in_order: crate::devce::in_order(gpfifo_class) })
     }
 
     /// Drop a host USERD's BAR1 mapping before freeing its tracked RM allocation.
@@ -2460,7 +2683,7 @@ impl HostMemory {
     /// client's FDs, so the FB store maps windows without the `HostMemory` lock. The
     /// shadow sync and the invalidator hold that lock while they walk the FB; a window
     /// map from inside the walk locked it again and deadlocked the server thread once
-    /// BAR1 ran short (P20, docs/caraxes/parallel.md §2).
+    /// BAR1 ran short (P20, llm/design/vfio/parallel.md §2).
     pub fn reservation_mapper(&self) -> Result<ReservationMapper, Status> {
         let r = self.reservation.as_ref().ok_or(0xFFFF_FFFEu32)?;
         Ok(ReservationMapper {
@@ -2470,7 +2693,8 @@ impl HostMemory {
             device: self.device,
             subdevice: self.subdevice,
             handle: r.handle,
-            bar1: crate::hostfloor::HostGuard::bar1_from_env(),
+            bar1: crate::hostfloor::HostGuard::bar1(),
+            held: Default::default(),
         })
     }
 
@@ -2516,10 +2740,8 @@ impl HostMemory {
         Ok((h, map))
     }
 
-    /// A host OS event on the subdevice's `notifier` (an `NV2080_NOTIFIERS_*` index, with
-    /// `NV01_EVENT_NONSTALL_INTR` or-ed in for the engine's non-stall interrupt), armed to
-    /// repeat. The event is bound to its own ctl fd, which `poll` then wakes.
-    pub fn os_event(&mut self, notifier: u32, id: u32) -> Result<OsEvent> {
+    /// A ctl fd that hears the host events made with `id` (`NV_ESC_ALLOC_OS_EVENT`).
+    pub fn event_file(&mut self, id: u32) -> Result<NvDevice> {
         let ctl = NvDevice::open_ctl().map_err(|e| anyhow::anyhow!("event ctl: {e}"))?;
         let mut a = nvrm_abi::nvgpu::IoctlAllocOsEvent {
             h_client: self.rm.root(),
@@ -2533,17 +2755,31 @@ impl HostMemory {
         if a.status != sys::NV_OK {
             bail!("ALLOC_OS_EVENT: status {:#x}", a.status);
         }
+        Ok(ctl)
+    }
+
+    /// A host event on notifier `index` of `object`, heard on the file of `id`
+    /// ([`Self::event_file`]) with a record that names the event.
+    pub fn object_event(&mut self, object: u32, index: u32, id: u32) -> std::result::Result<u32, Status> {
         let mut ep = sys::NV0005_ALLOC_PARAMETERS::default();
         ep.hParentClient = self.rm.root();
-        ep.hSrcResource = self.subdevice;
+        ep.hSrcResource = object;
         ep.hClass = sys::NV01_EVENT_OS_EVENT;
-        ep.notifyIndex = notifier;
+        ep.notifyIndex = index;
         ep.data = id as usize as sys::NvP64;
         let size = std::mem::size_of::<sys::NV0005_ALLOC_PARAMETERS>();
         // SAFETY: a plain-data parameter block viewed as bytes for the raw alloc.
         let bytes = unsafe { std::slice::from_raw_parts_mut(&mut ep as *mut _ as *mut u8, size) };
+        self.alloc_object(object, sys::NV01_EVENT_OS_EVENT, bytes, "os-event")
+    }
+
+    /// A host OS event on the subdevice's `notifier` (an `NV2080_NOTIFIERS_*` index, with
+    /// `NV01_EVENT_NONSTALL_INTR` or-ed in for the engine's non-stall interrupt), armed to
+    /// repeat. The event is bound to its own ctl fd, which `poll` then wakes.
+    pub fn os_event(&mut self, notifier: u32, id: u32) -> Result<OsEvent> {
+        let ctl = self.event_file(id)?;
         let handle = self
-            .alloc_object(self.subdevice, sys::NV01_EVENT_OS_EVENT, bytes, "os-event")
+            .object_event(self.subdevice, notifier, id)
             .map_err(|st| {
                 anyhow::anyhow!("NV01_EVENT_OS_EVENT notifier {notifier:#x}: status {st:#x}")
             })?;
@@ -2633,17 +2869,19 @@ impl HostMemory {
     /// of host-facts.md §3: `[E - S, E)` with E the region end aligned down to 2 MiB,
     /// refused unless `S + 1 GiB` is free by both `HEAP_FREE` and nvidia-smi, fixed
     /// address and physically contiguous, no floating fallback, the reply checked.
-    /// `slot` n places it n profile sizes lower, `[E - (n+1)S, E - nS)` (P20: one slot
-    /// per VM, stacked downward; slot 0 is the range above). `compression`
-    /// [`Mode::Slice`](crate::compslice::Mode) allocates it compressed
-    /// (`NVOS32_ATTR_COMPR_DISABLE_PLC_ANY`, kind 0x09, decision D16b): the grant is read
-    /// back and must pass [`Grant::verdict`](crate::compslice::Grant::verdict), then the
-    /// slice is cleared through its own BAR1 windows ([`Self::clear_slice`]); anything else
-    /// is refused and the reservation freed. Returns the log lines.
+    /// `slot` n places it n profile sizes lower and nowhere else, `[E - (n+1)S, E - nS)`
+    /// (P20; slot 0 is the range above); without one it takes the highest free place
+    /// (`places`), so that VMs stack downward. `compression`
+    /// [`Mode::Slice`](crate::compslice::Mode) lets the guest compress in it (decision
+    /// D16b): what the host grants for one compressed page must pass
+    /// [`Grant::verdict`](crate::compslice::Grant::verdict), anything else is refused and
+    /// the reservation freed. The default mode keeps the reservation then, without compression. The reservation itself is uncompressed in every mode, so the
+    /// CPU sees its bytes as they are. It is cleared through its own BAR1 windows
+    /// ([`Self::clear_slice`]). Returns the log lines.
     pub fn reserve(
         &mut self,
         size: u64,
-        slot: u32,
+        slot: Option<u32>,
         compression: crate::compslice::Mode,
     ) -> Result<Vec<String>> {
         let mut log = Vec::new();
@@ -2669,8 +2907,7 @@ impl HostMemory {
             .rfind(|r| r.2 == 0)
             .context("the host reports no non-reserved FB region")?;
         let region_end = heap_limit + 1;
-        let (base, e) =
-            slot_range(heap_base, region_end, s, slot).map_err(|e| anyhow::anyhow!(e))?;
+        let places = places(heap_base, region_end, s, slot).map_err(|e| anyhow::anyhow!(e))?;
         let info = self.fb_info(&[
             v::FB_INFO_TOTAL_RAM_SIZE,
             v::FB_INFO_HEAP_FREE,
@@ -2689,51 +2926,59 @@ impl HostMemory {
         let smi_free = smi_free()?;
         let f = heap_free.min(smi_free);
         log.push(format!(
-            "host VRAM: total {} MiB, HEAP_FREE {} MiB, nvidia-smi free {} MiB, {largest}; request {} MiB at [{base:#x}, {e:#x}) (slot {slot}, heap region end {region_end:#x})",
+            "host VRAM: total {} MiB, HEAP_FREE {} MiB, nvidia-smi free {} MiB, {largest}; request {} MiB from {:#x} down (heap region end {region_end:#x})",
             total / MIB,
             heap_free / MIB,
             smi_free / MIB,
-            s / MIB
+            s / MIB,
+            places[0]
         ));
         // The floor of the whole device life (hostfloor.rs) or the 1 GiB headroom,
         // whichever keeps more.
         self.guard
             .check_reservation(s, f, VRAM_HEADROOM)
             .map_err(|e| anyhow::anyhow!(e))?;
-        let compressed = compression == crate::compslice::Mode::Slice;
-        let mut p = sys::NV_MEMORY_ALLOCATION_PARAMS::default();
-        p.owner = OWNER_TAG;
-        p.type_ = sys::NVOS32_TYPE_IMAGE;
-        p.flags = sys::NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE;
-        p.attr = nvos32_attr::LOCATION.set(sys::NVOS32_ATTR_LOCATION_VIDMEM)
-            | nvos32_attr::PHYSICALITY.set(sys::NVOS32_ATTR_PHYSICALITY_CONTIGUOUS)
-            | nvos32_attr::PAGE_SIZE.set(sys::NVOS32_ATTR_PAGE_SIZE_HUGE);
-        if compressed {
-            // D16b: kind 0x09, physically based comptags (compslice.rs).
-            p.attr |= crate::compslice::ATTR_COMPR_DISABLE_PLC_ANY
-                << crate::compslice::ATTR_COMPR_SHIFT;
-        }
-        // D16b: `ZBC_SKIP_ZBCREFCOUNT` stays `_NO`, so a compressed slice counts as a ZBC
-        // surface on the host while it lives (compslice.rs `ATTR2_ZBC_SKIP_ZBCREFCOUNT`).
-        p.attr2 = v::ATTR2_PAGE_SIZE_HUGE_2MB;
-        debug_assert_eq!(p.attr2 & crate::compslice::ATTR2_ZBC_SKIP_ZBCREFCOUNT, 0);
-        p.size = s;
-        p.offset = base;
-        let h = self.rm.next_handle();
         let t = Instant::now();
-        // SAFETY: NV_MEMORY_ALLOCATION_PARAMS matches NV01_MEMORY_LOCAL_USER; no pointers.
-        let r = unsafe {
-            self.rm
-                .alloc(self.device, h, v::NV01_MEMORY_LOCAL_USER, Some(&mut p))
-        };
-        let alloc_ms = t.elapsed().as_millis();
-        if let Err(e) = r {
-            bail!(
-                "refused: the host RM did not give [{base:#x}, {e_:#x}) ({err}); the host holds part of the range or the heap is fragmented ({largest}); no floating fallback (the guest's FB layout is fixed at start)",
-                e_ = base + s,
-                err = e
-            );
+        let mut refused = None;
+        let mut held = None;
+        for &base in &places {
+            let mut p = sys::NV_MEMORY_ALLOCATION_PARAMS::default();
+            p.owner = OWNER_TAG;
+            p.type_ = sys::NVOS32_TYPE_IMAGE;
+            p.flags = sys::NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE;
+            p.attr = nvos32_attr::LOCATION.set(sys::NVOS32_ATTR_LOCATION_VIDMEM)
+                | nvos32_attr::PHYSICALITY.set(sys::NVOS32_ATTR_PHYSICALITY_CONTIGUOUS)
+                | nvos32_attr::PAGE_SIZE.set(sys::NVOS32_ATTR_PAGE_SIZE_HUGE);
+            // Uncompressed also under D16b: the CPU's windows take the object's kind, and must
+            // read what lies in the memory (compslice.rs, "The CPU's view").
+            p.attr2 = v::ATTR2_PAGE_SIZE_HUGE_2MB;
+            p.size = s;
+            p.offset = base;
+            let h = self.rm.next_handle();
+            // SAFETY: NV_MEMORY_ALLOCATION_PARAMS matches NV01_MEMORY_LOCAL_USER; no pointers.
+            let r = unsafe {
+                self.rm
+                    .alloc(self.device, h, v::NV01_MEMORY_LOCAL_USER, Some(&mut p))
+            };
+            match r {
+                Ok(_) => {
+                    held = Some((h, base, p));
+                    break;
+                }
+                Err(e) => refused = Some(e),
+            }
         }
+        let alloc_ms = t.elapsed().as_millis();
+        let Some((h, base, p)) = held else {
+            bail!(
+                "refused: the host RM gave none of {} place(s) for {} MiB between {:#x} and {:#x} ({}); other VMs or the host hold them ({largest})",
+                places.len(),
+                s / MIB,
+                places[places.len() - 1],
+                places[0] + s,
+                refused.map_or(String::new(), |e| e.to_string()),
+            );
+        };
         let contiguous =
             nvos32_attr::PHYSICALITY.get(p.attr) == sys::NVOS32_ATTR_PHYSICALITY_CONTIGUOUS;
         if p.offset != base || !contiguous {
@@ -2745,26 +2990,31 @@ impl HostMemory {
             );
         }
         log.push(format!(
-            "reserved host VRAM [{base:#x}, {:#x}) ({} MiB, slot {slot}), handle {h:#x}, attr {:#x} attr2 {:#x}, contiguous, in {alloc_ms} ms",
+            "reserved host VRAM [{base:#x}, {:#x}) ({} MiB, place {} of {}), handle {h:#x}, attr {:#x} attr2 {:#x}, contiguous, in {alloc_ms} ms",
             base + s,
             s / MIB,
+            places.iter().position(|&b| b == base).unwrap_or(0) + 1,
+            places.len(),
             p.attr,
             p.attr2
         ));
-        let compression = if compressed {
-            let g = self.query_grant(h, base, s, p.attr, p.attr2, p.format);
-            if let Err(why) = g.verdict() {
-                let _ = self.rm.free(h);
-                bail!(
-                    "refused: {}=slice, but the host's grant does not isolate the slice ({why}); {}; freed",
-                    crate::compslice::ENV,
-                    g.describe()
-                );
-            }
-            log.push(g.describe());
-            Some(g)
-        } else {
-            None
+        use crate::compslice::Mode;
+        let (compression, compressed_mark) = match compression {
+            Mode::Off => (None, None),
+            wanted => match self.compressed_mark() {
+                Ok((mark, g)) => {
+                    log.push(g.describe());
+                    (Some(g.for_slice(base, s)), Some(mark))
+                }
+                Err(why) if wanted == Mode::IfGranted => {
+                    log.push(format!("WARNING no compression for this VM: {why}"));
+                    (None, None)
+                }
+                Err(why) => {
+                    let _ = self.rm.free(h);
+                    bail!("refused: {}=slice, but {why}; freed", crate::compslice::ENV);
+                }
+            },
         };
         self.reservation = Some(Reservation {
             handle: h,
@@ -2776,18 +3026,19 @@ impl HostMemory {
             smi_free,
             alloc_ms,
             compression,
+            compressed_mark,
         });
         // D16b (d): the device's own clear, before anything else uses the slot.
         match self.clear_slice("after the allocation") {
             Ok(l) => log.push(l),
             Err(e) => {
                 let _ = self.rm.free(h);
+                if let Some(mark) = compressed_mark {
+                    let _ = self.rm.free(mark);
+                }
                 self.reservation = None;
                 bail!("refused: the slot could not be cleared after the allocation ({e}); freed");
             }
-        }
-        if let Some(l) = self.scan_reservation("after the reservation") {
-            log.push(l);
         }
         Ok(log)
     }
@@ -2821,7 +3072,7 @@ impl HostMemory {
         Ok(h)
     }
 
-    /// A **gather descriptor** (docs/caraxes/memory-model.md §7): one
+    /// A **gather descriptor** (llm/design/vfio/memory-model.md §7): one
     /// `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` whose offsets `0, 4 KiB, 8 KiB, ...` are the guest
     /// pages `pages` in the given order, so that one `RM_MAP_MEMORY_DMA` maps a VA stretch
     /// whose guest pages are scattered. Every page must lie wholly inside one registered
@@ -2836,7 +3087,25 @@ impl HostMemory {
     /// pages are this VM's registered guest RAM, already pinned; the GPU reaches the same
     /// pages through the descriptor's own IOVAs. Freed with [`Self::free_gather`], after
     /// every mapping of it is gone.
-    pub fn gather(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
+    ///
+    /// `cached`: for GPU cacheable maps. The gather is then the pages' one address on the
+    /// card (cachehome.rs), so no L2 line may be left from before: neither under their
+    /// descriptor's IOVAs nor, for one from the cache, under its own.
+    pub fn gather(&mut self, pages: &[(u32, u64)], cached: bool) -> Result<u32, String> {
+        if cached && self.l2_may_hold_guest_ram() {
+            let mut evicts = self.l2_evicts;
+            let r = evict_before_reuse(&mut evicts, || write_back_and_invalidate(|op| self.flush_gpu_cache(op)));
+            self.l2_evicts = evicts;
+            r.map_err(|e| format!("{e:#}"))?;
+        }
+        let h = self.gather_pages(pages)?;
+        if cached {
+            self.gathers_cached.insert(h);
+        }
+        Ok(h)
+    }
+
+    fn gather_pages(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
         const PAGE: u64 = 4096;
         if pages.is_empty() {
             return Err("no page".into());
@@ -2923,7 +3192,7 @@ impl HostMemory {
     }
 
     /// The shadow is done with a gather descriptor (its last mapping is gone): kept in the
-    /// cache for the same pages again ([`Self::gather_cache`]); the oldest cached one beyond
+    /// cache for the same pages again (`Self::gather_cache`); the oldest cached one beyond
     /// [`GATHER_CACHE_MAX`] is freed (unpins its page references). Returns the status.
     pub fn free_gather(&mut self, h: u32) -> Status {
         if !self.gathers.contains(&h) {
@@ -2978,9 +3247,15 @@ impl HostMemory {
         if !self.gathers.contains(&h) {
             return 0xFFFF_FFFE;
         }
-        let result = self.rm_free_descriptor(h);
+        let result = match self.gathers_cached.contains(&h) {
+            true => self.free_descriptor(h),
+            false => self.rm_free_descriptor(h),
+        };
         match apply_leaf_free(&mut self.gathers, &h, result) {
-            Ok(()) => sys::NV_OK,
+            Ok(()) => {
+                self.gathers_cached.remove(&h);
+                sys::NV_OK
+            }
             Err(e) => {
                 self.free_failures.push(format!("host gather descriptor {h:#x}: {e:#}"));
                 0xFFFF_FFFF
@@ -3009,8 +3284,8 @@ impl HostMemory {
         self.rm_free_descriptor(h)
     }
 
-    /// The free itself. Alone only for a gather descriptor: a cacheable leaf is never
-    /// gathered (shadow.rs), so no L2 line carries a gather's IOVA.
+    /// The free itself. Alone only for a gather descriptor that was never mapped cacheable:
+    /// no L2 line carries its IOVA.
     fn rm_free_descriptor(&mut self, h: u32) -> Result<()> {
         let mut p = sys::NVOS00_PARAMETERS::default();
         p.hRoot = self.rm.root();
@@ -3065,8 +3340,8 @@ impl HostMemory {
         host_va: *mut u8,
     ) -> Result<(Vec<DmaRange>, Vec<String>)> {
         // The guest's RAM size, from the launcher: with it the registration is one linear
-        // IOVA offset for the whole guest (docs/caraxes/mapping.md §5).
-        let total = std::env::var("CARAXES_GUEST_RAM_BYTES")
+        // IOVA offset for the whole guest (llm/design/vfio/mapping.md §5).
+        let total = std::env::var("LVFIO_GUEST_RAM_BYTES")
             .ok()
             .and_then(|v| v.parse::<u64>().ok());
         let Some(total) = total else {
@@ -3105,7 +3380,7 @@ impl HostMemory {
     }
 
     /// Register every guest RAM zone so that IOVA = GPA + one offset for the whole guest
-    /// (docs/caraxes/mapping.md §5, parallel.md §8.2). A descriptor gets one IOVA range,
+    /// (llm/design/vfio/mapping.md §5, parallel.md §8.2). A descriptor gets one IOVA range,
     /// size-aligned and allocated top-down (sysmem-iova.md §1.4, §2), so the 1 GiB chunks
     /// are registered from the highest GPA down, and the holes between zones get filler
     /// descriptors of the same size: each chunk then lands right below the previous one.
@@ -3492,7 +3767,7 @@ impl HostMemory {
 
     /// Free the descriptors inside guest RAM `[gpa, gpa + size)` (before the device
     /// unmaps it). The GPU must be idle on the guest's channels first: in part 1 no
-    /// host channel exists (docs/caraxes/memory-model.md §4).
+    /// host channel exists (llm/design/vfio/memory-model.md §4).
     pub fn release_region(&mut self, gpa: u64, size: u64) -> Vec<String> {
         // Cached gather descriptors pin guest pages and map no VA: they go first.
         self.flush_gather_cache();
@@ -3523,20 +3798,15 @@ impl HostMemory {
 
     /// Free everything by [`run_teardown`]: the mirror objects, then the descriptors
     /// (unpinning guest RAM), then the reservation, then the client, failing closed at the
-    /// first failure (docs/caraxes/parallel.md, P20 item 4a). Idempotent. After a fail
+    /// first failure (llm/design/vfio/parallel.md, P20 item 4a). Idempotent. After a fail
     /// closed teardown [`HostMemory::fail_closed`] names the reason and the caller exits
-    /// non-zero. `CARAXES_INJECT_TEARDOWN_FAILURE=1` counts one failed host free (a test of
-    /// the rule on a live device; nothing is freed wrongly by it).
+    /// non-zero.
     pub fn shutdown(&mut self) -> Vec<String> {
         if self.shut {
             return Vec::new();
         }
         self.shut = true;
         let mut log = Vec::new();
-        if std::env::var("CARAXES_INJECT_TEARDOWN_FAILURE").as_deref() == Ok("1") {
-            self.free_failures
-                .push("injected by CARAXES_INJECT_TEARDOWN_FAILURE=1".into());
-        }
         let prior = self.free_failures.len();
         for f in &self.free_failures {
             log.push(format!("earlier failed host free: {f}"));
@@ -3673,12 +3943,9 @@ impl TeardownOps for HostMemory {
         // The host RM scrubs a freed vidmem allocation (scrub on free, PMA; parallel.md
         // §4b): the free returns once the scrub is submitted, the next allocation of the
         // range waits for it.
-        if let Some(l) = self.scan_reservation("before the free") {
-            log.push(l);
-        }
         // D16b (d): the device's own clear before the pages go back to the host. A refused
         // window does not stop the free: the host's scrub-on-free writes every page anyway
-        // (a compressed one through its kind-0x09 alias, compslice.rs).
+        // (through its compressible alias, which clears the comptags, compslice.rs).
         match self.clear_slice("before the free") {
             Ok(l) => log.push(l),
             Err(e) => log.push(format!(
@@ -3686,6 +3953,9 @@ impl TeardownOps for HostMemory {
             )),
         }
         let t = Instant::now();
+        if let Some(Err(e)) = r.compressed_mark.map(|mark| self.rm.free(mark)) {
+            log.push(format!("ERROR freeing the compressed mark: {e}"));
+        }
         match self.rm.free(r.handle) {
             Ok(()) => {
                 log.push(format!(
@@ -3733,6 +4003,20 @@ impl Drop for HostMemory {
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    /// Without a slot every place from the top is tried, so sizes mix without gaps; an
+    /// explicit slot is the only place.
+    #[test]
+    fn places_run_from_the_top_to_the_heap_base() {
+        let (heap, end) = (256 * MIB, 8 * GIB);
+        let p = places(heap, end, 512 * MIB, None).unwrap();
+        assert_eq!((p[0], p[1]), (end - 512 * MIB, end - 768 * MIB));
+        assert_eq!(p.last(), Some(&heap));
+        assert!(p.contains(&(end - 4 * GIB - 512 * MIB)), "below a 4 GiB VM");
+        assert_eq!(places(heap, end, 128 * MIB, None).unwrap()[1], end - 256 * MIB);
+        assert_eq!(places(heap, end, 2 * GIB, Some(1)), Ok(vec![end - 4 * GIB]));
+        assert!(places(heap, end, 9 * GIB, None).is_err());
+    }
 
     /// P20 placement: slot n is n profile sizes below slot 0, 2 MiB aligned, and a slot
     /// that leaves the heap region is refused. Numbers from the RTX 2070 host
@@ -3977,26 +4261,6 @@ mod teardown_tests {
             }
         ));
         assert!(f.client);
-    }
-}
-
-#[cfg(test)]
-mod scan_tests {
-    use super::*;
-
-    #[test]
-    fn pattern_records_are_counted_on_16_byte_boundaries() {
-        let mut b = vec![0u8; 64];
-        for (i, v) in [P20_MAGIC.0, P20_MAGIC.1, 0xA1, 7].iter().enumerate() {
-            b[16 + 4 * i..20 + 4 * i].copy_from_slice(&v.to_le_bytes());
-        }
-        assert_eq!(count_pattern(&b), (1, 4));
-        // The same words shifted by 4 bytes are not a record.
-        let mut c = vec![0u8; 64];
-        c[4..8].copy_from_slice(&P20_MAGIC.0.to_le_bytes());
-        c[8..12].copy_from_slice(&P20_MAGIC.1.to_le_bytes());
-        assert_eq!(count_pattern(&c), (0, 2));
-        assert_eq!(count_pattern(&[0u8; 32]), (0, 0));
     }
 }
 

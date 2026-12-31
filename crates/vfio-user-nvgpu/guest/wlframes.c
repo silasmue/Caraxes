@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 /*
- * wlframes: the phase C frame-callback probe (docs/caraxes/display-cd.md). A small
+ * wlframes: the phase C frame-callback probe (llm/design/vfio/display-cd.md). A small
  * xdg_toplevel with a wl_shm buffer commits once per wl_surface.frame callback, each
  * commit damaging a small square (so a CPU renderer copies little), and asks for
  * wp_presentation feedback. It reports the frame-callback rate, the presentation

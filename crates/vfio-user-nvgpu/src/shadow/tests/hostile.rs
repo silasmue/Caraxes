@@ -98,6 +98,8 @@ impl crate::zcull::Host for Judge {
     }
 }
 
+impl owntables::Host for Judge {}
+
 impl ShadowHost for Judge {
     fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, _p: Option<u64>, _f: bool) -> Result<u32, u32> {
         self.object(va, size)
@@ -143,7 +145,7 @@ impl ShadowHost for Judge {
     fn invalidate_vas(&self, _vas: u32) -> u32 {
         sys::NV_OK
     }
-    fn gather(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
+    fn gather(&mut self, pages: &[(u32, u64)], _cached: bool) -> Result<u32, String> {
         for (h, o) in pages {
             assert!(*h != RESERVATION && !self.gathers.contains_key(h), "a gather over {h:#x}");
             self.backed(*h, *o, 0x1000);
@@ -157,6 +159,9 @@ impl ShadowHost for Judge {
     }
     fn pte_info(&self, _vas: u32, _va: u64) -> Result<[PteBlock; 5], u32> {
         Err(compslice::NV_ERR_TEST_ONLY_CODE_NOT_ENABLED)
+    }
+    fn before_own_cacheable_map(&self) -> u32 {
+        unreachable!("the host RM maps")
     }
     fn free_gather(&mut self, handle: u32) -> u32 {
         assert!(self.live.borrow().values().all(|m| m.2 != handle), "gather {handle:#x} freed while mapped");
@@ -203,7 +208,7 @@ impl Guest {
             0 => self.rng.u64(),
             1 => at & !(size - 1),
             2 => at,
-            _ => (if sysmem { 0 } else { BASE }) + self.rng.below(if sysmem { RAM } else { END - BASE }) & !(size - 1),
+            _ => ((if sysmem { 0 } else { BASE }) + self.rng.below(if sysmem { RAM } else { END - BASE })) & !(size - 1),
         }
     }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! A falcon register block, as the kernel RM drives it during the GSP boot
-//! (docs/caraxes/gsp-boot-turing.md §2): reset through `FALCON_ENGINE`, IMEM and
+//! (llm/design/vfio/gsp-boot-turing.md §2): reset through `FALCON_ENGINE`, IMEM and
 //! DMEM port writes with auto-increment and tags, `BOOTVEC`, `CPUCTL` start and
 //! halt, the mailboxes, `HWCFG`/`HWCFG2`, FBIF. Nothing executes: a started CPU
 //! halts at once and the caller (the boot model) produces the effects the
@@ -27,7 +27,7 @@ pub const DEBUGINFO: u64 = 0x094;
 /// SWITCH_CONTEXT, nouveau `gm200_flcn_bind_inst`); a stall request is acknowledged in the
 /// status bits (STALLACK_T 9, STALLACK_N 10, recalled layout; not in the vendored headers).
 /// The Windows driver writes 0x2 to the PMU's and polls for the acknowledge
-/// (caraxes/runs/win11-2026-09-25/night-2026-09-25/ANALYSIS-gsp-path.md §1).
+/// (llm/runs/win11-2026-09-25/README.md).
 pub const ENGCTL: u64 = 0x0A4;
 pub const HWCFG2: u64 = 0x0F4;
 pub const CPUCTL: u64 = 0x100;

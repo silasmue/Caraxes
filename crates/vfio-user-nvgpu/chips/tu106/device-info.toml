@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
 # The TU106 FIFO device-info table, the answer to FIFO_GET_DEVICE_INFO_TABLE
-# (ctrl2080fifo.h:535-576; docs/caraxes/fifo-device-info.md and
-# caraxes/tools/fifo-table-tu106.json). Engines, MMU fault ids and PBDMA counts come
+# (ctrl2080fifo.h:535-576; llm/design/vfio/fifo-device-info.md and
+# vfio/tools/fifo-table-tu106.json). Engines, MMU fault ids and PBDMA counts come
 # from the host card (unprivileged controls). The runlist ids are the card's since
 # 2026-10-13: NV_PTOP_DEVICE_INFO(i) at BAR0 0x22700 of the capture
-# caraxes/reference/rtx2070/bar0-registers-2026-09-25.txt, decoded and compared by the
+# vfio/reference/rtx2070/bar0-registers-2026-09-25.txt, decoded and compared by the
 # test chip::tu106::tests::runlists_are_the_captured_ptop_tables (the table's fault ids
 # equal the host controls' for all eleven engines). PBDMA ids and PBDMA fault ids stay
 # synthesized under the kernel's constraints: the card keeps them in NV_PFIFO_PBDMA_MAP

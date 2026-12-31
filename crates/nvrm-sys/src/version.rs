@@ -48,6 +48,13 @@ pub fn assert_driver_version() {
 pub fn detect() -> std::io::Result<crate::DriverVersion> {
     let running = running_driver_version()?;
     crate::DriverVersion::from_version_string(&running).ok_or_else(|| {
+        if crate::SUPPORTED_VERSIONS.contains(&running.as_str()) {
+            let major = running.split('.').next().unwrap_or_default();
+            return std::io::Error::other(format!(
+                "driver {running} is known, but this program was built without it: \
+                 build it with `--features v{major}`."
+            ));
+        }
         std::io::Error::other(format!(
             "driver {running} is not supported: this build carries {}. \
              Adding it is one entry in crates/nvrm-sys/abi.toml plus \

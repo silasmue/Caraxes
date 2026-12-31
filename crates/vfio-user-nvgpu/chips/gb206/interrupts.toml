@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 #
 # The GB206 kernel interrupt table, the answer to INTERNAL_INTR_GET_KERNEL_TABLE, from the
-# lab capture caraxes/reference/gb206/rm-tools/host-facts.txt H7 (RTX 5060 Ti, driver
-# 615.71.09; docs/caraxes/blackwell-gb206.md) plus synthesized GSP/FIFO vectors. Same
+# lab capture host-facts H7 (RTX 5060 Ti, driver
+# 615.71.09; llm/design/vfio/blackwell-gb206.md) plus synthesized GSP/FIFO vectors. Same
 # format as chips/tu106/interrupts.toml; loaded by src/chip/gb206.rs.
 #
 # What the capture gives: MC_GET_STATIC_INTR_TABLE (:37-53, the vectors the host RM
@@ -36,7 +36,7 @@ entry = [
     # identity; blackwell-gb206.md section 4).
 ]
 
-# subtreeMap[category] = subtree bitmask (host-facts.txt:56-62). RUNLIST and
+# subtreeMap[category] = subtree bitmask (host-facts). RUNLIST and
 # RUNLIST_NOTIFICATION are new against TU106 (subtrees 4 and 5).
 subtree = [
     { category = "ESCHED_DRIVEN_ENGINE", mask = 0x8 },

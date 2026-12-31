@@ -67,7 +67,7 @@ const USERD_GP_GET: u64 = 0x88;
 const USERD_GP_PUT: u64 = 0x8C;
 const NV_ERR_INVALID_ADDRESS: u32 = 0x1E;
 /// `NVC46F_MEM_OP_A..D` (clc46f.h:119-181) and the Volta semaphore methods
-/// (`SEM_ADDR_LO` 0x5c .. `SEM_EXECUTE` 0x6c, as caraxes/tools/host-exec.rs).
+/// (`SEM_ADDR_LO` 0x5c .. `SEM_EXECUTE` 0x6c, as vfio/tools/host-exec.rs).
 const MEM_OP_A: u32 = 0x28;
 const SEM_ADDR_LO: u32 = 0x5C;
 const MEM_OP_A_SYSMEMBAR_EN: u32 = 1 << 11;

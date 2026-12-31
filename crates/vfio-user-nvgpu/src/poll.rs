@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The doorbell reactor (`CARAXES_DOORBELL_POLL=off|spin|hybrid`, docs/caraxes/doorbell-poll.md).
+//! The doorbell reactor (`LVFIO_DOORBELL_POLL=off|spin|hybrid`, llm/design/vfio/doorbell-poll.md).
 //!
 //! The doorbell eventfds (the token pool's, tokens.rs, or the token-less one) are read by
 //! one thread over one epoll set. `off` blocks in `epoll_wait` until KVM signals an
@@ -21,12 +21,12 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The knob: `off`, `spin` or `hybrid`; unset, `hybrid` with host execution, else `off`.
-pub const POLL_ENV: &str = "CARAXES_DOORBELL_POLL";
+pub const POLL_ENV: &str = "LVFIO_DOORBELL_POLL";
 /// How long hybrid mode keeps spinning after the last event.
 pub const DEFAULT_IDLE_US: u64 = 200;
 
@@ -357,9 +357,14 @@ impl ReaderStats {
 
 /// The CPUs this process may run on (`sched_getaffinity`).
 pub fn allowed_cpus() -> std::io::Result<Vec<usize>> {
+    affinity(0)
+}
+
+/// The CPUs thread `tid` may run on; 0 is the calling thread.
+pub(crate) fn affinity(tid: i32) -> std::io::Result<Vec<usize>> {
     // SAFETY: a zeroed cpu_set_t is a valid empty set; the size passed is its own.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) } < 0 {
+    if unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok((0..libc::CPU_SETSIZE as usize)
@@ -370,17 +375,63 @@ pub fn allowed_cpus() -> std::io::Result<Vec<usize>> {
 
 /// Pin the calling thread to `cpu`.
 pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
-    // SAFETY: as in `allowed_cpus`; `cpu` is checked against CPU_SETSIZE.
+    run_on(&[cpu])
+}
+
+/// Let the calling thread run on `cpus` only.
+fn run_on(cpus: &[usize]) -> std::io::Result<()> {
+    set_affinity(0, cpus)
+}
+
+/// Let thread `tid` run on `cpus` only; 0 is the calling thread.
+pub(crate) fn set_affinity(tid: i32, cpus: &[usize]) -> std::io::Result<()> {
+    // SAFETY: as in `allowed_cpus`; every CPU is checked against CPU_SETSIZE.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    if cpu >= libc::CPU_SETSIZE as usize {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    for &cpu in cpus {
+        if cpu >= libc::CPU_SETSIZE as usize {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        unsafe { libc::CPU_SET(cpu, &mut set) };
     }
-    unsafe { libc::CPU_SET(cpu, &mut set) };
-    // SAFETY: pid 0 is the calling thread.
-    if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) } < 0 {
+    // SAFETY: the set lives across the call, and the size passed is its own.
+    if unsafe { libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Keep the other threads of this process off `cpu`, which the thread `reader` is pinned to and
+/// does not leave: one that is woken there waits for a tick or longer. New threads take the
+/// mask of the one that starts them.
+fn leave_cpu(reader: i32, cpu: usize) -> std::io::Result<usize> {
+    let mut moved = 0;
+    for t in std::fs::read_dir("/proc/self/task")? {
+        let Some(tid) = t?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()).filter(|t| *t != reader) else { continue };
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: a zeroed cpu_set_t is a valid empty set, and `cpu` came out of one.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(tid, size, &mut set) < 0 || libc::CPU_COUNT(&set) < 2 {
+                continue; // it is gone, or pinned itself
+            }
+            libc::CPU_CLR(cpu, &mut set);
+            moved += usize::from(libc::sched_setaffinity(tid, size, &set) == 0);
+        }
+    }
+    Ok(moved)
+}
+
+/// The CPUs left for the other threads by the readers that pinned themselves; `None` before one did.
+static ELSEWHERE: std::sync::Mutex<Option<Vec<usize>>> = std::sync::Mutex::new(None);
+
+/// For a thread that a pinned reader may have started: it has the reader's mask, one CPU that
+/// the reader does not leave. Run on the others instead.
+pub fn run_elsewhere() -> std::io::Result<()> {
+    let cpus = ELSEWHERE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    match cpus {
+        Some(c) if !c.is_empty() => run_on(&c),
+        _ => Ok(()),
+    }
 }
 
 /// Let the calling thread run soon after its timer expires on a busy host, without a
@@ -430,7 +481,7 @@ pub fn candidates(pin: Pin) -> Result<Vec<usize>, String> {
         Pin::Auto => {
             let c: Vec<usize> = allowed.into_iter().filter(|&c| c != 0).collect();
             if c.is_empty() {
-                Err("no CPU other than 0 allowed for this process: a polling reader has no core to pin to; run it with more CPUs or CARAXES_DOORBELL_POLL=off (without host execution)".into())
+                Err("no CPU other than 0 allowed for this process: a polling reader has no core to pin to; run it with more CPUs or LVFIO_DOORBELL_POLL=off (without host execution)".into())
             } else {
                 Ok(c)
             }
@@ -474,21 +525,16 @@ pub fn idle_fractions(before: &str, after: &str) -> Vec<(usize, f64)> {
         .collect()
 }
 
-/// The core for the reader among `candidates`: not one a vCPU thread of the VMM runs on
-/// (`busy`), unless that leaves none; among the rest the highest-numbered one at least
-/// 90 % idle, else the most idle one (the highest-numbered on a tie).
-pub fn choose_cpu(candidates: &[usize], busy: &[usize], idle: &[(usize, f64)]) -> Option<usize> {
-    let free: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|c| !busy.contains(c))
-        .collect();
-    let pool = if free.is_empty() {
-        candidates.to_vec()
-    } else {
-        free
-    };
+/// The core for the reader among `candidates`: none of `avoid`, whose lists come in order of
+/// importance; when they leave none, the last list is given up first. Among the rest the
+/// highest-numbered one at least 90 % idle, else the most idle one (the highest-numbered on a tie).
+pub fn choose_cpu(candidates: &[usize], avoid: &[&[usize]], idle: &[(usize, f64)]) -> Option<usize> {
     let idle_of = |c: usize| idle.iter().find(|x| x.0 == c).map_or(0.0, |x| x.1);
+    let pool = (0..=avoid.len()).rev().find_map(|n| {
+        let left: Vec<usize> =
+            candidates.iter().copied().filter(|c| !avoid[..n].iter().any(|a| a.contains(c))).collect();
+        (!left.is_empty()).then_some(left)
+    })?;
     if let Some(&c) = pool.iter().filter(|&&c| idle_of(c) >= 0.9).max() {
         return Some(c);
     }
@@ -497,9 +543,79 @@ pub fn choose_cpu(candidates: &[usize], busy: &[usize], idle: &[(usize, f64)]) -
         .max_by(|&a, &b| idle_of(a).total_cmp(&idle_of(b)).then(a.cmp(&b)))
 }
 
-/// The cores the vCPU threads (`vcpuN`) of the VMM serving `socket` run on now: the
+/// The start of a reader thread's name: other devices find the reader by it.
+const READER_NAME: &str = "doorbell-";
+
+/// A polling reader that is pinned to `cpu`.
+#[derive(Clone, Copy)]
+pub(crate) struct OtherReader {
+    pub pid: i32,
+    pub tid: i32,
+    pub cpu: usize,
+}
+
+/// The pinned polling readers of this host but the thread `me`: a reader does not leave its
+/// CPU, so two of them on one CPU take turns for as long as both VMs work.
+pub(crate) fn other_readers(me: i32) -> Vec<OtherReader> {
+    let mut found = Vec::new();
+    let number = |n: &std::ffi::OsStr| n.to_str().and_then(|n| n.parse::<i32>().ok());
+    for p in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = number(&p.file_name()) else { continue };
+        for t in std::fs::read_dir(p.path().join("task")).into_iter().flatten().flatten() {
+            let Some(tid) = number(&t.file_name()).filter(|t| *t != me) else { continue };
+            if !std::fs::read(t.path().join("comm")).is_ok_and(|c| c.starts_with(READER_NAME.as_bytes())) {
+                continue;
+            }
+            // `Cpus_allowed_list: 9`; a reader that has not chosen yet has a range (proc_pid_status(5)).
+            let status = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+            let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:"));
+            if let Some(cpu) = list.and_then(|l| l.trim().parse().ok()) {
+                found.push(OtherReader { pid, tid, cpu });
+            }
+        }
+    }
+    found
+}
+
+/// The CPUs that share a core with one of `cpus`, from `/proc/cpuinfo` (x86: `physical id`, `core id`).
+fn siblings(cpuinfo: &str, cpus: &[usize]) -> Vec<usize> {
+    let cores: Vec<(usize, (usize, usize))> = cpuinfo
+        .split("\n\n")
+        .filter_map(|block| {
+            let field = |name: &str| {
+                let (_, v) = block.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim() == name)?;
+                v.trim().parse::<usize>().ok()
+            };
+            Some((field("processor")?, (field("physical id")?, field("core id")?)))
+        })
+        .collect();
+    let of = |c: &usize| cores.iter().find(|x| x.0 == *c).map(|x| x.1);
+    let taken: Vec<_> = cpus.iter().filter_map(of).collect();
+    cores.iter().filter(|x| taken.contains(&x.1)).map(|x| x.0).collect()
+}
+
+/// Whether a thread of this name runs a vCPU: `vcpu0` in Cloud Hypervisor, `CPU 0/KVM` in QEMU
+/// (which names its threads only with `-name debug-threads=on`).
+fn is_vcpu(comm: &str) -> bool {
+    comm.starts_with("vcpu") || (comm.starts_with("CPU ") && comm.trim_end().ends_with("/KVM"))
+}
+
+/// The cores the vCPU threads (`is_vcpu`) of the VMM serving `socket` run on now: the
 /// process whose command line names the socket, `/proc/<pid>/task/*/stat` field 39.
 pub fn vcpu_cores(socket: &Path) -> Option<(u32, Vec<usize>)> {
+    let (pid, mut cores) = vcpus(socket)?;
+    cores.sort_unstable();
+    cores.dedup();
+    Some((pid, cores))
+}
+
+/// The process of the VMM serving `socket` and how many vCPU threads it has.
+pub(crate) fn vmm_of(socket: &Path) -> Option<(u32, usize)> {
+    vcpus(socket).map(|(pid, cores)| (pid, cores.len()))
+}
+
+/// The VMM serving `socket` and where each of its vCPU threads is.
+fn vcpus(socket: &Path) -> Option<(u32, Vec<usize>)> {
     let want = socket.to_string_lossy();
     for e in std::fs::read_dir("/proc").ok()?.flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
@@ -521,7 +637,7 @@ pub fn vcpu_cores(socket: &Path) -> Option<(u32, Vec<usize>)> {
         {
             let p = t.path();
             let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
-            if !comm.starts_with("vcpu") {
+            if !is_vcpu(&comm) {
                 continue;
             }
             let stat = std::fs::read_to_string(p.join("stat")).unwrap_or_default();
@@ -532,18 +648,47 @@ pub fn vcpu_cores(socket: &Path) -> Option<(u32, Vec<usize>)> {
             }
         }
         if !cores.is_empty() {
-            cores.sort_unstable();
-            cores.dedup();
             return Some((pid, cores));
         }
     }
     None
 }
 
-/// Pick and pin the reader's core at the start of the reader thread (before the loop):
-/// wait up to 20 s for the VMM's vCPU threads, sample `/proc/stat` over 1 s, choose,
-/// pin, log the choice. Returns the core.
-fn auto_pin(candidates: &[usize], socket: Option<&Path>) -> Result<usize, String> {
+/// Choose a core and pin the reader `me` to it, away from the readers of other devices, best
+/// on another core than theirs. Devices that start together see the same idle CPUs, so each
+/// looks again once it is pinned: whoever finds another reader on its CPU moves on, of two that
+/// find each other the younger thread first. Returns the core and the others' CPUs.
+fn apart(
+    me: i32,
+    candidates: &[usize],
+    vcpus: &[usize],
+    idle: &[(usize, f64)],
+    cpuinfo: &str,
+) -> Result<(usize, Vec<usize>), String> {
+    let cpus = |r: &[OtherReader]| r.iter().map(|x| x.cpu).collect::<Vec<_>>();
+    let mut others = cpus(&other_readers(me));
+    for _ in 0..8 {
+        let cpu = choose_cpu(candidates, &[&others, vcpus, &siblings(cpuinfo, &others)], idle).ok_or("no candidate core")?;
+        set_affinity(me, &[cpu]).map_err(|e| format!("sched_setaffinity CPU {cpu}: {e}"))?;
+        let mut now = other_readers(me);
+        if now.iter().any(|r| r.cpu == cpu) && !now.iter().any(|r| r.cpu == cpu && r.tid < me) {
+            std::thread::sleep(Duration::from_millis(100));
+            now = other_readers(me);
+        }
+        let shared = now.iter().any(|r| r.cpu == cpu);
+        others = cpus(&now);
+        if !shared || candidates.iter().all(|c| others.contains(c)) {
+            return Ok((cpu, others));
+        }
+    }
+    Err("the readers of other devices took every core it chose".into())
+}
+
+/// Pick the core of the reader `tid` and pin it: wait up to 20 s for the VMM's vCPU threads,
+/// sample `/proc/stat` over 1 s, choose, pin, log the choice. Returns the core. The reader
+/// works meanwhile, so this has a thread of its own: a guest's driver gives up after 4 s on a
+/// store that only the reader finds, and a VMM may never show which threads are its vCPUs.
+fn auto_pin(tid: i32, candidates: &[usize], socket: Option<&Path>) -> Result<usize, String> {
     let mut vcpus = None;
     if let Some(s) = socket {
         for _ in 0..200 {
@@ -559,11 +704,19 @@ fn auto_pin(candidates: &[usize], socket: Option<&Path>) -> Result<usize, String
     let after = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let idle = idle_fractions(&before, &after);
     let busy = vcpus.as_ref().map(|v| v.1.clone()).unwrap_or_default();
-    let cpu = choose_cpu(candidates, &busy, &idle).ok_or("no candidate core")?;
-    pin_current_thread(cpu).map_err(|e| format!("sched_setaffinity CPU {cpu}: {e}"))?;
+    let allowed = allowed_cpus().map_err(|e| format!("sched_getaffinity: {e}"))?;
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let (cpu, others) = apart(tid, candidates, &busy, &idle, &cpuinfo)?;
+    ELSEWHERE.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(allowed.clone()).retain(|c| *c != cpu);
+    let left = leave_cpu(tid, cpu).map_err(|e| format!("the other threads stay on CPU {cpu}: {e}"))?;
+    if let Some(s) = socket {
+        // SAFETY: getpid has no preconditions.
+        let pid = unsafe { libc::getpid() };
+        crate::vmcpus::start(OtherReader { pid, tid, cpu }, allowed, s.to_path_buf());
+    }
     let idle_of = idle.iter().find(|x| x.0 == cpu).map_or(0.0, |x| x.1);
     eprintln!(
-        "vfio-user-nvgpu: doorbell poll: reader pinned to CPU {cpu} (auto: {:.0} % idle over 1 s; not CPU 0; VMM vCPU threads {})",
+        "vfio-user-nvgpu: doorbell poll: reader pinned to CPU {cpu}, {left} other thread(s) off it (auto: {:.0} % idle over 1 s; not CPU 0; readers of other devices on CPU(s) {others:?}; VMM vCPU threads {})",
         idle_of * 100.0,
         match &vcpus {
             Some((pid, c)) => format!("of pid {pid} on CPU(s) {c:?} at the sample, avoided"),
@@ -619,6 +772,7 @@ impl Reactor {
         let cpus = if config.mode == Mode::Off {
             Vec::new()
         } else {
+            crate::vmcpus::learn(&allowed_cpus().unwrap_or_default());
             candidates(config.pin)?
         };
         Ok(Reactor {
@@ -686,23 +840,25 @@ impl Reactor {
         let st = stats.clone();
         let name = self.name;
         std::thread::Builder::new()
-            .name(format!("doorbell-{name}"))
+            .name(format!("{READER_NAME}{name}"))
             .spawn(move || {
                 // SAFETY: gettid has no preconditions.
-                st.tid.store(i64::from(unsafe { libc::gettid() }), Relaxed);
-                if self.config.mode != Mode::Off {
-                    let pinned = match self.config.pin {
-                        Pin::None => None,
-                        Pin::Auto => match auto_pin(&self.cpus, self.socket.as_deref()) {
-                            Ok(c) => Some(c),
-                            Err(e) => {
-                                eprintln!("vfio-user-nvgpu: doorbell poll ({name}): automatic pinning failed: {e}; reader runs unpinned");
-                                None
-                            }
-                        },
+                let tid = unsafe { libc::gettid() };
+                st.tid.store(i64::from(tid), Relaxed);
+                if self.config.mode != Mode::Off && self.config.pin == Pin::Auto {
+                    let (st, cpus, socket) = (st.clone(), self.cpus, self.socket);
+                    let choose = move || match auto_pin(tid, &cpus, socket.as_deref()) {
+                        Ok(c) => st.cpu.store(c as i64, Relaxed),
+                        Err(e) => eprintln!("vfio-user-nvgpu: doorbell poll ({name}): automatic pinning failed: {e}; reader runs unpinned"),
                     };
-                    if let Some(c) = pinned {
-                        st.cpu.store(c as i64, Relaxed);
+                    if let Err(e) = std::thread::Builder::new().name("reader-cpu".into()).spawn(choose) {
+                        eprintln!("vfio-user-nvgpu: doorbell poll ({name}): no thread to choose a CPU: {e}; reader runs unpinned");
+                    }
+                }
+                // A hook with short waits needs its thread soon after each, also on a busy host.
+                if hook.as_ref().is_some_and(|h| h.short_blocks()) {
+                    if let Err(e) = wake_promptly(SHORT_SLICE) {
+                        eprintln!("vfio-user-nvgpu: doorbell {name}: no short time slice: {e}");
                     }
                 }
                 let wait = Wait::new(self.config.mode);
@@ -722,11 +878,27 @@ pub trait Hook: Send {
     fn poll(&mut self, blocked: bool) -> bool;
     /// The longest blocking wait in milliseconds while the hook runs.
     fn max_block_ms(&self) -> i32;
+    /// Whether it ever needs a shorter one, down to some microseconds.
+    fn short_blocks(&self) -> bool {
+        false
+    }
+    /// The next blocking wait, when it must be shorter.
+    fn short_block(&self) -> Option<Duration> {
+        None
+    }
+    /// The word a guest's store changes, and its idle value: a spinning reactor that found
+    /// nothing rests on it ([`crate::nap`]).
+    fn watched(&self) -> Option<(&AtomicU32, u32)> {
+        None
+    }
     /// An eventfd other threads write to wake a blocked reactor for the hook.
     fn wake_fd(&self) -> Option<std::os::fd::RawFd>;
     /// Read the wake eventfd after it fired.
     fn drain_wake(&mut self);
 }
+
+/// The time slice of a reactor with short waits ([`Hook::short_block`]).
+const SHORT_SLICE: Duration = Duration::from_micros(100);
 
 /// The epoll data of a hook's wake eventfd (the readers use their index).
 const WAKE: u64 = u64::MAX;
@@ -746,27 +918,31 @@ where
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; readers.len() + 1];
     let mut rings: Vec<(usize, u64)> = Vec::with_capacity(readers.len().max(1));
     let mut iterations = 0u64;
+    let quiet = AtomicU32::new(0);
     loop {
         if st.stop.load(Relaxed) {
             return Ok(());
         }
         let mut timeout = wait.timeout(Instant::now);
+        let mut short = None;
         iterations += 1;
         st.iterations.store(iterations, Relaxed);
         if timeout < 0 {
             bump(&st.blocking_waits, 1);
             if let Some(h) = hook.as_ref() {
                 timeout = h.max_block_ms().max(1);
+                short = h.short_block();
             }
         }
-        // SAFETY: `events` has room for the count passed.
-        let n = unsafe {
-            libc::epoll_wait(
-                ep.as_raw_fd(),
-                events.as_mut_ptr(),
-                events.len() as i32,
-                timeout,
-            )
+        let (fd, at, len) = (ep.as_raw_fd(), events.as_mut_ptr(), events.len() as i32);
+        let n = match short {
+            Some(d) => {
+                let t = libc::timespec { tv_sec: d.as_secs() as libc::time_t, tv_nsec: d.subsec_nanos().into() };
+                // SAFETY: `events` has room for the count passed; `t` outlives the call.
+                unsafe { libc::epoll_pwait2(fd, at, len, &t, std::ptr::null()) }
+            }
+            // SAFETY: as above.
+            None => unsafe { libc::epoll_wait(fd, at, len, timeout) },
         };
         if n < 0 {
             let e = std::io::Error::last_os_error();
@@ -776,10 +952,12 @@ where
             return Err(e);
         }
         if n == 0 {
-            if let Some(h) = hook.as_mut() {
-                if h.poll(timeout != 0) {
-                    wait.saw_events(Instant::now());
-                }
+            if hook.as_mut().is_some_and(|h| h.poll(timeout != 0)) {
+                wait.saw_events(Instant::now());
+            } else if timeout == 0 {
+                // An eventfd does not end the rest, so a trapped ring waits up to a microsecond.
+                let (word, idle) = hook.as_ref().and_then(|h| h.watched()).unwrap_or((&quiet, 0));
+                crate::nap::while_idle(word, idle);
             }
             continue;
         }
@@ -812,9 +990,7 @@ where
             }
         }
         if !rings.is_empty() {
-            crate::launch::begin(seen, timeout != 0);
             ring(&rings, seen, st);
-            crate::launch::end();
         }
         if let Some(h) = hook.as_mut() {
             if woken {
@@ -828,6 +1004,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread that a pinned one starts leaves its CPU.
+    #[test]
+    fn a_thread_started_by_a_pinned_one_runs_elsewhere() {
+        let all = allowed_cpus().unwrap();
+        if all.len() < 2 {
+            return;
+        }
+        std::thread::spawn(move || {
+            pin_current_thread(all[0]).unwrap();
+            ELSEWHERE.lock().unwrap().get_or_insert(all.clone()).retain(|c| *c != all[0]);
+            let late = std::thread::spawn(|| {
+                let before = allowed_cpus().unwrap();
+                run_elsewhere().unwrap();
+                (before, allowed_cpus().unwrap())
+            });
+            assert_eq!(late.join().unwrap(), (vec![all[0]], all[1..].to_vec()));
+        })
+        .join()
+        .unwrap();
+    }
 
     /// A thread gets its slice and timer slack without a privilege and keeps its nice value;
     /// another policy is refused, not changed.
@@ -1001,12 +1198,87 @@ mod tests {
         // Highest-numbered idle core.
         assert_eq!(choose_cpu(&[1, 2, 3], &[], &idle), Some(3));
         // Not where a vCPU runs.
-        assert_eq!(choose_cpu(&[1, 2, 3], &[3], &idle), Some(2));
+        assert_eq!(choose_cpu(&[1, 2, 3], &[&[3]], &idle), Some(2));
         // Only busy ones left: the most idle.
-        assert_eq!(choose_cpu(&[1, 2], &[2], &idle), Some(1));
+        assert_eq!(choose_cpu(&[1, 2], &[&[2]], &idle), Some(1));
         // Every candidate hosts a vCPU: choose among them anyway.
-        assert_eq!(choose_cpu(&[2, 3], &[2, 3], &idle), Some(3));
+        assert_eq!(choose_cpu(&[2, 3], &[&[2, 3]], &idle), Some(3));
+        // The first list counts most: another reader's CPU stays taken when the others leave none.
+        assert_eq!(choose_cpu(&[2, 3], &[&[3], &[2]], &idle), Some(2));
+        assert_eq!(choose_cpu(&[1, 2, 3], &[&[3], &[], &[2, 3]], &idle), Some(1));
         assert_eq!(choose_cpu(&[], &[], &idle), None);
+    }
+
+    #[test]
+    fn the_siblings_of_a_core() {
+        let info = "processor\t: 0\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 1\nphysical id\t: 0\ncore id\t\t: 1\n\nprocessor\t: 2\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
+        assert_eq!(siblings(info, &[2]), [0, 2]);
+        assert_eq!(siblings(info, &[1, 3]), [1, 3]);
+        assert!(siblings(info, &[]).is_empty() && siblings("", &[1]).is_empty());
+    }
+
+    #[test]
+    fn readers_that_start_together_get_cpus_of_their_own() {
+        let cpus = candidates(Pin::Auto).unwrap();
+        if cpus.len() < 4 {
+            return;
+        }
+        // All of them see every CPU idle, as devices started in the same second do.
+        let idle: Vec<(usize, f64)> = cpus.iter().map(|c| (*c, 1.0)).collect();
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let done = Arc::new(std::sync::Barrier::new(3));
+        let threads: Vec<_> = (0..3)
+            .map(|i| {
+                let (cpus, idle, start, done) = (cpus.clone(), idle.clone(), start.clone(), done.clone());
+                let run = move || {
+                    start.wait();
+                    // SAFETY: gettid has no preconditions.
+                    let r = apart(unsafe { libc::gettid() }, &cpus, &[], &idle, "").map(|x| x.0);
+                    done.wait(); // pinned until all have chosen
+                    r
+                };
+                std::thread::Builder::new().name(format!("{READER_NAME}test{i}")).spawn(run).unwrap()
+            })
+            .collect();
+        let mut got: Vec<usize> = threads.into_iter().map(|t| t.join().unwrap().unwrap()).collect();
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), 3, "two readers on one CPU: {got:?}");
+    }
+
+    #[test]
+    fn vcpu_threads_by_name() {
+        assert!(is_vcpu("vcpu0\n") && is_vcpu("CPU 11/KVM\n"));
+        assert!(!is_vcpu("qemu-system-x86\n") && !is_vcpu("CPU 0/TCG\n") && !is_vcpu("vmm\n"));
+    }
+
+    /// The reader polls its hook while its CPU is still being chosen, which takes a second at
+    /// least and 20 for a VMM whose vCPU threads have no name.
+    #[test]
+    fn the_reader_works_before_it_has_a_cpu_of_its_own() {
+        struct Count(std::sync::mpsc::Sender<()>);
+        impl Hook for Count {
+            fn poll(&mut self, _: bool) -> bool {
+                let _ = self.0.send(());
+                false
+            }
+            fn max_block_ms(&self) -> i32 {
+                1
+            }
+            fn wake_fd(&self) -> Option<std::os::fd::RawFd> {
+                None
+            }
+            fn drain_wake(&mut self) {}
+        }
+        let config = Config { mode: Mode::Hybrid { idle: Duration::from_micros(200) }, pin: Pin::Auto };
+        let Ok(reactor) = Reactor::new("early", config, Some("/no/vmm/has/this.sock".into())) else {
+            return; // one CPU
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stats = reactor.spawn_hooked(Vec::new(), |_, _, _| {}, Some(Box::new(Count(tx)))).unwrap();
+        rx.recv_timeout(Duration::from_millis(500)).expect("polled at once");
+        assert_eq!(stats.cpu.load(Relaxed), -1, "not pinned yet");
+        stats.stop.store(true, Relaxed);
     }
 
     #[test]

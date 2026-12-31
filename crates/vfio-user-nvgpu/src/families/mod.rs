@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The feature-family models (docs/caraxes/gsp-plan/e-families.md §4, "the change";
-//! docs/caraxes/limits-mig-ecc-vgpu.md): a family the chip names present in `[features]`
+//! The feature-family models (llm/design/vfio/gsp-plan/e-families.md §4, "the change";
+//! llm/design/vfio/limits-mig-ecc-vgpu.md): a family the chip names present in `[features]`
 //! and describes in its own chip-file table is answered here, ahead of the host forwards of
 //! nvml.rs and public.rs and ahead of the refusal rules of chipctl.rs. A family without its
 //! table stays as before: refused when absent, unanswered when present.
@@ -148,7 +148,7 @@ const UNLISTED: &[(&str, u32)] = &[
     ("NV2080_CTRL_CMD_GPU_GET_VMMU_SEGMENT_SIZE", 0x2080_017E),
 ];
 
-/// Offset of `path` in the version's generated layout of `st` (caraxes/tools/
+/// Offset of `path` in the version's generated layout of `st` (vfio/tools/
 /// ctrl-layouts.py, `FAMILY_STRUCTS`).
 pub(crate) fn off(st: &str, path: &str) -> usize {
     Abi::active()
@@ -232,7 +232,7 @@ impl Families {
                 // (g_kernel_mig_manager_nvoc.c:440-455). A mode kept across the boot would
                 // leave GSP-RM enabled and the kernel disabled: GPU_SET_PARTITIONS then
                 // fails NOT_SUPPORTED (kernel_mig_manager.c:7984 of 615.71.09;
-                // caraxes/runs/limits-2026-09-25/mig/gh100-6).
+                // llm/runs/limits-2026-09-25/README.md).
                 self.persist.mig = Some(Mode::new(false));
             } else {
                 self.persist.mig.get_or_insert_with(|| Mode::new(false)).reset();

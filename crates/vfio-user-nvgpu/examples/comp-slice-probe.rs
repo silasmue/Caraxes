@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The D16b host probe (compslice.rs, docs/caraxes/README.md D16b): what the host RM grants
+//! The D16b host probe (compslice.rs, llm/design/vfio/overview.md D16b): what the host RM grants
 //! a compressed vidmem object and which comptag lines it writes into the PTEs of mappings
 //! at different offsets, without a VM. It runs through the device's own unprivileged host
 //! RM client (hostmem.rs `HostMemory`, no privilege window) and makes only these host calls:
@@ -11,7 +11,7 @@
 //!    `GET_SURFACE_COMPRESSION_COVERAGE` and `FB_GET_INFO_V2` (read-only, NON_PRIVILEGED);
 //! 2. a scratch `FERMI_VASPACE_A` with two fixed `NV50_MEMORY_VIRTUAL` objects of 2 MiB;
 //! 3. `RM_MAP_MEMORY_DMA` of the object with kind overrides: 64 KiB pages at offsets
-//!    0x10000 (kind 0x0C, SotTR's depth kind compressed) and 0x230000 (kind 0x08), one
+//!    0x10000 (kind 0x0C) and 0x230000 (kind 0x08), one
 //!    uncompressed 64 KiB map (kind 0x03) and one 2 MiB map (kind 0x09);
 //! 4. `NV0080_CTRL_CMD_DMA_GET_PTE_INFO` (read-only) of every mapped VA, with the comptag
 //!    line the source predicts, 1 + SPA[35:16];

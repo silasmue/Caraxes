@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The held invalidate without the device lock (docs/caraxes/execution.md §8).
+//! The held invalidate without the device lock (llm/design/vfio/execution.md §8).
 //!
-//! The untrapped-GPPut rule (untrapped.rs, docs/caraxes/bar1-pool.md §9) makes a guest MMU
+//! The untrapped-GPPut rule (untrapped.rs, llm/design/vfio/bar1-pool.md §9) makes a guest MMU
 //! invalidate of a root whose channel has an untrapped USERD wait until the shadow worker
 //! applied its plan. That wait ran inside the trapped trigger write, under the Device mutex:
 //! 78-115 holds per second while Sunshine streams, 17-22 % of wall time, single holds up to
 //! 130 ms, and the display clock, the reactor and every other trapped access queued behind
-//! it (caraxes/runs/nvenc-2026-09-25/vm4-615-latency/NOTES.md).
+//! it (llm/runs/nvenc-2026-09-25/vm4-615-latency/NOTES.md).
 //!
 //! Hardware completes an invalidate asynchronously: the trigger bit (TRIGGER, bit 31 of
 //! `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE`) reads TRUE until the invalidate is done, and
@@ -22,9 +22,10 @@
 //! [`Seqs`] keeps the last job per shadow root, so a doorbell (or a trapped GPPut store)
 //! waits only for its own root's plans instead of for every job in the worker.
 //!
-//! `CARAXES_SHADOW_INVALIDATE_ASYNC=0` restores the hold under the lock (A/B only).
+//! `LVFIO_SHADOW_INVALIDATE_ASYNC=0` restores the hold under the lock (A/B only).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,20 @@ struct Inflight {
     urgent: BTreeMap<u64, usize>,
     /// The highest sequence number begun.
     submitted: u64,
+    /// What runs once its target is finished ([`Progress::then`]).
+    then: Vec<Then>,
+}
+
+/// A call the worker makes when it finished `target`.
+struct Then {
+    target: Target,
+    run: Box<dyn FnOnce() + Send>,
+}
+
+impl std::fmt::Debug for Then {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Then({:?})", self.target)
+    }
 }
 
 impl Inflight {
@@ -76,22 +91,69 @@ impl Inflight {
     }
 }
 
-/// The worker's side and the waiters' (docs/caraxes/execution.md §8): which jobs are in
+/// The worker's side and the waiters' (llm/design/vfio/execution.md §8): which jobs are in
 /// flight. A job is begun when it is submitted (the server thread) and finished when the
 /// worker applied it; the worker may apply another root's job before an older one (an
 /// urgent root first), so "done" is per job, not a single counter.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Progress {
     st: Mutex<Inflight>,
     cv: Condvar,
+    held: Held,
 }
 
+/// Held invalidates: how many, how many within [`HELD_GOAL`], and their time in ns, from the
+/// trigger write until TRIGGER completes (without the invalidate page: until the guest's next
+/// read of it after the worker is done).
+#[derive(Default, Debug)]
+struct Held {
+    count: AtomicU64,
+    in_goal: AtomicU64,
+    ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+/// The target for a held invalidate (llm/design/vfio/target-architecture.md). It is meant for a plan:
+/// one that comes while a channel of its root is built waits for the build, some 10 ms.
+const HELD_GOAL: Duration = Duration::from_micros(100);
+
+/// How long a waiter and the worker look for each other before they sleep.
+pub const SPIN: Duration = Duration::from_micros(60);
+
 impl Progress {
+    /// A held invalidate completed `d` after its trigger.
+    pub fn note_held(&self, d: Duration) {
+        let ns = d.as_nanos() as u64;
+        self.held.count.fetch_add(1, Ordering::Relaxed);
+        self.held.in_goal.fetch_add(u64::from(d <= HELD_GOAL), Ordering::Relaxed);
+        self.held.ns.fetch_add(ns, Ordering::Relaxed);
+        self.held.max_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    /// The held invalidates, for the exit summary.
+    pub fn held_line(&self) -> String {
+        let v = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        format!(
+            "{} invalidate(s) held until applied ({} ms in total, longest {} us, {} within {} us)",
+            v(&self.held.count),
+            v(&self.held.ns) / 1_000_000,
+            v(&self.held.max_ns) / 1000,
+            v(&self.held.in_goal),
+            HELD_GOAL.as_micros(),
+        )
+    }
+
     /// Job `seq` of shadow root `root` was submitted.
     pub fn begin(&self, seq: u64, root: u64) {
         let mut st = self.st.lock().unwrap();
         st.jobs.insert(seq, root);
         st.by_root.entry(root).or_default().insert(seq);
+        st.submitted = st.submitted.max(seq);
+    }
+
+    /// Job `seq` was never in flight: who submitted it did it.
+    pub fn applied(&self, seq: u64) {
+        let mut st = self.st.lock().unwrap();
         st.submitted = st.submitted.max(seq);
     }
 
@@ -106,7 +168,31 @@ impl Progress {
                 }
             }
         }
+        let mut due = Vec::new();
+        let mut i = 0;
+        while i < st.then.len() {
+            if st.done(&st.then[i].target) {
+                due.push(st.then.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        drop(st);
         self.cv.notify_all();
+        for t in due {
+            (t.run)();
+        }
+    }
+
+    /// Run `f` once what `t` names is finished: here and now if it is, else on the worker's
+    /// thread, right after the job that finishes it. `f` must not wait for the worker.
+    pub fn then(&self, t: Target, f: Box<dyn FnOnce() + Send>) {
+        let mut st = self.st.lock().unwrap();
+        if st.done(&t) {
+            drop(st);
+            return f();
+        }
+        st.then.push(Then { target: t, run: f });
     }
 
     /// Every job below this sequence number is finished (the oldest job in flight, less
@@ -117,6 +203,12 @@ impl Progress {
             Some(first) => first - 1,
             None => st.submitted,
         }
+    }
+
+    /// For the live state dump: the jobs in flight, by root, and the roots with a waiter.
+    pub fn state_line(&self) -> String {
+        let st = self.st.lock().unwrap();
+        format!("shadow worker: {} job(s) submitted, in flight {:x?}, urgent {:x?}", st.submitted, st.by_root, st.urgent)
     }
 
     /// No job in flight.
@@ -159,7 +251,17 @@ impl Progress {
 
     /// Block until what `t` names is finished or `max` passed; whether it is finished.
     pub fn wait_at_most(&self, t: &Target, max: Duration) -> bool {
-        let end = Instant::now() + max;
+        // Most jobs take less than going to sleep and being woken.
+        let start = Instant::now();
+        while start.elapsed() < SPIN.min(max) {
+            if self.st.lock().unwrap().done(t) {
+                return true;
+            }
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+        }
+        let end = start + max;
         let mut st = self.st.lock().unwrap();
         while !st.done(t) {
             let now = Instant::now();
@@ -187,6 +289,45 @@ impl Progress {
     }
 }
 
+/// A waiter that does not block: a software channel stopped after a TLB invalidate
+/// (channel.rs `doorbell_holding`). Its roots are urgent while it lives.
+#[derive(Debug)]
+pub struct Waiter {
+    progress: Arc<Progress>,
+    target: Target,
+}
+
+impl Waiter {
+    pub fn new(progress: Arc<Progress>, target: Target) -> Arc<Self> {
+        for r in Inflight::roots(&target) {
+            progress.mark_urgent(r);
+        }
+        Arc::new(Waiter { progress, target })
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.progress.is_done(&self.target)
+    }
+
+    /// Block until it is done.
+    pub fn wait(&self) {
+        self.progress.wait(&self.target);
+    }
+
+    /// Block until it is done or `max` passed; whether it is done.
+    pub fn wait_at_most(&self, max: Duration) -> bool {
+        self.progress.wait_at_most(&self.target, max)
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        for r in Inflight::roots(&self.target) {
+            self.progress.unmark_urgent(r);
+        }
+    }
+}
+
 fn unmark(st: &mut Inflight, root: u64) {
     if let Some(n) = st.urgent.get_mut(&root) {
         *n -= 1;
@@ -202,6 +343,8 @@ fn unmark(st: &mut Inflight, root: u64) {
 pub struct Seqs {
     submitted: u64,
     last: BTreeMap<u64, u64>,
+    /// The last of a root's jobs that change its mappings.
+    plans: BTreeMap<u64, u64>,
 }
 
 impl Seqs {
@@ -221,9 +364,20 @@ impl Seqs {
         self.last.get(&root).copied().unwrap_or(0)
     }
 
+    /// Job `seq` of `root` changes its mappings.
+    pub fn note_plan(&mut self, root: u64, seq: u64) {
+        self.plans.insert(root, seq);
+    }
+
+    /// The last job for `root` that changes its mappings (0: none).
+    pub fn last_plan_of(&self, root: u64) -> u64 {
+        self.plans.get(&root).copied().unwrap_or(0)
+    }
+
     /// Drop the entries the worker has finished (they can no longer make anyone wait).
     pub fn forget_done(&mut self, done: u64) {
         self.last.retain(|_, s| *s > done);
+        self.plans.retain(|_, s| *s > done);
     }
 }
 
@@ -239,7 +393,7 @@ pub enum Trigger {
 
 /// A held invalidate off the device lock ([`InvalidateGate::hand_off`]): TRIGGER stays busy
 /// until the worker applied the jobs of its roots, which [`Hold::wait`] waits for without the
-/// lock (docs/caraxes/execution.md §9.8).
+/// lock (llm/design/vfio/execution.md §9.8).
 pub struct Hold {
     progress: Arc<Progress>,
     targets: Vec<(u64, u64)>,
@@ -278,10 +432,25 @@ impl Hold {
     /// the time since the invalidate was armed.
     pub fn wait(self) -> Duration {
         self.progress.wait(&Target::Roots(self.targets.clone()));
+        self.finished()
+    }
+
+    /// As [`Self::wait`], without a waiting thread: `f` gets the time since the invalidate
+    /// was armed, on the worker's thread as soon as the last job is applied
+    /// ([`Progress::then`]).
+    pub fn then(self, f: impl FnOnce(Duration) + Send + 'static) {
+        let progress = self.progress.clone();
+        let t = Target::Roots(self.targets.clone());
+        progress.then(t, Box::new(move || f(self.finished())));
+    }
+
+    fn finished(self) -> Duration {
         for (r, _) in &self.targets {
             self.progress.unmark_urgent(*r);
         }
-        self.since.elapsed()
+        let d = self.since.elapsed();
+        self.progress.note_held(d);
+        d
     }
 }
 
@@ -291,7 +460,7 @@ impl Hold {
 #[derive(Default, Debug)]
 pub struct InvalidateGate {
     pending: Option<(Vec<(u64, u64)>, Instant)>,
-    /// Trigger reads that reported busy.
+    /// Trigger reads through the device lock that reported busy.
     pub busy_reads: u64,
     /// Reads that fell back to waiting for the worker to the end ([`FALLBACK`]).
     pub fallbacks: u64,
@@ -386,6 +555,19 @@ mod tests {
     /// once; a trapped access (here: the display tick) takes the lock while the walk runs;
     /// a doorbell of root B does not wait; the trigger reads busy and a doorbell of root A
     /// waits until the walk is done.
+    #[test]
+    fn a_job_its_submitter_did_is_never_in_flight() {
+        let p = Progress::default();
+        p.begin(1, 0x10);
+        p.finish(1);
+        p.applied(2);
+        assert!(p.idle());
+        assert_eq!(p.done(), 2);
+        assert!(p.is_done(&Target::Roots(vec![(0x10, 2)])));
+        p.begin(3, 0x10);
+        assert_eq!(p.done(), 2);
+    }
+
     #[test]
     fn a_slow_walk_blocks_neither_the_lock_nor_another_root() {
         const A: u64 = 0x1_2980_0000;
@@ -550,6 +732,34 @@ mod tests {
         assert!(progress.urgent_roots().is_empty());
     }
 
+    /// The jobs that change a root's mappings are known apart from its other jobs.
+    #[test]
+    fn a_roots_last_plan_is_not_its_last_job() {
+        let mut s = Seqs::default();
+        let plan = s.next(0xA000);
+        s.note_plan(0xA000, plan);
+        let call = s.next(0xA000);
+        assert_eq!((s.last_plan_of(0xA000), s.last_of(0xA000), s.last_plan_of(0xB000)), (plan, call, 0));
+        s.forget_done(plan);
+        assert_eq!((s.last_plan_of(0xA000), s.last_of(0xA000)), (0, call));
+    }
+
+    /// Every held invalidate is counted once, whoever completes TRIGGER.
+    #[test]
+    fn a_held_invalidate_counts_when_it_completes() {
+        let progress = Arc::new(Progress::default());
+        progress.begin(3, 0xA000);
+        let mut g = InvalidateGate::default();
+        g.arm(vec![(0xA000, 3)], Instant::now() - Duration::from_millis(2), &progress);
+        let h = g.hand_off(&progress).unwrap();
+        assert!(progress.held_line().starts_with("0 invalidate(s) "));
+        progress.finish(3);
+        h.wait();
+        assert!(progress.held_line().starts_with("1 invalidate(s) held until applied (2 ms in total, longest 2"), "{}", progress.held_line());
+        progress.note_held(HELD_GOAL);
+        assert!(progress.held_line().ends_with(", 1 within 100 us)"));
+    }
+
     /// A gate whose invalidate submitted nothing (the shadow was already current) opens at
     /// the first read.
     #[test]
@@ -558,5 +768,44 @@ mod tests {
         let mut g = InvalidateGate::default();
         g.arm(vec![(0xA000, 0)], Instant::now(), &progress);
         assert!(matches!(g.read(&progress), Trigger::Done(Some(_))));
+    }
+
+    /// A call for a target runs at once when the target is finished, else on the thread that
+    /// finishes the last job of it, once, and not for another root's job.
+    #[test]
+    fn a_call_runs_when_its_target_is_finished() {
+        let p = Arc::new(Progress::default());
+        let runs = Arc::new(AtomicU64::new(0));
+        let call = |t: Target| {
+            let r = runs.clone();
+            p.then(t, Box::new(move || {
+                r.fetch_add(1, Ordering::Relaxed);
+            }));
+        };
+        call(Target::Roots(vec![(0xA000, 3)]));
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "nothing in flight");
+        p.begin(4, 0xA000);
+        p.begin(5, 0xB000);
+        p.begin(6, 0xA000);
+        call(Target::Roots(vec![(0xA000, 6)]));
+        p.finish(5);
+        p.finish(4);
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "job 6 is not applied");
+        p.finish(6);
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        p.begin(7, 0xA000);
+        p.finish(7);
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "once");
+        // A hold's call gets the time since it was armed; its root is urgent until then.
+        p.begin(8, 0xA000);
+        let h = Hold::new(p.clone(), vec![(0xA000, 8)], Instant::now());
+        let us = Arc::new(AtomicU64::new(0));
+        let u = us.clone();
+        h.then(move |d| u.store(d.as_micros() as u64, Ordering::Relaxed));
+        assert_eq!(p.urgent_roots(), vec![0xA000]);
+        std::thread::sleep(Duration::from_millis(2));
+        p.finish(8);
+        assert!(us.load(Ordering::Relaxed) >= 2000);
+        assert!(p.urgent_roots().is_empty());
     }
 }

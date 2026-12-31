@@ -5,7 +5,7 @@
 //!
 //! Uses non-privileged GET_VMMU_SEGMENT_SIZE and FB_GET_INFO_V2 controls.
 //! `--select` emits shell assignments consumed by VM launch scripts.
-//! See docs/OPEN-QUESTIONS.md, item 69.
+//! See llm/design/virtio/open-questions.md, item 69.
 //!
 //! FB_GET_INFO_V2's free VRAM already excludes whatever this project's own
 //! device processes hold for their running VMs (`vfio-user-nvgpu`, the v2
@@ -17,8 +17,7 @@
 //! before sizing profiles, so profiles come out as if no Leandro VM were
 //! running; the host desktop's own use stays subtracted. `--raw` (or
 //! `LEA_VGPU_RAW=1`) disables the correction and uses the raw FB_GET_INFO_V2
-//! reading instead. See docs/caraxes/briefing-naming.md, "vgpuprofile's
-//! host-reserve baseline".
+//! reading instead.
 //!
 //! ```text
 //! vgpuprofile                 # profile catalogue

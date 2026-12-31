@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The HOST driver's ABI, chosen at start-up (docs/caraxes/cutover-615.md).
+//! The HOST driver's ABI, chosen at start-up (llm/history/cutover-615-2026-09-24.md).
 //!
 //! The device has two driver versions to agree with, and they are separate axes:
 //!
@@ -8,15 +8,15 @@
 //!     messages, the internal controls it sends, the answers the device builds).
 //!     That is [`crate::ver`], chosen at run time from what the guest shows at its
 //!     GSP boot (decision D14; the guest accepts only the GSP firmware of its own
-//!     version; docs/research/one-abi-binary-2026-09-28.md).
+//!     version; llm/research/one-abi-binary-2026-09-28.md).
 //!   * the HOST's, which fixes the layouts of the calls the device makes as an
 //!     unprivileged RM client of the host kernel driver (decision D10). That is
 //!     this module, chosen at run time from `/proc/driver/nvidia/version`,
 //!     because the host driver is replaced underneath an unchanged guest image
 //!     (2026-09-24: 610.57.04 to 615.71.09).
 //!
-//! R620 and R621 add a second reserved handle to the TSG allocation and
-//! expand the PES map to 32 entries. Their host sizes come from the selected
+//! R620 and R621 add a second reserved handle to the TSG and context share
+//! allocations ([`CtxShareParams`]) and expand the PES map to 32 entries. Their host sizes come from the selected
 //! bindings. The three opaque legacy controls stay unavailable until measured.
 //! Guest firmware and guest control layouts are selected independently.
 //!
@@ -36,7 +36,6 @@
 //! | `NV_CHANNEL_ALLOC_PARAMS` | 376 | 376 | channel alloc | [`ChannelAllocParams`], equality asserted at compile time |
 //! | `NV2080_CTRL_FB_FLUSH_GPU_CACHE_PARAMS` `flags` bits | APERTURE 1:0 | APERTURE 2:0 | `FB_FLUSH_GPU_CACHE` (guest L2 ops, boot.rs) | [`HostLayouts::flush_gpu_cache`] |
 //! | `NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO` privilege | PRIVILEGED | NON_PRIVILEGED | forwarded for libcuda 615 (cuda.rs) | [`HostLayouts::lce_shim_info_public`] |
-//! | `NV2080_CTRL_PERF_BOOST_FLAGS` bits | CMD 1:0, CUDA, ASYNC, CUDA_PRIORITY | adds MULTIMEDIA 7:7 | `PERF_BOOST` (host boost, hostboost.rs) | [`HostLayouts::perf_boost_flags`] |
 //!
 //! The flush row is not a struct layout (the struct is 4024 bytes on both, in
 //! `nvrm_sys::stable`) but a flag-word layout the bindings cannot carry: 615 widens
@@ -49,7 +48,7 @@
 //! (615 src/nvidia/src/kernel/gpu/mem_sys/kern_mem_sys_ctrl.c:1393-1413, :1435-1447;
 //! the same checks in 610 kern_mem_sys_ctrl.c:1483-1494, :1516-1528).
 //!
-//! The other rows of docs/caraxes/blackwell-gb206.md §3.4 are guest-facing only:
+//! The other rows of llm/design/vfio/blackwell-gb206.md §3.4 are guest-facing only:
 //! `FIFO_GET_DEVICE_INFO_TABLE` (3212/3340) is answered from the chip's table,
 //! `INTERNAL_STATIC_KGR_GET_GLOBAL_SM_ORDER` (73760/81952) and
 //! `INTERNAL_STATIC_KGR_GET_FLOORSWEEPING_MASKS` (10688/10848) are built for the
@@ -71,12 +70,12 @@
 //! The GSS legacy rows have no layout in either version's open headers (their numbers
 //! are not defined there; matrix/catalog-610.57.04.md:384, :419), so they cannot be
 //! translated field by field. The sizes are the ones each driver's own `nvidia-smi -q`
-//! sends: 610.57.04 from caraxes/runs/e4-2026-09-23/nvml-it3-trace-smiq.txt:2759, :2807,
-//! 615.71.09 from caraxes/runs/transport-615-2026-09-24/boot/device-events.txt:734,
+//! sends: 610.57.04 from the e4 experiment,
+//! 615.71.09 from the transport-615 experiment,
 //! :1150, :1166. When the guest's size is not the host's, nvml.rs answers NOT_SUPPORTED
-//! instead of sending the host a buffer it would refuse (docs/caraxes/cutover-615.md (d)).
+//! instead of sending the host a buffer it would refuse (llm/history/cutover-615-2026-09-24.md (d)).
 //!
-//! Selection: `CARAXES_HOST_ABI=610|615` if set (an explicit override, logged
+//! Selection (override in debug builds only): `LVFIO_HOST_ABI=610|615` if set (an explicit override, logged
 //! with the running version beside it), otherwise the running driver's version
 //! string, matched EXACTLY (`nvrm_sys::DriverVersion::from_version_string`).
 //! Anything else is refused before the first host call: a layout that has not
@@ -88,7 +87,7 @@ use std::sync::OnceLock;
 use nvrm_sys::{v610, v615, v620, v621, DriverVersion, RmAbi, V610, V615, V620, V621};
 
 /// The environment variable that overrides the host ABI.
-pub const ENV: &str = "CARAXES_HOST_ABI";
+pub const ENV: &str = "LVFIO_HOST_ABI";
 
 /// `NV_CHANNEL_ALLOC_PARAMS` for the host. The same type serves all supported hosts.
 /// Their bindings agree on its size and on every field offset
@@ -140,6 +139,19 @@ same_on_all_hosts!(
 const _: () =
     assert!(size_of::<ChannelAllocParams>() == <V615 as RmAbi>::ALLOC_CHANNEL_PARAMS_SIZE as usize);
 
+/// `NV_CTXSHARE_ALLOCATION_PARAMETERS` for every supported host: R620's, with its second,
+/// reserved handle at the end; the earlier drivers read the 12 bytes before it.
+pub type CtxShareParams = v621::NV_CTXSHARE_ALLOCATION_PARAMETERS;
+const _: () = {
+    use v610::NV_CTXSHARE_ALLOCATION_PARAMETERS as Old;
+    assert!(size_of::<CtxShareParams>() == size_of::<Old>() + 4);
+    assert!(offset_of!(CtxShareParams, hVASpace) == offset_of!(Old, hVASpace));
+    assert!(offset_of!(CtxShareParams, flags) == offset_of!(Old, flags));
+    assert!(offset_of!(CtxShareParams, subctxId) == offset_of!(Old, subctxId));
+    assert!(offset_of!(CtxShareParams, reserved) == size_of::<Old>());
+    assert!(size_of::<v620::NV_CTXSHARE_ALLOCATION_PARAMETERS>() == size_of::<CtxShareParams>());
+};
+
 /// The host layouts that differ between the supported host versions.
 #[derive(Debug)]
 pub struct HostLayouts {
@@ -167,11 +179,6 @@ pub struct HostLayouts {
     /// device's unprivileged client may forward it (610 export flags 0x145, PRIVILEGED;
     /// 615 0x149, NON_PRIVILEGED; the layout is the same, `ver::v610::LCE_SHIM_INFO_SIZE`).
     pub lce_shim_info_public: bool,
-    /// The `NV2080_CTRL_PERF_BOOST_FLAGS` bits this host defines that the device may pass
-    /// on from a guest request (hostboost.rs `forwarded`): the command 1:0 on both, and
-    /// MULTIMEDIA 7:7, which only 615 defines (615 ctrl2080perf.h:92-94; 610 :75-90).
-    /// CUDA, ASYNC and CUDA_PRIORITY exist on both and are never passed on.
-    pub perf_boost_flags: u32,
 }
 
 /// `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` (ctrl2080fb.h, both versions): public and
@@ -308,7 +315,6 @@ pub static HOST_610: HostLayouts = HostLayouts {
     },
     // 610 src/nvidia/generated/g_subdevice_nvoc.c:11827: flags 0x145 (PRIVILEGED).
     lce_shim_info_public: false,
-    perf_boost_flags: crate::hostboost::FLAGS_CMD,
 };
 
 pub static HOST_615: HostLayouts = HostLayouts {
@@ -338,11 +344,9 @@ pub static HOST_615: HostLayouts = HostLayouts {
     },
     // 615 src/nvidia/generated/g_subdevice_nvoc.c:12008: flags 0x149 (NON_PRIVILEGED).
     lce_shim_info_public: true,
-    perf_boost_flags: crate::hostboost::FLAGS_CMD | crate::hostboost::FLAG_MULTIMEDIA,
 };
 
-// Both tags keep the R615 cache flags (ctrl2080fb.h), boost flags
-// (ctrl2080perf.h) and public LCE getter (g_subdevice_nvoc.c, 0x149).
+// Both tags keep the R615 cache flags (ctrl2080fb.h) and public LCE getter (g_subdevice_nvoc.c, 0x149).
 // Bind each layout to its own SDK, including the individual SM field offsets.
 macro_rules! r62_host {
     ($abi:ident, $sdk:ident) => {{
@@ -364,7 +368,6 @@ macro_rules! r62_host {
             legacy: &[],
             flush: HOST_615.flush,
             lce_shim_info_public: true,
-            perf_boost_flags: HOST_615.perf_boost_flags,
         }
     }};
 }
@@ -485,12 +488,12 @@ fn refusal(what: &str) -> String {
     format!(
         "{what}; this device carries host layouts for 610.57.04, 615.71.09, 620.85.02 and 621.73.07 only. \
          A version with no measured layout is refused rather than approximated \
-         (crates/nvrm-sys/src/version.rs `detect`). Set {ENV}=610 or {ENV}=615 only \
+         (crates/nvrm-sys/src/version.rs `detect`). Debug builds only: set {ENV}=610 or {ENV}=615 only \
          if you know the running driver has that layout."
     )
 }
 
-/// Choose the host layouts from the override (`CARAXES_HOST_ABI`) and the
+/// Choose the host layouts from the override (`LVFIO_HOST_ABI`) and the
 /// running driver's version. Pure, for the tests; [`select`] feeds it.
 pub fn resolve(
     override_: Option<&str>,
@@ -542,6 +545,9 @@ static SELECTED: OnceLock<&'static HostLayouts> = OnceLock::new();
 /// start-up, before the first host RM client is opened; an error ends start-up.
 pub fn select() -> Result<Selection, String> {
     let o = std::env::var(ENV).ok();
+    if !cfg!(debug_assertions) && o.is_some() {
+        return Err(format!("{ENV} is disabled in release builds"));
+    }
     let sel = resolve(o.as_deref(), nvrm_sys::running_driver_version())?;
     install(sel.layouts)?;
     Ok(sel)
@@ -848,7 +854,7 @@ mod tests {
         assert!(HOST_610.sm_order.fields_not_in(&G615).is_empty());
     }
 
-    /// The start-up line names the legacy sizes (docs/caraxes/cutover-615.md §0).
+    /// The start-up line names the legacy sizes (llm/history/cutover-615-2026-09-24.md §0).
     /// Decode a flush `flags` word as `kmemsysFlushGpuCache_IMPL` does on 615 (615
     /// kern_mem_sys_ctrl.c:1375-1466): (aperture, write back, invalidate, full cache).
     fn decode_615(f: u32) -> (u32, bool, bool, bool) {
@@ -862,7 +868,7 @@ mod tests {
 
     /// FB_FLUSH_GPU_CACHE per host: the parameter block is the same 4024 bytes on both
     /// (bindings v610 and v615), the flags word is the host's own. The 610 words sent to
-    /// a 615 host are the two refusals of caraxes/runs/cutover-615-2026-09-24.
+    /// a 615 host are the two refusals of the cutover-615 experiment
     #[test]
     fn flush_gpu_cache_per_host() {
         use v610::NV2080_CTRL_FB_FLUSH_GPU_CACHE_PARAMS as P610;

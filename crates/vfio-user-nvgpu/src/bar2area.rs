@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Guest BAR2 as a memfd (`CARAXES_BAR2_MEMFD=1`, docs/caraxes/bar2-memfd.md).
+//! Guest BAR2 as a memfd (llm/design/vfio/bar2-memfd.md), on with host execution.
 //!
 //! Region 3 (the BAR2 aperture) gets a memfd as its descriptor and sparse mmap areas over
 //! all of it except the trapped pages ([`sparse_areas`]), so the guest RM's page-table,
@@ -29,7 +29,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,19 +42,18 @@ const WORDS: usize = 512;
 /// One 4 KiB page as qwords.
 pub type PageBuf = [u64; WORDS];
 
-/// The switch.
-pub const ENV: &str = "CARAXES_BAR2_MEMFD";
 /// How long an owed flush may wait for a hand-over before the flush clock settles it.
 pub const DEFER_BOUND: Duration = Duration::from_millis(1);
-/// `memory`: the flush page is memory as well, no longer trapped (docs/caraxes/intr-page.md
-/// §12.1); `trap` (the default) keeps it trapped. With it no flush read marks a sync owed,
-/// so the owed flush stands from every sync on ([`DeferredFlush::standing`]): the
-/// hand-overs and the flush clock settle it.
-pub const FLUSH_PAGE_ENV: &str = "CARAXES_BAR2_FLUSH_PAGE";
+/// With the flush page as memory the clock compares every live page whether the guest wrote or
+/// not, 40 us under the device lock a thousand times a second. Each of its passes that finds
+/// nothing doubles the wait, this often at most; a changed page brings [`DEFER_BOUND`] back.
+const QUIET_DOUBLINGS: u32 = 3;
 /// The guest RM's BAR2 flush page: `pReadToFlush`, a persistent (top-down) BAR2 mapping
 /// made once at boot (kern_bus_gv100.c:85-87); BAR2 0xfea000 in every device trace of
-/// driver 610.57.04 (`caraxes/runs/mapping-2026-09-24/p3-profile/init-trace.txt`: 472
-/// reads, the only BAR2 reads of a context creation; the display runs the same).
+/// driver 610.57.04 (`llm/runs/mapping-2026-09-24/`: 472
+/// reads, the only BAR2 reads of a context creation; the display runs the same). It is memory
+/// as the rest of BAR2; the unit tests trap it.
+#[cfg(test)]
 pub const DEFAULT_TRAP: u64 = 0xfe_a000;
 /// Page key tag for a guest sysmem page (FB pages are plain page numbers).
 const SYS: u64 = 1 << 63;
@@ -63,84 +62,27 @@ const _: () = assert!(SYS == crate::ptcache::SYS_KEY);
 /// Leaves the BAR2 walk cache holds at most.
 const MAX_LEAVES: usize = 1 << 20;
 
-/// The switch's settings.
+/// The area's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// BAR2 offsets of the trapped pages (the device's: [`DEFAULT_TRAP`], none with the flush
-    /// page as memory; the unit tests choose others).
+    /// BAR2 offsets of the trapped pages (none; the unit tests choose some).
     pub traps: Vec<u64>,
     /// Flush reads defer their sync to the next hand-over (on: a flush read only marks the
     /// sync owed, [`DeferredFlush`]; the next hand-over to the GPU, MMU invalidate, GSP
     /// command-queue doorbell or channel doorbell, or the flush clock after [`DEFER_BOUND`]
-    /// settles it, docs/caraxes/display-pacing.md; the unit tests also run it off).
+    /// settles it, llm/design/vfio/display-pacing.md; the unit tests also run it off).
     pub defer_flush: bool,
-    /// `CARAXES_BAR2_FLUSH_PAGE=memory`: the flush page is not trapped; the owed flush
-    /// stands from every sync on ([`DeferredFlush::standing`]).
+    /// The flush page is memory as well, not trapped (llm/design/vfio/intr-page.md §12.1): no
+    /// flush read marks a sync owed, so the owed flush stands from every sync on
+    /// ([`DeferredFlush::standing`]), and the hand-overs and the flush clock settle it (on; the
+    /// unit tests also run it off).
     pub flush_page_memory: bool,
 }
 
-/// `Some` when `CARAXES_BAR2_MEMFD=1`; an error for a malformed trap list.
-pub fn config() -> Result<Option<Config>, String> {
-    if std::env::var(ENV).as_deref() != Ok("1") {
-        return Ok(None);
+impl Default for Config {
+    fn default() -> Self {
+        Config { traps: Vec::new(), defer_flush: true, flush_page_memory: true }
     }
-    config_from(None, true, std::env::var(FLUSH_PAGE_ENV).ok().as_deref()).map(Some)
-}
-
-/// The settings from the variables' values (unset: `None`). Fail closed: the flush page as
-/// memory refuses a trap list that still holds the flush page and a switched-off deferred
-/// flush (without the flush clock nothing would settle what the guest wrote through BAR2
-/// between hand-overs); with it the trap list defaults to none.
-pub fn config_from(
-    traps: Option<&str>,
-    defer_flush: bool,
-    flush_page: Option<&str>,
-) -> Result<Config, String> {
-    let flush_page_memory = match flush_page.map(str::trim).unwrap_or("") {
-        "" | "trap" => false,
-        "memory" => true,
-        v => return Err(format!("{FLUSH_PAGE_ENV}={v:?}: trap or memory")),
-    };
-    let traps = match traps {
-        Some(v) => parse_traps(v)?,
-        None if flush_page_memory => Vec::new(),
-        None => vec![DEFAULT_TRAP],
-    };
-    if flush_page_memory {
-        if traps.contains(&DEFAULT_TRAP) {
-            return Err(format!(
-                "{FLUSH_PAGE_ENV}=memory with a trap list holding the flush page {DEFAULT_TRAP:#x}"
-            ));
-        }
-        if !defer_flush {
-            return Err(format!(
-                "{FLUSH_PAGE_ENV}=memory needs the deferred flush and its clock"
-            ));
-        }
-    }
-    Ok(Config {
-        traps,
-        defer_flush,
-        flush_page_memory,
-    })
-}
-
-fn parse_traps(v: &str) -> Result<Vec<u64>, String> {
-    let v = v.trim();
-    if v.is_empty() || v == "none" {
-        return Ok(Vec::new());
-    }
-    v.split(',')
-        .map(|t| {
-            let t = t.trim();
-            let n = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                Some(h) => u64::from_str_radix(h, 16).ok(),
-                None => t.parse().ok(),
-            };
-            n.filter(|n| n % PAGE == 0)
-                .ok_or_else(|| format!("trap list: {t:?} is not a page-aligned offset"))
-        })
-        .collect()
 }
 
 /// The sparse mmap areas `(offset, size)` of a region of `size` bytes with the pages at
@@ -298,7 +240,7 @@ impl MemfdArea {
         // SAFETY: memfd_create with a static name; the fd is owned by the File below.
         let fd = unsafe {
             libc::memfd_create(
-                c"caraxes-bar2".as_ptr(),
+                c"lvfio-bar2".as_ptr(),
                 libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
             )
         };
@@ -331,7 +273,7 @@ impl MemfdArea {
         SharedView::map(self.raw_fd(), self.view.len)
     }
 
-    /// Fail closed (docs/caraxes/bar2-memfd.md §2): the dirty scan relies on a write
+    /// Fail closed (llm/design/vfio/bar2-memfd.md §2): the dirty scan relies on a write
     /// through one shared mapping being visible through another. Check it on the last
     /// page with a second mapping, and leave the page zero.
     pub fn self_test(&self) -> Result<(), String> {
@@ -358,7 +300,7 @@ pub struct Live {
     pub snap: Box<PageBuf>,
 }
 
-/// The drift check's period (one mapped page per period, [`Bar2Area::check_drift`]).
+/// The drift check's period (one mapped page per period, `Bar2Area::check_drift`).
 pub const DRIFT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Page key of a page-aligned target: FB page number, or a guest sysmem page tagged.
@@ -412,7 +354,9 @@ pub struct Scan {
 #[derive(Default)]
 pub struct RemapTable {
     va: BTreeMap<u64, u64>,
-    live: HashMap<u64, Live>,
+    live: crate::pagemap::PageMap<Live>,
+    /// The most BAR2 pages any one page had so far.
+    most_aliases: usize,
     /// Bumped whenever a page enters or leaves `live` ([`Self::generation`]).
     generation: u64,
     /// Membership only: rebuilt at most once per generation for full scans. Default's
@@ -490,6 +434,7 @@ impl RemapTable {
     }
 
     /// The most BAR2 pages any one page has.
+    #[cfg(test)]
     pub fn max_aliases(&self) -> usize {
         self.live.values().map(|l| l.vas.len()).max().unwrap_or(0)
     }
@@ -531,6 +476,7 @@ impl RemapTable {
                     mem.store_page(va, &l.snap);
                     l.vas.push(va);
                     l.vas.sort_unstable();
+                    self.most_aliases = self.most_aliases.max(l.vas.len());
                 }
                 None => {
                     let snap = load(n);
@@ -542,6 +488,7 @@ impl RemapTable {
                             snap,
                         },
                     );
+                    self.most_aliases = self.most_aliases.max(1);
                     self.generation += 1;
                     ch.loaded = true;
                 }
@@ -570,6 +517,24 @@ impl RemapTable {
         mem: &SharedView,
         only: Option<&[u64]>,
         write_back: &mut dyn FnMut(u64, usize, &[u8]),
+    ) -> Scan {
+        self.scan_pages(mem, only, &mut |key, off, bytes, mask| {
+            for (a, b) in crate::fb::marked_runs(mask) {
+                write_back(key, off + a, &bytes[a..b]);
+            }
+        })
+    }
+
+    /// [`Self::scan_keys`] with one write-back per changed page: `write_back(key, offset, bytes,
+    /// mask)` gets the page from its first to its last changed byte, and `mask` marks the bytes
+    /// the guest changed. A page-table update changes one to three bytes in every entry; one
+    /// store per such run cost a page about 70 us of an MMU invalidate.
+    #[allow(clippy::type_complexity)]
+    pub fn scan_pages(
+        &mut self,
+        mem: &SharedView,
+        only: Option<&[u64]>,
+        write_back: &mut dyn FnMut(u64, usize, &[u8], &[bool]),
     ) -> Scan {
         let mut out = Scan::default();
         // Allocated at the first page that differs: a scan of clean pages is one memcmp
@@ -639,21 +604,13 @@ impl RemapTable {
                 }
             }
             l.snap = m;
-            let bytes: Vec<u8> = l.snap.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let set = |b: usize| (cmask[b / 8] >> (8 * (b % 8))) & 0xFF != 0;
-            let mut b = 0;
-            while b < PAGE as usize {
-                if !set(b) {
-                    b += 1;
-                    continue;
-                }
-                let a = b;
-                while b < PAGE as usize && set(b) {
-                    b += 1;
-                }
-                out.bytes += b - a;
-                write_back(key, a, &bytes[a..b]);
-            }
+            let first = cmask.iter().position(|m| *m != 0).expect("a word differed");
+            let last = cmask.iter().rposition(|m| *m != 0).expect("a word differed");
+            let bytes: Vec<u8> = l.snap[first..=last].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mask: Vec<bool> =
+                cmask[first..=last].iter().flat_map(|w| w.to_le_bytes()).map(|b| b != 0).collect();
+            out.bytes += mask.iter().filter(|m| **m).count();
+            write_back(key, 8 * first, &bytes, &mask);
             out.dirty.push(key);
         }
         out
@@ -739,7 +696,7 @@ fn page_bytes(a: &mut PageBuf) -> &mut [u8; 4096] {
 /// ([`crate::fb::FakeFb::remap`]) when both are on, else `pa` itself. The memfd is keyed by
 /// the guest FB address (what the guest's BAR2 tables name); every store access of this
 /// file goes through the translation, so a page that is both behind BAR2 and in the pool
-/// is read from and written back to its pool page (docs/caraxes/bar2-memfd.md §8).
+/// is read from and written back to its pool page (llm/design/vfio/bar2-memfd.md §8).
 pub type Translate<'a> = &'a dyn Fn(u64) -> u64;
 
 /// No pool: the store holds every page at its guest address.
@@ -748,7 +705,7 @@ pub fn identity(pa: u64) -> u64 {
 }
 
 /// Read `[pa, pa + buf.len())` of the FB (guest addresses) as every reader but the guest's
-/// BAR2 sees it (docs/caraxes/bar2-memfd.md §3, rule 5): VRAM, i.e. the store at
+/// BAR2 sees it (llm/design/vfio/bar2-memfd.md §3, rule 5): VRAM, i.e. the store at
 /// `tr(address)`, which has what the guest wrote through the BAR1 pool and what a GPU engine
 /// wrote, overlaid for a page behind BAR2 with the bytes the guest wrote through BAR2 since
 /// the last sync ([`RemapTable::overlay`]). FB is one memory on the card: a write through any
@@ -875,7 +832,7 @@ pub enum Settle {
 }
 
 /// The points at which what the guest wrote through BAR2 must be in VRAM, because the
-/// card lets an engine, the MMU or GSP-RM consume it from there on (docs/caraxes/
+/// card lets an engine, the MMU or GSP-RM consume it from there on (llm/design/vfio/
 /// bar2-memfd.md §3). A full sync runs at each, except that a flush (read or
 /// `NV_UFLUSH_FB_FLUSH`) with the deferral on only marks the sync owed ([`DeferredFlush`]);
 /// a channel doorbell without an owed flush syncs only the pages its channel could observe
@@ -887,7 +844,7 @@ pub enum Point {
     /// the read completes after every earlier posted write.
     FlushRead,
     /// `NV_UFLUSH_FB_FLUSH` (BAR0 0x070000, maxwell/gm107/dev_flush.h:30): the sysmembar
-    /// that "flush[es] all outstanding writes to the GPU from the PCIE path" (615
+    /// that "flush\[es\] all outstanding writes to the GPU from the PCIE path" (615
     /// kern_bus_gh100.c:2946-2950, its XAL successor); started by writing PENDING (bit 0)
     /// and done when PENDING and OUTSTANDING (bit 1) read 0 (Linux 7.2.7
     /// nvkm/subdev/bar/g84.c:29-40).
@@ -935,7 +892,7 @@ impl Point {
     }
 }
 
-/// A flush read whose sync is owed (docs/caraxes/display-pacing.md).
+/// A flush read whose sync is owed (llm/design/vfio/display-pacing.md).
 ///
 /// The guest RM reads the flush page after every batch of BAR2 writes (`kbusFlush`,
 /// about 23 times per desktop frame, 11 or 12 per GPU VA change). Each sync compares
@@ -949,15 +906,22 @@ impl Point {
 /// see the guest's BAR2 bytes without a sync (they read the memfd, `read_through`).
 #[derive(Default)]
 pub struct DeferredFlush {
-    pending: AtomicBool,
-    /// The flush page is memory (`CARAXES_BAR2_FLUSH_PAGE=memory`): no read marks a sync
+    /// Flushes marked, and how many of them a sync covered: one is owed while they differ. A
+    /// flush during a sync stays owed, since the sync may have compared its page before.
+    marks: AtomicU64,
+    covered: AtomicU64,
+    /// The flush page is memory ([`Config::flush_page_memory`]): no read marks a sync
     /// owed, so one stands from every sync on and the clock settles it [`DEFER_BOUND`]
     /// after the last one.
     standing: bool,
+    /// Passes of the clock in a row that found nothing (standing only).
+    quiet: std::sync::atomic::AtomicU32,
     /// When the owed flush was marked, in nanoseconds since `epoch`.
     since_ns: AtomicU64,
     epoch: std::sync::OnceLock<Instant>,
     thread: Mutex<Option<std::thread::Thread>>,
+    /// The wake eventfd of the reactor that polls the invalidate page ([`Self::announce_to`]).
+    announce: std::sync::OnceLock<std::fs::File>,
 }
 
 impl DeferredFlush {
@@ -965,13 +929,33 @@ impl DeferredFlush {
         self.epoch.get_or_init(Instant::now).elapsed().as_nanos() as u64
     }
 
+    /// Wake a reactor at every flush, `wake` being its eventfd: the guest RM flushes before
+    /// it invalidates a TLB, and with the invalidate page (inv_page.rs) the trigger that
+    /// follows some microseconds later is a store nobody else announces.
+    pub fn announce_to(&self, wake: std::fs::File) {
+        let _ = self.announce.set(wake);
+    }
+
+    /// No mark is owed, so the clock does not run.
+    fn clock_idle(&self) -> bool {
+        !self.standing && self.marks.load(Ordering::Acquire) == self.covered.load(Ordering::Acquire)
+    }
+
     /// Mark a sync owed; returns whether none was owed before (the clock is woken then).
     pub fn mark(&self) -> bool {
-        if self.pending.load(Ordering::Acquire) {
-            return false;
+        if let Some(mut w) = self.announce.get() {
+            // A full counter (EAGAIN) is a wake that is still to be read.
+            let _ = std::io::Write::write(&mut w, &1u64.to_ne_bytes());
         }
-        self.since_ns.store(self.now_ns(), Ordering::Release);
-        let first = !self.pending.swap(true, Ordering::AcqRel);
+        self.mark_owed()
+    }
+
+    fn mark_owed(&self) -> bool {
+        let first = self.clock_idle();
+        if first {
+            self.since_ns.store(self.now_ns(), Ordering::Release);
+        }
+        self.marks.fetch_add(1, Ordering::AcqRel);
         if first {
             if let Some(t) = self.thread.lock().unwrap().as_ref() {
                 t.unpark();
@@ -982,11 +966,17 @@ impl DeferredFlush {
 
     /// Whether a sync is owed.
     pub fn pending(&self) -> bool {
-        self.pending.load(Ordering::Acquire)
+        self.standing || self.told()
     }
 
-    /// The owed flush of the flush page as memory (`CARAXES_BAR2_FLUSH_PAGE=memory`,
-    /// docs/caraxes/intr-page.md §12.1): owed from the start and again from every sync on,
+    /// Whether the guest flushed since the last sync. With the flush page as memory nobody
+    /// tells: what a doorbell hands over is found by the compare of its channels' pages
+    /// (`BootModel::bar2_doorbell_sync`), all else by the other hand-overs and the clock.
+    pub fn told(&self) -> bool {
+        self.marks.load(Ordering::Acquire) != self.covered.load(Ordering::Acquire)
+    }
+
+    /// The owed flush of the flush page as memory (llm/design/vfio/intr-page.md §12.1): owed from the start and again from every sync on,
     /// since the guest may write BAR2 at any moment and no trapped read says when.
     pub fn standing() -> Self {
         let d = DeferredFlush {
@@ -994,18 +984,35 @@ impl DeferredFlush {
             ..Default::default()
         };
         d.since_ns.store(d.now_ns(), Ordering::Release);
-        d.pending.store(true, Ordering::Release);
         d
     }
 
-    /// The sync ran: nothing is owed now (standing: owed again from now on); returns
-    /// whether something was.
-    fn clear(&self) -> bool {
-        if self.standing {
-            self.since_ns.store(self.now_ns(), Ordering::Release);
-            return self.pending.swap(true, Ordering::AcqRel);
+    /// The flushes so far. Taken before a sync, it is what the sync covers.
+    fn so_far(&self) -> u64 {
+        self.marks.load(Ordering::Acquire)
+    }
+
+    /// A sync of `c` ran: what was flushed since is still owed, for another [`DEFER_BOUND`]
+    /// (standing: owed again from now on). Returns whether something was owed.
+    fn clear(&self, marks: u64) -> bool {
+        let was = self.pending();
+        self.since_ns.store(self.now_ns(), Ordering::Release);
+        self.covered.store(marks, Ordering::Release);
+        was
+    }
+
+    /// How long the clock waits after the last sync ([`QUIET_DOUBLINGS`]).
+    fn bound(&self) -> Duration {
+        match self.standing && !self.told() {
+            true => DEFER_BOUND * (1 << self.quiet.load(Ordering::Relaxed).min(QUIET_DOUBLINGS)),
+            false => DEFER_BOUND,
         }
-        self.pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// A sync found the guest's writes (`found`), or the clock found none.
+    fn note_pass(&self, found: bool) {
+        let n = if found { 0 } else { self.quiet.load(Ordering::Relaxed).saturating_add(1) };
+        self.quiet.store(n, Ordering::Relaxed);
     }
 
     /// How long the owed sync may still wait (zero when due, `None` when none is owed).
@@ -1016,7 +1023,7 @@ impl DeferredFlush {
         let since = self.since_ns.load(Ordering::Acquire);
         let age = self.now_ns().saturating_sub(since);
         Some(Duration::from_nanos(
-            (DEFER_BOUND.as_nanos() as u64).saturating_sub(age),
+            (self.bound().as_nanos() as u64).saturating_sub(age),
         ))
     }
 
@@ -1039,6 +1046,14 @@ impl DeferredFlush {
         Ok(())
     }
 }
+
+/// How long a doorbell may rely on the last compare of its channels' pages when the guest's
+/// flush is seen ([`Bar2Area::flush_is_seen`]). What such a guest hands to an engine it flushes,
+/// and a flush is settled within [`DEFER_BOUND`]; the compare only finds what it forgot.
+pub const DOORBELL_RECHECK: Duration = Duration::from_millis(10);
+/// Reads of a trapped page's first word, and nothing else there, that name it the guest's flush
+/// page ([`Bar2Area::note_trapped_access`]).
+pub const FLUSH_READS: u32 = 4;
 
 /// Counters for the exit summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1088,6 +1103,11 @@ pub struct Bar2Stats {
     pub doorbells_checked: u64,
     pub doorbells_clean: u64,
     pub doorbells_unknown: u64,
+    /// Doorbells without a compare: the guest's flush is seen and the last compare of the
+    /// rung channels' pages is younger than [`DOORBELL_RECHECK`].
+    pub doorbells_spared: u64,
+    /// Messages to the GSP without a compare ([`Bar2Area::spares_message`]).
+    pub messages_spared: u64,
     pub doorbell_syncs: u64,
     pub doorbell_compared: u64,
     pub doorbell_dirty: u64,
@@ -1142,16 +1162,6 @@ impl TableView<'_> {
     }
 }
 
-/// The victim cache (docs/caraxes/bar2-memfd.md §3, rule 6): the snapshots of page-table
-/// pages that left the BAR2 mapping, keyed by FB page. A snapshot equals VRAM when the page
-/// leaves (the sync wrote the guest's BAR2 bytes back first), and a page table has no other
-/// writer: the BAR1 pool never holds one, no host engine writes the guest's tables (the
-/// host MMU reads the shadow's), the device's own writes patch the entry, and a write it
-/// only learns of (`FakeFb::note_range_changed`) drops it. So while the table epoch stands,
-/// the snapshot is what VRAM holds: a page that enters BAR2 again is loaded from it, and a
-/// table read of it is served from it, both without an uncached BAR1 read through a window
-/// that must be mapped first. The 615 RM maps a page table into BAR2 for every PTE update
-/// and unmaps it after (vm SotTR run: 365 BAR2 walks and 457 window maps per second).
 #[derive(Default)]
 pub struct Victims {
     pages: HashMap<u64, (Box<PageBuf>, u64)>,
@@ -1259,7 +1269,8 @@ impl Victims {
         if self.pages.is_empty() {
             return;
         }
-        for p in first..=last.min(first + (1 << 20)) {
+        let s = &self.pages;
+        for p in crate::fb::pages_in(first, last, s.len(), |p| s.contains_key(&p), s.keys().copied()) {
             if self.pages.remove(&p).is_some() {
                 self.stamp.remove(&p);
                 self.stats.dropped += 1;
@@ -1289,6 +1300,16 @@ pub struct Bar2Area {
     trapped: Cell<u64>,
     /// The owed flush when flush reads defer ([`Config::defer_flush`]).
     defer: Option<Arc<DeferredFlush>>,
+    /// What the sync that runs now covers ([`Self::flush_begins`]).
+    covers: Option<u64>,
+    /// [`Bar2Stats::dirty`] at the last settled flush: more since then, and the guest writes.
+    dirty_seen: u64,
+    /// Reads that look like the RM's flush, and whether the guest used a trapped page for
+    /// anything else ([`Self::note_trapped_access`]).
+    flush_reads: u32,
+    /// When all live pages were last compared ([`Self::spares_message`]).
+    full_at: Option<Instant>,
+    trap_misused: bool,
     /// The drift check's round robin: the last FB page key checked, and when.
     drift_cursor: u64,
     drift_at: Option<std::time::Instant>,
@@ -1325,6 +1346,8 @@ impl Bar2Area {
             cache_root: Cell::new(u64::MAX),
             stats: Bar2Stats::default(),
             trapped: Cell::new(0),
+            covers: None,
+            dirty_seen: 0,
             defer: cfg.defer_flush.then(|| {
                 Arc::new(if cfg.flush_page_memory {
                     DeferredFlush::standing()
@@ -1332,6 +1355,9 @@ impl Bar2Area {
                     DeferredFlush::default()
                 })
             }),
+            flush_reads: 0,
+            full_at: None,
+            trap_misused: false,
             private: Vec::new(),
             drift_cursor: 0,
             drift_at: None,
@@ -1351,7 +1377,7 @@ impl Bar2Area {
         }
     }
 
-    /// See [`Bar2Area::private`]; set before the first sync.
+    /// See `Bar2Area::private`; set before the first sync.
     pub fn set_private(&mut self, private: Vec<(u64, u64)>) {
         self.private = private;
     }
@@ -1499,9 +1525,15 @@ impl Bar2Area {
         self.remap.home(pa / PAGE).map(|va| va * PAGE + pa % PAGE)
     }
 
+    /// Whether one of the FB pages `[first, last]` is mapped through BAR2.
+    pub fn backs_any(&self, first: u64, last: u64) -> bool {
+        let live = self.live_sorted();
+        live.get(live.partition_point(|p| *p < first)).is_some_and(|p| *p <= last)
+    }
+
     /// Read guest FB `[pa, pa + buf.len())` as the device and the GPU see it: VRAM (the
     /// store at `tr(address)`) with the bytes the guest wrote through BAR2 since the last
-    /// sync over it ([`read_merged`]).
+    /// sync over it (`read_merged`).
     pub fn read_merged(
         &self,
         store: &dyn FbStore,
@@ -1600,16 +1632,71 @@ impl Bar2Area {
         self.defer.as_ref().is_some_and(|d| d.pending())
     }
 
+    /// Whether the guest is known to have flushed since the last sync ([`DeferredFlush::told`]).
+    pub fn flush_told(&self) -> bool {
+        self.defer.as_ref().is_some_and(|d| d.told())
+    }
+
+    /// A flush point's sync begins: it covers the flushes until now.
+    pub fn flush_begins(&mut self) {
+        self.covers = self.defer.as_ref().map(|d| d.so_far());
+    }
+
     /// A flush point's sync ran (`BootModel::flush_point`): an owed flush is settled, and
     /// counted by `cause`.
     pub fn flush_settled(&mut self, cause: Settle) {
-        if self.defer.as_ref().is_some_and(|d| d.clear()) {
+        let covers = self.covers.take();
+        let found = std::mem::replace(&mut self.dirty_seen, self.stats.dirty) != self.stats.dirty;
+        if let Some(d) = self.defer.as_ref().filter(|_| found || cause == Settle::Clock) {
+            d.note_pass(found);
+        }
+        if self.defer.as_ref().is_some_and(|d| d.clear(covers.unwrap_or_else(|| d.so_far()))) {
             match cause {
                 Settle::SyncPoint => self.stats.settled_sync_point += 1,
                 Settle::Doorbell => self.stats.settled_doorbell += 1,
                 Settle::Clock => self.stats.settled_clock += 1,
             }
         }
+    }
+
+    /// A trapped access of BAR2 `offset`, `len` bytes. NVIDIA's RM flushes its BAR2 writes, before
+    /// it hands them to the GPU, by reading the first word of a page it maps for nothing else
+    /// (`pReadToFlush`, kern_bus_gv100.c:67-87, :246-248; with driver 620.85.02 a page of the
+    /// reserved heap). [`FLUSH_READS`] such reads and nothing else name that page: from
+    /// then on every BAR2 write of this guest leaves a flush owed. nouveau flushes at a BAR2
+    /// offset that does not trap; an object it maps at a trapped one is written first.
+    pub fn note_trapped_access(&mut self, offset: u64, len: usize, write: bool) {
+        if write || len != 4 || offset % PAGE != 0 {
+            (self.flush_reads, self.trap_misused) = (0, true);
+        } else if !self.trap_misused {
+            self.flush_reads = self.flush_reads.saturating_add(1);
+        }
+    }
+
+    /// Whether the guest's own flush tells the device of its BAR2 writes
+    /// ([`Self::note_trapped_access`]); the doorbell rule is then a second line of defence.
+    pub fn flush_is_seen(&self) -> bool {
+        self.flush_reads >= FLUSH_READS
+    }
+
+    /// Whether the flush page is memory, so no flush of the guest is ever seen.
+    pub fn flush_is_memory(&self) -> bool {
+        self.defer.as_ref().is_some_and(|d| d.standing)
+    }
+
+    /// Whether a message to the GSP can go without a sync: the guest's flush is seen and none is
+    /// owed, and all pages were compared within [`DOORBELL_RECHECK`].
+    pub fn spares_message(&mut self) -> bool {
+        let spared = self.flush_is_seen()
+            && !self.flush_pending()
+            && self.full_at.is_some_and(|t| t.elapsed() < DOORBELL_RECHECK);
+        self.stats.messages_spared += u64::from(spared);
+        spared
+    }
+
+    /// Count a doorbell the rule spared the compare ([`Bar2Stats::doorbells_spared`]).
+    pub fn note_doorbell_spared(&mut self) {
+        self.stats.doorbells_spared += 1;
     }
 
     /// Count an access of a trapped page.
@@ -1623,7 +1710,7 @@ impl Bar2Area {
         s
     }
 
-    /// The sync (docs/caraxes/bar2-memfd.md §1): scan and write back, then follow the
+    /// The sync (llm/design/vfio/bar2-memfd.md §1): scan and write back, then follow the
     /// BAR2 tables of `root` if one of their pages changed. `store` is the FB store,
     /// `fb_size` the FB address space, `sys` guest RAM (for sysmem pages mapped through
     /// BAR2), `tr` where the store holds a guest FB address now (the BAR1 pool's remap, or
@@ -1642,7 +1729,7 @@ impl Bar2Area {
     /// [`Self::sync`] whose scan covers only the live pages among `only` (all for `None`):
     /// the MMU invalidate's sync of the table pages ([`crate::fb::FakeFb::bar2_sync_tables`]).
     /// A page that leaves the BAR2 mapping is written back first all the same
-    /// ([`Self::apply_work`]).
+    /// (`Self::apply_work`).
     #[allow(clippy::too_many_arguments)]
     pub fn sync_only(
         &mut self,
@@ -1660,6 +1747,9 @@ impl Bar2Area {
         self.stats.syncs += 1;
         self.stats.compared += scan.compared as u64;
         let kind = if only.is_some() { "BAR2 table sync" } else { "BAR2 full sync" };
+        if only.is_none() {
+            self.full_at = Some(t0);
+        }
         crate::dlock::work(kind, "scan and write-back".into(), t0.elapsed());
         let t1 = std::time::Instant::now();
         if let Some(root) = root {
@@ -1670,7 +1760,7 @@ impl Bar2Area {
         self.check_drift(store, tr, t0);
         crate::dlock::work(kind, "drift sample".into(), t2.elapsed());
         self.stats.max_live = self.stats.max_live.max(self.remap.live_pages() as u64);
-        self.stats.max_aliases = self.stats.max_aliases.max(self.remap.max_aliases() as u64);
+        self.stats.max_aliases = self.stats.max_aliases.max(self.remap.most_aliases as u64);
         let ns = t0.elapsed().as_nanos() as u64;
         self.stats.sync_ns += ns;
         self.stats.sync_ns_max = self.stats.sync_ns_max.max(ns);
@@ -1684,7 +1774,7 @@ impl Bar2Area {
         rep
     }
 
-    /// The doorbell rule's partial sync (docs/caraxes/bar2-memfd.md §3): scan and write back
+    /// The doorbell rule's partial sync (llm/design/vfio/bar2-memfd.md §3): scan and write back
     /// only the live pages among `keys` ([`Self::observed`]). A BAR2 table page among them
     /// is marked dirty in the BAR2 walk as at a full sync and followed at the next one (a
     /// BAR2 PTE change is followed by a flush and an MMU invalidate, rule 1).
@@ -1726,17 +1816,19 @@ impl Bar2Area {
         rep: &mut SyncReport,
     ) -> Scan {
         let mut sys_skipped = 0u64;
-        let scan = self.remap.scan_keys(
+        let scan = self.remap.scan_pages(
             &self.mem.view,
             only,
-            &mut |key, off, bytes| match target_of(key) {
+            &mut |key, off, bytes, mask| match target_of(key) {
                 Target::Fb(pa) => {
                     let _why = crate::fb::ReadWhy::Bar2WriteBack.scope();
-                    store.write(tr(pa) + off as u64, bytes)
+                    store.write_masked(tr(pa) + off as u64, bytes, mask)
                 }
                 Target::Sys(pa) => match sys {
                     Some(m) => {
-                        m.write(pa + off as u64, bytes);
+                        for (a, b) in crate::fb::marked_runs(mask) {
+                            m.write(pa + (off + a) as u64, &bytes[a..b]);
+                        }
                     }
                     None => sys_skipped += 1,
                 },
@@ -2035,6 +2127,7 @@ impl Bar2Area {
     /// mapping and the BAR2 walk (the caller has synced).
     pub fn reset_mapping(&mut self) {
         *self.victims.get_mut() = Victims::default();
+        (self.flush_reads, self.trap_misused) = (0, false);
         self.remap.clear();
         *self.cache.borrow_mut() = None;
         self.cache_root.set(u64::MAX);
@@ -2056,12 +2149,13 @@ impl Bar2Area {
             format!("{} ({} us)", s.by_point[x as usize], s.point_ns[x as usize] / 1000)
         };
         format!(
-            "full syncs by point: {} flush read(s), {} FB flush(es) ({} NV_UFLUSH_FB_FLUSH write(s)), {} MMU invalidate(s), {} GSP queue head(s), {} BAR2 bind(s), {} doorbell(s) with a flush owed, {} by the clock; MMU invalidates: {} table sync(s) of {} live table page(s) ({} us; walks' live lists {} reused, {} listed), {} of them with a flush owed left to the next engine start; channel doorbells: {} set(s) computed (at most {} live page(s), at most {} live table page(s) left to the invalidate), {} checked, {} with nothing observable behind the memfd, {} with memory the device cannot name (all live pages), {} partial sync(s) ({} page compare(s), {} dirty page(s), {} us total, {} us max)",
+            "full syncs by point: {} flush read(s), {} FB flush(es) ({} NV_UFLUSH_FB_FLUSH write(s)), {} MMU invalidate(s), {} GSP queue head(s) ({} more spared), {} BAR2 bind(s), {} doorbell(s) with a flush owed, {} by the clock; MMU invalidates: {} table sync(s) of {} live table page(s) ({} us; walks' live lists {} reused, {} listed), {} of them with a flush owed left to the next engine start; channel doorbells: {} set(s) computed (at most {} live page(s), at most {} live table page(s) left to the invalidate), {} checked, {} with nothing observable behind the memfd, {} with memory the device cannot name (all live pages), {} spared (the guest's flush is seen, compared less than 10 ms before), {} partial sync(s) ({} page compare(s), {} dirty page(s), {} us total, {} us max)",
             p(Point::FlushRead),
             p(Point::FbFlush),
             s.fb_flushes,
             p(Point::MmuInvalidate),
             p(Point::GspQueueHead),
+            s.messages_spared,
             p(Point::Bar2Bind),
             p(Point::Doorbell),
             p(Point::Clock),
@@ -2077,6 +2171,7 @@ impl Bar2Area {
             s.doorbells_checked,
             s.doorbells_clean,
             s.doorbells_unknown,
+            s.doorbells_spared,
             s.doorbell_syncs,
             s.doorbell_compared,
             s.doorbell_dirty,
@@ -2094,7 +2189,7 @@ impl Bar2Area {
             .map(|p| format!("{:#x}", p * PAGE))
             .collect();
         format!(
-            "bar2 memfd: BAR2 [0, {:#x}) in host RAM, trapped page(s) [{}] with {} access(es); {} sync(s) ({} us total, {} us max), {} page compare(s), {} dirty page(s), {} byte(s) written back, {} alias conflict(s); {} BAR2 table walk(s), {} page(s) entered ({} loaded), {} left; now {} page(s) mapped at {} BAR2 page(s), at most {} live and {} alias(es) of one page; {} sysmem write-back(s) skipped; flush reads {}; {}; VRAM behind the memfd: {} of {} sampled page(s) changed{} (docs/caraxes/bar2-memfd.md, display-pacing.md)",
+            "bar2 memfd: BAR2 [0, {:#x}) in host RAM, trapped page(s) [{}] with {} access(es); {} sync(s) ({} us total, {} us max), {} page compare(s), {} dirty page(s), {} byte(s) written back, {} alias conflict(s); {} BAR2 table walk(s), {} page(s) entered ({} loaded), {} left; now {} page(s) mapped at {} BAR2 page(s), at most {} live and {} alias(es) of one page; {} sysmem write-back(s) skipped; flush reads {}; {}; VRAM behind the memfd: {} of {} sampled page(s) changed{} (llm/design/vfio/bar2-memfd.md, display-pacing.md)",
             self.size,
             traps.join(" "),
             s.trapped,
@@ -2141,20 +2236,19 @@ impl Bar2Area {
 mod flush_page_tests {
     use super::*;
 
-    /// `CARAXES_BAR2_FLUSH_PAGE`: memory drops the flush page from the traps; fail closed
-    /// on a trap list with the flush page or the deferred flush off.
     #[test]
-    fn flush_page_as_memory_settings() {
-        let c = config_from(None, true, None).unwrap();
-        assert_eq!(c.traps, vec![DEFAULT_TRAP]);
-        assert!(!c.flush_page_memory && c.defer_flush);
-        let c = config_from(None, true, Some("memory")).unwrap();
-        assert!(c.traps.is_empty() && c.flush_page_memory);
-        assert!(config_from(None, false, Some("memory")).is_err());
-        assert!(config_from(Some("0xfea000"), true, Some("memory")).is_err());
-        assert!(config_from(Some("0x1000"), true, Some("memory")).is_ok());
-        assert!(config_from(None, true, Some("maybe")).is_err());
-        assert!(!config_from(None, true, Some("trap")).unwrap().flush_page_memory);
+    fn a_standing_clock_that_finds_nothing_waits_longer() {
+        let d = DeferredFlush::standing();
+        for want in [1, 2, 4, 8, 8] {
+            assert_eq!(d.bound(), DEFER_BOUND * want);
+            d.note_pass(false);
+        }
+        d.mark();
+        assert_eq!(d.bound(), DEFER_BOUND, "a flush the guest told is settled in time");
+        d.clear(d.so_far());
+        assert_eq!(d.bound(), DEFER_BOUND * 8);
+        d.note_pass(true);
+        assert_eq!(d.bound(), DEFER_BOUND);
     }
 
     /// Standing mode: owed from the start and again after every sync, the bound counting
@@ -2164,10 +2258,12 @@ mod flush_page_tests {
         let d = DeferredFlush::standing();
         assert!(d.pending());
         assert!(d.due_in().is_some());
-        assert!(d.clear());
+        assert!(d.clear(d.so_far()));
         assert!(d.pending(), "owed again from the sync on");
         assert!(d.due_in().unwrap() <= DEFER_BOUND);
-        assert!(!d.mark(), "a trapped flush read (a client without the mapping) adds nothing");
+        assert!(!d.told(), "no flush is known of");
+        assert!(!d.mark(), "a trapped flush read (a client without the mapping) finds the clock running");
+        assert!(d.told() && d.clear(d.so_far()) && !d.told());
         let plain = DeferredFlush::default();
         assert!(!plain.pending());
     }
@@ -2185,15 +2281,28 @@ mod tests {
         assert_eq!(d.due_in(), None);
         assert!(d.mark());
         assert!(!d.mark(), "a second flush read in the burst changes nothing");
+        // Every flush read wakes the invalidate page's reactor, owed already or not.
+        let (mut wake, writer) = std::io::pipe().unwrap();
+        d.announce_to(std::fs::File::from(std::os::fd::OwnedFd::from(writer)));
+        assert!(!d.mark() && !d.mark());
+        let mut b = [0u8; 16];
+        std::io::Read::read_exact(&mut wake, &mut b).unwrap();
         assert!(d.due_in().unwrap() <= DEFER_BOUND);
-        assert!(d.clear());
-        assert!(!d.clear());
+        assert!(d.clear(d.so_far()));
+        assert!(!d.clear(d.so_far()));
+        // A flush while a sync runs is not covered by it.
+        d.mark();
+        let sync = d.so_far();
+        assert!(!d.mark());
+        assert!(d.clear(sync));
+        assert!(d.pending() && d.due_in().unwrap() <= DEFER_BOUND);
+        assert!(d.clear(d.so_far()) && !d.pending());
         let settled = Arc::new(AtomicU64::new(0));
         let (d2, s2) = (d.clone(), settled.clone());
         let marked = Instant::now();
         d.spawn_clock(Box::new(move || {
             s2.fetch_add(1, Ordering::SeqCst);
-            d2.clear();
+            d2.clear(d2.so_far());
         }))
         .unwrap();
         d.mark();
@@ -2226,9 +2335,6 @@ mod tests {
         assert!(sparse_areas(size, &[0x1234]).is_err());
         assert!(sparse_areas(size, &[size]).is_err());
         assert!(sparse_areas(0x1800, &[]).is_err());
-        assert_eq!(parse_traps("0xfea000, 4096").unwrap(), vec![0xfea000, 4096]);
-        assert_eq!(parse_traps("none").unwrap(), Vec::<u64>::new());
-        assert!(parse_traps("0xfea001").is_err());
     }
 
     fn filled(v: u64) -> Box<PageBuf> {
@@ -2287,13 +2393,13 @@ mod tests {
         assert_eq!(s.compared, 2);
     }
 
-    /// The doorbell rule's pieces (docs/caraxes/bar2-memfd.md §3, rule 4): the live keys
+    /// The doorbell rule's pieces (llm/design/vfio/bar2-memfd.md §3, rule 4): the live keys
     /// inside `(start, bytes)` pieces or among page numbers, FB and sysmem apart; the live
     /// generation moves only when a page enters or leaves; a scan of some keys writes back
     /// only those and leaves the others' changes to a later scan.
     #[test]
     fn observed_pages_and_a_keyed_scan() {
-        let cfg = config_from(Some("none"), true, None).unwrap();
+        let cfg = Config { flush_page_memory: false, ..Default::default() };
         let mut a = Bar2Area::create(16 * PAGE, &cfg).unwrap();
         let guest = a.mem.map_again().unwrap();
         assert!(a.observed(&[(Target::Fb(0), u64::MAX)], &[]).is_empty(), "nothing live");
@@ -2386,6 +2492,36 @@ mod tests {
         assert!(t.device_write(mem, 0x40 * PAGE + 32, &[0xE5]));
         assert_eq!(t.scan(mem, &mut |_, _, _| panic!()), Scan { compared: 2, ..Scan::default() });
         assert_eq!(t.full_scan_keys.as_ptr(), cached, "membership cache survived byte/alias changes");
+    }
+
+    /// A page-table update changes a few bytes in every entry: one write-back for the page, from
+    /// its first to its last changed word, that marks exactly the bytes the guest changed.
+    #[test]
+    fn a_changed_page_is_written_back_once_with_its_changed_bytes() {
+        let area = MemfdArea::create(16 * PAGE).unwrap();
+        let guest = area.map_again().unwrap();
+        let mem = area.view();
+        let mut t = RemapTable::default();
+        t.set(1, Some(0x40), mem, &mut |_| filled(0));
+        t.set(2, Some(0x41), mem, &mut |_| filled(0));
+        for i in 0..128u64 {
+            guest.write(PAGE + 0x100 + 16 * i, &(0x0600_0000_0012_3401u64 + (i << 13)).to_le_bytes());
+        }
+        let mut wb = Vec::new();
+        let s = t.scan_pages(mem, None, &mut |k, off, b, m| wb.push((k, off, b.to_vec(), m.to_vec())));
+        assert_eq!(wb.len(), 1);
+        let (key, off, bytes, mask) = &wb[0];
+        assert_eq!((*key, *off, bytes.len(), mask.len()), (0x40, 0x100, 127 * 16 + 8, 127 * 16 + 8));
+        assert_eq!(s.bytes, mask.iter().filter(|m| **m).count());
+        let mut store = vec![0u8; PAGE as usize];
+        for (a, b) in crate::fb::marked_runs(mask) {
+            store[off + a..off + b].copy_from_slice(&bytes[a..b]);
+        }
+        let mut want = vec![0u8; PAGE as usize];
+        guest.read(PAGE, &mut want);
+        assert_eq!(store, want);
+        assert!((0..mask.len()).all(|i| !mask[i] || i % 16 < 8), "the upper halves are the GPU's");
+        assert!(t.scan_pages(mem, None, &mut |_, _, _, _| panic!()).dirty.is_empty());
     }
 
     #[test]

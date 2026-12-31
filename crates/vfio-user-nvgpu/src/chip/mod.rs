@@ -6,7 +6,7 @@
 //! ([`FirmwareBoot`]). Generic code (the BAR0 window, the queue and RPC service, the
 //! phase-5 dispatcher) asks the chip and never names a register, engine or class of
 //! its own. TU106 is the first implementation ([`tu106`]); how to add another chip:
-//! docs/caraxes/versatility.md.
+//! llm/design/vfio/versatility.md.
 //!
 //! Columns that are driver enums (NV2080_ENGINE_TYPE, RM_ENGINE_TYPE, ENG_DESC,
 //! MC_ENGINE_IDX, NV2080_INTR_CATEGORY, the RAM type) are written by name in the
@@ -26,7 +26,7 @@ pub mod turing;
 
 /// Every chip this build can present, by `--chip` name.
 /// `tu104`, `ga106`, `ad106` and `gh100` are the costume ladder's derived chips
-/// ([`derived`], docs/caraxes/costume-ladder.md).
+/// ([`derived`], llm/design/vfio/costume-ladder.md).
 pub const CHIPS: &[&str] = &["tu106", "gb206", "tu104", "ga106", "ad106", "gh100", "tu106vf"];
 
 /// A chip the device can present.
@@ -60,15 +60,21 @@ pub trait FirmwareBoot: Send {
     /// Write an owned register (`None` when not owned). Firmware side effects that
     /// the generic model has to act on come back as a [`BootEvent`].
     fn write32(&mut self, off: u64, v: u32, mem: &GuestMemory) -> Option<BootWrite>;
+    /// GSP-RM has reported processor suspension, before any separate Booter Unload.
+    fn gsp_suspended(&mut self) {}
     /// Where the CPU put the libos init arguments for the GSP-RM it boots (on Turing
     /// the GSP falcon's MAILBOX0/1, `kgspProgramLibosBootArgsAddr_TU102`). The 615
     /// transport links its queues when GSP-RM starts, before any doorbell
-    /// (docs/caraxes/gsp-transport-615.md §3). `None` when the model does not know.
+    /// (llm/design/vfio/gsp-transport-615.md §3). `None` when the model does not know.
     fn libos_args_pa(&self) -> Option<u64> {
         None
     }
     /// The four registers that hold the message-queue pointers from driver 615 on
     /// (message queue v2), when the chip has them.
+    /// Registers that count on by themselves, so no page can hold them (gsppage.rs).
+    fn heartbeats(&self) -> Option<[u64; 2]> {
+        None
+    }
     fn queue_registers(&self) -> Option<QueueRegisters> {
         None
     }
@@ -113,7 +119,7 @@ pub enum BootEvent {
 }
 
 /// The three boot registers that select the chip and the runtime variant
-/// (docs/caraxes/driver-modes.md).
+/// (llm/design/vfio/driver-modes.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct BootIdentity {
     pub boot_0: u32,
@@ -163,12 +169,6 @@ pub struct ChipData {
     /// (`recorded-controls.tsv` and `[recorded]`, recorded.rs); `None` for a chip without a
     /// recording: recorded.rs then answers nothing but the class list of `classes`.
     pub recorded: Option<crate::recorded::Recorded>,
-    /// `gsp_image` of chip.toml: the GSP-RM image the driver loads for the chip (`tu10x`,
-    /// `ga10x`), by the open tree's chip-family table.
-    pub gsp_image: Option<String>,
-    /// The RM controls that image exports (`gsp/<image>-controls-<driver>.tsv`, chipctl.rs):
-    /// one table per image, shared by the chips it serves. `None` without `gsp_image`.
-    pub gsp_controls: Option<&'static crate::chipctl::GspControls>,
 }
 
 impl ChipData {
@@ -215,7 +215,7 @@ pub struct Bar0Windows {
     pub prom_size: u64,
 }
 
-/// The kernel-RM hardware surface outside the firmware boot (docs/caraxes/
+/// The kernel-RM hardware surface outside the firmware boot (llm/design/vfio/
 /// kernel-rm-hw-surface.md): windows, BAR blocks, TLB invalidate, the interrupt tree,
 /// the VF fault-buffer pointers and the usermode window.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -240,6 +240,9 @@ pub struct Registers {
     pub usermode_time_0: u64,
     pub usermode_time_1: u64,
     pub usermode_doorbell: u64,
+    /// Hopper usermode's BAR1 mapping of the VF doorbell, when present.
+    #[serde(default)]
+    pub bar1_usermode_doorbell_pa: Option<u64>,
     /// `NV_UFLUSH_FB_FLUSH`, the sysmembar: a BAR2 memfd sync point (bar2area.rs
     /// `Point::FbFlush`), completed without a host operation.
     pub fb_flush: u64,
@@ -310,6 +313,9 @@ pub struct Gmmu {
     pub fault_buffer_entries: u32,
     /// Bytes per fault-buffer entry.
     pub fault_entry_size: u32,
+    /// Buffers exposed to UVM through the FBHUB access-counter control.
+    #[serde(default)]
+    pub access_counter_buffers: u8,
     pub label: String,
 }
 
@@ -462,8 +468,6 @@ pub struct ChipFiles<'a> {
 struct ChipFile {
     name: String,
     short_name: String,
-    #[serde(default)]
-    gsp_image: Option<String>,
     identity: BootIdentity,
     bar0: Bar0Windows,
     registers: Registers,
@@ -695,14 +699,8 @@ impl ChipData {
                 ))
             }
         };
-        let gsp_controls = match &c.gsp_image {
-            Some(image) => Some(crate::chipctl::GspControls::of_image(image)?),
-            None => None,
-        };
         Ok(ChipData {
             recorded,
-            gsp_image: c.gsp_image,
-            gsp_controls,
             ecc: c.ecc,
             mig: c.mig,
             compression: c.compression,

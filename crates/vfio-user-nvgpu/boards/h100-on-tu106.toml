@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
-# Costume ladder rung 4 (docs/caraxes/costume-ladder.md): an H100 PCIe (GH100, Hopper)
+# Costume ladder rung 4 (llm/design/vfio/costume-ladder.md): an H100 PCIe (GH100, Hopper)
 # over the TU106 of the house. Costume: the chip (chips/gh100, an overlay on the GB206 data
 # set: the FSP boot model and GMMU v3 with the Hopper identity, classes and feature
 # families), the PCI device id 10de:2331 with subsystem 10de:1626 ("NVIDIA H100 PCIe",
@@ -11,8 +11,8 @@
 name = "H100 PCIe"
 chip = "gh100"
 host_chip = "tu106"
-config = "caraxes/reference/gb206/gpu-0000_01_00.0/config-space.txt"
-rom = "caraxes/reference/gb206/gpu-0000_01_00.0/rom.bin"
+config = "vfio/reference/gb206/gpu-0000_01_00.0/config-space.txt"
+rom = "vfio/reference/gb206/gpu-0000_01_00.0/rom.bin"
 vbios_version = "98.06.1F.40.4A"
 msix = false
 

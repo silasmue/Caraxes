@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: 2026 Universität Stuttgart, IKR
 //! Host backend modules shared by the daemon, tests, and fuzz target.
 
+mod client_events;
 mod client_policy;
 pub mod grid;
 pub mod guest_words;

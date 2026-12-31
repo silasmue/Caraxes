@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
-# TU106: answers to category A controls ("pure chip data", docs/caraxes/gsp-surface.md
+# TU106: answers to category A controls ("pure chip data", llm/design/vfio/gsp-surface.md
 # §3.A), one [[control]] per control, served by the table-driven handler of
 # src/chipctl.rs. The handler starts from a zeroed parameter block of the request's size,
 # copies the `inputs` back from the request, writes `fields` (and the `fields` of the first
@@ -14,7 +14,7 @@
 #            (src/ver/v<major>/surface.rs); it must be a routed category A control
 #   params   the parameter struct; fields are resolved by name through the version's
 #            compiler-measured layout table (src/ver/v<major>/ctrl_layouts.rs,
-#            caraxes/tools/ctrl-layouts.py), never by typed offsets
+#            vfio/tools/ctrl-layouts.py), never by typed offsets
 #   fields   "path" = value; a path names a scalar (`numEntries`, `capsTbl[4]`,
 #            `entries[2].nv2080EngineType`); a value is a number or "ENUM:NAME" for a
 #            driver enum the version module knows (NV2080_ENGINE_TYPE, RM_ENGINE_TYPE,
@@ -25,7 +25,7 @@
 # (matrix/traces/610.57.04/control/<probe>.jsonl:<line of the `out` record>); the control
 # ids and layouts of these entries are the same in 615.71.09.
 
-# Vulkan device enumeration and NVDEC (docs/caraxes/gsp-surface.md §6 item 7). capsTbl
+# Vulkan device enumeration and NVDEC (llm/design/vfio/gsp-surface.md §6 item 7). capsTbl
 # bytes 0 and 4 set, the rest 0, for instance 0 in all six captures.
 [[control]]
 name = "NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2"
@@ -51,6 +51,10 @@ name = "NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE"
 params = "NV9096_CTRL_GET_ZBC_CLEAR_TABLE_SIZE_PARAMS"
 inputs = ["tableType"]
 label = "card (ZBC table indices 1-15 per type; native traces gl-enum.jsonl:1465, 1513, 1561)"
+# No table: NV_OK and an empty range (ctlsweep -d on the 620 host, 2026-12-23).
+[[control.case]]
+when = { tableType = 0 }
+fields = {}
 [[control.case]]
 when = { tableType = 1 }
 fields = { indexStart = 1, indexEnd = 15 }
@@ -118,16 +122,18 @@ inputs = ["shimInstance"]
 label = "chip (no decompression LCE on Turing, chip.toml [ce])"
 
 # CE0 and CE1 are the graphics CEs on GR's runlist 0; CE2 is the first CE with a runlist
-# of its own (chips/tu106/device-info.toml: ce0/ce1 runlist 0, ce2 runlist 1).
+# of its own (chips/tu106/device-info.toml: ce0/ce1 runlist 0, ce2 runlist 1). The card
+# answers with its engine type, NV2080_ENGINE_TYPE_COPY2 (0xB), not with the 2 the control's
+# name suggests (ctlsweep -d on the 620 host, 2026-12-23).
 [[control]]
 name = "NV2080_CTRL_CMD_GPU_GET_FIRST_ASYNC_CE_IDX"
 params = "NV2080_CTRL_GPU_GET_FIRST_ASYNC_CE_IDX_PARAMS"
-label = "chip (first async CE is CE2, chips/tu106/device-info.toml)"
-fields = { firstAsyncCEIdx = 2 }
+label = "card (first async CE is CE2, given as its engine type)"
+fields = { firstAsyncCEIdx = 0xB }
 
 # ---------------------------------------------------------------------------------------
 # Five controls the GSP surface inventory sorts into category B that are chip or board data
-# (docs/caraxes/gsp-plan/b-host-forwardable.md §3 S): `moved_from = "B"` names the
+# (llm/design/vfio/gsp-plan/b-host-forwardable.md §3 S): `moved_from = "B"` names the
 # inventory's category, which chipctl.rs accepts in place of A for these rows only.
 
 # FIPS mode is a Hopper+ Confidential Computing platform mode; TU106 has none (plan §2 row
@@ -138,9 +144,7 @@ params = "NV2080_CTRL_GPU_GET_FIPS_STATUS_PARAMS"
 moved_from = "B"
 label = "chip (no FIPS mode on TU106: bFipsEnabled 0)"
 
-# The UEFI image of the VBIOS the guest reads through the PROM window: the synthesized image
-# keeps the captured EFI image (code type 3 at 0xEC00, docs/caraxes/vbios-synthesis.md §1),
-# so PRESENCE_YES (flags 1:0 = 1, ctrl2080bios.h:470-472). RUNNING (2:2) and IS_EFI_INIT
+# Report UEFI support (ctrl2080bios.h:470-472). RUNNING (2:2) and IS_EFI_INIT
 # (3:3) are 0: no UEFI GOP runs on the emulated function (the VM boots its kernel directly).
 # The version is 0: the device does not parse it from the image (Q-B5 open).
 [[control]]
@@ -176,7 +180,7 @@ params = "NV2080_CTRL_GR_GFX_POOL_QUERY_SIZE_PARAMS"
 moved_from = "B"
 status = "NOT_SUPPORTED"
 label = "refused (no caller in either tree: kernel-privileged GR_GFX_POOL_QUERY_SIZE, E by gsp-plan B)"
-# ---- The category D rows the plan moves to A (docs/caraxes/gsp-plan/d-device-model.md §3
+# ---- The category D rows the plan moves to A (llm/design/vfio/gsp-plan/d-device-model.md §3
 # and §7, d-controls.tsv `reclass` A). They are D in the inventory; the table takes them
 # because the D rule table (src/ver/v<major>/dmodel.rs) marks them A. `open` rows name the
 # source that would supply the value; until then they are not answered (NOT_SUPPORTED,
@@ -218,18 +222,18 @@ label = "board"
 open = "RM's default adaptive-sync list: the host read of d-device-model.md §8 Q12 with the synthetic EDID's manufacturer and product id (expected FALSE)"
 
 # Open: the VBIOS DP drive tables of the card (615 ctrl/ctrl0073/ctrl0073dp.h:1008, :3314).
-# The ROM is captured (caraxes/reference/rtx2070/rom.bin) but its DP tables are not parsed.
+# The ROM is captured (vfio/reference/rtx2070/rom.bin) but its DP tables are not parsed.
 [[control]]
 name = "NV0073_CTRL_CMD_DP_GET_PREEMPHASIS_DRIVECURRENT_POSTCURSOR2_DATA"
 params = "NV0073_CTRL_DP_GET_PREEMPHASIS_DRIVECURRENT_POSTCURSOR2_DATA_PARAMS"
 label = "card"
-open = "the pre-emphasis, drive-current, postcursor2 and TxPu table of the card's VBIOS (caraxes/reference/rtx2070/rom.bin, DP tables not parsed yet)"
+open = "the pre-emphasis, drive-current, postcursor2 and TxPu table of the card's VBIOS (vfio/reference/rtx2070/rom.bin, DP tables not parsed yet)"
 
 [[control]]
 name = "NV0073_CTRL_CMD_DP_GET_LEVEL_INFO_TABLE_DATA"
 params = "NV0073_CTRL_DP_GET_LEVEL_INFO_TABLE_DATA_PARAMS"
 label = "card"
-open = "the per-link-rate DP drive table of the card's VBIOS (caraxes/reference/rtx2070/rom.bin, DP tables not parsed yet)"
+open = "the per-link-rate DP drive table of the card's VBIOS (vfio/reference/rtx2070/rom.bin, DP tables not parsed yet)"
 
 # Open: the reserved and heap sizes are the device's own GSP regions (src/fb.rs layout),
 # the heap free a constant and the owner table zeros (d-controls.tsv note; kernel twin 615
@@ -242,14 +246,14 @@ label = "chip"
 open = "the device's GSP heap regions of src/fb.rs (reserved, reserved heap, heap free) with a zero owner table"
 
 # ---- The unanswered user-callable getters of the guest control sweep of 2026-09-25
-# (caraxes/runs/coverage-2026-09-25/extra/work/ctlsweep-table-out.txt, provenance
-# `unhandled`; docs/caraxes/coverage-map.md §3). None of the 21 is in the native traces
+# (llm/runs/coverage-2026-09-25/README.md, provenance
+# `unhandled`; llm/design/vfio/coverage-map.md §3). None of the 21 is in the native traces
 # (matrix/traces/610.57.04/control/*.tsv), and their physical implementations are GSP-RM
 # code, not in the open tree. Seven are per-card truth without an address or handle and go
 # to the host (`FORWARD`, src/ver/v610.rs). The fourteen below come from the chip files,
 # the card's captures or the device's own policy, or are refused where the feature is
 # absent. Header paths are the 615.71.09 tree's; the layouts are the same in 610.57.04
-# (the `layout` column of caraxes/abi/gsp-6*/controls.tsv).
+# (the `layout` column of vfio/abi/gsp-6*/controls.tsv).
 
 # A TSG's TPC partition mode (ctrl0080gr.h:203-245). Both setters are refused
 # (src/ver/v610/public.rs REFUSED_TPC_PARTITION), so no TSG of the VM leaves mode NONE (0,
@@ -294,7 +298,7 @@ status = "NOT_SUPPORTED"
 label = "refused (no VPR in the VM: FB_SETUP_VPR_REGION is refused; the range is host FB addresses)"
 
 # The InfoROM OEM object's bytes (ctrl2080gpu.h:2224-2248: "their own serial number, lot
-# codes"). The card has the object (OEM Object 1.1, caraxes/reference/rtx2070/nvidia-smi-q.txt:49;
+# codes"). The card has the object (OEM Object 1.1, nvidia-smi -q;
 # GPU_GET_INFOROM_OBJECT_VERSION is forwarded), but its content is board identity, which
 # stays device-owned (D6, src/nvml.rs:1-10): the object is present and empty.
 [[control]]

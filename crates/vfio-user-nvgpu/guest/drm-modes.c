@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //
-// A libdrm-free DRM readout for the guest (docs/caraxes/display-ab.md, gate D3): every
+// A libdrm-free DRM readout for the guest (llm/design/vfio/display-ab.md, gate D3): every
 // connector of /dev/dri/card0 (or argv[1]) with its type, status and mode list, each mode
 // with pixel clock, totals and refresh. Uses only the kernel uapi (DRM_IOCTL_MODE_*);
 // opens the node read-only-ish and never sets a mode.

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The fake framebuffer for milestone 1 (docs/caraxes/fb-model.md §4): sparse
+//! The fake framebuffer for milestone 1 (llm/design/vfio/fb-model.md §4): sparse
 //! host RAM sized to the advertised FB, reached by the guest through the PRAMIN
 //! window (BAR0 0x700000 plus `NV_PBUS_BAR0_WINDOW`) and through BAR3/BAR1 with a
 //! walk of the guest's own GMMU page tables, which live in this same memory.
 //!
 //! [`FbLayout`] says which FB addresses the guest uses. Without a host VRAM
 //! reservation the FB is `[0, profile)` as in milestone 1. With one (E5b,
-//! `--reserve-vram`, docs/caraxes/memory-model.md) the guest's FB address space is
+//! `--reserve-vram`, llm/design/vfio/memory-model.md) the guest's FB address space is
 //! the host card's, and every address the guest uses lies in the reserved host range:
 //! guest FB address X is host VRAM address X. The fake FB stays the backing store
 //! until the host channels come (E5b part 2) and counts every access outside the
@@ -16,7 +16,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+use crate::pagemap::{PageMap, PageSet};
 use crate::guestmem::GuestMemory;
+use crate::latework::{found, looked, Late, Look};
 
 const PAGE: u64 = 4096;
 const MIB: u64 = 1 << 20;
@@ -33,7 +35,7 @@ const BAR2_WALK_KEY: u64 = u64::MAX;
 /// stays 2 MiB aligned for big pages.
 pub const CARVE_OUT: u64 = 2 * MIB;
 
-/// Which FB addresses the guest is given (docs/caraxes/memory-model.md §1).
+/// Which FB addresses the guest is given (llm/design/vfio/memory-model.md §1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbLayout {
     /// The FB address space: `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE`, from which the guest
@@ -49,13 +51,13 @@ pub struct FbLayout {
     /// rebased.
     pub host_reservation: Option<(u64, u64)>,
     /// P21 design H: bytes of the reservation below the carve-out held back as the BAR1
-    /// pool (docs/caraxes/bar1-pool.md); 0 without it. Taken out of the usable FB.
+    /// pool (llm/design/vfio/bar1-pool.md); 0 without it. Taken out of the usable FB.
     pub pool: u64,
     /// Bytes of the reservation below the BAR1 pool held as the owned-GFXP slots
-    /// (gfxpslot.rs, docs/research/gr-preemption-2026-09-29.md step 2); 0 without them.
+    /// (gfxpslot.rs, llm/research/gr-preemption-2026-09-29.md step 2); 0 without them.
     /// Taken out of the usable FB and reported reserved; device-private.
     pub gfxp: u64,
-    /// Real compression per VM slice (`CARAXES_COMPRESSION=slice`, compression.rs): the
+    /// Real compression per VM slice (`LVFIO_COMPRESSION=slice`, compression.rs): the
     /// guest is told that its usable FB is compressible. Only with a reservation, whose
     /// physical pages carry their own comptag lines ([`Self::with_compression`]).
     pub compressible: bool,
@@ -149,7 +151,7 @@ impl FbLayout {
     /// The same layout with a BAR1 pool of `len` bytes (a multiple of 2 MiB) carved from
     /// the top of the usable FB, right below the carve-out: the guest's region table then
     /// ends its usable region below the pool and reports the pool as reserved
-    /// (docs/caraxes/bar1-pool.md).
+    /// (llm/design/vfio/bar1-pool.md).
     pub fn with_pool(self, len: u64) -> Result<Self, String> {
         let (lo, hi) = self
             .usable()
@@ -277,15 +279,49 @@ pub enum Target {
     Unmapped { level: u8 },
 }
 
+/// The runs `[start, end)` of marked bytes.
+pub fn marked_runs(mask: &[bool]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        at += mask[at..].iter().position(|m| *m)?;
+        let start = at;
+        at += mask[at..].iter().position(|m| !*m).unwrap_or(mask.len() - at);
+        Some((start, at))
+    })
+}
+
 /// Where the bytes of the FB live. E5b part 1: host RAM ([`HostRamStore`]); part 2
 /// puts the real reserved VRAM behind the same two calls (windows of the reservation
 /// mapped through the host's BAR1, or forwarded writes). Addresses are FB addresses,
 /// already checked against the address space.
 pub trait FbStore: Send {
+    /// Take the store's whole share of the host's BAR1 now.
+    fn hold_windows(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Fill `buf` from FB address `pa`.
     fn read(&self, pa: u64, buf: &mut [u8]);
+    /// The dwords at the FB addresses `pas`, in no order.
+    fn read_dwords(&self, pas: &[u64], out: &mut [u32]) {
+        for (pa, d) in pas.iter().zip(out) {
+            let mut b = [0u8; 4];
+            self.read(*pa, &mut b);
+            *d = u32::from_le_bytes(b);
+        }
+    }
     /// Store `data` at FB address `pa`.
     fn write(&mut self, pa: u64, data: &[u8]);
+    /// [`Self::write`], in VRAM only after the next [`Self::flush`]; reads through the store see
+    /// it at once.
+    fn post(&mut self, pa: u64, data: &[u8]) {
+        self.write(pa, data)
+    }
+    /// Store the bytes of `data` that `mask` marks at FB address `pa`; the others stay as they are.
+    fn write_masked(&mut self, pa: u64, data: &[u8], mask: &[bool]) {
+        for (at, end) in marked_runs(mask) {
+            self.write(pa + at as u64, &data[at..end]);
+        }
+    }
     /// Pages holding data (for the tests and the summary).
     fn pages_touched(&self) -> usize {
         0
@@ -296,6 +332,33 @@ pub trait FbStore: Send {
     }
     /// Drain any write-combining buffers to real VRAM (VRAM store only; no-op otherwise).
     fn flush(&self) {}
+    /// Whether [`Self::flush`] has something to wait for.
+    fn owes(&self) -> bool {
+        false
+    }
+    /// Put the stores so far before the next ones, without waiting until they have arrived.
+    /// `owed`: what [`Self::owes`] said before the stores this is about.
+    fn order(&self, _owed: bool) {
+        self.flush()
+    }
+    /// Whether a store of `len` bytes at `pa` finds its window mapped: mapping one takes the
+    /// host RM a fraction of a millisecond.
+    fn window_ready(&self, _pa: u64, _len: usize) -> bool {
+        true
+    }
+    /// Whether the store outlives a device reset (memory that was allocated once, novaslice.rs;
+    /// the windows of [`VramStore`]); the others start anew with the model.
+    fn outlives_reset(&self) -> bool {
+        false
+    }
+    /// The device was reset and keeps this store.
+    fn after_reset(&mut self) {}
+    /// Zero everything a guest has stored, for the next client.
+    fn wipe(&mut self) {}
+    /// The store's line of the exit summary.
+    fn summary(&self) -> Option<String> {
+        None
+    }
     /// Release mappings which depend on the host RM client before that client is freed.
     /// Keeps accumulated counters available for the exit summary. Idempotent.
     fn shutdown(&mut self) {}
@@ -306,7 +369,7 @@ pub trait FbStore: Send {
         false
     }
     /// Map `len` bytes at FB address `pa` for good as a window that another thread may use
-    /// at the same time (the display core's record windows, docs/caraxes/display-own-clock.md
+    /// at the same time (the display core's record windows, llm/design/vfio/display-own-clock.md
     /// §2.3), and serve the range from it here too. `None` when the store cannot.
     fn share_window(&mut self, _pa: u64, _len: usize) -> Option<std::sync::Arc<dyn SharedWindow>> {
         None
@@ -417,7 +480,7 @@ impl FbStore for HostRamStore {
     }
 }
 
-/// A hook that sees every FB write before the store takes it (docs/caraxes/dma-routes.md
+/// A hook that sees every FB write before the store takes it (llm/design/vfio/dma-routes.md
 /// §4: the place where a page-table write filter will sit; today a no-op).
 pub trait WriteFilter: Send {
     fn before_write(&mut self, _pa: u64, _data: &[u8]) {}
@@ -459,7 +522,25 @@ pub trait WindowBacking: Send {
     }
     fn flush(&self) {}
     fn read(&self, off: u64, buf: &mut [u8]);
+    /// The dwords at `offs`, in no order.
+    fn read_dwords(&self, offs: &[u64], out: &mut [u32]) {
+        for (off, d) in offs.iter().zip(out) {
+            let mut b = [0u8; 4];
+            self.read(*off, &mut b);
+            *d = u32::from_le_bytes(b);
+        }
+    }
     fn write(&self, off: u64, data: &[u8]);
+    /// [`Self::write`] that may stay in the CPU's write-combining buffers until a flush.
+    fn post(&self, off: u64, data: &[u8]) {
+        self.write(off, data)
+    }
+    /// Store the bytes of `data` that `mask` marks.
+    fn write_masked(&self, off: u64, data: &[u8], mask: &[bool]) {
+        for (at, end) in marked_runs(mask) {
+            self.write(off + at as u64, &data[at..end]);
+        }
+    }
 }
 
 impl WindowBacking for crate::hostmem::Window {
@@ -472,8 +553,17 @@ impl WindowBacking for crate::hostmem::Window {
     fn read(&self, off: u64, buf: &mut [u8]) {
         crate::hostmem::Window::read(self, off, buf)
     }
+    fn read_dwords(&self, offs: &[u64], out: &mut [u32]) {
+        crate::hostmem::Window::read_dwords(self, offs, out)
+    }
     fn write(&self, off: u64, data: &[u8]) {
         crate::hostmem::Window::write(self, off, data)
+    }
+    fn post(&self, off: u64, data: &[u8]) {
+        crate::hostmem::Window::post(self, off, data)
+    }
+    fn write_masked(&self, off: u64, data: &[u8], mask: &[bool]) {
+        crate::hostmem::Window::write_masked(self, off, data, mask)
     }
     fn flush(&self) {
         crate::hostmem::Window::flush(self)
@@ -588,39 +678,206 @@ pub fn vram_reads_by_why() -> Vec<(&'static str, u64, u64)> {
         .collect()
 }
 
-/// The software executor's translation cache (docs/caraxes/execution.md §9.7): `(root,
-/// VA page)` to the page's target, filled by [`FakeFb::translate_pages`] from walks that read
+/// Add `n` bytes at `t` to the pieces of a range: to the last one when `t` is the FB behind it.
+fn push_run(out: &mut Vec<(Target, usize)>, t: Target, n: u64) {
+    if let (Some((Target::Fb(a), l)), Target::Fb(b)) = (out.last_mut(), t) {
+        if *a + *l as u64 == b {
+            *l += n as usize;
+            return;
+        }
+    }
+    out.push((t, n as usize));
+}
+
+/// The page of `page_at` for every 4 KiB page of `[from, to)`, as pieces.
+fn push_pages(out: &mut Vec<(Target, usize)>, from: u64, to: u64, page_at: impl Fn(u64) -> Target) {
+    let mut a = from;
+    while a < to {
+        let n = (0x1000 - (a & 0xFFF)).min(to - a);
+        push_run(out, offset(page_at(a), a & 0xFFF), n);
+        a += n;
+    }
+}
+
+fn offset(t: Target, off: u64) -> Target {
+    match t {
+        Target::Fb(pa) => Target::Fb(pa + off),
+        Target::Sys(pa) => Target::Sys(pa + off),
+        other => other,
+    }
+}
+
+/// The pages of a set inside `[first, last]`, by the shorter way: through the range (`has`) or
+/// through the set of `len` pages (`keys`).
+pub fn pages_in(first: u64, last: u64, len: usize, has: impl Fn(u64) -> bool, keys: impl Iterator<Item = u64>) -> Vec<u64> {
+    if last.saturating_sub(first) < len as u64 {
+        (first..=last).filter(|p| has(*p)).collect()
+    } else {
+        keys.filter(|p| (first..=last).contains(p)).collect()
+    }
+}
+
+/// The software executor's translation cache (llm/design/vfio/execution.md §9.7): per root and
+/// 2 MiB unit the targets, filled by [`FakeFb::translate_pages`] from walks that read
 /// only VRAM tables the device tracks, with the table pages recorded. A write to a recorded
-/// page flushes it (the BAR TLB's three hooks), and so does every MMU invalidate and every
-/// `MEM_OP` TLB invalidate the executor runs: the card lets an engine use cached translations
-/// until the next invalidate, and a guest that changes a PTE invalidates before an engine uses
-/// it, so writers the device cannot see (the BAR1 pool) are covered too. A walk through a
-/// sysmem table, a pooled or a private table page is not cached.
+/// page flushes its root (the BAR TLB's three hooks), and so does every MMU invalidate and every
+/// `MEM_OP` TLB invalidate that names the root: the card lets an engine use cached translations
+/// until the next invalidate of their page directory, and a guest that changes a PTE invalidates
+/// before an engine uses it, so writers the device cannot see (the BAR1 pool) are covered too. A
+/// walk through a sysmem table, a pooled or a private table page is not cached.
 #[derive(Default)]
 pub struct ExecTlb {
-    map: HashMap<(u64, u64), Target>,
-    pages: std::collections::HashSet<u64>,
+    roots: PageMap<RootTlb>,
+    /// What the units of all roots take ([`EXEC_TLB_MAX`]).
+    slots: usize,
+    /// Pages found here, units walked, roots flushed.
     pub hits: u64,
     pub misses: u64,
     pub flushes: u64,
 }
 
-/// Translations the executor TLB holds at most before it starts over.
+#[derive(Default)]
+struct RootTlb {
+    units: PageMap<TlbUnit>,
+    /// Per unit the 64 KiB pages walked that are of a compressible kind ([`packed`]).
+    packed: PageMap<u32>,
+    /// The table pages its walks read.
+    pages: PageSet,
+}
+
+enum TlbUnit {
+    /// One 2 MiB page.
+    Whole(Target),
+    /// The 4 KiB pages walked so far.
+    Pages(Box<[Option<Target>; 512]>),
+}
+
+/// The 4 KiB pages (a 2 MiB page counts as one) the executor TLB holds at most before it starts
+/// over.
 const EXEC_TLB_MAX: usize = 1 << 18;
 
 impl ExecTlb {
     fn flush(&mut self) {
-        if !self.map.is_empty() || !self.pages.is_empty() {
-            self.map.clear();
-            self.pages.clear();
+        self.flushes += self.roots.len() as u64;
+        self.roots.clear();
+        self.slots = 0;
+    }
+
+    fn flush_root(&mut self, root: u64) {
+        if let Some(r) = self.roots.remove(&root) {
+            self.slots -= r.units.values().map(TlbUnit::slots).sum::<usize>();
             self.flushes += 1;
         }
     }
 
-    fn flush_if(&mut self, hit: impl Fn(u64) -> bool) {
-        if self.pages.iter().any(|p| hit(*p)) {
+    /// Flush the roots whose table pages `hit` names.
+    fn flush_if(&mut self, hit: impl Fn(&PageSet) -> bool) {
+        let gone: Vec<u64> = self.roots.iter().filter(|(_, r)| hit(&r.pages)).map(|(k, _)| *k).collect();
+        for r in gone {
+            self.flush_root(r);
+        }
+    }
+
+    /// The pieces of `[from, to)`, inside one unit, when every page of it is cached.
+    fn lookup(&mut self, root: u64, from: u64, to: u64, out: &mut Vec<(Target, usize)>) -> bool {
+        let at = |a: u64| (a >> 12 & 0x1FF) as usize;
+        match self.roots.get(&root).and_then(|r| r.units.get(&(from >> 21))) {
+            Some(TlbUnit::Whole(t)) => push_whole(out, *t, from, to),
+            Some(TlbUnit::Pages(p)) if p[at(from)..=at(to - 1)].iter().all(Option::is_some) => {
+                push_pages(out, from, to, |a| p[at(a)].expect("checked"));
+            }
+            _ => {
+                self.misses += 1;
+                return false;
+            }
+        }
+        self.hits += ((to - 1) >> 12) - (from >> 12) + 1;
+        true
+    }
+
+    /// Where `va` is, when its page is cached and maps memory.
+    fn page(&mut self, root: u64, va: u64) -> Option<Target> {
+        let t = match self.roots.get(&root)?.units.get(&(va >> 21))? {
+            TlbUnit::Whole(t) => offset(*t, va & 0x1F_FFFF),
+            TlbUnit::Pages(p) => offset(p[(va >> 12 & 0x1FF) as usize]?, va & 0xFFF),
+        };
+        matches!(t, Target::Fb(_) | Target::Sys(_)).then(|| self.hits += 1)?;
+        Some(t)
+    }
+
+    /// Whether the page of `va` is of a compressible kind, when it is cached.
+    fn packed(&self, root: u64, va: u64) -> Option<bool> {
+        let r = self.roots.get(&root)?;
+        let cached = match r.units.get(&(va >> 21))? {
+            TlbUnit::Whole(_) => true,
+            TlbUnit::Pages(p) => p[(va >> 12 & 0x1FF) as usize].is_some(),
+        };
+        cached.then(|| r.packed.get(&(va >> 21)).is_some_and(|m| m >> (va >> 16 & 0x1F) & 1 == 1))
+    }
+
+    /// Keep what a walk through the table pages `tables` found: the whole unit of `from`, or
+    /// the target of each 4 KiB page from `from` on. `(walked, packed)`: the unit's 64 KiB pages
+    /// it saw, and those of a compressible kind.
+    fn insert(&mut self, root: u64, from: u64, found: Result<Target, &[Target]>, (walked, packed): (u32, u32), tables: &[Target]) {
+        let need = if found.is_ok() { 1 } else { 512 };
+        if self.slots + need > EXEC_TLB_MAX {
             self.flush();
         }
+        let r = self.roots.entry(root).or_default();
+        r.pages.extend(tables.iter().filter_map(|t| match t {
+            Target::Fb(pa) => Some(pa >> 12),
+            _ => None,
+        }));
+        if packed != 0 || r.packed.contains_key(&(from >> 21)) {
+            let m = r.packed.entry(from >> 21).or_insert(0);
+            *m = *m & !walked | packed;
+        }
+        let old = match found {
+            Ok(t) => r.units.insert(from >> 21, TlbUnit::Whole(t)).map_or(0, |u| u.slots()),
+            Err(ts) => {
+                let unit = r.units.entry(from >> 21);
+                let old = match &unit {
+                    std::collections::hash_map::Entry::Occupied(o) => o.get().slots(),
+                    _ => 0,
+                };
+                let unit = unit.or_insert_with(|| TlbUnit::Pages(Box::new([None; 512])));
+                if let TlbUnit::Whole(_) = unit {
+                    *unit = TlbUnit::Pages(Box::new([None; 512]));
+                }
+                let TlbUnit::Pages(p) = unit else { unreachable!() };
+                for (slot, t) in p[(from >> 12 & 0x1FF) as usize..].iter_mut().zip(ts) {
+                    if matches!(t, Target::Fb(_) | Target::Sys(_)) {
+                        *slot = Some(*t);
+                    }
+                }
+                old
+            }
+        };
+        self.slots = self.slots + need - old;
+    }
+}
+
+impl TlbUnit {
+    fn slots(&self) -> usize {
+        match self {
+            TlbUnit::Whole(_) => 1,
+            TlbUnit::Pages(_) => 512,
+        }
+    }
+}
+
+/// Whether a Turing PTE maps video memory with a generic compressible kind (0x08, 0x09), the
+/// kinds drivers move compressed surfaces with.
+fn packed(pte: u64) -> bool {
+    pte & 7 == 1 && matches!(pte >> 56, 0x08 | 0x09)
+}
+
+/// `[from, to)` of a 2 MiB page at `t`. Guest RAM goes page by page: it need not be one mapping
+/// here.
+fn push_whole(out: &mut Vec<(Target, usize)>, t: Target, from: u64, to: u64) {
+    match t {
+        Target::Fb(pa) => push_run(out, Target::Fb(pa + (from & 0x1F_FFFF)), to - from),
+        _ => push_pages(out, from, to, |a| offset(t, a & 0x1F_F000)),
     }
 }
 
@@ -675,8 +932,10 @@ pub struct VramStore {
     end: u64,
     windows: RefCell<Vec<Slot>>,
     /// Windows mapped for good (never evicted, not counted against the budget): the
-    /// BAR1 pool's dma-buf mapping (docs/caraxes/bar1-pool.md §12).
+    /// BAR1 pool's dma-buf mapping (llm/design/vfio/bar1-pool.md §12).
     pinned: Vec<Box<dyn WindowBacking>>,
+    /// The first of them that outlive a reset (the BAR1 pool's); the others are the display's.
+    kept: usize,
     tick: Cell<u64>,
     max_windows: usize,
     window_len: Cell<usize>,
@@ -690,6 +949,8 @@ pub struct VramStore {
     stats: RefCell<VramStats>,
     /// A store went through a window since the last flush (launch.rs `flush_needed`).
     dirty: Cell<bool>,
+    /// A store may still be in the CPU's write-combining buffers ([`FbStore::post`]).
+    posted: Cell<bool>,
     /// The side windows ([`BAR2_WINDOWS`] of [`BAR2_WINDOW`], LRU among themselves): the
     /// BAR2 memfd's write-backs, page loads and drift samples and the walks' page-table
     /// reads map here, so the few scattered pages they touch neither evict the data windows
@@ -711,15 +972,22 @@ pub const BAR2_WINDOW: usize = 2 << 20;
 /// long before a BAR2 window is asked for again.
 pub const BAR2_WINDOW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The window: 16 MiB. BAR1 is a shared host resource (256 MiB on this card, no resizable
-/// BAR): the desktop's own mappings, every device's windows and every BAR1 pool come out
-/// of it (P20, docs/caraxes/parallel.md §2; three devices at 3 x 64 MiB exhausted it).
-/// 2 x 16 MiB beside a 32 MiB pool is what every production launcher ran until 2026-09-30
-/// (`CARAXES_BAR1_WINDOWS=2 CARAXES_BAR1_WINDOW_MIB=16`: Linux B 615, nouveau+NVK, the
-/// Windows kit's gpu-up-host.sh).
-pub const VRAM_WINDOW: usize = 16 << 20;
-/// Windows held at once by default.
-pub const VRAM_WINDOWS: usize = 2;
+/// The windows: 8 of 4 MiB. BAR1 is a shared host resource (256 MiB on this card, no
+/// resizable BAR): the desktop's own mappings, every device's windows and every BAR1 pool
+/// come out of it (P20, llm/design/vfio/parallel.md §2; three devices at 3 x 64 MiB exhausted
+/// it), so the budget stays at the 32 MiB of the 2 x 16 MiB used until 2026-12-23.
+///
+/// The number counts, not the size: the paging channel of the Windows driver writes a few
+/// bytes each to its page tables, an instance block and the buffer it clears, in turn. With
+/// two windows one write in four mapped one while an encoder starts, 0.6 ms of host RM calls
+/// under the device lock: 38,760 maps in a run of Steel Nomad and Time Spy. A recorded
+/// desktop session needs 2,175 maps with 2 x 16 MiB, 36 with three such windows, and 6 with
+/// 8 x 4 MiB.
+pub const VRAM_WINDOW: usize = 4 << 20;
+/// Windows held at once by a guest FB of 2 GiB or more.
+pub const VRAM_WINDOWS: usize = 8;
+/// One window at a time that clears the slice (hostmem.rs `clear_slice`).
+pub const CLEAR_WINDOW: usize = 16 << 20;
 /// Stalls (1 ms apart, one window map each) of an access for which the host grants no
 /// window at all, before the access fails closed.
 pub const STALL_TRIES: u64 = 3;
@@ -728,16 +996,30 @@ pub const STALL_TRIES: u64 = 3;
 /// one per millisecond (2026-09-25: `dmaAllocMapping_GM107: can't alloc VA space` bursts).
 pub const WINDOW_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The per-device BAR1 budget: (window bytes, windows).
-pub const fn bar1_budget() -> (usize, usize) {
-    (VRAM_WINDOW, VRAM_WINDOWS)
+/// The BAR1 budget of a device with `fb` bytes of VRAM: (window bytes, windows). One window
+/// per 256 MiB, at least two: small VMs take a small part of the shared BAR1, so that as many
+/// fit as their VRAM allows.
+pub fn bar1_budget(fb: u64) -> (usize, usize) {
+    (VRAM_WINDOW, ((fb >> 28) as usize).clamp(2, VRAM_WINDOWS))
 }
 
+/// The side windows of a device with `fb` bytes of VRAM.
+fn side_windows(fb: u64) -> usize {
+    BAR2_WINDOWS.min(bar1_budget(fb).1)
+}
+
+/// The host BAR1 all windows of such a device take ([`FbStore::hold_windows`]).
+pub fn bar1_windows(fb: u64) -> u64 {
+    let (len, n) = bar1_budget(fb);
+    (len * n + BAR2_WINDOW * side_windows(fb)) as u64
+}
 
 impl VramStore {
     pub fn new(src: Box<dyn WindowSource>, base: u64, end: u64) -> Self {
-        let (len, n) = bar1_budget();
-        Self::with_budget(src, base, end, len, n)
+        let (len, n) = bar1_budget(end - base);
+        let mut s = Self::with_budget(src, base, end, len, n);
+        s.bar2_max = side_windows(end - base);
+        s
     }
 
     /// A store holding at most `max_windows` BAR1 windows of `window_len` bytes.
@@ -754,6 +1036,7 @@ impl VramStore {
             end,
             windows: RefCell::new(Vec::new()),
             pinned: Vec::new(),
+            kept: 0,
             tick: Cell::new(0),
             max_windows,
             window_len: Cell::new(window_len),
@@ -762,6 +1045,7 @@ impl VramStore {
             last_line: Cell::new(None),
             outside: RefCell::new(HostRamStore::default()),
             dirty: Cell::new(true),
+            posted: Cell::new(false),
             stats: RefCell::new(VramStats::default()),
             bar2: RefCell::new(Vec::new()),
             bar2_max: BAR2_WINDOWS,
@@ -891,6 +1175,19 @@ impl VramStore {
         true
     }
 
+    /// Map every window of the budget, so that the host's free BAR1 shows what this device
+    /// takes and the next one is refused at its start, not a running one later.
+    fn hold_all(&self) -> Result<(), String> {
+        let size = self.end - self.base;
+        let (len, n) = (self.window_len.get() as u64, self.max_windows as u64);
+        let held = (0..n.min(size / len)).all(|i| self.window_for(i * len).is_some())
+            && self.window_len.get() as u64 == len
+            && (0..self.bar2_max as u64).all(|i| self.bar2_map(i * BAR2_WINDOW as u64).is_some());
+        held.then_some(()).ok_or_else(|| {
+            format!("the host refused a BAR1 window ({n} of {} MiB and {} of 2 MiB needed)", len >> 20, self.bar2_max)
+        })
+    }
+
     pub fn windows_held(&self) -> Vec<(u64, usize)> {
         self.windows
             .borrow()
@@ -968,7 +1265,7 @@ impl VramStore {
                         // (another device may give its window back), then fail closed and
                         // cool down: the host is not asked again for WINDOW_COOLDOWN, so an
                         // exhausted BAR1 never sees a retry storm from this device
-                        // (docs/caraxes/host-resources.md). A failed read returns
+                        // (llm/design/vfio/host-resources.md). A failed read returns
                         // all-ones (the device-gone pattern the guest driver checks for),
                         // a failed write is dropped; both are counted and logged.
                         if stalled < self.stall_limit.get() {
@@ -1121,6 +1418,17 @@ enum Piece {
 }
 
 impl FbStore for VramStore {
+    fn hold_windows(&self) -> Result<(), String> {
+        self.hold_all()
+    }
+
+    fn window_ready(&self, pa: u64, len: usize) -> bool {
+        let Some(off) = pa.checked_sub(self.base).filter(|_| pa < self.end) else { return true };
+        let holds = |w: &dyn WindowBacking| off >= w.offset() && off + len as u64 <= w.offset() + w.len() as u64;
+        self.windows.borrow().iter().chain(self.bar2.borrow().iter()).any(|s| holds(&*s.win))
+            || self.pinned.iter().any(|w| holds(&**w))
+    }
+
     fn read(&self, pa: u64, buf: &mut [u8]) {
         {
             use std::sync::atomic::Ordering::Relaxed;
@@ -1132,6 +1440,9 @@ impl FbStore for VramStore {
             let mut st = self.stats.borrow_mut();
             st.reads += 1;
             st.bytes_read += buf.len() as u64;
+        }
+        if self.posted.replace(false) {
+            self.fence();
         }
         let len = buf.len();
         self.pieces(pa, len, |w, a, n, done| match w {
@@ -1145,6 +1456,52 @@ impl FbStore for VramStore {
             Piece::Outside => self.outside.borrow().read(a, &mut buf[done..done + n]),
             Piece::Unmapped => buf[done..done + n].fill(0xFF),
         });
+    }
+
+    /// The words of one window are read right behind each other.
+    fn read_dwords(&self, pas: &[u64], out: &mut [u32]) {
+        if self.posted.replace(false) {
+            self.fence();
+        }
+        let mut left: Vec<usize> = (0..pas.len()).collect();
+        let (mut offs, mut words) = (Vec::with_capacity(pas.len()), vec![0u32; pas.len()]);
+        while let Some(&first) = left.first() {
+            let inside = |pa: u64| pa >= self.base && pa.checked_add(4).is_some_and(|e| e <= self.end);
+            let within = |w: &dyn WindowBacking, pa: u64| {
+                let o = pa.wrapping_sub(self.base);
+                inside(pa) && o >= w.offset() && o + 4 <= w.offset() + w.len() as u64
+            };
+            let pinned = self.pinned.iter().find(|w| within(&***w, pas[first]));
+            let mapped = match pinned {
+                None if inside(pas[first]) => self.window_for(pas[first] - self.base),
+                _ => None,
+            };
+            let ws = self.windows.borrow();
+            let Some(w) = pinned.map(|w| &**w).or(mapped.map(|i| &*ws[i].win)).filter(|w| within(*w, pas[first])) else {
+                drop(ws);
+                let mut b = [0u8; 4];
+                self.read(pas[first], &mut b);
+                out[first] = u32::from_le_bytes(b);
+                left.remove(0);
+                continue;
+            };
+            offs.clear();
+            let (here, others): (Vec<usize>, Vec<usize>) = left.iter().partition(|&&i| within(w, pas[i]));
+            offs.extend(here.iter().map(|&i| pas[i] - self.base));
+            w.read_dwords(&offs, &mut words[..here.len()]);
+            for (&i, d) in here.iter().zip(&words) {
+                out[i] = *d;
+            }
+            use std::sync::atomic::Ordering::Relaxed;
+            let why = READ_WHY.with(|w| w.get());
+            READ_COUNT[why].fetch_add(1, Relaxed);
+            READ_BYTES[why].fetch_add(4 * here.len() as u64, Relaxed);
+            let mut st = self.stats.borrow_mut();
+            st.reads += 1;
+            st.pinned += u64::from(pinned.is_some());
+            st.bytes_read += 4 * here.len() as u64;
+            left = others;
+        }
     }
 
     fn write(&mut self, pa: u64, data: &[u8]) {
@@ -1168,6 +1525,46 @@ impl FbStore for VramStore {
         });
     }
 
+    fn post(&mut self, pa: u64, data: &[u8]) {
+        {
+            let mut st = self.stats.borrow_mut();
+            st.writes += 1;
+            st.bytes_written += data.len() as u64;
+        }
+        self.dirty.set(true);
+        self.posted.set(true);
+        self.pieces(pa, data.len(), |w, a, n, done| {
+            let (off, data) = (a.wrapping_sub(self.base), &data[done..done + n]);
+            match w {
+                Piece::Window(i) => self.windows.borrow()[i].win.post(off, data),
+                Piece::Pinned(i) => self.pinned[i].post(off, data),
+                Piece::Bar2(i) => self.bar2.borrow()[i].win.post(off, data),
+                Piece::Outside => self.outside.borrow_mut().write(a, data),
+                Piece::Unmapped => {}
+            }
+        });
+    }
+
+    /// The window is looked up and read back once per piece, not once per run.
+    fn write_masked(&mut self, pa: u64, data: &[u8], mask: &[bool]) {
+        {
+            let mut st = self.stats.borrow_mut();
+            st.writes += 1;
+            st.bytes_written += mask.iter().filter(|m| **m).count() as u64;
+        }
+        self.dirty.set(true);
+        self.pieces(pa, data.len(), |w, a, n, done| {
+            let (data, mask) = (&data[done..done + n], &mask[done..done + n]);
+            match w {
+                Piece::Window(i) => self.windows.borrow()[i].win.write_masked(a - self.base, data, mask),
+                Piece::Pinned(i) => self.pinned[i].write_masked(a - self.base, data, mask),
+                Piece::Bar2(i) => self.bar2.borrow()[i].win.write_masked(a - self.base, data, mask),
+                Piece::Outside => self.outside.borrow_mut().write_masked(a, data, mask),
+                Piece::Unmapped => {}
+            }
+        });
+    }
+
     fn pages_touched(&self) -> usize {
         self.outside.borrow().pages_touched()
     }
@@ -1180,16 +1577,29 @@ impl FbStore for VramStore {
         if !crate::launch::flush_needed(self.dirty.get()) {
             return;
         }
-        for slot in self.windows.borrow().iter() {
-            slot.win.flush();
-        }
-        for slot in self.bar2.borrow().iter() {
-            slot.win.flush();
-        }
-        for w in &self.pinned {
+        // The windows are parts of one BAR: the fence empties the CPU's buffers of them all, and
+        // one read, a bus round trip, follows every store to the card.
+        let (data, side) = (self.windows.borrow(), self.bar2.borrow());
+        let any = data.iter().chain(side.iter()).map(|s| &s.win).chain(&self.pinned).next();
+        if let Some(w) = any {
             w.flush();
         }
         self.dirty.set(false);
+        self.posted.set(false);
+    }
+
+    fn owes(&self) -> bool {
+        self.dirty.get()
+    }
+
+    fn order(&self, owed: bool) {
+        // SAFETY: SSE is part of x86-64, and sfence has no operands.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::arch::x86_64::_mm_sfence()
+        }
+        self.posted.set(false);
+        self.dirty.set(owed);
     }
 
     fn shutdown(&mut self) {
@@ -1211,8 +1621,31 @@ impl FbStore for VramStore {
         self.pinned.clear();
     }
 
+    /// The windows stay: a share given back could be gone to another device.
+    fn outlives_reset(&self) -> bool {
+        true
+    }
+
+    fn after_reset(&mut self) {
+        // The slice is cleared next: no store of the old guest may arrive after that.
+        for w in self.windows.get_mut().iter().chain(self.bar2.get_mut().iter()) {
+            w.win.flush();
+        }
+        for w in &self.pinned {
+            w.flush();
+        }
+        for w in self.pinned.drain(self.kept..) {
+            self.src.get_mut().released(w.len());
+        }
+        self.outside = Default::default();
+        self.cooldown_until.set(None);
+        self.bar2_off_until.set(None);
+        self.dirty.set(true);
+    }
+
     fn pin_window(&mut self, w: Box<dyn WindowBacking>) -> bool {
-        self.pinned.push(w);
+        self.pinned.insert(self.kept, w);
+        self.kept += 1;
         true
     }
 
@@ -1243,13 +1676,29 @@ pub enum Backing {
     /// The FB store: the reserved VRAM (or host RAM without a reservation).
     Store,
     /// The BAR2 memfd at this offset: the page is mapped through guest BAR2 while
-    /// `CARAXES_BAR2_MEMFD=1` (docs/caraxes/bar2-memfd.md), so the guest's current
+    /// the memfd is on (llm/design/vfio/bar2-memfd.md), so the guest's current
     /// content is there; VRAM catches up at the next sync.
     Bar2Memfd(u64),
 }
 
+/// The memory the channels of a ring could observe behind the BAR2 memfd and the BAR1 pool's
+/// replicas (the doorbell rule's set, boot.rs `BootModel::bar2_before_ring_chids`). A private
+/// USERD's GPPut is sampled after the doorbell's own compare, and the guest may have written
+/// between the two, so its publication compares these pages once more (mirror.rs
+/// `sync_private_userd_data`).
+pub struct RingScope {
+    pub chids: Vec<u32>,
+    /// Page keys, ascending.
+    pub bar2: Vec<u64>,
+    /// The replicas' area pages.
+    pub replicas: Vec<u64>,
+}
+
 pub struct FakeFb {
     size: u64,
+    /// What the ring in progress could observe; `None` outside one, or when the device cannot
+    /// name it: then everything counts.
+    ring_scope: Option<RingScope>,
     store: Box<dyn FbStore>,
     filter: Box<dyn WriteFilter>,
     /// The reservation; accesses outside it are counted in `outside`.
@@ -1259,14 +1708,20 @@ pub struct FakeFb {
     /// the comptag safety check (execution.md §7): every vidmem PTE must be kind 0x06/0x00
     /// with comptagline 0 before any mirrored execution. `(kind, comptagline) -> count`.
     pte_kinds: RefCell<std::collections::BTreeMap<(u8, u32), u64>>,
+    /// The same per kind alone, complete: the map above stops at 64 different lines.
+    pte_kind_totals: RefCell<std::collections::BTreeMap<u8, u64>>,
     /// The cached walk of every guest root the shadow mirrors (ptcache.rs), keyed by the
     /// root's FB address (a sysmem root with bit 63): a guest write to one of its table
     /// pages marks that page dirty, and the next update re-reads only the dirty pages.
     walks: RefCell<std::collections::BTreeMap<u64, crate::ptcache::WalkCache>>,
+    /// Table pages a walk (by its key) read for the first time while they were live in BAR2. The
+    /// memfd may hold what no compare has seen yet; if the guest puts the old bytes back before
+    /// the next compare, that finds no change. So the next table sync has them read again.
+    uncompared: RefCell<Vec<(u64, u64)>>,
     /// The live BAR2 pages among each walk's table pages, as of the walk's tables
     /// generation and the BAR2 live generation ([`Self::bar2_sync_tables`]): key, the two
     /// generations, the pages. The BAR2 walk's own under [`BAR2_WALK_KEY`].
-    live_tables: RefCell<HashMap<u64, LiveTables>>,
+    live_tables: RefCell<PageMap<LiveTables>>,
     /// The state trapped status reads are answered from without the device lock
     /// (fastread.rs): a write to the BAR2 flush page's FB page drops its copy.
     fast: Option<std::sync::Arc<crate::fastread::FastReads>>,
@@ -1274,13 +1729,13 @@ pub struct FakeFb {
     /// a snapshot is dropped when no walk reads its page any more ([`Self::forget_victims`]),
     /// not every snapshot whenever any walk drops any page.
     table_epoch: Cell<u64>,
-    /// The BAR aperture TLB (docs/caraxes/mapping.md §3): `(root, va page) -> the page's
+    /// The BAR aperture TLB (llm/design/vfio/mapping.md §3): `(root, va page) -> the page's
     /// target`, filled by the walk of a trapped BAR1/BAR2 access. Every BAR access used to
     /// walk five table levels through uncached BAR1 reads; a context creation makes about
     /// 100k of them. Flushed whole when a guest write reaches a table page any entry was
-    /// walked through (`bar_tlb_pages`); `CARAXES_BAR_TLB=0` walks every access.
+    /// walked through (`bar_tlb_pages`); `LVFIO_BAR_TLB=0` walks every access.
     bar_tlb: RefCell<HashMap<(u64, u64), Target>>,
-    bar_tlb_pages: RefCell<std::collections::HashSet<u64>>,
+    bar_tlb_pages: RefCell<PageSet>,
     /// The display's FB record windows granted with the BAR1 pool on
     /// ([`Self::share_record_window`]).
     record_grants: RefCell<Vec<RecordGrant>>,
@@ -1288,22 +1743,28 @@ pub struct FakeFb {
     pub bar_tlb_stats: Cell<(u64, u64, u64)>,
     /// The software executor's translations ([`ExecTlb`], [`Self::translate_pages`]).
     exec_tlb: RefCell<ExecTlb>,
+    /// BAR pages of a compressible kind the guest's CPU looked up: it sees them raw.
+    bar_packed: Cell<u64>,
+    /// The device CE has a compressible window ([`crate::devce::Window::packed`]).
+    ce_packed: bool,
     /// Watched dwords: `pa -> last value written or read`, kept current by `note_write`
     /// (every guest write to VRAM passes it), so that a hot reader such as the token-less
     /// doorbell scan (channel.rs `Registry::pending`, USERD GPPut of every channel) costs a
     /// map lookup instead of an uncached BAR1 read (measured 1.6 us per read, 2.5 ms on a
     /// window miss). `watched_pages` is the page set for the fast check in `note_write`.
-    watched: RefCell<HashMap<u64, u32>>,
-    watched_pages: RefCell<std::collections::HashSet<u64>>,
+    watched: RefCell<PageMap<u32>>,
+    watched_pages: RefCell<PageSet>,
     /// P21 design H: the BAR1 pool and its remap table, when on (bar1pool.rs). Every FB
     /// access of this model goes through [`Self::remap`].
     pool: RefCell<Option<crate::bar1pool::Bar1Pool>>,
-    /// `CARAXES_BAR2_MEMFD=1`: guest BAR2 as a memfd (bar2area.rs); the FB pages mapped
+    /// Guest BAR2 as a memfd (bar2area.rs); the FB pages mapped
     /// through BAR2 live there ([`Self::backing`]).
     bar2: Option<Box<crate::bar2area::Bar2Area>>,
     /// The device-owned host copy engine that moves the software CE's large transfers
     /// (devce.rs), when the mirror built one; shared with the mirror, which frees it.
     device_ce: Option<crate::devce::SharedEngine>,
+    /// Reads whole pages into the device's RAM (pageread.rs), when the mirror built one.
+    page_reader: Option<crate::pageread::SharedReader>,
     /// Drops the card's L2 lines of guest RAM; set where guest RAM is mapped GPU cacheable.
     l2_drop: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// The guest's page tables are in the GMMU v3 format (Hopper and Blackwell,
@@ -1336,21 +1797,27 @@ impl FakeFb {
             bounds: None,
             outside: Outside::default(),
             pte_kinds: RefCell::new(std::collections::BTreeMap::new()),
+            pte_kind_totals: RefCell::default(),
             walks: RefCell::new(std::collections::BTreeMap::new()),
-            live_tables: RefCell::new(HashMap::new()),
+            uncompared: RefCell::default(),
+            live_tables: RefCell::default(),
             fast: None,
             table_epoch: Cell::new(0),
             bar_tlb: RefCell::new(HashMap::new()),
-            bar_tlb_pages: RefCell::new(std::collections::HashSet::new()),
+            bar_tlb_pages: RefCell::default(),
             record_grants: RefCell::new(Vec::new()),
             records_revoked: Cell::new(0),
             bar_tlb_stats: Cell::new((0, 0, 0)),
             exec_tlb: RefCell::new(ExecTlb::default()),
-            watched: RefCell::new(HashMap::new()),
-            watched_pages: RefCell::new(std::collections::HashSet::new()),
+            bar_packed: Cell::new(0),
+            ce_packed: false,
+            watched: RefCell::default(),
+            watched_pages: RefCell::default(),
             pool: RefCell::new(None),
             bar2: None,
+            ring_scope: None,
             device_ce: None,
+            page_reader: None,
             l2_drop: None,
             mmu_v3: false,
             private: Vec::new(),
@@ -1359,7 +1826,7 @@ impl FakeFb {
         }
     }
 
-    /// See [`FakeFb::private`] (`FbLayout::private_ranges`); the BAR2 memfd follows.
+    /// See `FakeFb::private` (`FbLayout::private_ranges`); the BAR2 memfd follows.
     pub fn set_private(&mut self, private: Vec<(u64, u64)>) {
         if let Some(a) = self.bar2.as_deref_mut() {
             a.set_private(private.clone());
@@ -1367,7 +1834,7 @@ impl FakeFb {
         self.private = private;
     }
 
-    /// See [`FakeFb::carve_out`] (`FbLayout::carve_out`).
+    /// See `FakeFb::carve_out` (`FbLayout::carve_out`).
     pub fn set_carve_out(&mut self, range: Option<(u64, u64)>) {
         self.carve_out = range;
     }
@@ -1394,6 +1861,40 @@ impl FakeFb {
         self.read(pa, buf)
     }
 
+    /// The bytes of `data` that `mask` marks, written at FB `pa` for the guest as one write: the
+    /// watches, caches and copies of the pages hear of it once, as after a host engine's write
+    /// ([`Self::note_range_changed`]), and not once per run (a compressed surface's page-table
+    /// update marks four of every eight bytes; Windows spent 177 s in such runs, 1.7 us each).
+    /// False when nothing was written and the caller has to write run by run: the range leaves
+    /// the FB or meets a private page, the BAR2 memfd keeps a copy, or a page has BAR1 replicas.
+    pub fn write_guest_masked(&mut self, pa: u64, data: &[u8], mask: &[bool]) -> bool {
+        let len = data.len() as u64;
+        if len == 0
+            || mask.len() != data.len()
+            || pa.saturating_add(len) > self.size
+            || self.private_overlaps(pa, len)
+            || self.bar2.is_some()
+            || self.pool.borrow().as_ref().is_some_and(|p| p.has_replica_in(pa, len))
+        {
+            return false;
+        }
+        self.check('w', pa, data.len());
+        {
+            let _why = ReadWhy::DataWrite.scope_if_untagged();
+            let pool = self.pool.borrow();
+            let store = &mut self.store;
+            match pool.as_ref().map(|p| &p.table).filter(|t| !t.is_empty()) {
+                None => store.write_masked(pa, data, mask),
+                Some(t) => t.for_each_piece(pa, data.len(), |hpa, off, n| {
+                    store.write_masked(hpa, &data[off..off + n], &mask[off..off + n])
+                }),
+            }
+        }
+        self.note_fast(pa >> 12, (pa + len - 1) >> 12);
+        self.note_range_changed(pa, len);
+        true
+    }
+
     /// [`Self::write`] at an address the guest chose: refused at the private pages.
     pub fn write_guest(&mut self, pa: u64, data: &[u8]) -> bool {
         if self.private_overlaps(pa, data.len() as u64) {
@@ -1401,6 +1902,15 @@ impl FakeFb {
             return false;
         }
         self.write(pa, data)
+    }
+
+    /// [`Self::write_guest`] with [`FbStore::post`].
+    pub fn post_guest(&mut self, pa: u64, data: &[u8]) -> bool {
+        if self.private_overlaps(pa, data.len() as u64) {
+            self.note_private_refused();
+            return false;
+        }
+        self.post(pa, data)
     }
 
     /// Count a guest access refused at the private pages (returns the new count).
@@ -1420,8 +1930,29 @@ impl FakeFb {
         self.device_ce.clone()
     }
 
+    /// Whether that engine reads and writes compressed memory as such.
+    pub fn ce_packed(&self) -> bool {
+        self.ce_packed
+    }
+
+    /// The BAR pages of a compressible kind the guest's CPU looked up.
+    pub fn bar_packed(&self) -> u64 {
+        self.bar_packed.get()
+    }
+
+    /// [`FbStore::hold_windows`].
+    pub fn hold_windows(&self) -> Result<(), String> {
+        self.store.hold_windows()
+    }
+
+    /// Whether the CPU can store `len` bytes at FB address `pa` without mapping a window first
+    /// ([`FbStore::window_ready`]).
+    pub fn window_ready(&self, pa: u64, len: usize) -> bool {
+        self.store.window_ready(pa, len)
+    }
+
     /// The software CE wrote guest RAM from the CPU: the card's L2 drops the lines it holds
-    /// of guest RAM. Nothing to do unless `CARAXES_SYSMEM_GPU_CACHE=1`.
+    /// of guest RAM. Nothing to do unless `LVFIO_SYSMEM_GPU_CACHE=1`.
     pub fn drop_l2_guest_ram(&self) {
         if let Some(drop) = &self.l2_drop {
             drop();
@@ -1435,7 +1966,50 @@ impl FakeFb {
 
     /// Hand the software CE a device-owned copy engine (`None`: CPU only again).
     pub fn set_device_ce(&mut self, engine: Option<crate::devce::SharedEngine>) {
+        self.ce_packed = engine.as_ref().is_some_and(|e| e.lock().unwrap_or_else(|e| e.into_inner()).window().packed.is_some());
         self.device_ce = engine;
+    }
+
+    /// Read whole pages with a host copy engine from now on (`None`: with the CPU again).
+    pub fn set_page_reader(&mut self, reader: Option<crate::pageread::SharedReader>) {
+        self.page_reader = reader;
+    }
+
+    /// Read the 4 KiB pages at the store addresses `pas` ([`Self::read_raw`]) and give each to
+    /// `seen` with its index: by the copy engine where there is one, else through BAR1.
+    pub(crate) fn read_pages_raw(&self, pas: &[u64], seen: &mut dyn FnMut(usize, &[u8])) {
+        let mut b = [0u8; PAGE as usize];
+        if let (Some(r), Some(first)) = (&self.page_reader, pas.first()) {
+            // The guest's own stores through BAR1 are posted: a read behind them brings them
+            // to the card before the engine looks. The device's stores may still be in a
+            // write-combining buffer.
+            self.store.flush();
+            self.store.read(*first, &mut b[..4]);
+            let mut r = r.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, part) in pas.chunks(crate::pageread::MAX_PAGES).enumerate() {
+                let at = k * crate::pageread::MAX_PAGES;
+                if !r.read(part, &mut |i, page| seen(at + i, page)) {
+                    for (i, pa) in part.iter().enumerate() {
+                        self.store.read(*pa, &mut b);
+                        seen(at + i, &b);
+                    }
+                }
+            }
+            return;
+        }
+        for (i, pa) in pas.iter().enumerate() {
+            self.store.read(*pa, &mut b);
+            seen(i, &b);
+        }
+    }
+
+    /// Where the store holds home page `x` alone: its pool page or the page itself. `None`
+    /// while the BAR2 memfd holds it as well ([`Self::read_home`] puts the two together).
+    pub(crate) fn home_page_raw(&self, x: u64) -> Option<u64> {
+        if self.bar2.as_deref().is_some_and(|a| a.backing(x).is_some()) {
+            return None;
+        }
+        Some(self.pool.borrow().as_ref().map_or(x, |p| p.table.translate(x)))
     }
 
     /// Whether `[pa, pa + len)` lives in the store at its own address, where a host engine
@@ -1446,12 +2020,12 @@ impl FakeFb {
             return false;
         }
         if let Some(a) = self.bar2.as_deref() {
-            if (pa >> 12..=(pa + len - 1) >> 12).any(|p| a.backing(p << 12).is_some()) {
+            if a.backs_any(pa >> 12, (pa + len - 1) >> 12) {
                 return false;
             }
         }
         let pool = self.pool.borrow();
-        if let Some(p) = pool.as_ref().filter(|p| !p.table.is_empty()) {
+        if let Some(p) = pool.as_ref().filter(|p| p.table.any_in(pa, len)) {
             let mut moved = false;
             let mut retired = false;
             p.table.for_each_piece(pa, len as usize, |hpa, off, n| {
@@ -1464,7 +2038,7 @@ impl FakeFb {
                 }
             });
             if moved {
-                // Counted for the pool's summary (docs/caraxes/bar1-pool.md §13).
+                // Counted for the pool's summary (llm/design/vfio/bar1-pool.md §13).
                 p.stats.devce_blocked.set(p.stats.devce_blocked.get() + 1);
                 if retired {
                     p.stats.devce_blocked_retired.set(p.stats.devce_blocked_retired.get() + 1);
@@ -1490,8 +2064,7 @@ impl FakeFb {
         let within = |p: u64| p >= first && p <= last;
         if let Some(p) = self.pool.borrow_mut().as_mut() {
             p.note_table_write(first, last);
-            let pages: Vec<u64> = (first..=last).collect();
-            p.note_pages_unknown(&pages);
+            p.note_range_unknown(first, last);
         }
         if self.watched_pages.borrow().iter().any(|p| within(*p)) {
             self.watched.borrow_mut().retain(|k, _| !within(k >> 12));
@@ -1505,13 +2078,9 @@ impl FakeFb {
                 self.bar_tlb_stats.set((h, m, f + 1));
             }
         }
-        self.exec_tlb.borrow_mut().flush_if(within);
+        self.exec_tlb.borrow_mut().flush_if(|t| t.iter().any(|p| within(*p)));
         for c in self.walks.borrow_mut().values_mut() {
-            for p in first..=last {
-                if c.watches(p) {
-                    c.mark_dirty(p);
-                }
-            }
+            c.mark_range_dirty(first, last);
         }
     }
 
@@ -1553,6 +2122,35 @@ impl FakeFb {
         Some(v)
     }
 
+    /// [`Self::watched_dword`] of several places. Those in the BAR1 pool are read side by side:
+    /// a read of the card is a bus round trip, and the bus carries many at a time.
+    pub fn watched_dwords(&self, pas: &[u64]) -> Vec<Option<u32>> {
+        let mut out = vec![None; pas.len()];
+        let (mut at, mut of) = (Vec::with_capacity(pas.len()), Vec::with_capacity(pas.len()));
+        {
+            let pool = self.pool.borrow();
+            let table = pool.as_ref().filter(|p| !p.has_replicas()).map(|p| &p.table);
+            for (i, &pa) in pas.iter().enumerate() {
+                if let Some(t) = table.filter(|t| t.is_remapped(pa) && self.backing(pa) == Backing::Store) {
+                    at.push(t.translate(pa));
+                    of.push(i);
+                }
+            }
+        }
+        if !at.is_empty() {
+            let _why = ReadWhy::Data.scope();
+            let mut read = vec![0u32; at.len()];
+            self.store.read_dwords(&at, &mut read);
+            for (i, v) in of.iter().zip(read) {
+                out[*i] = Some(v);
+            }
+        }
+        for (v, &pa) in out.iter_mut().zip(pas).filter(|(v, _)| v.is_none()) {
+            *v = self.watched_dword(pa);
+        }
+        out
+    }
+
     /// Forget the watch on `pa` (the next `watched_dword` reads the store again).
     pub fn unwatch_dword(&self, pa: u64) {
         self.watched.borrow_mut().remove(&pa);
@@ -1580,10 +2178,6 @@ impl FakeFb {
         self.walks.borrow().len()
     }
 
-    /// Table pages that a walk stopped reading: the BAR2 victim cache drops the snapshots of
-    /// those no walk reads any more (bar2-memfd.md §3 rule 6). Before 2026-09-29 any walk's
-    /// dropped page moved a global table epoch that made every snapshot stale (SotTR run D:
-    /// 994 stale at use, 0 reads served from 1653 kept).
     fn forget_victims(&self, pages: &[u64]) {
         let Some(a) = self.bar2.as_deref() else {
             return;
@@ -1616,14 +2210,12 @@ impl FakeFb {
     }
 
     /// Bring the cached walk of `root` up to date (ptcache.rs): only the dirty table pages
-    /// are read again, or everything when `full` (the always-resync reference), on the first
-    /// call, or when a table lives in guest sysmem. Returns the units whose leaves may have
-    /// changed.
+    /// are read again, or everything on the first call or when a table lives in guest sysmem.
+    /// Returns the units whose leaves may have changed.
     pub fn walk_update(
         &self,
         sys: Option<&GuestMemory>,
         root: Target,
-        full: bool,
         max_leaves: usize,
     ) -> crate::ptcache::Update {
         let reader = FbReader { fb: self, sys };
@@ -1634,18 +2226,18 @@ impl FakeFb {
         let max_leaves = max_leaves.min(crate::limits::MAX_CACHED_LEAVES.saturating_sub(others));
         let c = walks
             .entry(key)
-            .or_insert_with(|| {
-                let mut c = crate::ptcache::WalkCache::new(root, max_leaves);
-                c.reread = std::env::var("CARAXES_SHADOW_REREAD").as_deref() == Ok("1");
-                c
-            });
+            .or_insert_with(|| crate::ptcache::WalkCache::new(root, max_leaves));
         c.max_leaves = max_leaves;
-        let u = c.update(&reader, full);
+        let u = c.update(&reader, false);
         drop(walks);
         self.forget_victims(&u.left);
+        if let Some(a) = self.bar2.as_deref() {
+            let live = u.new.iter().filter(|p| a.is_live(**p));
+            self.uncompared.borrow_mut().extend(live.map(|p| (key, *p)));
+        }
         // The pool checks only the pages this walk started to read (a pooled page that
         // became a table page is evicted at the next poll), not every table page of
-        // every walk (docs/caraxes/bar1-pool.md §11).
+        // every walk (llm/design/vfio/bar1-pool.md §11).
         if !u.added.is_empty() || u.dropped {
             if let Some(p) = self.pool.borrow_mut().as_mut() {
                 p.note_new_table_pages(&u.added, u.dropped);
@@ -1733,8 +2325,8 @@ impl FakeFb {
         }
         {
             let mut e = self.exec_tlb.borrow_mut();
-            if !e.pages.is_empty() && (pa >> 12..=last).any(|p| e.pages.contains(&p)) {
-                e.flush();
+            if !e.roots.is_empty() {
+                e.flush_if(|t| (pa >> 12..=last).any(|p| t.contains(&p)));
             }
         }
         if let Some(a) = self.bar2.as_deref() {
@@ -1755,7 +2347,7 @@ impl FakeFb {
 
     /// Where FB address `pa` lives right now: the one translation every FB access of the
     /// device goes through ([`Self::read`], [`Self::write`]). Today the only other home
-    /// is the BAR2 memfd (`CARAXES_BAR2_MEMFD=1`, bar2area.rs).
+    /// is the BAR2 memfd (bar2area.rs).
     pub fn backing(&self, pa: u64) -> Backing {
         match self.bar2.as_deref().and_then(|a| a.backing(pa)) {
             Some(off) => Backing::Bar2Memfd(off),
@@ -1803,10 +2395,7 @@ impl FakeFb {
             }
         }
         {
-            let mut e = self.exec_tlb.borrow_mut();
-            if pages.iter().any(|p| e.pages.contains(p)) {
-                e.flush();
-            }
+            self.exec_tlb.borrow_mut().flush_if(|t| pages.iter().any(|p| t.contains(p)));
         }
         for c in self.walks.borrow_mut().values_mut() {
             for &p in pages {
@@ -1817,7 +2406,7 @@ impl FakeFb {
         }
     }
 
-    /// Put guest BAR2 in the memfd `area` (docs/caraxes/bar2-memfd.md). Refused for the
+    /// Put guest BAR2 in the memfd `area` (llm/design/vfio/bar2-memfd.md). Refused for the
     /// GMMU v3 format, whose tables the BAR2 walk (ptcache.rs, v2 geometry) cannot read.
     pub fn set_bar2_area(&mut self, area: crate::bar2area::Bar2Area) -> Result<(), String> {
         if self.mmu_v3 {
@@ -1851,6 +2440,8 @@ impl FakeFb {
         let tr = |pa: u64| table.map_or(pa, |t| t.translate(pa));
         let r = a.sync_pages(&mut *self.store, sys, &tr, keys);
         drop(pool);
+        looked(Look::Bar2, keys.len() as u64);
+        found(Late::Bar2, r.dirty.len() as u64);
         if !r.dirty.is_empty() {
             // The written-back bytes must reach VRAM before the doorbell is forwarded.
             self.store.flush();
@@ -1879,8 +2470,10 @@ impl FakeFb {
             epoch: self.table_epoch.get(),
             walked: &walked,
         };
-        let walks_before = a.stats.walks;
+        let (walks_before, compared_before) = (a.stats.walks, a.stats.compared);
         let r = a.sync_only(&mut *self.store, size, root, sys, &tr, None, &view);
+        looked(Look::Bar2, a.stats.compared - compared_before);
+        found(Late::Bar2, r.dirty.len() as u64);
         drop(walks);
         drop(pool);
         self.note_bar2_walks(walks_before);
@@ -1916,7 +2509,7 @@ impl FakeFb {
             || self.bar_tlb_pages.borrow().contains(&page)
     }
 
-    /// The MMU invalidate's sync of the BAR2 memfd (docs/caraxes/bar2-memfd.md §3, rules 2
+    /// The MMU invalidate's sync of the BAR2 memfd (llm/design/vfio/bar2-memfd.md §3, rules 2
     /// and 3): the MMU re-reads page tables from here on, so the live pages that are table
     /// pages ([`Self::device_table_page`]) are compared and written back, and the BAR2
     /// tables followed (a page that leaves the mapping is written back first). Data the
@@ -1924,14 +2517,17 @@ impl FakeFb {
     /// (a doorbell, a GSP command, or the flush clock for an owed flush): an owed flush stays
     /// owed. Returns false when the memfd is off.
     pub fn bar2_sync_tables(&mut self, root: Option<u64>, sys: Option<&GuestMemory>) -> bool {
+        self.sync_tables_of(None, root, sys)
+    }
+
+    /// [`Self::bar2_sync_tables`] of the pages the walks of `roots` watch (all for `None`): an
+    /// invalidate that names a page directory says nothing about the tables of another one.
+    pub fn sync_tables_of(&mut self, roots: Option<&[u64]>, root: Option<u64>, sys: Option<&GuestMemory>) -> bool {
         let Some(a) = self.bar2.as_deref() else {
             return false;
         };
+        let named = |key: &u64| roots.is_none_or(|r| r.contains(key));
         let t0 = std::time::Instant::now();
-        // The table pages of every cache, kept where they are live. A walk's live list is
-        // listed again only when its table pages or the BAR2 live set changed since (SotTR
-        // run F: 62 us of the 424 us per invalidate listed about 112 live of every watched
-        // page); the other sets are small and listed every time.
         let live_gen = a.live_generation();
         let mut memo = self.live_tables.borrow_mut();
         let (mut reused, mut listed) = (0u64, 0u64);
@@ -1950,21 +2546,23 @@ impl FakeFb {
                 }
             }
         };
-        if let Some(gen) = a.tables_generation() {
+        if let Some(gen) = a.tables_generation().filter(|_| roots.is_none()) {
             live_of(BAR2_WALK_KEY, gen, &mut a.table_pages().into_iter());
         }
         let walks = self.walks.borrow();
-        for (&root, c) in walks.iter() {
+        for (&root, c) in walks.iter().filter(|(k, _)| named(k)) {
             live_of(root, c.tables_generation(), &mut c.watched_pages());
         }
         memo.retain(|k, _| *k == BAR2_WALK_KEY || walks.contains_key(k));
         drop(walks);
         drop(memo);
         let from_walks = keys.len();
-        if let Some(p) = self.pool.borrow().as_ref() {
-            keys.extend(p.tracked_pages());
+        if roots.is_none() {
+            if let Some(p) = self.pool.borrow().as_ref() {
+                keys.extend(p.tracked_pages());
+            }
+            keys.extend(self.bar_tlb_pages.borrow().iter().copied());
         }
-        keys.extend(self.bar_tlb_pages.borrow().iter().copied());
         // The walks' pages are live already; the rest is checked here.
         let mut rest = keys.split_off(from_walks);
         rest.retain(|&k| a.is_live(k));
@@ -1985,11 +2583,13 @@ impl FakeFb {
         };
         let walks_before = a.stats.walks;
         let r = a.sync_only(&mut *self.store, size, root, sys, &tr, Some(&keys), &view);
+        looked(Look::Tables, keys.len() as u64);
+        found(Late::Bar2, r.dirty.len() as u64);
         drop(walks);
         a.stats.table_syncs += 1;
         a.stats.table_key_lists_reused += reused;
         a.stats.table_key_lists_listed += listed;
-        a.stats.table_syncs_owed += u64::from(a.flush_pending());
+        a.stats.table_syncs_owed += u64::from(a.flush_told());
         a.stats.table_sync_pages += keys.len() as u64;
         a.stats.table_sync_ns += t0.elapsed().as_nanos() as u64;
         drop(pool);
@@ -1998,6 +2598,14 @@ impl FakeFb {
             self.store.flush();
         }
         self.note_pages_changed(&r.dirty);
+        let mut walks = self.walks.borrow_mut();
+        let (compared, later): (Vec<_>, Vec<_>) = self.uncompared.take().into_iter().partition(|(k, _)| named(k));
+        self.uncompared.replace(later);
+        for (key, page) in compared {
+            if let Some(c) = walks.get_mut(&key).filter(|c| c.watches(page)) {
+                c.mark_dirty(page);
+            }
+        }
         true
     }
 
@@ -2010,6 +2618,31 @@ impl FakeFb {
     /// Whether a deferred flush read's sync is owed.
     pub fn bar2_flush_pending(&self) -> bool {
         self.bar2.as_deref().is_some_and(|a| a.flush_pending())
+    }
+
+    /// Whether the guest is known to have flushed since the last sync (bar2area.rs
+    /// `DeferredFlush::told`): what a doorbell settles in full.
+    pub fn bar2_flush_told(&self) -> bool {
+        self.bar2.as_deref().is_some_and(|a| a.flush_told())
+    }
+
+    /// What the ring that begins could observe ([`RingScope`]); `None` ends the ring.
+    pub fn set_ring_scope(&mut self, scope: Option<RingScope>) {
+        self.ring_scope = scope;
+    }
+
+    /// The pages a publication on channel `chid` has to compare, when the ring in progress names
+    /// them and no flush of the guest is owed (that one is settled in full).
+    pub fn ring_scope_of(&self, chid: u32) -> Option<(Vec<u64>, Vec<u64>)> {
+        let s = self.ring_scope.as_ref().filter(|s| s.chids.contains(&chid) && !self.bar2_flush_told())?;
+        Some((s.bar2.clone(), s.replicas.clone()))
+    }
+
+    /// A flush point's sync begins: it covers the flushes until now.
+    pub fn bar2_flush_begins(&mut self) {
+        if let Some(a) = self.bar2.as_deref_mut() {
+            a.flush_begins();
+        }
     }
 
     /// A flush point's sync ran: an owed flush is settled (counted by `cause`).
@@ -2059,6 +2692,7 @@ impl FakeFb {
             return; // not a valid vidmem PTE
         }
         let key = ((pte >> 56) as u8, ((pte >> 36) & 0xF_FFFF) as u32);
+        *self.pte_kind_totals.borrow_mut().entry(key.0).or_insert(0) += 1;
         let mut m = self.pte_kinds.borrow_mut();
         if m.len() < 64 || m.contains_key(&key) {
             *m.entry(key).or_insert(0) += 1;
@@ -2073,6 +2707,11 @@ impl FakeFb {
             .iter()
             .map(|(&(k, c), &n)| (k, c, n))
             .collect()
+    }
+
+    /// The vidmem PTEs walked per kind.
+    pub fn pte_kind_totals(&self) -> Vec<(u8, u64)> {
+        self.pte_kind_totals.borrow().iter().map(|(&k, &n)| (k, n)).collect()
     }
 
     /// Put a write filter in front of the store (dma-routes.md §4; none today).
@@ -2091,6 +2730,17 @@ impl FakeFb {
         self.store.flush();
     }
 
+    /// [`FbStore::owes`].
+    pub fn owes(&self) -> bool {
+        self.store.owes()
+    }
+
+    /// [`FbStore::order`]: enough before the doorbell of a card that sees the CPU's stores to
+    /// VRAM in their order (devce.rs `in_order`).
+    pub fn order(&self, owed: bool) {
+        self.store.order(owed)
+    }
+
     /// Release store mappings before the host RM reservation and client are freed.
     pub fn shutdown(&mut self) {
         self.store.shutdown();
@@ -2098,7 +2748,7 @@ impl FakeFb {
 
     /// A window over `len` bytes at FB address `pa` that the display core reads and writes
     /// without the device mutex (its records: semaphores and notifiers in VRAM,
-    /// docs/caraxes/display-own-clock.md §2.3), mapped for good and serving the range here
+    /// llm/design/vfio/display-own-clock.md §2.3), mapped for good and serving the range here
     /// too. `None` where the FB address is not the VRAM page itself for good: the BAR1 pool
     /// remaps pages and the BAR2 memfd holds the guest's latest bytes of the pages it maps,
     /// so with either on the records stay on the device path.
@@ -2165,7 +2815,7 @@ impl FakeFb {
     }
 
     /// Serve the range of `w` (reservation offsets) from `w` for good, outside the VRAM
-    /// store's LRU windows: the BAR1 pool's dma-buf mapping (docs/caraxes/bar1-pool.md
+    /// store's LRU windows: the BAR1 pool's dma-buf mapping (llm/design/vfio/bar1-pool.md
     /// §12). False when the store is not the VRAM store.
     pub fn pin_store_window(&mut self, w: Box<dyn WindowBacking>) -> bool {
         self.store.pin_window(w)
@@ -2180,6 +2830,24 @@ impl FakeFb {
     }
 
     /// Replace the backing store (E5b part 2: the reserved VRAM).
+    /// After a device reset: a store that outlives it moves on to the new model's FB.
+    pub fn carry_store(&mut self, fresh: &mut FakeFb) {
+        if self.store.outlives_reset() {
+            std::mem::swap(&mut self.store, &mut fresh.store);
+            fresh.store.after_reset();
+        }
+    }
+
+    /// [`FbStore::wipe`].
+    pub fn wipe_store(&mut self) {
+        self.store.wipe();
+    }
+
+    /// [`FbStore::summary`].
+    pub fn store_summary(&self) -> Option<String> {
+        self.store.summary()
+    }
+
     pub fn with_store(mut self, store: Box<dyn FbStore>) -> Self {
         self.store = store;
         self
@@ -2216,7 +2884,21 @@ impl FakeFb {
     /// `Bar2Area::read_merged`, bar2-memfd.md §3 rule 5): a page behind BAR2 may also be
     /// written through the BAR1 pool or by a host engine (a channel's USERD: nouveau clears
     /// it through BAR2 and writes GPPut through BAR1, the host PBDMA writes GPGet).
+    ///
+    /// A page the guest also maps at a second BAR1 address is read with what it wrote there
+    /// since the last merge (bar1pool.rs `Bar1Pool::overlay_replicas`, bar1-pool.md §18).
     pub fn read(&self, pa: u64, buf: &mut [u8]) -> bool {
+        if !self.read_home(pa, buf) {
+            return false;
+        }
+        if let Some(p) = self.pool.borrow().as_ref().filter(|p| p.has_replicas()) {
+            p.overlay_replicas(&*self.store, pa, buf);
+        }
+        true
+    }
+
+    /// [`Self::read`] without the replicas' area writes: the page's own bytes, for the merge.
+    pub(crate) fn read_home(&self, pa: u64, buf: &mut [u8]) -> bool {
         self.read_with(pa, buf, false)
     }
 
@@ -2237,6 +2919,7 @@ impl FakeFb {
         if pa.saturating_add(buf.len() as u64) > self.size {
             return false;
         }
+        let since = std::time::Instant::now();
         // The BAR2 memfd (bar2area.rs) is keyed by the guest FB address (`pa`); the store
         // holds each page where design H puts it (bar2-memfd.md §8).
         let pool = self.pool.borrow();
@@ -2256,10 +2939,39 @@ impl FakeFb {
                 self.store.read(hpa, &mut buf[off..off + n])
             }),
         }
+        if tables {
+            crate::flight::span("table read", since, pa, buf.len() as u64);
+        }
         true
     }
 
+    /// Write FB `[pa, pa + data.len())` as an engine would. A page the guest also maps at a
+    /// second BAR1 address gets the bytes there too (bar1-pool.md §18).
     pub fn write(&mut self, pa: u64, data: &[u8]) -> bool {
+        self.write_as(pa, data, false)
+    }
+
+    /// [`Self::write`] with [`FbStore::post`].
+    pub fn post(&mut self, pa: u64, data: &[u8]) -> bool {
+        self.write_as(pa, data, true)
+    }
+
+    fn write_as(&mut self, pa: u64, data: &[u8], post: bool) -> bool {
+        if !self.write_home_as(pa, data, post) {
+            return false;
+        }
+        if let Some(p) = self.pool.borrow_mut().as_mut().filter(|p| p.has_replicas()) {
+            p.write_through_replicas(&mut *self.store, pa, data);
+        }
+        true
+    }
+
+    /// [`Self::write`] of the page alone: what a merge carries home.
+    pub(crate) fn write_home(&mut self, pa: u64, data: &[u8]) -> bool {
+        self.write_home_as(pa, data, false)
+    }
+
+    fn write_home_as(&mut self, pa: u64, data: &[u8], post: bool) -> bool {
         self.check('w', pa, data.len());
         if pa.saturating_add(data.len() as u64) > self.size {
             return false;
@@ -2273,11 +2985,13 @@ impl FakeFb {
         let pool = self.pool.borrow();
         let table = pool.as_ref().map(|p| &p.table).filter(|t| !t.is_empty());
         let store = &mut self.store;
+        let mut put = |pa: u64, data: &[u8]| match post {
+            true => store.post(pa, data),
+            false => store.write(pa, data),
+        };
         match table {
-            None => store.write(pa, data),
-            Some(t) => t.for_each_piece(pa, data.len(), |hpa, off, n| {
-                store.write(hpa, &data[off..off + n])
-            }),
+            None => put(pa, data),
+            Some(t) => t.for_each_piece(pa, data.len(), |hpa, off, n| put(hpa, &data[off..off + n])),
         }
         if let Some(a) = self.bar2.as_deref_mut() {
             a.device_write(pa, data);
@@ -2296,7 +3010,7 @@ impl FakeFb {
 
     /// Follow a PDE (PD3/PD2/PD1): aperture bits 2:1 (1 video, 2/3 sysmem); the
     /// video address is bits 32:8, the sysmem address bits 53:8, both `<< 12`
-    /// (`pascal/gp100/dev_mmu.h:113-119`; docs/caraxes/fb-model.md §1.5).
+    /// (`pascal/gp100/dev_mmu.h:113-119`; llm/design/vfio/fb-model.md §1.5).
     fn next_table(entry: u64) -> Option<Target> {
         match (entry >> 1) & 3 {
             1 => Some(Target::Fb(((entry >> 8) & 0x1FF_FFFF) << 12)),
@@ -2523,7 +3237,9 @@ impl FakeFb {
         }
         let small = Self::next_table(hi);
         let big = Self::big_table(lo);
-        if let Some(pt) = small {
+        // A valid big PTE is the page (llm/design/vfio/exec-formats.md §2.3).
+        let big_pte = big.and_then(|pt| self.table_u64(sys, pt, 8 * ((va >> 16) & 0x1F)));
+        if let Some(pt) = small.filter(|_| big_pte.is_none_or(|e| e & 1 == 0)) {
             if let Some(pte) = self.table_u64(sys, pt, 8 * ((va >> 12) & 0x1FF)) {
                 let t = Self::decode_pte(pte, va & 0xFFF);
                 if !matches!(t, Target::Unmapped { .. }) || big.is_none() {
@@ -2532,22 +3248,34 @@ impl FakeFb {
                 }
             }
         }
-        if let Some(pt) = big {
-            if let Some(pte) = self.table_u64(sys, pt, 8 * ((va >> 16) & 0x1F)) {
-                self.observe_pte(pte);
-                return (Self::decode_pte(pte, va & 0xFFFF), pte);
-            }
+        if let Some(pte) = big_pte {
+            self.observe_pte(pte);
+            return (Self::decode_pte(pte, va & 0xFFFF), pte);
         }
         (Target::Unmapped { level: 0 }, 0)
     }
 
-    /// [`Self::walk_in`] for every 4 KiB page of `[va, va + len)`: one `(target, bytes)` per
-    /// page piece (the first and last may be partial), each exactly what `walk_in` gives for
-    /// that address. A 2 MiB unit's directory entries are read once and its page-table
-    /// entries in one block per table, so a long range costs a few table reads instead of
+    /// Where `len` bytes at `va` are when they lie in one 4 KiB page whose translation is cached.
+    pub fn translate_within_page(&self, sys: Option<&GuestMemory>, root: Target, va: u64, len: u64) -> Option<Target> {
+        if self.mmu_v3 || len == 0 || (va & 0xFFF) + len > 0x1000 {
+            return None;
+        }
+        if let Some(t) = self.exec_tlb.borrow_mut().page(Self::watch_key(root), va) {
+            return Some(t);
+        }
+        match self.translate_pages(sys, root, va, len)[..] {
+            [(t @ (Target::Fb(_) | Target::Sys(_)), _)] => Some(t),
+            _ => None,
+        }
+    }
+
+    /// [`Self::walk_in`] for every 4 KiB page of `[va, va + len)`: `(target, bytes)` pieces, a
+    /// page each, with FB pages that follow one another in one piece; each page exactly what
+    /// `walk_in` gives for that address. The directories are read once per 512 MiB and the page-table
+    /// entries of a 2 MiB unit in one block per table, so a long range costs a few table reads instead of
     /// five uncached words per page, each of which could evict the window the previous one
     /// mapped (Windows C65: software CE memsets of several MB, 200-540 ms per doorbell under
-    /// the device lock; docs/caraxes/execution.md §9.6). A unit whose pages the executor TLB
+    /// the device lock; llm/design/vfio/execution.md §9.6). A unit whose pages the executor TLB
     /// holds reads no table at all ([`ExecTlb`], §9.7).
     pub fn translate_pages(
         &self,
@@ -2562,20 +3290,8 @@ impl FakeFb {
         if va.checked_add(len).is_none() {
             return vec![(Target::Unmapped { level: 3 }, len as usize)];
         }
-        let page_piece = |a: u64, done: u64| (0x1000 - (a & 0xFFF)).min(len - done);
-        let at = |t: Target, off: u64| match t {
-            Target::Fb(pa) => Target::Fb(pa + off),
-            Target::Sys(pa) => Target::Sys(pa + off),
-            other => other,
-        };
         if self.mmu_v3 {
-            let mut done = 0u64;
-            while done < len {
-                let a = va + done;
-                let n = page_piece(a, done);
-                out.push((self.walk_in(sys, root, a).0, n as usize));
-                done += n;
-            }
+            push_pages(&mut out, va, va + len, |a| self.walk_in(sys, root, a & !0xFFF).0);
             return out;
         }
         let run = |t: Target, first: u64, n: usize| -> Option<Vec<u64>> {
@@ -2587,107 +3303,118 @@ impl FakeFb {
             self.table_block(sys, at, n)
         };
         let rk = Self::watch_key(root);
+        // What the directories of one PD0 (512 MiB) say.
+        #[allow(clippy::type_complexity)]
+        let mut held: Option<(u64, Result<(u64, Vec<u64>, [Target; 4]), Target>)> = None;
         let mut done = 0u64;
         while done < len {
             let a = va + done;
             // The pages of this call inside a's 2 MiB unit share every directory entry.
             let unit_end = (a | 0x1F_FFFF).saturating_add(1);
             let run_end = unit_end.min(va + len);
-            let mut pieces = Vec::new();
-            let mut d = done;
-            while va + d < run_end {
-                let p = va + d;
-                let n = page_piece(p, d);
-                pieces.push((p, n));
-                d += n;
-            }
-            done = d;
+            done = run_end - va;
             // Every page cached (ExecTlb): no table read.
-            {
-                let mut e = self.exec_tlb.borrow_mut();
-                let hit: Option<Vec<Target>> = pieces
-                    .iter()
-                    .map(|&(p, _)| e.map.get(&(rk, p >> 12)).copied())
-                    .collect();
-                if let Some(ts) = hit {
-                    e.hits += pieces.len() as u64;
-                    for (&(p, n), t) in pieces.iter().zip(ts) {
-                        out.push((at(t, p & 0xFFF), n as usize));
-                    }
-                    continue;
-                }
-                e.misses += 1;
+            if self.exec_tlb.borrow_mut().lookup(rk, a, run_end, &mut out) {
+                continue;
             }
-            // Directories PD3 -> PD0 (as `walk_in`), and the tables read.
-            let dirs = (|| -> Result<(u64, u64, [Target; 4]), Target> {
-                let e3 = self
-                    .table_u64(sys, root, 8 * ((a >> 47) & 3))
-                    .ok_or(Target::Unmapped { level: 3 })?;
-                let pd2 = Self::next_table(e3).ok_or(Target::Unmapped { level: 3 })?;
-                let e2 = self
-                    .table_u64(sys, pd2, 8 * ((a >> 38) & 0x1FF))
-                    .ok_or(Target::Unmapped { level: 2 })?;
-                let pd1 = Self::next_table(e2).ok_or(Target::Unmapped { level: 2 })?;
-                let e1 = self
-                    .table_u64(sys, pd1, 8 * ((a >> 29) & 0x1FF))
-                    .ok_or(Target::Unmapped { level: 1 })?;
-                let pd0 = Self::next_table(e1).ok_or(Target::Unmapped { level: 1 })?;
-                let idx0 = (a >> 21) & 0xFF;
-                match (
-                    self.table_u64(sys, pd0, 16 * idx0),
-                    self.table_u64(sys, pd0, 16 * idx0 + 8),
-                ) {
-                    (Some(lo), Some(hi)) => Ok((lo, hi, [root, pd2, pd1, pd0])),
-                    _ => Err(Target::Unmapped { level: 0 }),
+            // Directories PD3 -> PD0 (as `walk_in`), read once per PD0 with the entries of
+            // every unit of this range, and the tables read.
+            let within = a >> 29;
+            if held.as_ref().is_none_or(|(w, _)| *w != within) {
+                let dirs = (|| -> Result<(u64, Vec<u64>, [Target; 4]), Target> {
+                    let e3 = self
+                        .table_u64(sys, root, 8 * ((a >> 47) & 3))
+                        .ok_or(Target::Unmapped { level: 3 })?;
+                    let pd2 = Self::next_table(e3).ok_or(Target::Unmapped { level: 3 })?;
+                    let e2 = self
+                        .table_u64(sys, pd2, 8 * ((a >> 38) & 0x1FF))
+                        .ok_or(Target::Unmapped { level: 2 })?;
+                    let pd1 = Self::next_table(e2).ok_or(Target::Unmapped { level: 2 })?;
+                    let e1 = self
+                        .table_u64(sys, pd1, 8 * ((a >> 29) & 0x1FF))
+                        .ok_or(Target::Unmapped { level: 1 })?;
+                    let pd0 = Self::next_table(e1).ok_or(Target::Unmapped { level: 1 })?;
+                    let (first, last) = (a >> 21, (va + len - 1).min(a | 0x1FFF_FFFF) >> 21);
+                    let entries = run(pd0, 2 * (first & 0xFF), 2 * (last - first + 1) as usize)
+                        .ok_or(Target::Unmapped { level: 0 })?;
+                    Ok((first, entries, [root, pd2, pd1, pd0]))
+                })();
+                held = Some((within, dirs));
+            }
+            let dirs = match &held {
+                Some((_, Ok((first, entries, dt)))) => {
+                    let i = 2 * ((a >> 21) - first) as usize;
+                    Ok((entries[i], entries[i + 1], *dt))
                 }
-            })();
-            // Per page: its target at offset 0 (what the TLB keeps), the tables read.
-            let mut bases: Vec<Target> = Vec::with_capacity(pieces.len());
+                Some((_, Err(t))) => Err(*t),
+                None => Err(Target::Unmapped { level: 3 }),
+            };
+            // Per page: its target at offset 0 (what the TLB keeps), the tables read. Or the
+            // target of the unit's one 2 MiB page.
+            let mut bases: Vec<Target> = Vec::new();
+            let mut whole = None;
+            // Its 64 KiB pages walked, and those of a compressible kind.
+            let mut kinds = (0u32, 0u32);
             let mut tables: Vec<Target> = Vec::new();
+            let page0 = a & !0xFFF;
             match dirs {
-                Err(t) => bases.extend(pieces.iter().map(|_| t)),
+                Err(t) => bases.resize((((run_end - 1) >> 12) - (a >> 12) + 1) as usize, t),
                 Ok((lo, _, dt)) if lo & 1 == 1 => {
                     // A 2 MiB page: the low qword is a PTE.
                     tables.extend(dt);
-                    for &(p, _) in &pieces {
-                        self.observe_pte(lo);
-                        bases.push(Self::decode_pte(lo, p & 0x1F_F000));
-                    }
+                    self.observe_pte(lo);
+                    kinds = (!0, if packed(lo) { !0 } else { 0 });
+                    whole = Some(Self::decode_pte(lo, 0));
                 }
                 Ok((lo, hi, dt)) => {
                     tables.extend(dt);
                     let small = Self::next_table(hi);
                     let big = Self::big_table(lo);
-                    tables.extend(small);
-                    tables.extend(big);
                     let first = (a >> 12) & 0x1FF;
                     let last = ((run_end - 1) >> 12) & 0x1FF;
-                    let small_ptes = small.and_then(|t| run(t, first, (last - first + 1) as usize));
                     let (bfirst, blast) = (first >> 4, last >> 4);
                     let big_ptes = big.and_then(|t| run(t, bfirst, (blast - bfirst + 1) as usize));
-                    for &(p, _) in &pieces {
+                    // A valid big PTE is the page, so the small table, sixteen times as long, is
+                    // read only for the others.
+                    let small = small.filter(|_| big_ptes.as_ref().is_none_or(|b| b.iter().any(|e| e & 1 == 0)));
+                    let small_ptes = small.and_then(|t| run(t, first, (last - first + 1) as usize));
+                    tables.extend(small);
+                    tables.extend(big);
+                    bases.reserve_exact((last - first + 1) as usize);
+                    let mut p = page0;
+                    while p < run_end {
                         let i = ((p >> 12) & 0x1FF) - first;
+                        let bit = 1u32 << (p >> 16 & 0x1F);
+                        kinds.0 |= bit;
+                        let bi = ((p >> 16) & 0x1F) - bfirst;
+                        let big_pte = big_ptes.as_ref().map(|b| b[bi as usize]);
+                        if let Some(pte) = big_pte.filter(|e| e & 1 == 1) {
+                            // One look at the PTE for its sixteen pages.
+                            self.observe_pte(pte);
+                            kinds.1 |= if packed(pte) { bit } else { 0 };
+                            let (t, end) = (Self::decode_pte(pte, 0), run_end.min((p | 0xFFFF).saturating_add(1)));
+                            bases.extend((p..end).step_by(0x1000).map(|p| offset(t, p & 0xF000)));
+                            p = end;
+                            continue;
+                        }
+                        p = p.saturating_add(0x1000);
                         if let Some(pte) = small_ptes.as_ref().map(|s| s[i as usize]) {
                             let t = Self::decode_pte(pte, 0);
                             if !matches!(t, Target::Unmapped { .. }) || big.is_none() {
                                 self.observe_pte(pte);
+                                kinds.1 |= if packed(pte) { bit } else { 0 };
                                 bases.push(t);
                                 continue;
                             }
                         }
-                        let bi = ((p >> 16) & 0x1F) - bfirst;
-                        match big_ptes.as_ref().map(|b| b[bi as usize]) {
-                            Some(pte) => {
-                                self.observe_pte(pte);
-                                bases.push(Self::decode_pte(pte, p & 0xF000));
-                            }
-                            None => bases.push(Target::Unmapped { level: 0 }),
-                        }
+                        // Sparse, or no page at all.
+                        bases.push(big_pte.map_or(Target::Unmapped { level: 0 }, |pte| Self::decode_pte(pte, 0)));
                     }
                 }
             }
-            for (&(p, n), &t) in pieces.iter().zip(&bases) {
-                out.push((at(t, p & 0xFFF), n as usize));
+            match whole {
+                Some(t) => push_whole(&mut out, t, a, run_end),
+                None => push_pages(&mut out, a, run_end, |p| bases[((p - page0) >> 12) as usize]),
             }
             // Cached only from VRAM tables the device tracks: not through sysmem, the BAR1
             // pool or the private pages.
@@ -2696,33 +3423,38 @@ impl FakeFb {
                     Target::Fb(pa) => !self.is_remapped(pa) && !self.private_overlaps(pa & !0xFFF, 0x1000),
                     _ => false,
                 });
+            let found = match whole {
+                Some(t @ (Target::Fb(_) | Target::Sys(_))) => Ok(t),
+                Some(_) => continue,
+                None => Err(bases.as_slice()),
+            };
             if cacheable {
-                let mut e = self.exec_tlb.borrow_mut();
-                if e.map.len() + pieces.len() > EXEC_TLB_MAX {
-                    e.flush();
-                }
-                for (&(p, _), &t) in pieces.iter().zip(&bases) {
-                    if matches!(t, Target::Fb(_) | Target::Sys(_)) {
-                        e.map.insert((rk, p >> 12), t);
-                    }
-                }
-                for t in &tables {
-                    if let Target::Fb(pa) = *t {
-                        e.pages.insert(pa >> 12);
-                    }
-                }
+                self.exec_tlb.borrow_mut().insert(rk, a, found, kinds, &tables);
             }
         }
         out
     }
 
-    /// An MMU invalidate or a `MEM_OP` TLB invalidate: the executor's cached translations go
-    /// ([`ExecTlb`]).
-    pub fn exec_tlb_flush(&self) {
-        self.exec_tlb.borrow_mut().flush();
+    /// Whether the guest maps `va` with a generic compressible kind (`packed`).
+    pub fn packed_at(&self, sys: Option<&GuestMemory>, root: Target, va: u64) -> bool {
+        if self.mmu_v3 {
+            return false;
+        }
+        let cached = self.exec_tlb.borrow().packed(Self::watch_key(root), va);
+        cached.unwrap_or_else(|| packed(self.walk_in(sys, root, va).1))
     }
 
-    /// The executor TLB's hits, misses (per 2 MiB unit walked) and flushes.
+    /// An MMU invalidate or a `MEM_OP` TLB invalidate of page directory `root` (`None`: all):
+    /// the executor's cached translations of it go ([`ExecTlb`]).
+    pub fn exec_tlb_invalidate(&self, root: Option<Target>) {
+        let mut e = self.exec_tlb.borrow_mut();
+        match root {
+            Some(r) => e.flush_root(Self::watch_key(r)),
+            None => e.flush(),
+        }
+    }
+
+    /// The executor TLB's page hits, misses (per 2 MiB unit walked) and flushed roots.
     pub fn exec_tlb_stats(&self) -> (u64, u64, u64) {
         let e = self.exec_tlb.borrow();
         (e.hits, e.misses, e.flushes)
@@ -2799,7 +3531,10 @@ impl FakeFb {
             return (Target::Unmapped { level: 1 }, pages);
         };
         at(&mut pages, pd0);
-        let (t, _) = self.walk_in(None, Target::Fb(root), va);
+        let (t, pte) = self.walk_in(None, Target::Fb(root), va);
+        if packed(pte) {
+            self.bar_packed.set(self.bar_packed.get() + 1);
+        }
         // The last level: the small and big tables the dual PDE names.
         let idx0 = (va >> 21) & 0xFF;
         if let (Some(lo), Some(hi)) = (
@@ -2869,7 +3604,7 @@ impl FakeFb {
         }
     }
 
-    /// Turn on the BAR1 pool (P21 design H, docs/caraxes/bar1-pool.md): guest BAR1
+    /// Turn on the BAR1 pool (P21 design H, llm/design/vfio/bar1-pool.md): guest BAR1
     /// `[0, len)` is backed by the pool `[pool0, pool0 + len)`, the guest's BAR1 tables are
     /// rooted at `root`, and only pages of `usable` may be remapped into the pool. The first
     /// [`crate::bar1pool::poll`] walks the whole area.
@@ -3072,7 +3807,7 @@ impl FakeFb {
     /// [`Self::area_walk_unit`] with the directory path and the leaf page tables apart.
     /// With `cache`, table pages are read from their copies there (a missing page is read
     /// once, whole, and kept): the BAR1 pool's write-through copies
-    /// ([`crate::bar1pool::Bar1Pool`], docs/caraxes/bar1-pool.md §12).
+    /// ([`crate::bar1pool::Bar1Pool`], llm/design/vfio/bar1-pool.md §12).
     pub(crate) fn area_walk_unit_parts(
         &self,
         root: u64,
@@ -3152,7 +3887,7 @@ impl crate::ptcache::TableReader for FbReader<'_> {
 
 /// Copies of FB table pages (4 KiB page number -> bytes), kept write-through by the BAR1
 /// pool (bar1pool.rs `Bar1Pool::note_write_data`).
-pub(crate) type TablePageCache = HashMap<u64, Box<[u8; 4096]>>;
+pub(crate) type TablePageCache = PageMap<Box<[u8; 4096]>>;
 
 /// One 2 MiB unit of the BAR1 area as [`FakeFb::area_walk_unit_parts`] walked it.
 #[derive(Debug, Clone, Default)]
@@ -3225,10 +3960,12 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    /// The budget: two windows of 16 MiB, 32 MiB of host BAR1 beside the pool.
+    /// The budget: 32 MiB of host BAR1 beside the pool, in eight windows.
     #[test]
-    fn the_bar1_budget_is_two_windows_of_16_mib() {
-        assert_eq!(super::bar1_budget(), (16 << 20, 2));
+    fn the_bar1_budget_follows_the_vram() {
+        for (mib, windows) in [(256, 2), (512, 2), (1024, 4), (2048, 8), (4096, 8), (8192, 8)] {
+            assert_eq!(super::bar1_budget(mib << 20), (4 << 20, windows), "{mib} MiB");
+        }
     }
 
     #[test]
@@ -3520,7 +4257,7 @@ mod tests {
         fb.write_u64(pd0 + 16, ((0x40_0000u64 >> 12) << 8) | 1);
         // Unit 2: its small page table in guest sysmem at 0x3000.
         fb.write_u64(pd0 + 32 + 8, ((0x3000u64 >> 12) << 8) | 0b100);
-        let name = std::ffi::CString::new("caraxes-fb-test").unwrap();
+        let name = std::ffi::CString::new("lvfio-fb-test").unwrap();
         // SAFETY: a plain syscall; the descriptor is checked and owned by the File.
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0);
@@ -3541,6 +4278,23 @@ mod tests {
             }
             out
         };
+        // The pieces again page by page; FB pages in a row are one piece.
+        let split = |va: u64, runs: Vec<(Target, usize)>| {
+            let (mut out, mut a) = (Vec::new(), va);
+            for w in runs.windows(2) {
+                assert!(!matches!((w[0], w[1]), ((Target::Fb(a), l), (Target::Fb(b), _)) if a + l as u64 == b), "{w:x?}");
+            }
+            for (t, n) in runs {
+                let end = a + n as u64;
+                let start = a;
+                while a < end {
+                    let n = (0x1000 - (a & 0xFFF)).min(end - a);
+                    out.push((offset(t, a - start), n as usize));
+                    a += n;
+                }
+            }
+            out
+        };
         for (va, len) in [
             (0, 0x60_0000),
             (0x2FF0, 0x40),
@@ -3551,17 +4305,52 @@ mod tests {
             (1 << 47, 0x3000),
             (0x3000, 0),
         ] {
-            assert_eq!(
-                fb.translate_pages(Some(&mem), Target::Fb(root), va, len),
-                by_page(va, len),
-                "{va:#x}+{len:#x}"
-            );
+            for what in ["walked", "maybe cached"] {
+                assert_eq!(
+                    split(va, fb.translate_pages(Some(&mem), Target::Fb(root), va, len)),
+                    by_page(va, len),
+                    "{va:#x}+{len:#x} {what}"
+                );
+            }
         }
+        // A valid small PTE under a valid big one does not count.
+        assert_eq!(by_page(0x1_1000, 0x1000), vec![(Target::Sys(0x8000_1000), 0x1000)]);
         // Without guest memory the sysmem table is unreadable, the same way.
         assert_eq!(
             fb.translate_pages(None, Target::Fb(root), 0x40_0000, 0x3000),
             vec![(Target::Unmapped { level: 0 }, 0x1000); 3]
         );
+    }
+
+    /// Whether a page is of a compressible kind: the walk and the executor TLB say the same, page
+    /// by page, and a rewritten entry counts at once.
+    #[test]
+    fn compressible_pages_are_told_apart_walked_and_cached() {
+        let mut fb = FakeFb::new(64 << 20);
+        let root = 0x10000u64;
+        let vid = |addr: u64| ((addr >> 12) << 8) | 0b010;
+        let pte = |pa: u64, kind: u64| kind << 56 | ((pa >> 12) << 8) | 1;
+        fb.write_u64(root, vid(0x11000));
+        fb.write_u64(0x11000, vid(0x12000));
+        fb.write_u64(0x12000, vid(0x13000));
+        fb.write_u64(0x13000, pte(0x40_0000, 0x09)); // unit 0: one 2 MiB page
+        fb.write_u64(0x13000 + 16 + 8, vid(0x14000)); // unit 1: 4 KiB pages, 64 KiB each kind
+        for (i, kind) in [0x06u64, 0x08, 0x0E].into_iter().enumerate() {
+            for k in 0..16 {
+                let page = 16 * i as u64 + k;
+                fb.write_u64(0x14000 + 8 * page, pte(0x60_0000 + (page << 12), kind));
+            }
+        }
+        let r = Target::Fb(root);
+        let at = |fb: &FakeFb| [0x0, 0x1F_FFFF, 0x20_0000, 0x21_0000, 0x21_FFFF, 0x22_0000, 0x23_0000].map(|va| fb.packed_at(None, r, va));
+        let want = [true, true, false, true, true, false, false];
+        assert_eq!(at(&fb), want, "walked");
+        fb.translate_pages(None, r, 0, 0x23_0000);
+        let misses = fb.exec_tlb_stats().1;
+        assert_eq!(at(&fb), want, "cached");
+        assert_eq!(fb.exec_tlb_stats().1, misses);
+        fb.write_u64(0x14000 + 8 * 16, pte(0x61_0000, 0x06));
+        assert!(!fb.packed_at(None, r, 0x21_0000), "after the write");
     }
 
     /// The executor TLB (`ExecTlb`, execution.md §9.7): a unit translated again reads no
@@ -3583,7 +4372,7 @@ mod tests {
         fb.write_u64(pt + 8 * 3, pte(0x21000));
         // Unit 1: its page table in guest sysmem.
         fb.write_u64(pd0 + 16 + 8, ((0x3000u64 >> 12) << 8) | 0b100);
-        let name = std::ffi::CString::new("caraxes-tlb-test").unwrap();
+        let name = std::ffi::CString::new("lvfio-tlb-test").unwrap();
         // SAFETY: a plain syscall; the descriptor is checked and owned by the File.
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0);
@@ -3595,7 +4384,7 @@ mod tests {
         assert!(mem.write(0x3000, &pte(0x30000).to_le_bytes()));
         let r = Target::Fb(root);
         let tr = |fb: &FakeFb, va: u64, len: u64| fb.translate_pages(Some(&mem), r, va, len);
-        let want = vec![(Target::Fb(0x20010), 0xFF0), (Target::Fb(0x21000), 0x20)];
+        let want = vec![(Target::Fb(0x20010), 0x1010)];
         assert_eq!(tr(&fb, 0x2010, 0x1010), want);
         assert_eq!(fb.exec_tlb_stats(), (0, 1, 0));
         assert_eq!(tr(&fb, 0x2010, 0x1010), want, "from the TLB");
@@ -3607,7 +4396,9 @@ mod tests {
         // An invalidate flushes it as well.
         assert_eq!(tr(&fb, 0x3000, 0x1000), vec![(Target::Fb(0x22000), 0x1000)]);
         let (h, m, f) = fb.exec_tlb_stats();
-        fb.exec_tlb_flush();
+        fb.exec_tlb_invalidate(Some(Target::Fb(0x7000)));
+        assert_eq!(fb.exec_tlb_stats(), (h, m, f), "another page directory's");
+        fb.exec_tlb_invalidate(Some(r));
         assert_eq!(fb.exec_tlb_stats(), (h, m, f + 1));
         assert_eq!(tr(&fb, 0x3000, 0x1000), vec![(Target::Fb(0x22000), 0x1000)]);
         assert_eq!(fb.exec_tlb_stats().1, m + 1);
@@ -3618,6 +4409,63 @@ mod tests {
         assert!(mem.write(0x3000, &pte(0x31000).to_le_bytes()));
         assert_eq!(tr(&fb, 0x20_0000, 0x1000), vec![(Target::Fb(0x31000), 0x1000)]);
         assert_eq!(fb.exec_tlb_stats().1, m + 2);
+    }
+
+    /// A 2 MiB page is one entry and one piece, a table page's write flushes only the roots that
+    /// read it, and the counters of what the TLB holds stay right whatever comes in turn.
+    #[test]
+    fn the_executor_tlb_keeps_whole_pages_and_other_roots() {
+        let mut fb = FakeFb::new(64 << 20);
+        let vid = |addr: u64| ((addr >> 12) << 8) | 0b010;
+        let pte = |pa: u64| ((pa >> 12) << 8) | 1;
+        let mut roots = Vec::new();
+        for i in 0..2u64 {
+            let t = |n: u64| 0x10000 + (8 * i + n) * 0x1000;
+            for n in 0..3 {
+                fb.write_u64(t(n), vid(t(n + 1)));
+            }
+            // Two 2 MiB pages in a row, then a page table.
+            fb.write_u64(t(3), pte(0x40_0000 + i * 0x80_0000));
+            fb.write_u64(t(3) + 16, pte(0x60_0000 + i * 0x80_0000));
+            fb.write_u64(t(3) + 32 + 8, vid(t(4)));
+            fb.write_u64(t(4), pte(0x5000));
+            roots.push((Target::Fb(t(0)), t(3), t(4), 0x40_0000 + i * 0x80_0000));
+        }
+        let held = |fb: &FakeFb| {
+            let e = fb.exec_tlb.borrow();
+            let sum: usize = e.roots.values().flat_map(|r| r.units.values()).map(TlbUnit::slots).sum();
+            assert_eq!(e.slots, sum);
+            sum
+        };
+        for &(r, _, _, pa) in &roots {
+            for _ in 0..2 {
+                assert_eq!(fb.translate_pages(None, r, 0x1010, 0x3F_0000), vec![(Target::Fb(pa + 0x1010), 0x3F_0000)]);
+                assert_eq!(fb.translate_pages(None, r, 0x40_0000, 0x1000), vec![(Target::Fb(0x5000), 0x1000)]);
+            }
+        }
+        assert_eq!((fb.exec_tlb_stats().1, held(&fb)), (6, 2 * 514));
+        // The second root's page directory now names a 2 MiB page where the table was.
+        let (r, pd0, _, _) = roots[1];
+        fb.write_u64(pd0 + 32, pte(0x20_0000));
+        assert_eq!((fb.exec_tlb_stats().2, held(&fb)), (1, 514));
+        assert_eq!(fb.translate_pages(None, r, 0x40_0000, 0x3000), vec![(Target::Fb(0x20_0000), 0x3000)]);
+        assert_eq!(held(&fb), 515);
+        // A range a host engine wrote covers a table page of the first root.
+        fb.note_range_changed(roots[0].2, 0x1000);
+        assert_eq!((fb.exec_tlb_stats().2, held(&fb)), (2, 1));
+        fb.exec_tlb_invalidate(None);
+        assert_eq!((fb.exec_tlb_stats().2, held(&fb)), (3, 0));
+    }
+
+    #[test]
+    fn pages_in_finds_the_same_both_ways() {
+        let set: std::collections::BTreeSet<u64> = [1, 5, 6, 9, 40].into();
+        for (first, last) in [(0, 0), (5, 6), (2, 4), (5, 9), (0, 100), (40, 40), (41, u64::MAX)] {
+            let want: Vec<u64> = set.range(first..=last).copied().collect();
+            for len in [0, 5, if last < 1000 { 1000 } else { 0 }] {
+                assert_eq!(pages_in(first, last, len, |p| set.contains(&p), set.iter().copied()), want);
+            }
+        }
     }
 
     #[test]
@@ -3701,7 +4549,7 @@ mod tests {
         );
         // The cached walk: the same leaves, clean until a table page it read is written.
         assert!(fb.tables_dirty(Target::Fb(root)));
-        let u = fb.walk_update(Some(&mem), Target::Fb(root), false, 1 << 20);
+        let u = fb.walk_update(Some(&mem), Target::Fb(root), 1 << 20);
         assert!(u.full);
         let mut cached = fb.with_walk(Target::Fb(root), |c| c.all_leaves()).unwrap();
         cached.sort_by_key(|l| l.0);
@@ -3713,7 +4561,7 @@ mod tests {
         assert!(!fb.tables_dirty(Target::Fb(root)));
         fb.write_u64(pt_small + 8 * 7, ((0x21000u64 >> 12) << 8) | 1);
         assert!(fb.tables_dirty(Target::Fb(root)));
-        let u = fb.walk_update(Some(&mem), Target::Fb(root), false, 1 << 20);
+        let u = fb.walk_update(Some(&mem), Target::Fb(root), 1 << 20);
         assert!(!u.full);
         assert_eq!(u.changed, vec![0]);
         assert!(!fb.tables_dirty(Target::Fb(root)));
@@ -3769,7 +4617,7 @@ mod tests {
         assert_eq!(guest.load_word(6, 3), pte(0x50000));
 
         let croot = Target::Fb(0x30000);
-        let u = fb.walk_update(None, croot, false, 1 << 20);
+        let u = fb.walk_update(None, croot, 1 << 20);
         assert!(u.full);
         assert_eq!(fb.with_walk(croot, |c| c.leaf_count()), Some(1));
         // The guest writes a PTE through BAR2: the device does not see it until a sync.
@@ -3777,7 +4625,7 @@ mod tests {
         assert!(!fb.tables_dirty(croot));
         fb.bar2_sync(Some(root), None);
         assert!(fb.tables_dirty(croot));
-        let u = fb.walk_update(None, croot, false, 1 << 20);
+        let u = fb.walk_update(None, croot, 1 << 20);
         assert!(!u.full);
         assert_eq!(u.changed, vec![0]);
         assert_eq!(u.reads, 1); // the dirty page, read again from the memfd
@@ -3844,7 +4692,7 @@ mod tests {
         fb.set_bar2_area(area).unwrap();
         assert!(fb.bar2_sync(Some(root), None));
         let croot = Target::Fb(0x30000);
-        fb.walk_update(None, croot, false, 1 << 20);
+        fb.walk_update(None, croot, 1 << 20);
         let stats = |fb: &FakeFb| fb.bar2_area().unwrap().victims.borrow().stats.clone();
         let repoint = |fb: &mut FakeFb, guest: &crate::bar2area::SharedView, pa: u64| {
             guest.store_word(1, 6, pte(pa));
@@ -3894,9 +4742,9 @@ mod tests {
         fb.write_u64(0x72000, vid(0x73000));
         fb.write_u64(0x73008, vid(0x74000));
         let other = Target::Fb(0x70000);
-        fb.walk_update(None, other, false, 1 << 20);
+        fb.walk_update(None, other, 1 << 20);
         fb.write_u64(0x73008, 0);
-        assert_eq!(fb.walk_update(None, other, false, 1 << 20).left, vec![0x74]);
+        assert_eq!(fb.walk_update(None, other, 1 << 20).left, vec![0x74]);
         assert_eq!(fb.bar2_area().unwrap().victims.borrow().len(), 1, "0x34000 stays kept");
         // The walk that reads 0x34000 stops: its snapshot goes at once, the next entry reads VRAM.
         fb.unwatch_tables(croot);
@@ -3928,20 +4776,20 @@ mod tests {
         }
         let (a, b) = (Target::Fb(0x10000), Target::Fb(0x20000));
         let limit = |fb: &FakeFb, r| fb.with_walk(r, |c| c.max_leaves).unwrap();
-        fb.walk_update(None, a, false, usize::MAX);
+        fb.walk_update(None, a, usize::MAX);
         assert_eq!((fb.with_walk(a, |c| c.leaf_count()), limit(&fb, a)), (Some(3), MAX_CACHED_LEAVES));
-        fb.walk_update(None, b, false, usize::MAX);
+        fb.walk_update(None, b, usize::MAX);
         assert_eq!((fb.with_walk(b, |c| c.leaf_count()), limit(&fb, b)), (Some(5), MAX_CACHED_LEAVES - 3));
-        fb.walk_update(None, a, false, usize::MAX);
+        fb.walk_update(None, a, usize::MAX);
         assert_eq!(limit(&fb, a), MAX_CACHED_LEAVES - 5);
         fb.unwatch_tables(a);
-        fb.walk_update(None, b, false, usize::MAX);
+        fb.walk_update(None, b, usize::MAX);
         assert_eq!(limit(&fb, b), MAX_CACHED_LEAVES, "a root that goes gives its leaves back");
-        fb.walk_update(None, b, false, 1 << 20);
+        fb.walk_update(None, b, 1 << 20);
         assert_eq!(limit(&fb, b), 1 << 20, "a root's own limit stays");
     }
 
-    /// The flush page as memory (`CARAXES_BAR2_FLUSH_PAGE=memory`, intr-page.md §12.1): no
+    /// The flush page as memory (intr-page.md §12.1): no
     /// page of BAR2 traps, no read marks a sync owed, and still no GPU use of a page-table
     /// update can come before its sync. The guest RM makes a PTE update usable only
     /// through an MMU invalidate (D17: kbusUpdateRmAperture_GM107 and every
@@ -3950,7 +4798,7 @@ mod tests {
     /// clock (bar2area.rs `DeferredFlush::standing`).
     #[test]
     fn bar2_flush_page_as_memory_syncs_at_the_hand_overs() {
-        use crate::bar2area::{config_from, Bar2Area, Settle};
+        use crate::bar2area::{Bar2Area, Config, Settle};
         let vid = |a: u64| ((a >> 12) << 8) | 0b010;
         let pte = |a: u64| ((a >> 12) << 8) | (0x06 << 56) | 1;
         let mut fb = FakeFb::new(64 << 20);
@@ -3961,7 +4809,7 @@ mod tests {
         fb.write_u64(0x13008, vid(0x14000));
         fb.write_u64(0x14000 + 8, pte(0x14000));
         fb.write_u64(0x14000 + 16, pte(0x34000));
-        let cfg = config_from(None, true, Some("memory")).unwrap();
+        let cfg = Config::default();
         assert!(cfg.traps.is_empty());
         let area = Bar2Area::create(0x20000, &cfg).unwrap();
         // The whole aperture is one sparse area: the flush page no longer traps.
@@ -3995,7 +4843,7 @@ mod tests {
 
     #[test]
     fn reserved_layout_and_outside_accounting() {
-        // The 4 GiB profile on the RTX 2070 host (docs/caraxes/memory-model.md §1).
+        // The 4 GiB profile on the RTX 2070 host (llm/design/vfio/memory-model.md §1).
         let l = FbLayout::reserved(4 << 30, 8 << 30, 0xE900_0000, 0x1_E900_0000).unwrap();
         assert_eq!(l.bar_roots(), Some((0x1_E8E0_0000, 0x1_E8E0_1000)));
         assert_eq!(l.usable(), Some((0xE900_0000, 0x1_E8E0_0000)));
@@ -4168,19 +5016,50 @@ mod tests {
         s.write(base + 0x1000, &1u32.to_le_bytes());
         s.write(base + (40 << 20), &2u32.to_le_bytes());
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 2, "both windows drained after the stores");
+        assert_eq!(flushes.load(Relaxed), 1, "one read behind the stores to both windows");
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 2, "nothing stored since: skipped");
+        assert_eq!(flushes.load(Relaxed), 1, "nothing stored since: skipped");
         let mut b = [0u8; 4];
         s.read(base + 0x1000, &mut b);
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 2, "a read stores nothing");
-        s.write(base + 0x2000, &3u32.to_le_bytes());
+        assert_eq!(flushes.load(Relaxed), 1, "a read stores nothing");
+        s.post(base + 0x2000, &3u32.to_le_bytes());
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 4, "a new store is drained again");
+        assert_eq!(flushes.load(Relaxed), 2, "a new store is drained again");
+        // Ordered stores need no read-back of their own, but never cover an earlier store.
+        assert!(!s.owes());
+        s.post(base + 0x2000, &4u32.to_le_bytes());
+        s.order(false);
+        s.flush();
+        assert_eq!(flushes.load(Relaxed), 2, "ordered: nothing left to wait for");
+        s.write(base + 0x3000, &5u32.to_le_bytes());
+        let owed = s.owes();
+        s.post(base + 0x2000, &6u32.to_le_bytes());
+        s.order(owed);
+        s.flush();
+        assert_eq!(flushes.load(Relaxed), 3, "the store before them is still drained");
         crate::launch::set_fast_here(false);
         s.flush();
-        assert_eq!(flushes.load(Relaxed), 6, "switch off: every flush runs");
+        assert_eq!(flushes.load(Relaxed), 4, "switch off: every flush runs");
+    }
+
+    /// Words in two windows and outside the reservation: as if each had been read alone, with one
+    /// read counted per window.
+    #[test]
+    fn words_of_one_window_are_read_together() {
+        let (base, end) = (0xE900_0000u64, 0xE900_0000u64 + (64 << 20));
+        let src = CountingWindows { flushes: Default::default(), pages: Default::default() };
+        let mut s = VramStore::with_budget(Box::new(src), base, end, 32 << 20, 2);
+        let at = [base + 0x1000, base + (40 << 20), base + 0x2008, 0x10_0000, base + (41 << 20), end - 4];
+        for (i, pa) in at.into_iter().enumerate() {
+            s.post(pa, &(i as u32 + 1).to_le_bytes());
+        }
+        let before = s.stats().reads;
+        let mut got = [0; 6];
+        s.read_dwords(&at, &mut got);
+        assert_eq!(got, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(s.stats().reads - before, 3);
+        s.read_dwords(&[], &mut []);
     }
 
     #[test]
@@ -4446,6 +5325,48 @@ mod tests {
         assert!(s.windows_held().iter().all(|(o, l)| o + *l as u64 <= poff || *o >= poff + plen as u64));
     }
 
+    /// A masked write across several windows stores exactly the marked bytes, and counts
+    /// as one write; over a private page or past the FB's end it writes nothing.
+    #[test]
+    fn a_masked_write_stores_the_marked_bytes_and_nothing_else() {
+        let (base, end) = (0xE900_0000u64, 0x1_E900_0000u64);
+        let src = RamWindows {
+            max_len: 2 << 20,
+            maps: Default::default(),
+            pages: Default::default(),
+        };
+        let l = FbLayout::reserved(4 << 30, 8 << 30, base, end).unwrap();
+        let mut fb = FakeFb::for_layout(&l).with_store(Box::new(VramStore::new(Box::new(src), base, end)));
+        // 16-byte elements with their upper half NO_WRITE, over a window's end; then odd runs.
+        for (pa, len, marked) in [
+            (base + (2 << 20) - 0x1008, 0x2010usize, (|i: usize| i % 16 < 8) as fn(usize) -> bool),
+            (base + 0x33, 0x1234, |i| i % 7 < 3 || i > 0x1230),
+            (base + 0x5000, 0x40, |_| false),
+            (base + 0x6000, 0x40, |_| true),
+        ] {
+            let old: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let new: Vec<u8> = (0..len).map(|i| (i * 13 + 5) as u8).collect();
+            let mask: Vec<bool> = (0..len).map(marked).collect();
+            assert!(fb.write(pa, &old));
+            let writes = fb.vram_stats().unwrap().writes;
+            assert!(fb.write_guest_masked(pa, &new, &mask));
+            assert_eq!(fb.vram_stats().unwrap().writes, writes + 1);
+            let mut got = vec![0u8; len];
+            assert!(fb.read(pa, &mut got));
+            for i in 0..len {
+                assert_eq!(got[i], if mask[i] { new[i] } else { old[i] }, "byte {i} at {pa:#x}");
+            }
+        }
+        assert!(!fb.write_guest_masked(fb.size() - 8, &[0; 16], &[true; 16]), "past the end of the FB");
+        fb.set_private(vec![(base + 0x7000, base + 0x8000)]);
+        assert!(!fb.write_guest_masked(base + 0x6ff8, &[1; 16], &[true; 16]), "over a private page");
+        let mut below = [0u8; 8];
+        assert!(fb.read(base + 0x6ff8, &mut below));
+        assert_eq!(below, [0; 8], "nothing is written, not even below it");
+        assert_eq!(marked_runs(&[]).count(), 0);
+        assert_eq!(marked_runs(&[true, false, false, true, true]).collect::<Vec<_>>(), [(0, 1), (3, 5)]);
+    }
+
     #[test]
     fn vram_store_windows_are_lru_and_size_adapts() {
         let (base, end) = (0xE900_0000u64, 0x1_E900_0000u64);
@@ -4562,6 +5483,27 @@ mod tests {
                 live: self.live.clone(),
             }))
         }
+    }
+
+    /// A device takes all its windows at start or is refused.
+    #[test]
+    fn a_store_holds_its_whole_share_or_says_so() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for (mib, room, fits) in [(512u64, 4, true), (512, 3, false), (4096, 12, true), (4096, 11, false)] {
+            let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pages = std::sync::Arc::new(std::sync::Mutex::new(HostRamStore::default()));
+            let src = TightBar1 { live: live.clone(), room, pages };
+            let s = VramStore::new(Box::new(src), 1 << 32, (1 << 32) + (mib << 20));
+            let mut fb = FakeFb::new(4 << 20).with_store(Box::new(s));
+            assert_eq!(fb.hold_windows().is_ok(), fits, "{mib} MiB, room for {room}");
+            if fits {
+                let mut fresh = FakeFb::new(4 << 20);
+                fb.carry_store(&mut fresh);
+                drop(fb);
+                assert_eq!(live.load(SeqCst), room, "a reset gives nothing back");
+            }
+        }
+        assert_eq!((bar1_windows(512 << 20), bar1_windows(4 << 30)), (12 << 20, 40 << 20));
     }
 
     /// At the budget the store gives a window back before it maps the next one: a host

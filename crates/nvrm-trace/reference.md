@@ -7,7 +7,7 @@ The detail behind the [README](README.md).
 - Interposes open, close, dup, ioctl, mmap, read and poll functions while forwarding
   their arguments to libc. Tracing adds overhead; it is not the production data path.
 - Native/guest comparison evidence is recorded in
-  [OPEN-QUESTIONS](../../docs/virtio/open-questions.md).
+  [OPEN-QUESTIONS](../../llm/design/virtio/open-questions.md).
 
 ## Source map
 
@@ -33,14 +33,14 @@ LEA_TRACE_FILE=out.tsv LD_PRELOAD=/path/to/libnvrm_trace.so <program>
 ```
 
 - Build output: `target/release/libnvrm_trace.so`.
-- Optional trace runners and comparison tools live in Leandro-Test.
+- Optional trace runners and comparison tools live in acceptance-tests.
 - `LEA_TRACE_FORMAT` accepts `tsv`, `jsonl` or `both` (default).
 - Without `LEA_TRACE_FILE`, only TSV is written to stderr.
 - `LEA_TRACE_DUMP` limits bytes per payload dump (default 65536); 0 disables dumps.
 - Output is appended. Use a fresh file or truncate it before each run.
 - Both renderers consume the same named fields. JSONL replaces a `.tsv` suffix
   with `.jsonl`, or appends `.jsonl` otherwise.
-- Record definitions: `src/log.rs`. Leandro-Test provides `traceread.py --check`
+- Record definitions: `src/log.rs`. acceptance-tests provides `traceread.py --check`
   to compare TSV and JSONL records.
 - At normal exit, stderr reports failed/short writes and FD registrations outside
   the 65536-slot table if either count is nonzero. Forked children inherit counters;

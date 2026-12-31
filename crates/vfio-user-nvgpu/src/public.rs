@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The table-driven public controls of the GSP plan (docs/caraxes/gsp-plan/
+//! The table-driven public controls of the GSP plan (llm/design/vfio/gsp-plan/
 //! b-host-forwardable.md, c-guest-state.md): the rows of `ver::<version>::public::PUBLIC`.
 //! Plain forwards stay in the `FORWARD` list (nvml.rs); this module answers the rest.
 //!
 //! * **Filtered forwards.** The control goes to the device's own host subdevice, and the
 //!   answer is cut to what the guest may see before it leaves the device. The FB address
 //!   filters keep only addresses inside the VM's VRAM reservation `[B, E)`; guest FB
-//!   address X is host VRAM address X (docs/caraxes/memory-model.md §1), so a kept address
+//!   address X is host VRAM address X (llm/design/vfio/memory-model.md §1), so a kept address
 //!   is already the guest's FB offset and needs no rebasing. Without a reservation no
 //!   host FB address is a guest address, and nothing address-shaped is passed on.
 //!
@@ -103,6 +103,11 @@ pub trait MirrorObjects {
     ) -> Option<(u32, Vec<u8>, String)> {
         None
     }
+    /// The guest resets the channel: its mirror is stopped at once. The ChIDs of its group on
+    /// the host with their engine types, and a note; `None` without a mirror.
+    fn stop_for_reset(&mut self, _h_client: u32, _h_channel: u32) -> Option<(Vec<(u32, u32)>, String)> {
+        None
+    }
     /// The guest ChID of this VM's mirror resident on GR, if one is (mirror.rs
     /// `resident_guest_chid`).
     fn resident(&mut self, _params: &[u8]) -> Option<(u32, Option<u32>, String)> {
@@ -131,6 +136,10 @@ impl MirrorObjects for MirrorFwd<'_> {
 
     fn idle(&mut self, list: &[(u32, u32)], flags: u32, timeout_us: u32) -> Option<(u32, String)> {
         self.mirror.idle_channels(self.reg, list, flags, timeout_us)
+    }
+
+    fn stop_for_reset(&mut self, h_client: u32, h_channel: u32) -> Option<(Vec<(u32, u32)>, String)> {
+        self.mirror.stop_for_reset(self.reg, h_client, h_channel)
     }
 
     fn schedule(&mut self, list: &[(u32, u32)], disable: bool, only: bool) -> Option<(u32, String)> {
@@ -332,15 +341,23 @@ fn guest(ctx: &mut Ctx<'_>, row: &PublicControl, g: Guest, params: &[u8]) -> Ans
             let resets = a.resets;
             // Never forwarded: on the host, RESET_CHANNEL also resets the engine the
             // guest names (ctrl906f.h:105-124), and a host engine reset reaches every
-            // tenant of that engine, the host desktop included. The reset is recorded
-            // and the guest sees NV_OK; the mirror channel is not touched
-            // (gsp-plan/c-guest-state.md §8; the host command would have been
-            // `host_cmd`).
-            let _ = (h_client, h_object);
+            // tenant of that engine, the host desktop included (gsp-plan/c-guest-state.md §8;
+            // the host command would have been `host_cmd`). What the guest gets instead is
+            // the rest of a reset: its channel's host copy is stopped at once, and every
+            // channel of its group ends with the error of a reset. CUDA waits for that after a
+            // shader exception it has cleared, of which the host itself then says nothing.
+            let ended = ctx.mirror.as_mut().and_then(|m| m.stop_for_reset(h_client, h_object));
+            let mut what = format!("reset {resets}, host command {host_cmd:#x} withheld");
+            if let Some((group, note)) = ended {
+                what.push_str(&format!("; {note}; RC for chid(s) {:?}", group.iter().map(|c| c.0).collect::<Vec<_>>()));
+                for (chid, engine_type) in group {
+                    ctx.rc.guest_reset(chid, engine_type);
+                }
+            }
             ok(
                 params.to_vec(),
                 "guest (reset recorded by the device, never forwarded: a guest-named engine reset must not reach a host engine)",
-                format!("reset {resets}, host command {host_cmd:#x} withheld"),
+                what,
             )
         }
         Guest::MmuFaultInfo => {
@@ -1597,6 +1614,9 @@ mod tests {
             self.calls.lock().unwrap().push((c, o, cmd));
             Some((NV_OK, format!("host object of {o:#x}")))
         }
+        fn stop_for_reset(&mut self, c: u32, o: u32) -> Option<(Vec<(u32, u32)>, String)> {
+            self.mirrored.contains(&(c, o)).then(|| (vec![(9, 1), (10, 1)], "stopped".into()))
+        }
     }
 
     /// One control of the C table on guest object `obj`, with a host RM that must never be
@@ -1642,7 +1662,7 @@ mod tests {
 
     /// The resets are recorded by the device and never forwarded, with or without a mirror
     /// channel: on the host a channel reset also resets the engine the guest names
-    /// (c-guest-state.md §8).
+    /// (c-guest-state.md §8). A mirror channel is stopped, and its group ends for the guest.
     #[test]
     fn resets_never_reach_the_host() {
         let mut attrs = GuestAttrs::default();
@@ -1656,11 +1676,13 @@ mod tests {
             assert!(calls.is_empty(), "{cmd:#x} reached the mirror as {host_cmd:#x}");
             assert!(a.label.starts_with("guest (reset recorded"), "{}", a.label);
             assert!(a.note.contains(&format!("{host_cmd:#x}")), "{}", a.note);
-            // No mirror: the same answer.
+            assert!(a.note.contains("stopped; RC for chid(s) [9, 10]"), "{}", a.note);
+            // No mirror: the same answer, and nothing to end.
             let (a, calls) = guest_call(&mut attrs, &[OTHER], CH, cmd, &vec![1u8; size]);
             assert_eq!(a.status, NV_OK);
             assert!(calls.is_empty());
             assert!(a.label.starts_with("guest (reset recorded"), "{}", a.label);
+            assert!(!a.note.contains("RC for"), "{}", a.note);
         }
         assert_eq!(attrs.get(CH).unwrap().resets, 6);
     }

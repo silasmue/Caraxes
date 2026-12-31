@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! GMCAPI and NVKV, the init vocabulary of the 615 transport
-//! (docs/caraxes/gsp-transport-615.md §4-5).
+//! (llm/design/vfio/gsp-transport-615.md §4-5).
 //!
 //! From driver 615 the kernel RM sends one `GMCAPI_CMD_GSP_INIT` (0x10001) in place of
 //! GSP_SET_SYSTEM_INFO, SET_REGISTRY and GET_GSP_STATIC_INFO, and no longer waits for

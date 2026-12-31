@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # gcc-measured sizeof/offsetof of the display control structs, 620.85.02 SDK headers, x86_64
-# (generator: caraxes/runs/display-615-2026-09-24/abi/gen.py).
+# (generator: the display-615 experiment).
 NV2080_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO_PARAMS sizeof 32
 NV2080_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO_PARAMS.feHwSysCap 0
 NV2080_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO_PARAMS.windowPresentMask 4

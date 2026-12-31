@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! The ZBC path of real compression on this host (zbc.rs `SliceZbc`,
-//! docs/research/compression-isolation-2026-09-28.md "ZBC"). The device's own unprivileged
+//! llm/research/compression-isolation-2026-09-28.md "ZBC"). The device's own unprivileged
 //! host RM client (`hostrm::HostRmClient`, the client every forward uses) reads the host's
 //! colour table, sets one colour through the device's setter path (`zbc::slice_control`
 //! with `SET_ZBC_COLOR_CLEAR`, as a guest's setter reaches it with
-//! `CARAXES_COMPRESSION=slice`), and prints where the host put it and what the guest's view
+//! `LVFIO_COMPRESSION=slice`), and prints where the host put it and what the guest's view
 //! answers there. Then it frees the client, opens a second one and reads the table again:
 //! does an entry outlive the client that set it?
 //!
@@ -22,7 +22,7 @@
 //! access, no mapping, no privileged control, no reset.
 //!
 //! Default colour: opaque black, A8B8G8R8 (format 0x28), the colour of index 7 in the host
-//! sweep of 2026-09-24 (caraxes/runs/gsp-round2-d-2026-09-24/q5-host-sweep/sweep.txt).
+//! sweep of 2026-09-24 (llm/runs/gsp-round2-d-2026-09-24/README.md).
 //!
 //! Run: cargo run --release -p vfio-user-nvgpu --example zbc-host
 //!      [-- --fb W,W,W,W --ds W,W,W,W --format F --allow-new]

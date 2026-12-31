@@ -2,22 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 // SPDX-FileCopyrightText: 2026 Universität Stuttgart, IKR
 //! The guest-visible identity of a Leandro virtual GPU, generated from one structured
-//! specification (P17, docs/caraxes/briefing-naming.md).
+//! specification.
 //!
 //! The fields are independent: the platform is always `Leandro`; the transport is how
-//! the guest reaches the device (`VFIO` for the Caraxes vfio-user synthetic PCI GPU,
+//! the guest reaches the device (`VFIO` for the synthetic PCI GPU over vfio-user,
 //! `VirtIO` for the Leandro v1 vhost-user path); the personality is the board the guest
 //! is told it has (`RTX 2070`); the profile is the guest framebuffer size (`4G`,
 //! `1333M`); the backend (`OpenRM`, `nova-core`) is an implementation detail and never
 //! appears in the name.
 //!
-//! Two name formats exist. [`NameFormat::Transport`], the default since 2026-09-24, is
-//! `Leandro <Transport> <Personality>-<Profile>` (`Leandro VFIO RTX 2070-4G`,
-//! `Leandro VirtIO RTX 2070-4G`). [`NameFormat::Legacy`] is
-//! `Leandro <Personality>-<Profile>`, the string both devices emitted before
-//! (`Leandro RTX 2070-4G`); it stays available as an explicit opt-in
-//! (`LEA_GPU_NAME_FORMAT=legacy`), and [`parse_name`] reads both. The gates in
-//! `../Leandro-Test` accept either format (`lea_mediated_name_re`).
+//! The name is `Leandro <Transport> <Personality>-<Profile>` (`Leandro VFIO RTX 2070-4G`,
+//! `Leandro VirtIO RTX 2070-4G`).
 //!
 //! The profile is always a size. A vGPU-style type such as `4Q` names what the VM costs
 //! the card, not what the guest sees; [`crate::vgpu::Catalogue::resolve`] turns it into a
@@ -31,9 +26,6 @@ use crate::vgpu;
 
 /// The platform word every guest-visible name starts with.
 pub const PLATFORM: &str = "Leandro";
-
-/// The environment variable selecting the name format for either device.
-pub const NAME_FORMAT_ENV: &str = "LEA_GPU_NAME_FORMAT";
 
 /// What a name that fits nowhere else becomes.
 const FALLBACK: &str = "Leandro GPU";
@@ -53,7 +45,7 @@ impl std::error::Error for ParseError {}
 /// How the guest reaches the device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Transport {
-    /// Caraxes: the synthetic PCI GPU served over vfio-user (`vfio-user-nvgpu`).
+    /// Leandro VFIO: the synthetic PCI GPU served over vfio-user (`vfio-user-nvgpu`).
     Vfio,
     /// Leandro v1: the virtio device served over vhost-user (`vhost-user-nvrm`).
     Virtio,
@@ -77,14 +69,14 @@ impl fmt::Display for Transport {
 
 impl FromStr for Transport {
     type Err = ParseError;
-    /// `VFIO`, `vfio-user`, `caraxes` or `v2`; `VirtIO`, `vhost-user`, `virtio-nvrm` or
+    /// `VFIO`, `vfio-user` or `v2`; `VirtIO`, `vhost-user`, `virtio-nvrm` or
     /// `v1`; case is ignored.
     fn from_str(s: &str) -> Result<Self, ParseError> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "vfio" | "vfio-user" | "caraxes" | "v2" => Ok(Transport::Vfio),
+            "vfio" | "vfio-user" | "v2" => Ok(Transport::Vfio),
             "virtio" | "vhost-user" | "virtio-nvrm" | "v1" => Ok(Transport::Virtio),
             _ => Err(ParseError(format!(
-                "transport {s:?} is neither VFIO (vfio-user, Caraxes) nor VirtIO (vhost-user, Leandro v1)"
+                "transport {s:?} is neither VFIO (vfio-user) nor VirtIO (vhost-user)"
             ))),
         }
     }
@@ -158,19 +150,6 @@ impl Profile {
         }
     }
 
-    /// Only the label form the name uses (`4G`, `1333M`), for reading names back.
-    fn from_label(s: &str) -> Option<Profile> {
-        let (n, unit) = s.split_at(s.len().checked_sub(1)?);
-        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let scale = match unit {
-            "G" => 1024,
-            "M" => 1,
-            _ => return None,
-        };
-        Profile::from_mib(n.parse::<u64>().ok()?.checked_mul(scale)?)
-    }
 }
 
 impl fmt::Display for Profile {
@@ -250,42 +229,6 @@ impl FromStr for Backend {
     }
 }
 
-/// Which of the two name shapes a device emits.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum NameFormat {
-    /// `Leandro <Personality>-<Profile>`: the names both devices emitted before
-    /// 2026-09-24, kept as an explicit opt-in (`legacy`).
-    Legacy,
-    /// `Leandro <Transport> <Personality>-<Profile>`, the default.
-    #[default]
-    Transport,
-}
-
-impl FromStr for NameFormat {
-    type Err = ParseError;
-    /// `legacy` (or `short`), `transport` (or `full`); empty means the default.
-    fn from_str(s: &str) -> Result<Self, ParseError> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "" => Ok(NameFormat::default()),
-            "legacy" | "short" => Ok(NameFormat::Legacy),
-            "transport" | "full" => Ok(NameFormat::Transport),
-            _ => Err(ParseError(format!(
-                "name format {s:?} is neither legacy (Leandro RTX 2070-4G) nor transport \
-                 (Leandro VFIO RTX 2070-4G)"
-            ))),
-        }
-    }
-}
-
-impl NameFormat {
-    /// [`NAME_FORMAT_ENV`], or the default when unset or empty.
-    pub fn from_env() -> Result<NameFormat, ParseError> {
-        std::env::var(NAME_FORMAT_ENV)
-            .map_or(Ok(NameFormat::default()), |v| v.parse())
-            .map_err(|e| ParseError(format!("{NAME_FORMAT_ENV}: {e}")))
-    }
-}
-
 /// Everything the guest-visible identity is derived from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirtualGpuSpec {
@@ -298,78 +241,32 @@ pub struct VirtualGpuSpec {
 
 impl VirtualGpuSpec {
     /// The guest-visible name, unbounded.
-    pub fn guest_name(&self, format: NameFormat) -> String {
-        let mut s = self.head(format);
-        if let Some(p) = self.profile {
-            s.push('-');
-            s.push_str(&p.label());
-        }
-        s
+    pub fn guest_name(&self) -> String {
+        self.guest_name_within(usize::MAX)
     }
 
     /// The name for a NUL-terminated field of `max` bytes (`name_max`, 64 for
     /// `NV2080_GPU_MAX_NAME_STRING_LENGTH`): without the profile when the whole does
     /// not fit, since a truncated size would be a wrong size; `Leandro GPU` when not
     /// even that fits.
-    pub fn guest_name_within(&self, format: NameFormat, max: usize) -> String {
-        let full = self.guest_name(format);
-        if full.len() < max {
-            return full;
-        }
-        let head = self.head(format);
-        if head.len() < max {
-            return head;
-        }
-        FALLBACK.to_string()
+    pub fn guest_name_within(&self, max: usize) -> String {
+        self.within(format!("{PLATFORM} {} {}", self.transport, self.personality), max)
     }
 
-    fn head(&self, format: NameFormat) -> String {
-        match format {
-            NameFormat::Legacy => format!("{PLATFORM} {}", self.personality),
-            NameFormat::Transport => {
-                format!("{PLATFORM} {} {}", self.transport, self.personality)
-            }
-        }
+    /// The name both devices had until 2026-09-24, without the transport: the guest's UUID
+    /// is made from it and stays the same.
+    pub fn uuid_seed_within(&self, max: usize) -> String {
+        self.within(format!("{PLATFORM} {}", self.personality), max)
     }
-}
 
-/// The fields a guest-visible name carries (the backend is never among them).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedName {
-    /// `None` for a legacy-format name.
-    pub transport: Option<Transport>,
-    pub personality: Personality,
-    pub profile: Option<Profile>,
-}
-
-/// Read a guest-visible name of either format back into its fields
-/// (`Leandro RTX 2070-4G`, `Leandro VFIO A100-16G`, `Leandro RTX 2070`).
-pub fn parse_name(name: &str) -> Result<ParsedName, ParseError> {
-    let rest = name
-        .trim()
-        .strip_prefix(PLATFORM)
-        .and_then(|r| r.strip_prefix(' '))
-        .ok_or_else(|| ParseError(format!("{name:?} does not start with \"{PLATFORM} \"")))?;
-    let (transport, rest) = match rest.split_once(' ') {
-        Some((w, r)) if w == Transport::Vfio.word() => (Some(Transport::Vfio), r),
-        Some((w, r)) if w == Transport::Virtio.word() => (Some(Transport::Virtio), r),
-        _ => (None, rest),
-    };
-    let (personality, profile) = match rest.rsplit_once('-') {
-        Some((p, size)) => match Profile::from_label(size) {
-            Some(size) => (p, Some(size)),
-            None => (rest, None),
-        },
-        None => (rest, None),
-    };
-    if personality.trim().is_empty() {
-        return Err(ParseError(format!("{name:?} names no board")));
+    fn within(&self, head: String, max: usize) -> String {
+        let full = self.profile.map(|p| format!("{head}-{}", p.label()));
+        [full, Some(head)]
+            .into_iter()
+            .flatten()
+            .find(|s| s.len() < max)
+            .unwrap_or_else(|| FALLBACK.to_string())
     }
-    Ok(ParsedName {
-        transport,
-        personality: Personality::new(personality),
-        profile,
-    })
 }
 
 #[cfg(test)]
@@ -388,25 +285,23 @@ mod tests {
     /// The brief's three examples.
     #[test]
     fn the_transport_format_names_all_four_fields_but_the_backend() {
-        use NameFormat::Transport as T;
         assert_eq!(
-            spec(Transport::Vfio, "RTX 2070", 4096).guest_name(T),
+            spec(Transport::Vfio, "RTX 2070", 4096).guest_name(),
             "Leandro VFIO RTX 2070-4G"
         );
         assert_eq!(
-            spec(Transport::Virtio, "RTX 2070", 4096).guest_name(T),
+            spec(Transport::Virtio, "RTX 2070", 4096).guest_name(),
             "Leandro VirtIO RTX 2070-4G"
         );
         let mut a100 = spec(Transport::Vfio, "A100", 16384);
         a100.backend = Backend::NovaCore;
-        assert_eq!(a100.guest_name(T), "Leandro VFIO A100-16G");
+        assert_eq!(a100.guest_name(), "Leandro VFIO A100-16G");
     }
 
-    /// The default carries the transport word (since 2026-09-24); the legacy name
-    /// stays an explicit opt-in, the same on both transports and whatever the backend.
+    /// The same whatever the backend; without a size where there is no cap. The UUID's seed
+    /// is the same on both transports.
     #[test]
-    fn the_default_format_names_the_transport_and_legacy_stays_available() {
-        assert_eq!(NameFormat::default(), NameFormat::Transport);
+    fn the_name_leaves_out_the_backend_and_a_missing_size() {
         for (t, want) in [
             (Transport::Vfio, "Leandro VFIO RTX 2070-4G"),
             (Transport::Virtio, "Leandro VirtIO RTX 2070-4G"),
@@ -418,16 +313,12 @@ mod tests {
             ] {
                 let mut s = spec(t, "RTX 2070", 4096);
                 s.backend = b;
-                assert_eq!(s.guest_name(NameFormat::default()), want);
-                assert_eq!(s.guest_name(NameFormat::Legacy), "Leandro RTX 2070-4G");
+                assert_eq!(s.guest_name(), want);
+                assert_eq!(s.uuid_seed_within(64), "Leandro RTX 2070-4G");
             }
         }
         assert_eq!(
-            spec(Transport::Virtio, "RTX 2070", 0).guest_name(NameFormat::Legacy),
-            "Leandro RTX 2070"
-        );
-        assert_eq!(
-            spec(Transport::Virtio, "RTX 2070", 0).guest_name(NameFormat::default()),
+            spec(Transport::Virtio, "RTX 2070", 0).guest_name(),
             "Leandro VirtIO RTX 2070"
         );
     }
@@ -475,8 +366,8 @@ mod tests {
     }
 
     #[test]
-    fn transports_backends_and_formats_parse() {
-        for s in ["VFIO", "vfio-user", "Caraxes", "v2"] {
+    fn transports_and_backends_parse() {
+        for s in ["VFIO", "vfio-user", "v2"] {
             assert_eq!(s.parse::<Transport>().unwrap(), Transport::Vfio);
         }
         for s in ["VirtIO", "vhost-user", "virtio-nvrm", "V1"] {
@@ -489,14 +380,6 @@ mod tests {
             "mock".parse::<Backend>().unwrap(),
             Backend::Other("mock".into())
         );
-        assert_eq!("".parse::<NameFormat>().unwrap(), NameFormat::Transport);
-        assert_eq!("legacy".parse::<NameFormat>().unwrap(), NameFormat::Legacy);
-        assert_eq!("Short".parse::<NameFormat>().unwrap(), NameFormat::Legacy);
-        assert_eq!(
-            "Transport".parse::<NameFormat>().unwrap(),
-            NameFormat::Transport
-        );
-        assert!("long".parse::<NameFormat>().is_err());
     }
 
     #[test]
@@ -515,53 +398,25 @@ mod tests {
         );
     }
 
-    /// v1's fallbacks at the 64-byte field, in both formats.
+    /// v1's fallbacks at the 64-byte field.
     #[test]
     fn a_name_that_does_not_fit_loses_the_profile_whole() {
         let max = 64;
         let s = spec(Transport::Vfio, &"X".repeat(53), 2048);
         assert_eq!(
-            s.guest_name_within(NameFormat::Legacy, max),
+            s.uuid_seed_within(max),
             format!("Leandro {}", "X".repeat(53))
         );
-        let s = spec(Transport::Vfio, &"X".repeat(56), 2048);
-        assert_eq!(s.guest_name_within(NameFormat::Legacy, max), "Leandro GPU");
+        assert_eq!(s.guest_name_within(max), "Leandro GPU");
         let s = spec(Transport::Vfio, &"X".repeat(48), 2048);
         assert_eq!(
-            s.guest_name_within(NameFormat::Transport, max),
+            s.guest_name_within(max),
             format!("Leandro VFIO {}", "X".repeat(48))
         );
         let s = spec(Transport::Vfio, "RTX 2070", 4096);
         assert_eq!(
-            s.guest_name_within(NameFormat::Transport, max),
+            s.guest_name_within(max),
             "Leandro VFIO RTX 2070-4G"
-        );
-    }
-
-    #[test]
-    fn names_read_back_into_their_fields() {
-        for t in [Transport::Vfio, Transport::Virtio] {
-            for (board, mib) in [
-                ("RTX 2070", 4096),
-                ("A100-SXM4-40GB", 10240),
-                ("RTX 2070", 1333),
-                ("RTX 2070", 0),
-            ] {
-                let s = spec(t, board, mib);
-                for f in [NameFormat::Legacy, NameFormat::Transport] {
-                    let p = parse_name(&s.guest_name(f)).unwrap();
-                    assert_eq!(p.personality, s.personality);
-                    assert_eq!(p.profile, s.profile);
-                    assert_eq!(p.transport, (f == NameFormat::Transport).then_some(t));
-                }
-            }
-        }
-        assert!(parse_name("NVIDIA GeForce RTX 2070").is_err());
-        assert!(parse_name("Leandro ").is_err());
-        let p = parse_name("Leandro A100-SXM4-40GB").unwrap();
-        assert_eq!(
-            (p.personality.as_str(), p.profile),
-            ("A100-SXM4-40GB", None)
         );
     }
 }

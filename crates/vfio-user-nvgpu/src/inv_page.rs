@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The MMU invalidate page (`CARAXES_INVALIDATE_PAGE=1`, docs/caraxes/intr-page.md §11.3).
+//! The MMU invalidate page (llm/design/vfio/intr-page.md §11.3), on with host execution.
 //!
 //! BAR0 page 0xB83000 of TU106 holds `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB`,
 //! `_UPPER_PDB` and `_INVALIDATE` (0xB830A0/A4/B0) beside the VF fault-buffer and
@@ -19,8 +19,12 @@
 //! trapped write would have returned. `TRIGGER` is the hardware's own busy bit, so a memory
 //! word can report it: the guest never stores a trigger while one is shown. A held
 //! invalidate (invgate.rs: TRIGGER busy until the shadow worker applied the plans of the
-//! roots it names) leaves the lock: the page's completion thread waits for the worker and
-//! then clears `TRIGGER` (execution.md §9.8); until then the reactor takes no new trigger.
+//! roots it names) leaves the lock: the worker's thread clears `TRIGGER` right after the apply
+//! (execution.md §9.8); until then the reactor takes no new trigger.
+//!
+//! A memory word wakes nobody, and a reactor without events sleeps up to a millisecond. The
+//! guest RM flushes BAR2 by a trapped read before it invalidates, so that read wakes the
+//! reactor (bar2area.rs `DeferredFlush::announce_to`), which then spins for the trigger.
 //!
 //! The rest of the page is latched memory, as the trapped path latches it, except the
 //! words the VF model answers (uvm.rs `VfRegs`): the fault-buffer and access-counter PUT
@@ -30,12 +34,10 @@
 //! refuses the start ([`InvPage::check`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::Arc;
 
 use crate::intr_page::{IntrPage, Mapping, PAGE};
 
-/// The switch.
-pub const INVALIDATE_PAGE_ENV: &str = "CARAXES_INVALIDATE_PAGE";
 /// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_TRIGGER`, bit 31.
 pub const TRIGGER: u32 = 1 << 31;
 /// `_ALL_PDB`, bit 1.
@@ -51,34 +53,6 @@ pub const GUEST_TIMEOUT_US: u64 = 4_000_000;
 /// A trigger that took this long or longer is counted as slow (the watchdog's line).
 pub const SLOW_US: u64 = 1_000;
 
-/// `CARAXES_INVALIDATE_PAGE`: off, or on with the interrupt page and the boot model.
-pub fn requested(intr_page: bool, boot_model: bool) -> Result<bool, String> {
-    parse(
-        std::env::var(INVALIDATE_PAGE_ENV).ok().as_deref(),
-        intr_page,
-        boot_model,
-    )
-}
-
-pub fn parse(v: Option<&str>, intr_page: bool, boot_model: bool) -> Result<bool, String> {
-    let on = match v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("0") {
-        "0" | "off" => false,
-        "1" | "on" => true,
-        v => return Err(format!("{INVALIDATE_PAGE_ENV}={v:?}: 0 or 1")),
-    };
-    if on && !intr_page {
-        return Err(format!(
-            "{INVALIDATE_PAGE_ENV}=1 needs the interrupt page, which host execution runs (its memfd and its reactor)"
-        ));
-    }
-    if on && !boot_model {
-        return Err(format!(
-            "{INVALIDATE_PAGE_ENV}=1 needs the boot model (it runs the invalidate)"
-        ));
-    }
-    Ok(on)
-}
-
 /// The words of the page and how each behaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Word {
@@ -89,8 +63,10 @@ pub enum Word {
     Invalidate,
     /// A GET pointer: the guest's, masked to 20 bits.
     Get,
-    /// A read-only word with its constant (PUT, INFO, the buffer size).
+    /// A read-only word with its constant (INFO, the buffer size).
     Const(u32),
+    /// A PUT pointer of the fault buffers: read-only, the device's ([`InvPage::set_put`]).
+    Put(usize),
 }
 
 /// The registers of the VF window that live in one page, from the chip's table.
@@ -120,8 +96,8 @@ impl Layout {
         let others = [
             (r.fault_buffer_get[0], Word::Get),
             (r.fault_buffer_get[1], Word::Get),
-            (r.fault_buffer_put[0], Word::Const(0)),
-            (r.fault_buffer_put[1], Word::Const(0)),
+            (r.fault_buffer_put[0], Word::Put(0)),
+            (r.fault_buffer_put[1], Word::Put(1)),
             (
                 r.access_counter_notify_buffer_size,
                 Word::Const(fault_buffer_entries),
@@ -166,7 +142,7 @@ pub struct Stats {
     /// Triggers the device took [`GUEST_TIMEOUT_US`] or longer for (an inconsistency).
     pub over_timeout: AtomicU64,
     pub apply_us_sum: AtomicU64,
-    /// Held invalidates completed by the completion thread, and the time from the trigger's
+    /// Held invalidates completed by the worker's thread, and the time from the trigger's
     /// arming to its completion (the worker's part).
     pub holds: AtomicU64,
     pub hold_us_sum: AtomicU64,
@@ -177,54 +153,35 @@ pub struct InvPage {
     layout: Layout,
     map: Mapping,
     pub stats: Stats,
-    /// A held trigger waits for its completion thread: no new trigger is taken meanwhile
+    /// A held trigger waits for the worker: no new trigger is taken meanwhile
     /// (the guest stores none while `TRIGGER` shows).
     in_flight: AtomicBool,
-    /// The completion thread's queue: the trigger, its hold, the apply time under the lock.
-    done_tx: Mutex<Option<std::sync::mpsc::Sender<(Trigger, crate::invgate::Hold, u64)>>>,
+    /// The PUT pointers, each with the one before it in the upper half.
+    puts: [AtomicU64; 2],
 }
 
 impl InvPage {
     /// Map the page from the interrupt page's memfd and show the models' values.
     pub fn create(intr: &IntrPage, layout: Layout) -> Result<Arc<Self>, String> {
         let map = intr.map_page(layout.base)?;
-        let (tx, rx) = std::sync::mpsc::channel::<(Trigger, crate::invgate::Hold, u64)>();
         let p = Arc::new(InvPage {
             layout,
             map,
             stats: Stats::default(),
             in_flight: AtomicBool::new(false),
-            done_tx: Mutex::new(Some(tx)),
+            puts: Default::default(),
         });
         p.reset();
-        // The completion thread: in the guest's order (one trigger at a time), without the
-        // device lock. It ends when the page goes (the sender with it).
-        let weak: Weak<InvPage> = Arc::downgrade(&p);
-        std::thread::Builder::new()
-            .name("inv-complete".into())
-            .spawn(move || {
-                while let Ok((t, hold, apply_us)) = rx.recv() {
-                    let held = hold.wait();
-                    let Some(page) = weak.upgrade() else { break };
-                    page.finish_hold(t, apply_us, held);
-                }
-            })
-            .map_err(|e| format!("the invalidate page's completion thread: {e}"))?;
         Ok(p)
     }
 
-    /// A held trigger: `TRIGGER` stays set until the completion thread saw the worker apply
-    /// the hold's roots. Without the thread, waited for here.
-    pub fn complete_later(&self, t: Trigger, hold: crate::invgate::Hold, apply_us: u64) {
+    /// A held trigger: `TRIGGER` stays set until the worker applied the hold's roots; the
+    /// worker's own thread clears it then (invgate.rs `Hold::then`), so no thread has to
+    /// wake up between the apply and the guest's poll.
+    pub fn complete_later(self: &Arc<Self>, t: Trigger, hold: crate::invgate::Hold, apply_us: u64) {
         self.in_flight.store(true, Ordering::Release);
-        let sent = match self.done_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            Some(tx) => tx.send((t, hold, apply_us)).map_err(|e| e.0 .1),
-            None => Err(hold),
-        };
-        if let Err(hold) = sent {
-            let held = hold.wait();
-            self.finish_hold(t, apply_us, held);
-        }
+        let page = self.clone();
+        hold.then(move |held| page.finish_hold(t, apply_us, held));
     }
 
     fn finish_hold(&self, t: Trigger, apply_us: u64, held: std::time::Duration) {
@@ -284,6 +241,9 @@ impl InvPage {
     /// Device reset: zero, the constants in place.
     pub fn reset(&self) {
         self.in_flight.store(false, Ordering::Release);
+        for p in &self.puts {
+            p.store(0, Ordering::Relaxed);
+        }
         for off in (0..PAGE).step_by(4) {
             self.map.word(off).store(0, Ordering::Relaxed);
         }
@@ -293,6 +253,15 @@ impl InvPage {
             }
         }
         std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// Show `v` in the PUT pointer `i` of the fault buffers.
+    pub fn set_put(&self, i: usize, v: u32) {
+        let before = self.puts[i].load(Ordering::Relaxed) as u32;
+        self.puts[i].store(u64::from(before) << 32 | u64::from(v), Ordering::Release);
+        if let Some(&(off, _)) = self.layout.words.iter().find(|w| w.1 == Word::Put(i)) {
+            self.word(off).store(v, Ordering::Release);
+        }
     }
 
     /// A trapped read (a client that did not map the page): the memory.
@@ -318,6 +287,24 @@ impl InvPage {
         }
     }
 
+    /// Undo a store of the guest to a read-only word: `right(v)` is what should be where `v` is.
+    /// It reads that after the word, and changes the word only if it is still the same, because the
+    /// device moves the PUT pointers meanwhile ([`Self::set_put`]). An old PUT is behind the guest's
+    /// GET, and nvidia-uvm then waits for faults all the way round its ring.
+    fn restore(&self, word: &AtomicU32, right: impl FnOnce(u32) -> u32) {
+        let v = word.load(Ordering::Acquire);
+        let c = right(v);
+        if v != c && word.compare_exchange(v, c, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.stats.restored.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// What PUT pointer `i` should be where `v` is. The one before is about to be replaced.
+    fn right_put(&self, i: usize, v: u32) -> u32 {
+        let p = self.puts[i].load(Ordering::Acquire);
+        if v == (p >> 32) as u32 { v } else { p as u32 }
+    }
+
     /// The reactor's scan: restore the read-only words, mask the GET words, and return a
     /// trigger if the guest stored one. `blocked` says the scan follows a blocking wait.
     pub fn scan(&self, blocked: bool) -> Option<Trigger> {
@@ -327,12 +314,8 @@ impl InvPage {
         for &(off, w) in &self.layout.words {
             let word = self.word(off);
             match w {
-                Word::Const(c) => {
-                    if word.load(Ordering::Acquire) != c {
-                        word.store(c, Ordering::Release);
-                        self.stats.restored.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                Word::Const(c) => self.restore(word, |_| c),
+                Word::Put(i) => self.restore(word, |v| self.right_put(i, v)),
                 Word::Get => {
                     let v = word.load(Ordering::Acquire);
                     if v & !GET_MASK != 0
@@ -436,7 +419,7 @@ pub type Driver = dyn Fn(Trigger) -> Option<crate::invgate::Hold> + Send + Sync;
 /// The reactor's side: scan, run the driver for a trigger, complete it (at once, or when
 /// its hold is applied).
 pub fn poll(
-    page: &InvPage,
+    page: &Arc<InvPage>,
     driver: &dyn Fn(Trigger) -> Option<crate::invgate::Hold>,
     blocked: bool,
 ) -> bool {
@@ -447,11 +430,7 @@ pub fn poll(
     let hold = driver(t);
     let us = t0.elapsed().as_micros() as u64;
     match hold {
-        Some(h) if !h.is_done() => page.complete_later(t, h, us),
-        Some(h) => {
-            let held = h.wait();
-            page.finish_hold(t, us, held);
-        }
+        Some(h) => page.complete_later(t, h, us),
         None => page.complete(t, us),
     }
     true
@@ -481,16 +460,6 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn switch_needs_the_interrupt_page_and_the_boot_model() {
-        assert_eq!(parse(None, false, false), Ok(false));
-        assert_eq!(parse(Some("0"), false, false), Ok(false));
-        assert_eq!(parse(Some("1"), true, true), Ok(true));
-        assert!(parse(Some("1"), false, true).unwrap_err().contains("interrupt page"));
-        assert!(parse(Some("1"), true, false).unwrap_err().contains("boot model"));
-        assert!(parse(Some("yes"), true, true).is_err());
-    }
-
     /// TU106: the page is 0xB83000 and holds the invalidate words and the VF pointers.
     #[test]
     fn tu106_layout_and_check() {
@@ -501,7 +470,7 @@ mod tests {
             1
         );
         assert!(l.words.iter().any(|w| w.0 == 0xB8_30A0 && w.1 == Word::Pdb));
-        assert!(l.words.iter().any(|w| w.0 == 0xB8_300C && w.1 == Word::Const(0)));
+        assert!(l.words.iter().any(|w| w.0 == 0xB8_300C && w.1 == Word::Put(0)));
         let p = InvPage::create(&intr(), l.clone()).unwrap();
         // The boot model of the fixture owns exactly these words of the page.
         let f = crate::fixture::rtx2070();
@@ -562,7 +531,7 @@ mod tests {
 
     /// A held invalidate leaves the device lock (execution.md §9.8): the driver returns its
     /// hold, `TRIGGER` stays set and no new trigger is taken while the worker has not applied
-    /// the root's jobs; once it has, the completion thread clears `TRIGGER`, counted as a hold.
+    /// the root's jobs; once it has, its thread clears `TRIGGER`, counted as a hold.
     #[test]
     fn a_held_trigger_completes_when_the_worker_applied_its_root() {
         let p = InvPage::create(&intr(), layout()).unwrap();
@@ -642,6 +611,37 @@ mod tests {
         );
         assert_eq!(model.read32(0xB8_30A0), Some(0x1e75520));
         assert_eq!(model.read32(0xB8_30B0), Some(0xc1));
+    }
+
+    /// The device moves PUT while the reactor scans: the guest never sees an older one again.
+    #[test]
+    fn a_scan_never_puts_an_old_put_back() {
+        let p = InvPage::create(&intr(), layout()).unwrap();
+        let off = p.off_of(Word::Put(0));
+        p.set_put(0, 44);
+        p.restore(p.word(off), |_| {
+            p.set_put(0, 45);
+            p.set_put(0, 46);
+            45
+        });
+        assert_eq!(p.read32(off), 46);
+        let stop = AtomicBool::new(false);
+        let back = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    p.scan(false);
+                }
+            });
+            let back = (47..400_000)
+                .filter(|v| {
+                    p.set_put(0, *v);
+                    (0..20).any(|_| p.read32(off) != *v)
+                })
+                .count();
+            stop.store(true, Ordering::Relaxed);
+            back
+        });
+        assert_eq!((back, p.stats.restored.load(Ordering::Relaxed)), (0, 0));
     }
 
     /// Fail closed: read-only words are restored and counted, GET words masked, a change

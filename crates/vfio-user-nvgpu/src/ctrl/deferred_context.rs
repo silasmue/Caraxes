@@ -89,26 +89,15 @@ struct Context {
     promoted: bool,
 }
 
+#[derive(Default)]
 pub(super) struct State {
+    /// With host execution ([`Dispatcher::enable_deferred_contexts`]).
     pub(super) enabled: bool,
     requests: BTreeMap<(u32, u32, u32), Registered>,
     management: BTreeMap<u32, u64>,
     contexts: BTreeMap<TargetStamp, Context>,
     active: BTreeMap<u32, u64>,
     takeover_refused: BTreeMap<u32, u64>,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            enabled: std::env::var("CARAXES_DEFERRED_CONTEXT").as_deref() == Ok("1"),
-            requests: BTreeMap::new(),
-            management: BTreeMap::new(),
-            contexts: BTreeMap::new(),
-            active: BTreeMap::new(),
-            takeover_refused: BTreeMap::new(),
-        }
-    }
 }
 
 impl State {
@@ -197,6 +186,11 @@ impl State {
 }
 
 impl Dispatcher {
+    /// The deferred contexts of the guest's GR channels, on with host execution.
+    pub fn enable_deferred_contexts(&mut self) {
+        self.deferred_context.enabled = true;
+    }
+
     pub(super) fn register_deferred(
         &mut self,
         client: u32,

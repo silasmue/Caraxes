@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Pure-emulation answers for the controls a host RM would answer: a card's own answers
 //! from its native control traces (for the RTX 2070 matrix/traces/610.57.04/control,
-//! extracted by caraxes/tools/recorded-controls.py into chips/tu106/recorded-controls.tsv),
+//! extracted by vfio/tools/recorded-controls.py into chips/tu106/recorded-controls.tsv),
 //! and chip facts for the few the traces do not cover (`[recorded]` of chip.toml).
 //!
 //! The data are the chip's (decision D14): [`Recorded`] is loaded with the other chip tables
@@ -13,7 +13,7 @@
 //! note says so ([`no_recording`]).
 //!
 //! A costume-ladder chip has its base's recording (chip/derived.rs), sorted three ways
-//! (docs/vfio/versatility.md, "Recorded answers of a ladder chip"):
+//! (llm/design/vfio/versatility.md, "Recorded answers of a ladder chip"):
 //! - what open sources give for the chip is the chip's own: the class list and the SEC2
 //!   classes, from its class database ([`LABEL_CLASSES`]);
 //! - what holds no card value is the same for every chip: the acknowledgements and the
@@ -23,7 +23,7 @@
 //!
 //! The Windows driver 617.14 in GSP-RM mode (the `EnableGpuFirmware` registry key) sends
 //! these from its adapter start where the Linux driver does not
-//! (caraxes/runs/win11-2026-09-25/night-2026-09-25/WINDOWS-LOOP.md): without a host the
+//! (llm/runs/win11-2026-09-25/night-2026-09-25/WINDOWS-LOOP.md): without a host the
 //! dispatcher answered them NOT_SUPPORTED and the driver unloaded GSP-RM right after the
 //! last of them. They only fill answers the dispatcher had no model for (an `unanswered`
 //! control or a `no host` fallback); every modelled answer stays as it is.
@@ -54,8 +54,6 @@ pub struct CardFacts {
     pub label: String,
     /// An answer from the chip facts.
     pub label_chip: String,
-    /// The GR static info kgr.rs builds through [`EmuGrHost`].
-    pub label_emu_gr: String,
     /// A slot of the GfxP pool ([`GR_GFX_POOL_QUERY_SIZE`]).
     pub gfxp_slot_stride: u32,
     /// `[engine id, bytes]`: the GR context buffers the recordings do not have.
@@ -65,8 +63,6 @@ pub struct CardFacts {
     /// SUSPEND_RESUME_RSVD_SIZE is the emulated FB over this.
     pub fb_suspend_resume_rsvd_div: u64,
     pub pes_per_gpc: u32,
-    pub tpcs_per_pes: u32,
-    pub zcull_mask: u32,
 }
 
 /// The D9 label of an answer built from the chip's class database.
@@ -125,21 +121,17 @@ pub const GR_GFX_POOL_QUERY_SIZE: u32 = 0x2080_121F;
 /// the device acknowledges them (NV_OK, request unchanged).
 pub const GR_GFX_POOL_MANAGE: [u32; 3] = [0x2080_1220, 0x2080_1221, 0x2080_1222];
 
-/// A FIFO control of the Windows build only (0x20801111, between CONFIG_CTXSW_TIMEOUT and
-/// GET_DEVICE_INFO_TABLE; no public header): the KMD sends it with two handles of its class
-/// 0xB297 objects and the handle of an 8-page sysmem allocation (40 bytes) for each pair it
-/// creates, and unloads GSP-RM when it is refused (Y9). Acknowledged: nothing executes.
+/// Windows sends 40 bytes (WINDOWS-LOOP.md, Y9). Acknowledge without applying them.
 pub const FIFO_WINDOWS_1111: u32 = 0x2080_1111;
 
 /// `NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO`: refused without compression (D16, the chip
 /// table), answered by compression.rs with it. The card's recorded answer (the KMD-block
-/// capture) stays a test fixture only: `CARAXES_WIN_COMPBIT=1` gave it to the Windows KMD
+/// capture) stays a test fixture only: `LVFIO_WIN_COMPBIT=1` gave it to the Windows KMD
 /// (Y20: the start stopped at the same place without it), which then allocated compressible
-/// kinds the shadow refused (C87/C88). Retired 2026-09-29; the device warns when it is set
-/// (settings.rs `REMOVED`).
+/// kinds the shadow refused (C87/C88). Retired 2026-09-29.
 pub const FB_GET_COMPBIT_STORE_INFO: u32 = 0x0080_1306;
 
-/// `CARAXES_WIN_ACKS=1`: three controls the Linux path refuses on purpose (isolation or
+/// `LVFIO_WIN_ACKS=1`: three controls the Linux path refuses on purpose (isolation or
 /// host FB addresses) acknowledged for the Windows KMD, which is the kernel and would get
 /// NV_OK from GSP-RM: FIFO_CONFIG_CTXSW_TIMEOUT (0x20801110, recorded, nothing applied),
 /// BUS_SERVICE_GPU_MULTIFUNC_STATE (0x20801812, the HDA function: nothing to service) and
@@ -147,33 +139,14 @@ pub const FB_GET_COMPBIT_STORE_INFO: u32 = 0x0080_1306;
 /// SET_RC_RECOVERY (0x2080220D: the KMD sets the robust-channel policy right after creating its
 /// channels and unloads when it is refused, Y25; recorded, the device's RC policy stays).
 /// `NV0080_CTRL_DMA_SET_DEFAULT_VASPACE` is stateful and is modelled in `ctrl.rs` instead.
-pub const WIN_ACKS_ENV: &str = "CARAXES_WIN_ACKS";
+pub const WIN_ACKS_ENV: &str = "LVFIO_WIN_ACKS";
 pub const WIN_ACKS: [u32; 4] = [0x2080_1110, 0x2080_1812, 0x2080_0160, 0x2080_220D];
 
-/// Controls whose pure-emulation fallback answers NV_OK with nothing in it: the card's recorded
-/// answer (an exact request match) is preferred. GET_CONSTRUCTED_FALCON_INFO: the fallback
-/// lists no falcons, so the kernel RM has no NVDEC/NVENC engine for the KMD's video channels.
-/// Only in pure emulation and with `CARAXES_PREFER_RECORDED=1` (the Linux emu-boot keeps its
-/// fallbacks).
-pub const PREFER_RECORDED: [u32; 1] = [0x2080_01B0];
-pub const PREFER_RECORDED_ENV: &str = "CARAXES_PREFER_RECORDED";
-
-/// `CARAXES_WIN_EXCEPT=<hex>[,<hex>...]` (bisect): controls left to the dispatcher's own
+/// `LVFIO_WIN_EXCEPT=<hex>[,<hex>...]` (bisect): controls left to the dispatcher's own
 /// answer although a knob here would answer them (the Windows acknowledgements and the
 /// ack-all diagnostic in ctrl.rs).
 pub fn excepted(cmd: u32) -> bool {
-    std::env::var("CARAXES_WIN_EXCEPT").is_ok_and(|l| {
-        l.split(',')
-            .filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
-            .any(|c| c == cmd)
-    })
-}
-
-/// `CARAXES_WIN_ACK_EXTRA=<hex>[,<hex>...]` (diagnostic): these controls are answered NV_OK
-/// with their request back, ahead of every table (e.g. a GSS command the device refuses for a
-/// layout-size mismatch).
-fn ack_extra(cmd: u32) -> bool {
-    std::env::var("CARAXES_WIN_ACK_EXTRA").is_ok_and(|l| {
+    std::env::var("LVFIO_WIN_EXCEPT").is_ok_and(|l| {
         l.split(',')
             .filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
             .any(|c| c == cmd)
@@ -184,12 +157,6 @@ fn ack_extra(cmd: u32) -> bool {
 pub fn overrides(cmd: u32) -> bool {
     if excepted(cmd) {
         return false;
-    }
-    if ack_extra(cmd) {
-        return true;
-    }
-    if PREFER_RECORDED.contains(&cmd) {
-        return std::env::var(PREFER_RECORDED_ENV).is_ok_and(|v| v == "1");
     }
     (WIN_ACKS.contains(&cmd) && std::env::var(WIN_ACKS_ENV).is_ok_and(|v| v == "1"))
         || OVERRIDES.contains(&cmd)
@@ -210,9 +177,9 @@ pub const OVERRIDES: [u32; 5] = [
 pub const GSS_LEGACY_GPU_59: u32 = 0x2080_8159;
 /// An LPWR control (category 0x28, message 6) absent from every public header; the Windows
 /// KMD sends it last before it gives up (4 bytes, zero). Answered NV_OK only with
-/// `CARAXES_LPWR_2806_OK=1`, to test whether its refusal is the gate.
+/// `LVFIO_LPWR_2806_OK=1`, to test whether its refusal is the gate.
 pub const LPWR_2806: u32 = 0x2080_2806;
-pub const LPWR_2806_ENV: &str = "CARAXES_LPWR_2806_OK";
+pub const LPWR_2806_ENV: &str = "LVFIO_LPWR_2806_OK";
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1F;
 const NV_ERR_INSUFFICIENT_PERMISSIONS: u32 = 0x1B;
 
@@ -285,10 +252,7 @@ fn list_entries(b: &[u8]) -> usize {
 impl Recorded {
     /// Parse a chip's recorded-controls.tsv; `facts` is its `[recorded]` table.
     pub fn parse(text: &str, facts: CardFacts) -> Result<Self, String> {
-        if facts.fb_suspend_resume_rsvd_div == 0
-            || facts.tpcs_per_pes == 0
-            || facts.pes_per_gpc >= 32
-        {
+        if facts.fb_suspend_resume_rsvd_div == 0 || facts.pes_per_gpc >= 32 {
             return Err("chip.toml [recorded]: a zero divisor or more than 31 PES per GPC".into());
         }
         let mut r = Recorded {
@@ -379,7 +343,7 @@ impl Recorded {
     /// on (chip/derived.rs).
     pub fn borrow(&mut self, base: &str, chip: &str) {
         let f = &mut self.facts;
-        for label in [&mut f.label, &mut f.label_chip, &mut f.label_emu_gr] {
+        for label in [&mut f.label, &mut f.label_chip] {
             *label = format!("borrowed from the {base} capture, not {chip}'s own: {label}");
         }
         self.borrowed_from = Some(base.to_string());
@@ -411,7 +375,7 @@ pub fn describe(chip: &ChipData) -> String {
             }
         ),
         None => format!(
-            "none for {}: an unmodelled control is refused, the class list is {}; {EMU_GR_ENV}, {PREFER_RECORDED_ENV}, {WIN_ACKS_ENV} and {LPWR_2806_ENV} answer nothing",
+            "none for {}: an unmodelled control is refused, the class list is {}; {WIN_ACKS_ENV} and {LPWR_2806_ENV} answer nothing",
             chip.short_name,
             match &chip.classes {
                 Some(db) => format!("the chip's own ({} classes)", db.ids.len()),
@@ -421,10 +385,10 @@ pub fn describe(chip: &ChipData) -> String {
     }
 }
 
-/// `CARAXES_RECORD_HOST=<file>`: every answer the host RM gave (label `host...`) is appended
+/// `LVFIO_RECORD_HOST=<file>`: every answer the host RM gave (label `host...`) is appended
 /// to `<file>` as a recorded-controls.tsv line (request and answer with zero tails
 /// compressed), so a host-RM run yields the card's answers for the pure-emulation table.
-pub const RECORD_HOST_ENV: &str = "CARAXES_RECORD_HOST";
+pub const RECORD_HOST_ENV: &str = "LVFIO_RECORD_HOST";
 
 fn hex_trim(b: &[u8]) -> String {
     // Drop whole zero bytes before encoding. Large legacy queries often send all-zero
@@ -446,7 +410,7 @@ pub fn record_host(cmd: u32, status: u32, req: &[u8], ans: &[u8]) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(
             f,
-            "{cmd:#x}\t{status:#x}\t{}\t{}\thost RM (device run, CARAXES_RECORD_HOST)",
+            "{cmd:#x}\t{status:#x}\t{}\t{}\thost RM (device run, LVFIO_RECORD_HOST)",
             hex_trim(req),
             hex_trim(ans)
         );
@@ -474,13 +438,6 @@ fn ok(params: Vec<u8>, label: &'static str, note: String) -> Answer {
 /// recorded or knows fits.
 pub fn answer(chip: &'static ChipData, cmd: u32, params: &[u8], f: &Facts) -> Option<Answer> {
     let n = params.len();
-    if ack_extra(cmd) {
-        return Some(ok(
-            params.to_vec(),
-            "diagnostic (CARAXES_WIN_ACK_EXTRA: NV_OK echo)",
-            format!("{cmd:#x}: acknowledged ({n} bytes)"),
-        ));
-    }
     // No recording of this chip: nothing below is its own but the class database.
     let Some(t) = chip.recorded.as_ref() else {
         return class_list(chip, cmd, params).or_else(|| sec2_classes(chip, cmd, params));
@@ -541,12 +498,7 @@ pub fn answer(chip: &'static ChipData, cmd: u32, params: &[u8], f: &Facts) -> Op
         FIFO_WINDOWS_1111 => Some(ok(
             params.to_vec(),
             label_device,
-            format!(
-                "fifo 0x1111 (Windows): acknowledged for objects {:#x}/{:#x}, memory {:#x}",
-                get32(params, 0),
-                get32(params, 4),
-                get32(params, 8)
-            ),
+            "0x20801111 (Windows): acknowledged, nothing applied".to_string(),
         )),
         c if GR_GFX_POOL_MANAGE.contains(&c) => Some(ok(
             params.to_vec(),
@@ -602,7 +554,7 @@ pub fn class_list(chip: &'static ChipData, cmd: u32, params: &[u8]) -> Option<An
 /// bHopperSec2WorkLaunchAEnabled}`, ctrl2080internal.h:4089-4093 of 615.71.09) from the
 /// chip's own class database: a class the chip does not list cannot be enabled. No class
 /// list of the open tree names MAXWELL_SEC2 or NV95A1_TSEC (g_allclasses.h has neither), so
-/// a chip without [`HOPPER_SEC2_WORK_LAUNCH_A`] has none of the three. `None` for another
+/// a chip without `HOPPER_SEC2_WORK_LAUNCH_A` has none of the three. `None` for another
 /// control, a chip without a database, and a chip that lists the class: whether it is
 /// enabled there is the card's to say.
 pub fn sec2_classes(chip: &'static ChipData, cmd: u32, params: &[u8]) -> Option<Answer> {
@@ -943,7 +895,7 @@ mod tests {
         assert!(answer(0x0080_0292, &[1u8; 804], &F).is_none());
     }
 
-    /// The Windows acknowledgements: only with CARAXES_WIN_ACKS=1 ahead of the tables; the
+    /// The Windows acknowledgements: only with LVFIO_WIN_ACKS=1 ahead of the tables; the
     /// VPR caps answer is an empty range.
     #[test]
     fn windows_acks() {
@@ -1105,115 +1057,12 @@ mod tests {
     }
 }
 
-/// `CARAXES_EMU_GR=1`: in pure emulation the kernel's GR static info (kgr.rs) comes from
-/// [`EmuGrHost`] instead of the empty-GPU fallbacks (gpcMask 0). A kernel RM that allocates a
-/// GR object needs `numGpcs > 0` (`_kgrAlloc`, kernel_graphics_object.c:192: otherwise
-/// NV_ERR_INSUFFICIENT_RESOURCES, which is the Windows adapter start's
-/// STATUS_INSUFFICIENT_RESOURCES). Off by default: with GPCs the Linux RM builds its golden
-/// context channel at load, which pure emulation does not execute.
-pub const EMU_GR_ENV: &str = "CARAXES_EMU_GR";
-
-pub fn emu_gr() -> bool {
-    std::env::var(EMU_GR_ENV).is_ok_and(|v| v == "1")
-}
-
-/// A stand-in for the host RM that kgr.rs asks for the public GR controls: the card's
-/// recorded answers (GPC and TPC masks, global SM order, caps), the chip facts for the rest
-/// (TPCs per GPC, the zcull mask, the PES per GPC, the graphics GPC/TPC info), and
-/// [`Recorded::gr_ctx_size`] for the context buffers. Anything else is NOT_SUPPORTED, which
-/// kgr.rs treats as it treats a host that lacks the control. Only a chip with a recording
-/// has one (ctrl.rs): the label of what it builds is the chip's `label_emu_gr`.
-pub struct EmuGrHost {
-    pub facts: Facts,
-    pub recorded: &'static Recorded,
-}
-
-impl crate::ctrl::HostRm for EmuGrHost {
-    fn control(&mut self, _class: u32, cmd: u32, params: &mut [u8]) -> u32 {
-        use crate::ver::common as v;
-        let t = self.recorded;
-        if let Some(e) = t.exact.get(&(cmd, params.to_vec())) {
-            let n = params.len().min(e.answer.len());
-            params[..n].copy_from_slice(&e.answer[..n]);
-            return e.status;
-        }
-        let f = &self.facts;
-        let gpc = get32(params, 0);
-        match cmd {
-            v::CMD_GR_GET_NUM_TPCS_FOR_GPC if gpc < f.gpcs => put32(params, 4, f.tpcs_per_gpc),
-            v::CMD_GR_GET_ZCULL_MASK if gpc < f.gpcs => put32(params, 4, t.facts.zcull_mask),
-            v::CMD_GPU_GET_PES_INFO if gpc < f.gpcs => {
-                let hl = crate::hostabi::current();
-                put32(params, hl.pes_info_num_pes, t.facts.pes_per_gpc);
-                // The chip's TPCs per PES, in order.
-                for tpc in 0..(f.tpcs_per_gpc as usize).min(hl.pes_info_map_len) {
-                    put32(params, hl.pes_info_tpc_to_pes_map + 4 * tpc, tpc as u32 / t.facts.tpcs_per_pes);
-                }
-            }
-            v::CMD_GR_GET_GFX_GPC_AND_TPC_INFO => {
-                put32(params, v::GR_ROUTED_ARG, (1 << f.gpcs) - 1);
-                put32(params, v::GR_ROUTED_OUT, f.gpcs * f.tpcs_per_gpc);
-            }
-            v::CMD_GR_GET_ENGINE_CONTEXT_PROPERTIES => {
-                match t.gr_ctx_size(get32(params, v::PUB_CTX_PROPS_ENGINE_ID)) {
-                    Some(sz) => {
-                        put32(params, v::PUB_CTX_PROPS_SIZE, sz);
-                        put32(params, v::PUB_CTX_PROPS_ALIGNMENT, t.gr_ctx_align(get32(params, v::PUB_CTX_PROPS_ENGINE_ID)));
-                    }
-                    None => return v::NV_ERR_NOT_SUPPORTED,
-                }
-            }
-            _ => return v::NV_ERR_NOT_SUPPORTED,
-        }
-        v::NV_OK
-    }
-}
-
-#[cfg(test)]
-mod emu_gr_tests {
-    use super::*;
-    use crate::ver::common as v;
-
-    /// kgr.rs through the stand-in: 3 GPCs of 6 TPCs, 36 SMs in the card's order, context
-    /// buffer sizes, and FECS_EVENT not NV_U32_MAX.
-    #[test]
-    fn kgr_static_info_is_a_whole_tu106() {
-        for g in [crate::ver::GuestAbi::V610, crate::ver::GuestAbi::V615] {
-            let _g = crate::ver::TestGuest::set(g);
-            kgr_static_info_case();
-        }
-    }
-
-    fn kgr_static_info_case() {
-        let chip = crate::fixture::rtx2070().chip.data();
-        let facts = Facts { fb_bytes: 1 << 30, gpcs: 3, tpcs_per_gpc: 6 };
-        let recorded = chip.recorded.as_ref().unwrap();
-        let mut h: Box<dyn crate::ctrl::HostRm> = Box::new(EmuGrHost { facts, recorded });
-        let l = crate::ver::layouts();
-        let fs = &l.fs;
-        let a = crate::kgr::answer(chip, v::CMD_INTERNAL_STATIC_KGR_GET_FLOORSWEEPING_MASKS, &vec![0; fs.params], Some(&mut h)).unwrap();
-        assert_eq!(a.status, 0);
-        assert_eq!(a.params.len(), fs.params);
-        assert_eq!(get32(&a.params, fs.gpc_mask), 7, "{}", a.note);
-        assert_eq!(get32(&a.params, fs.tpc_mask + 8), 0x3F);
-        assert_eq!(get32(&a.params, fs.tpc_count + 4), 6);
-        assert_eq!(get32(&a.params, fs.num_pes_per_gpc), 3);
-        assert_eq!(get32(&a.params, fs.num_gfx_tpc), 18);
-        let a = crate::kgr::answer(chip, v::CMD_INTERNAL_STATIC_KGR_GET_GLOBAL_SM_ORDER, &vec![0; l.sm_order_params], Some(&mut h)).unwrap();
-        assert_eq!(a.params.len(), l.sm_order_params);
-        assert!(a.note.contains("36 SMs"), "{}", a.note);
-        let a = crate::kgr::answer(chip, v::CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO, &vec![0; v::CTX_PARAMS], Some(&mut h)).unwrap();
-        assert_eq!(get32(&a.params, 0), 0xA_D400, "the card's main context, {}", a.note);
-        assert_eq!(get32(&a.params, 8 * v::CTX_ENGINE_FECS_EVENT), 0x1_0000);
-    }
-}
-
 /// The TU106 answers of this module, pinned before the recorded data moved behind the chip
 /// (2026-10-13): `chips/tu106/recorded-golden.tsv` was written once by the code of commit
 /// df30ffd3, and [`golden::tu106_answers_are_the_pinned_ones`] compares today's answers with
 /// it. Pinned per control: every row of the recorded table with its own request and the
 /// synthesized answers over their inputs ([`golden::synthetic`]), for three sets of facts,
-/// through `answer` and through the GR stand-in, and (`guest:` lines) through the dispatcher
+/// through `answer` and (`guest:` lines) through the dispatcher
 /// of the RTX 2070 in pure emulation; status, parameter bytes, label and note of all of a
 /// control's requests go into one FNV-1a digest.
 #[cfg(test)]
@@ -1255,13 +1104,6 @@ mod golden {
     /// The module's answer to one request, as the device asks for it.
     fn ask(cmd: u32, req: &[u8], f: &Facts) -> Option<Answer> {
         answer(tu106(), cmd, req, f)
-    }
-
-    fn emu_gr(facts: Facts) -> EmuGrHost {
-        EmuGrHost {
-            facts,
-            recorded: tu106().recorded.as_ref().unwrap(),
-        }
     }
 
     fn ctx_size(id: u32) -> Option<u32> {
@@ -1335,7 +1177,7 @@ mod golden {
         ] {
             out.push((cmd, (0..n).map(|i| 0x40 + (i % 7) as u8).collect()));
         }
-        // The stand-in host of CARAXES_EMU_GR: the public GR controls kgr.rs asks.
+        // The public GR controls kgr.rs asks a host.
         for gpc in 0..4 {
             out.push((v::CMD_GR_GET_NUM_TPCS_FOR_GPC, words(8, &[(0, gpc)])));
             out.push((v::CMD_GR_GET_ZCULL_MASK, words(8, &[(0, gpc)])));
@@ -1372,7 +1214,6 @@ mod golden {
     /// The pin: per control (and `ctx-size` for [`gr_ctx_size`]) the number of requests and
     /// the digest of what they were answered.
     fn pin() -> BTreeMap<String, (usize, u64)> {
-        use crate::ctrl::HostRm;
         let mut out: BTreeMap<String, (usize, u64)> = BTreeMap::new();
         let mut add = |key: String, parts: &[&[u8]]| {
             let e = out.entry(key).or_insert((0, FNV_START));
@@ -1387,7 +1228,7 @@ mod golden {
                 let key = format!("{cmd:#010x}");
                 match ask(*cmd, req, f) {
                     Some(a) => add(
-                        key.clone(),
+                        key,
                         &[
                             req,
                             &a.status.to_le_bytes(),
@@ -1396,11 +1237,8 @@ mod golden {
                             a.note.as_bytes(),
                         ],
                     ),
-                    None => add(key.clone(), &[req, b"none"]),
+                    None => add(key, &[req, b"none"]),
                 }
-                let mut p = req.clone();
-                let st = emu_gr(*f).control(0x2080, *cmd, &mut p);
-                add(key, &[req, &st.to_le_bytes(), &p]);
             }
         }
         for id in 0..0x40u32 {
@@ -1443,6 +1281,17 @@ mod golden {
         for (key, (n, digest)) in pin() {
             println!("PIN\t{key}\t{n}\t{digest:016x}");
         }
+    }
+
+    #[test]
+    fn windows_ack_preserves_every_byte() {
+        use crate::ctrl::{Dispatcher, INTERNAL_CLIENT, INTERNAL_SUBDEVICE};
+        let fx = crate::fixture::rtx2070();
+        let mut d = Dispatcher::new(fx.chip.data(), &fx.identity(4 << 30), None);
+        let request: Vec<u8> = (0..40).map(|i| 255 - i).collect();
+        let a = d.control(INTERNAL_CLIENT, INTERNAL_SUBDEVICE, FIFO_WINDOWS_1111, &request);
+        assert_eq!(a.status, 0);
+        assert_eq!(a.params, request);
     }
 
     #[test]
@@ -1546,7 +1395,7 @@ mod other_chips {
                 INTERNAL_DEVICE
             };
             let a = d.control(INTERNAL_CLIENT, object, cmd, &req);
-            for l in [&tu.label, &tu.label_chip, &tu.label_emu_gr] {
+            for l in [&tu.label, &tu.label_chip] {
                 assert_ne!(a.label, l.as_str(), "{cmd:#x}");
             }
             assert!(
@@ -1614,7 +1463,7 @@ mod other_chips {
                 "borrowed from the TU106 capture, not {}'s own: ",
                 c.short_name
             );
-            for l in [&t.facts.label, &t.facts.label_chip, &t.facts.label_emu_gr] {
+            for l in [&t.facts.label, &t.facts.label_chip] {
                 assert_eq!(l.starts_with(&borrowed), borrows, "{name}: {l}");
             }
             let (mut device, mut classes_own, mut card) = (Vec::new(), Vec::new(), 0);
@@ -1683,7 +1532,7 @@ mod other_chips {
         }
     }
 
-    /// The same through the dispatcher and the GR stand-in: a GA106 guest reads the RTX
+    /// The same through the dispatcher: a GA106 guest reads the RTX
     /// 2070's answer under a label that says it is borrowed.
     #[test]
     fn the_ga106_guest_reads_borrowed_answers_as_borrowed() {

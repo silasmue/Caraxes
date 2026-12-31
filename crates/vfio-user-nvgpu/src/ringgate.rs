@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Held rings (docs/caraxes/execution.md §9.1): a doorbell of a shadow channel whose root
+//! Held rings (llm/design/vfio/execution.md §9.1): a doorbell of a shadow channel whose root
 //! still has jobs in the shadow worker no longer waits for them under the device lock. The
 //! doorbell records a held ring and returns; the card only promises that the GPU fetches the
 //! new entries eventually. The ring is forwarded once the root's jobs up to the doorbell are
@@ -162,6 +162,11 @@ impl RingGate {
 
     pub fn pool_steps(&self) -> u64 {
         self.st().pool_steps
+    }
+
+    /// Whether any root is held.
+    pub fn any_hold(&self) -> bool {
+        !self.st().holds.is_empty()
     }
 
     /// Whether a hold names `root`.

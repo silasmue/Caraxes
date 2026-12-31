@@ -58,13 +58,13 @@ pub struct Board {
     pub msix: bool,
     /// A config-space capture whose identity words (vendor, device, revision, class,
     /// subsystem; `config::ID_BYTES`) are laid over `config`, relative to `LEA_ROOT`: the
-    /// costume board's 5060 Ti ids on the TU106 layout (docs/caraxes/costume-5060.md).
+    /// costume board's 5060 Ti ids on the TU106 layout (llm/design/vfio/costume-5060.md).
     pub ids_from: Option<String>,
     /// The card's SKU strings for the 615 static configuration (`[sku]`), when a capture
     /// of the physical card names them.
     pub sku: Option<BoardSku>,
     /// Identity words written over the config space when no capture of the card exists
-    /// (`[ids]`, the costume ladder's boards, docs/caraxes/costume-ladder.md).
+    /// (`[ids]`, the costume ladder's boards, llm/design/vfio/costume-ladder.md).
     pub ids: Option<BoardIds>,
     /// The chip that executes the guest's work (`host_chip`, the costume ladder): the host
     /// card's chip when `chip` is a costume. `None`: `chip` itself.
@@ -135,7 +135,7 @@ struct BarFile {
 const RTX2070: &str = include_str!("../boards/rtx2070.toml");
 const RTX5060TI: &str = include_str!("../boards/rtx5060ti.toml");
 const RTX5060TI_ON_TU106: &str = include_str!("../boards/rtx5060ti-on-tu106.toml");
-/// The costume ladder (docs/caraxes/costume-ladder.md): a presented chip on the TU106.
+/// The costume ladder (llm/design/vfio/costume-ladder.md): a presented chip on the TU106.
 const LADDER: &[(&str, &str)] = &[
     ("rtx2080-on-tu106", include_str!("../boards/rtx2080-on-tu106.toml")),
     ("rtx3060-on-tu106", include_str!("../boards/rtx3060-on-tu106.toml")),
@@ -143,12 +143,12 @@ const LADDER: &[(&str, &str)] = &[
     ("h100-on-tu106", include_str!("../boards/h100-on-tu106.toml")),
     ("a100-on-tu106", include_str!("../boards/a100-on-tu106.toml")),
     ("rtx5060ti-gb206-on-tu106", include_str!("../boards/rtx5060ti-gb206-on-tu106.toml")),
-    // The vGPU-guest experiment (docs/caraxes/limits-mig-ecc-vgpu.md §4).
+    // The vGPU-guest experiment (llm/design/vfio/limits-mig-ecc-vgpu.md §4).
     ("rtx2070vf-on-tu106", include_str!("../boards/rtx2070vf-on-tu106.toml")),
 ];
 
 /// The boards compiled into the binary, by `--board-data` name. `rtx5060ti-on-tu106` is
-/// the costume (docs/caraxes/costume-5060.md): the 5060 Ti's PCI identity and name on the
+/// the costume (llm/design/vfio/costume-5060.md): the 5060 Ti's PCI identity and name on the
 /// TU106 chip, whose answers stay the truth.
 pub const BOARDS: &[&str] = &[
     "rtx2070",
@@ -164,6 +164,43 @@ pub const BOARDS: &[&str] = &[
 ];
 
 impl Board {
+    /// Identity from rom-import. Keep the synthetic connectors and TU106 BAR layout.
+    pub fn import_identity(&mut self, path: &std::path::Path, pin_version: bool) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context};
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Identity {
+            name: String,
+            vbios_version: String,
+            sub_vendor: u16,
+            sub_device: u16,
+            rom_size: u64,
+        }
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("read {} (run tools/rom-import.sh)", path.display()))?;
+        let id: Identity = toml::from_str(&text)?;
+        ensure!(!id.name.is_empty() && id.name.len() <= 64 && id.name.bytes().all(|b| b.is_ascii_graphic() || b == b' '), "invalid board name");
+        ensure!((512..=1048576).contains(&id.rom_size), "invalid ROM size");
+        ensure!(!matches!(id.sub_vendor, 0 | 0xffff), "invalid subsystem vendor");
+        if !pin_version {
+            self.set_vbios_version(&id.vbios_version).map_err(anyhow::Error::msg)?;
+        }
+        self.rom_bar_size = self.rom_bar_size.max(id.rom_size.next_power_of_two());
+        self.ids = Some(BoardIds {
+            device: 0x1f02,
+            sub_vendor: Some(id.sub_vendor),
+            sub_device: Some(id.sub_device),
+            source: path.display().to_string(),
+        });
+        if (id.sub_vendor, id.sub_device) != (0x1458, 0x4011) || id.vbios_version != "90.06.3D.00.76" {
+            eprintln!("warning board {} {:04x}:{:04x} VBIOS {} accepted, not tested",
+                id.name, id.sub_vendor, id.sub_device, id.vbios_version);
+            self.sku = None;
+        }
+        self.name = id.name;
+        Ok(())
+    }
+
     /// A built-in board by name, or a board file by path.
     pub fn load(name_or_path: &str) -> Result<Self, String> {
         match name_or_path {
@@ -328,6 +365,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn imported_subsystem_overlays_the_capture() {
+        let path = std::env::temp_dir().join(format!("leandro-board-{}.toml", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        use std::io::Write;
+        file.write_all(br#"name = "Another 2070"
+vbios_version = "90.06.4B.00.13"
+sub_vendor = 0x1043
+sub_device = 0x8877
+rom_size = 131072
+"#).unwrap();
+        let mut b = Board::load("rtx2070").unwrap();
+        let imported = b.import_identity(&path, false);
+        std::fs::remove_file(path).unwrap();
+        imported.unwrap();
+        assert_eq!(b.name, "Another 2070");
+        assert_eq!((b.vbios_revision, b.vbios_oem_revision), (0x90064b00, 0x13));
+        assert!(b.sku.is_none());
+        let dump = include_str!("../../../vfio/reference/rtx2070/config-space.txt");
+        let cfg = crate::config::for_board(dump, &b).unwrap();
+        assert_eq!(cfg.subsystem(), (0x1043, 0x8877));
+        assert_eq!(cfg.device_id(), 0x1f02);
+    }
+
+    #[test]
     fn rtx2070_is_the_captured_card() {
         let b = Board::load("rtx2070").unwrap();
         assert_eq!((b.name.as_str(), b.chip.as_str()), ("RTX 2070", "tu106"));
@@ -374,14 +435,14 @@ mod tests {
         assert_eq!(b.region_bar_sizes(), [64 << 20, 256 << 20, 32 << 20, 0x80]);
         assert_eq!(b.rom_bar_size, 512 << 10);
         assert!(!b.msix && b.display.is_none());
-        assert!(b.config.starts_with("caraxes/reference/gb206/"));
+        assert!(b.config.starts_with("vfio/reference/gb206/"));
         // MSI-X on is refused until the device implements it.
         let on = RTX5060TI.replace("msix = false", "msix = true");
         let e = Board::parse("x", &on).unwrap_err();
         assert!(e.contains("msix"), "{e}");
     }
 
-    /// The costume (docs/caraxes/costume-5060.md): the 5060 Ti's config capture, BARs
+    /// The costume (llm/design/vfio/costume-5060.md): the 5060 Ti's config capture, BARs
     /// and personality on the TU106, with the RTX 2070's ROM and VBIOS version.
     #[test]
     fn rtx5060ti_on_tu106_is_the_costume() {
@@ -410,7 +471,7 @@ mod tests {
         assert!(b.display.is_some());
     }
 
-    /// The costume ladder (docs/caraxes/costume-ladder.md): every ladder board presents its
+    /// The costume ladder (llm/design/vfio/costume-ladder.md): every ladder board presents its
     /// own chip over the TU106, and the class map sends each guest class of a role to the
     /// TU106 class of that role.
     #[test]

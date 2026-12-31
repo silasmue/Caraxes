@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Guest (root), phase D of docs/caraxes/display-cd.md: record the connector before and
+# Guest (root), phase D of llm/design/vfio/display-cd.md: record the connector before and
 # after a host-side EDID change (the host writes `edid-alt` into <state>/display-ctl
 # while this waits), with the udev events nvidia-drm sends.
 # Usage: hotplug-watch.sh [seconds]

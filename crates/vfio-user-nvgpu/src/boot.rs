@@ -7,7 +7,7 @@
 //! PRAMIN window, the BAR blocks, TLB invalidate, the interrupt tree, the VF pointer
 //! registers and the usermode doorbell) and, once the firmware boot hands over the
 //! WPR meta and rings the command-queue doorbell, the GSP message queues and the RPC
-//! service (docs/caraxes/gsp-rpc-protocol.md, docs/caraxes/phase5-rpcs.md). Message
+//! service (llm/history/gsp-rpc-protocol-610.md, llm/history/phase5-rpcs-610.md). Message
 //! layouts are the guest ABI's, chosen by the guest at its GSP boot ([`crate::ver`],
 //! [`BootModel::guest_chooses`]).
 
@@ -20,11 +20,14 @@ use crate::fb::{FakeFb, FbLayout, Target, VramStore};
 use crate::guestmem::GuestMemory;
 use crate::hostmem::HostMemory;
 use crate::intr::{IntrShared, IntrTree};
+use crate::latework::{found, Late};
 use crate::mirror::Mirror;
 use crate::msgq::{QueueMemory, QueueState, ReplyTo, RpcHeader};
 use crate::rpc::{self, StaticIdentity, WprLayout};
 use crate::ver::common as v;
 use crate::ver::GspTransport;
+
+mod faults;
 
 /// A register of the kernel-RM surface this model owns (offsets from the chip).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +71,14 @@ struct ObserveEntry {
     stamp: [u64; 5],
     live_gen: u64,
     pages: Vec<u64>,
+    /// The channel's own ring is behind BAR2 (its GPFIFO or USERD), or the device cannot tell:
+    /// the guest writes it before every doorbell and need not flush it.
+    ring_here: bool,
+    /// All of `pages` are the channel's instance structures: the guest hands those over by a
+    /// message to the GSP, which syncs, not by a doorbell.
+    by_message: bool,
+    /// When these pages were last compared at a doorbell.
+    compared: Option<std::time::Instant>,
 }
 
 /// What an L2 cache-operation register does when the guest starts it.
@@ -118,8 +129,6 @@ struct PendingHostControl {
     header: RpcHeader,
     prefix: Vec<u8>,
     frame: crate::ver::RmControlFrame,
-    client: u32,
-    object: u32,
     size: usize,
     records: Option<Vec<(RpcHeader, Vec<u8>)>>,
     rpc_started: Option<std::time::Instant>,
@@ -131,8 +140,11 @@ pub struct BootModel {
     regs: Registers,
     /// The chip's firmware-boot model (falcons, fuses, GFW, WPR2 on Turing).
     fw: Box<dyn FirmwareBoot>,
-    /// Which FB addresses the guest uses (fb.rs; docs/caraxes/memory-model.md).
+    /// Which FB addresses the guest uses (fb.rs; llm/design/vfio/memory-model.md).
     layout: FbLayout,
+    /// The layout the device started with; `layout` drops its compression for a guest that
+    /// cannot use it (`fit_compression`).
+    card_layout: FbLayout,
     identity: StaticIdentity,
     wpr_meta_pa: Option<u64>,
     wpr: Option<WprLayout>,
@@ -144,9 +156,9 @@ pub struct BootModel {
     /// The `GspSystemInfo` the CPU sent (kept for E4).
     pub system_info: Option<Vec<u8>>,
     /// Requests the device could not answer, for the trace summary (the first
-    /// [`MAX_UNANSWERED`]).
+    /// `MAX_UNANSWERED`).
     pub unanswered: Vec<String>,
-    /// The RM user shared data page GSP-RM keeps (rusd.rs, `CARAXES_RUSD=1`).
+    /// The RM user shared data page GSP-RM keeps (rusd.rs, `LVFIO_RUSD=1`).
     rusd: crate::rusd::Rusd,
     /// A request split over CONTINUATION_RECORDs that is still being assembled.
     pending: Option<(crate::msgq::Message, usize)>,
@@ -156,14 +168,11 @@ pub struct BootModel {
     async_status_pending: bool,
     queue_table: Option<(u64, u64)>,
     /// Memory registered with `ALLOC_MEMORY` and the GSP-side event buffers on it
-    /// (gspmem.rs, docs/caraxes/gsp-plan/rpc-functions.md §4.1).
+    /// (gspmem.rs, llm/design/vfio/gsp-plan/rpc-functions.md §4.1).
     pub gspmem: crate::gspmem::GspMemory,
-    /// Allocation parameters of the Windows KMD's class 0xB297 objects, by (hClient, handle):
-    /// engine type and two more words. Kept for the runlist diagnostic only (kmdrunlist.rs).
-    kmd_queues: BTreeMap<(u32, u32), [u32; 3]>,
-    /// Phase-5 answers (docs/caraxes/phase5-rpcs.md).
+    /// Phase-5 answers (llm/history/phase5-rpcs-610.md).
     pub ctrl: Dispatcher,
-    /// The fake framebuffer (docs/caraxes/fb-model.md).
+    /// The fake framebuffer (llm/design/vfio/fb-model.md).
     pub fb: FakeFb,
     /// `NV_PBUS_BAR0_WINDOW`: BASE[23:0] in 64 KiB units, TARGET[25:24].
     bar0_window: u32,
@@ -172,6 +181,8 @@ pub struct BootModel {
     l2_ops: BTreeMap<u64, u32>,
     /// The BAR2 memfd's doorbell rule: what each channel could observe (`bar2_observed`).
     bar2_observe: std::collections::HashMap<u32, ObserveEntry>,
+    /// When a doorbell last compared every live page.
+    bar2_compared: Option<std::time::Instant>,
     /// The BAR1 pool's replicas each channel could observe, with the stamp of the channel's
     /// memory and the replica set's generation (`pool_observed`).
     pool_observe: std::collections::HashMap<u32, ([u64; 5], u64, Vec<u64>)>,
@@ -189,6 +200,8 @@ pub struct BootModel {
     /// reservation backs the FB, and the vectors the event thread raises. Kept across
     /// a reset, which rebuilds the store and the mirror.
     exec: Option<(Arc<Mutex<HostMemory>>, Arc<IntrShared>)>,
+    /// The page faults of the guest's CUDA channels (boot/faults.rs).
+    uvm: Option<faults::Port>,
     /// GSP IRQSTAT.SWGEN0 raised for an event the device posted unasked (display hotplug).
     gsp_swgen0: bool,
     /// The device posted an unsolicited message at least once: SWGEN0 reads routed to the
@@ -209,7 +222,7 @@ pub struct BootModel {
     /// The argument of the last Booter Unload: 0 or the suspend's GspFwSRMeta (B5).
     sr_meta_pa: Option<u64>,
     /// The CPU-GSP transport this model serves: the guest's, detected at each queue link
-    /// ([`BootModel::detect_guest`]) unless `--guest-abi`/`CARAXES_GUEST_ABI` pinned a
+    /// ([`BootModel::detect_guest`]) unless `--guest-abi`/`LVFIO_GUEST_ABI` pinned a
     /// guest ABI or [`BootModel::with_transport`] fixed it.
     transport: GspTransport,
     /// Whether the guest chooses its ABI ([`BootModel::detect_guest`]): no pin, no
@@ -219,11 +232,13 @@ pub struct BootModel {
     /// queue v2 it is the CPU's write pointer (`msgqTxCreate` writes 0 before GSP-RM
     /// boots, msgq.c:175-177 of 615); with v0 the register is a plain doorbell.
     cpu_cmd_head: u32,
-    /// The command-queue head write as a KVM ioeventfd (`CARAXES_RPC_IOEVENTFD=1`): a
+    /// The command-queue head write as a KVM ioeventfd (`LVFIO_RPC_IOEVENTFD=1`): a
     /// non-blocking duplicate of the eventfd the reactor reads, so the model can take the
     /// count itself (at the queue link, and before a trapped access of the GSP page), and
     /// what came through it.
     rpc_eventfd: Option<std::fs::File>,
+    /// The GSP falcon's page the guest reads (gsppage.rs).
+    gsp_page: Option<Arc<crate::gsppage::GspPage>>,
     pub rpc_eventfd_stats: RpcEventfdStats,
     /// What the trapped TRIGGER and flush-page reads are answered from without the device
     /// lock (fastread.rs); the FB holds it too, and a reset carries it.
@@ -300,6 +315,7 @@ impl BootModel {
             regs: r,
             fw: chip.firmware_boot(fb_bytes),
             layout,
+            card_layout: layout,
             ctrl: Dispatcher::new(d, &identity, None).with_layout(layout),
             identity,
             wpr_meta_pa: None,
@@ -318,7 +334,6 @@ impl BootModel {
             async_status_pending: false,
             queue_table: None,
             gspmem: crate::gspmem::GspMemory::new(),
-            kmd_queues: BTreeMap::new(),
             fb: {
                 let mut fb = FakeFb::for_layout(&layout).with_mmu_format(&d.gmmu.mmu_format);
                 fb.set_fast(fast.clone());
@@ -329,6 +344,7 @@ impl BootModel {
             mmu_invalidate: (0, 0, 0),
             l2_ops: BTreeMap::new(),
             bar2_observe: Default::default(),
+            bar2_compared: None,
             pool_observe: Default::default(),
             l2_op_counts: (0, 0, 0),
             #[cfg(test)]
@@ -342,6 +358,7 @@ impl BootModel {
             },
             vf: crate::uvm::VfRegs::new(d),
             exec: None,
+            uvm: None,
             gsp_swgen0: false,
             events_posted: false,
             watch: BTreeMap::new(),
@@ -354,6 +371,7 @@ impl BootModel {
             auto_guest: crate::ver::pinned().is_none(),
             cpu_cmd_head: 0,
             rpc_eventfd: None,
+            gsp_page: None,
             rpc_eventfd_stats: RpcEventfdStats::default(),
             fast,
         }
@@ -397,7 +415,7 @@ impl BootModel {
             .reservation_mapper()
             .map_err(|st| format!("reservation window mapper: status {st:#x}"))?;
         eprintln!(
-            "vfio-user-nvgpu: {} (every BAR1 window of the VRAM store is admitted against the host's free BAR1 minus the window; docs/caraxes/host-resources.md)",
+            "vfio-user-nvgpu: {} (every BAR1 window of the VRAM store is admitted against the host's free BAR1 minus the window; llm/design/vfio/host-resources.md)",
             mapper.bar1_guard().line()
         );
         self.fb = FakeFb::for_layout(&self.layout).with_store(Box::new(VramStore::new(
@@ -414,6 +432,7 @@ impl BootModel {
         let clock = hm.lock().unwrap().gpu_clock().map_err(|e| format!("physical GPU clock: {e}"))?;
         self.set_gpu_clock(clock);
         self.ctrl.mirror = Some(Mirror::new(hm.clone(), shared.clone(), self.chip.data(), &self.layout)?);
+        self.ctrl.enable_deferred_contexts();
         self.exec = Some((hm, shared));
         Ok(self)
     }
@@ -466,7 +485,9 @@ impl BootModel {
             fb: &mut self.fb,
             sys: mem,
         };
-        self.ctrl.replay_held(&mut gm)
+        let mut notes = self.ctrl.replay_held(&mut gm);
+        notes.extend(self.uvm_answers(mem));
+        notes
     }
 
     /// The live state dump (ctrl.rs `state_lines`).
@@ -475,7 +496,9 @@ impl BootModel {
             fb: &mut self.fb,
             sys: mem,
         };
-        self.ctrl.state_lines(&gm)
+        let mut out = self.ctrl.state_lines(&gm);
+        out.extend(self.uvm_state());
+        out
     }
 
     /// The software channels whose blocked acquire is satisfied now continue (ctrl.rs
@@ -485,12 +508,15 @@ impl BootModel {
             fb: &mut self.fb,
             sys: mem,
         };
-        self.ctrl.recheck_acquires(&mut gm)
+        let mut notes = self.ctrl.recheck_acquires(&mut gm);
+        notes.extend(self.uvm_answers(mem));
+        notes
     }
 
     /// The USERD poller's rings under the device lock (ctrl.rs `ring_userd_pending`).
     pub fn ring_userd_pending(&mut self, mem: &GuestMemory, chids: &[u32]) -> Vec<String> {
         if self.fb.bar2_area().is_none() {
+            crate::latework::begin();
             return self.ctrl.ring_userd_pending(
                 &mut crate::channel::GpuMem {
                     fb: &mut self.fb,
@@ -523,6 +549,7 @@ impl BootModel {
 
     pub fn poll_shadow_userds(&mut self, mem: &GuestMemory) -> Vec<String> {
         if self.fb.bar2_area().is_none() {
+            crate::latework::begin();
             return self.ctrl.poll_shadow_userds(&mut crate::channel::GpuMem {
                 fb: &mut self.fb,
                 sys: mem,
@@ -557,14 +584,16 @@ impl BootModel {
             return Vec::new();
         }
         self.bar2_before_ring_chids(mem, chids);
-        ring(
+        let notes = ring(
             &mut self.ctrl,
             &mut crate::channel::GpuMem {
                 fb: &mut self.fb,
                 sys: mem,
             },
             chids,
-        )
+        );
+        self.fb.set_ring_scope(None);
+        notes
     }
 
     /// Send unsolicited messages (events.rs) on the status queue and raise GSP
@@ -627,6 +656,7 @@ impl BootModel {
         if sent > 0 {
             self.gsp_swgen0 = true;
             self.events_posted = true;
+            self.publish_gsp();
             let raised = if self.ctrl.display.enabled {
                 crate::display::engine::ticker().raise_gsp()
             } else {
@@ -724,42 +754,6 @@ impl BootModel {
         notes
     }
 
-    /// `CARAXES_RC_SELFTEST=<seconds>` (rc.rs `RcState::selftest`): a SIMULATED RC record of
-    /// no channel every so often, once the guest can take it (the GSP queues exist and, on
-    /// a 615 guest, the operational-event import is bound). It goes where a device RC goes:
-    /// one journal record, OS_ERROR_LOG when the guest logs RCs (chid invalid, so no
-    /// channel is touched and no RC_TRIGGERED is sent), and on 615 one operational-event
-    /// record.
-    fn rc_selftest(&mut self, mem: &GuestMemory) -> Vec<String> {
-        let ready = self.queues.is_some()
-            && (self.transport.guest_abi() != 615 || self.gspmem.has_goe_bind());
-        if !ready {
-            return Vec::new();
-        }
-        let Some(i) = self.ctrl.dstate.rc.selftest.as_mut().and_then(|s| s.due()) else {
-            return Vec::new();
-        };
-        let mut items = Vec::new();
-        let mut notes = Vec::new();
-        {
-            let text = format!("Caraxes: SIMULATED RC {i} (CARAXES_RC_SELFTEST, no channel)");
-            self.ctrl.dstate.rc.record(None, 0, text.clone());
-            notes.push(format!("rc self-test: {text} journalled [synthesized]"));
-            if self.registry.log_on_rc {
-                items.push(crate::events::Unsolicited::Event(
-                    crate::events::EV_OS_ERROR_LOG,
-                    crate::events::os_error_log(0, 0, u32::MAX, &text),
-                ));
-            }
-            let n = self.goe_rc(mem, 0, &text, &mut items);
-            notes.extend(n);
-        }
-        if !items.is_empty() {
-            notes.extend(self.post_unsolicited(mem, &items));
-        }
-        notes
-    }
-
     /// The RCs the category D models raised (rc.rs: a fault UVM reported, the RC watchdog;
     /// journalled there) go to the guest on the same path as a host mirror's error:
     /// OS_ERROR_LOG when the guest logs RCs, then RC_TRIGGERED in the guest ABI's layout,
@@ -774,6 +768,9 @@ impl BootModel {
         let mut items = Vec::new();
         let mut notes = Vec::new();
         for r in rcs {
+            if r.xid == crate::gspmem::XID_RESET_CHANNEL && !self.first_error(r.chid) {
+                continue;
+            }
             notes.push(format!("chid {}: RC Xid {} from the D models: {} [guest channel]", r.chid, r.xid, r.text));
             if self.registry.log_on_rc {
                 items.push(crate::events::Unsolicited::Event(
@@ -783,7 +780,7 @@ impl BootModel {
             }
             items.push(crate::events::Unsolicited::Event(
                 crate::events::EV_RC_TRIGGERED,
-                crate::events::rc_triggered(layout, r.engine_type, r.chid, r.xid),
+                crate::events::rc_triggered(layout, r.engine_type, r.chid, r.xid, None),
             ));
             let n = self.goe_rc(mem, r.xid, &r.text, &mut items);
             notes.extend(n);
@@ -794,6 +791,17 @@ impl BootModel {
         notes
     }
 
+    /// The guest hears of one error per channel. Whether this is it; what the host then writes
+    /// for the stop is none.
+    fn first_error(&mut self, chid: u32) -> bool {
+        let Some(c) = self.ctrl.channels.channel_mut(chid) else {
+            return false;
+        };
+        c.ended = true;
+        let key = (c.h_client, c.h_object);
+        !std::mem::replace(&mut self.watch.entry(key).or_default().raised, true)
+    }
+
     /// Look at the error notifiers of the guest's channels that run on host mirrors
     /// (events.rs): a write the host RM made there (it is the guest's own page, the
     /// mirror channel's `hObjectError`) becomes OS_ERROR_LOG and RC_TRIGGERED for that
@@ -801,36 +809,14 @@ impl BootModel {
     /// only: that subscription is host-global and never a source, events.rs) and at most
     /// every 100 ms otherwise when `periodic`.
     fn scan_channel_errors(&mut self, mem: &GuestMemory, periodic: bool) -> Vec<String> {
-        // `CARAXES_GOE_SELFTEST`: a SIMULATED operational event for the guest probe
-        // (gspmem.rs `SelfTest`, caraxes/tools/goe-probe.sh).
-        let mut goe_notes = Vec::new();
-        if let Some(n) = self.gspmem.selftest_due() {
-            let ev = crate::gspmem::OpEvent::selftest(n, self.ctrl.channels.now_ns() / 1000);
-            let (wake, n) = self.gspmem.produce(mem, &ev);
-            goe_notes.extend(n);
-            let items: Vec<_> = wake
-                .into_iter()
-                .map(|(c, e)| {
-                    crate::events::Unsolicited::Event(
-                        crate::events::EV_POST_EVENT,
-                        crate::events::post_event(c, e),
-                    )
-                })
-                .collect();
-            if !items.is_empty() {
-                goe_notes.extend(self.post_unsolicited(mem, &items));
-            }
-        }
-        goe_notes.extend(self.rc_selftest(mem));
         let mut notes = self.scan_channel_errors_inner(mem, periodic);
-        goe_notes.append(&mut notes);
         // Software channels the guest enabled again run their held doorbells (rc.rs, the
         // scheduling flags; ctrl.rs `replay_held`).
         if !self.ctrl.dstate.rc.held.is_empty() {
             let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
-            goe_notes.extend(self.ctrl.replay_held(&mut gm));
+            notes.extend(self.ctrl.replay_held_beside_clock(&mut gm));
         }
-        goe_notes
+        notes
     }
 
     /// Hung graphics work of the guest (mirror.rs `guard_graphics`), and the errors the host
@@ -838,6 +824,16 @@ impl BootModel {
     /// access or a display tick. On its own clock (main.rs).
     pub fn guard_graphics(&mut self, mem: &GuestMemory) -> Vec<String> {
         let mut notes = self.ctrl.guard_graphics();
+        // Before the channel's end, if both are there: the guest looks at the shader cores first.
+        let events: Vec<_> = self
+            .ctrl
+            .object_events()
+            .iter()
+            .map(|p| crate::events::Unsolicited::Event(crate::events::EV_POST_EVENT, crate::events::post_object_event(p)))
+            .collect();
+        if !events.is_empty() {
+            notes.extend(self.post_unsolicited(mem, &events));
+        }
         notes.extend(self.scan_channel_errors(mem, true));
         notes
     }
@@ -866,6 +862,8 @@ impl BootModel {
         let mut items = Vec::new();
         let mut notes = Vec::new();
         let mut live = std::collections::BTreeSet::new();
+        let mut faults: Vec<(u32, crate::events::RcFault)> = Vec::new();
+        let mut ended = Vec::new();
         // Where each mirrored channel's RC shows: the device's own host notifier page (every
         // graphics channel, and where the guest's could not be mirrored, mirror.rs
         // `rc_notifier`), else the guest's notifier.
@@ -923,7 +921,7 @@ impl BootModel {
                     crate::events::write_notifier(&mut gm, t, &now);
                 }
                 let text = format!(
-                    "Caraxes: channel {chid} (engine type {eng:#x}) error, info16 {info16:#x} (host mirror)"
+                    "Leandro: channel {chid} (engine type {eng:#x}) error, info16 {info16:#x} (host mirror)"
                 );
                 notes.push(format!(
                     "chid {chid}: error notifier written (exceptType {xid}, info16 {info16:#x}){}: OS_ERROR_LOG and RC_TRIGGERED to the guest [guest channel, host mirror]",
@@ -949,14 +947,29 @@ impl BootModel {
                             crate::guest_log!("{line}");
                             notes.push(line);
                         }
-                        if let Some(mirror) = self.ctrl.mirror.as_ref() {
-                            for line in mirror.gr_capture_notes(&gm, chid) {
-                                crate::guest_log!("{line}");
-                                notes.push(line);
-                            }
-                        }
                     }
                 }
+                // The device's RC journal (rc.rs) and the channel's fault record
+                // (public.rs): an MMU fault's details are the host's record of the
+                // channel's own mirror (a read of the device's own host channel, NV906F
+                // GET_MMU_FAULT_INFO). The host keeps the record on the TSG member that
+                // faulted: an empty one is looked up on the other members of the TSG.
+                let fault = (xid == crate::gspmem::XID_MMU_FAULT)
+                    .then(|| self.ctrl.mirror.as_ref().and_then(|m| m.mmu_fault_info_in_tsg(chid)))
+                    .flatten();
+                // The read clears the record: the members reported after the one that faulted
+                // take its access from here.
+                let mirror = self.ctrl.mirror.as_ref();
+                let access = fault.as_ref().and_then(|f| f.access());
+                if let Some(a) = access {
+                    faults.push((chid, a));
+                }
+                let access = access.or_else(|| {
+                    let same = |c: u32| mirror.is_some_and(|m| m.same_host_tsg(c, chid));
+                    (xid == crate::gspmem::XID_MMU_FAULT)
+                        .then(|| faults.iter().find(|(c, _)| same(*c)).map(|(_, a)| *a))
+                        .flatten()
+                });
                 // RmLogonRC = 0: no Xid line (gspboot.rs, B3).
                 if self.registry.log_on_rc {
                     items.push(crate::events::Unsolicited::Event(
@@ -966,16 +979,9 @@ impl BootModel {
                 }
                 items.push(crate::events::Unsolicited::Event(
                     crate::events::EV_RC_TRIGGERED,
-                    crate::events::rc_triggered(layout, eng, chid, xid),
+                    crate::events::rc_triggered(layout, eng, chid, xid, access),
                 ));
-                // The device's RC journal (rc.rs) and the channel's fault record
-                // (public.rs): an MMU fault's details are the host's record of the
-                // channel's own mirror (a read of the device's own host channel, NV906F
-                // GET_MMU_FAULT_INFO). The host keeps the record on the TSG member that
-                // faulted: an empty one is looked up on the other members of the TSG.
-                let fault = (xid == crate::gspmem::XID_MMU_FAULT)
-                    .then(|| self.ctrl.mirror.as_ref().and_then(|m| m.mmu_fault_info_in_tsg(chid)))
-                    .flatten();
+                ended.push(chid);
                 if let Some(f) = &fault {
                     notes.push(if f.from == chid {
                         format!(
@@ -1011,25 +1017,15 @@ impl BootModel {
             }
         }
         self.watch.retain(|k, _| live.contains(k));
+        for chid in ended {
+            if let Some(c) = self.ctrl.channels.channel_mut(chid) {
+                c.ended = true;
+            }
+        }
         if !items.is_empty() {
             notes.extend(self.post_unsolicited(mem, &items));
         }
         notes
-    }
-
-    /// A kick the display kick page's reactor found (display/chan_page.rs): what the
-    /// trapped `PUT` write did (the walk reads the pushbuffer through the BAR2 memfd, so no
-    /// owed flush needs settling first, bar2area.rs `DeferredFlush`).
-    pub fn display_kick_from_page(
-        &mut self,
-        mem: &GuestMemory,
-        base: u64,
-        put: u32,
-    ) -> (Option<u32>, Vec<String>) {
-        match self.ctrl.display.page_kick(base, put, mem, &mut self.fb) {
-            Some((get, notes)) => (Some(get), notes),
-            None => (None, Vec::new()),
-        }
     }
 
     /// A BAR0 write to the display (display/mod.rs).
@@ -1152,6 +1148,7 @@ impl BootModel {
         self.queues = Some(queues);
         if sent > 0 {
             self.gsp_swgen0 = true;
+            self.publish_gsp();
             crate::display::engine::ticker().raise_gsp();
         }
     }
@@ -1195,23 +1192,26 @@ impl BootModel {
         }
         let (h, m, f) = self.fb.bar_tlb_stats.get();
         s.push(format!(
-            "bar tlb: {h} hit(s), {m} walk(s), {f} flush(es) by a table write (docs/caraxes/mapping.md §3)"
+            "bar tlb: {h} hit(s), {m} walk(s), {f} flush(es) by a table write (llm/design/vfio/mapping.md §3)"
         ));
         let (h, m, f) = self.fb.exec_tlb_stats();
         s.push(format!(
-            "executor tlb: {h} page hit(s), {m} unit walk(s), {f} flush(es) by a table write or an invalidate (docs/caraxes/execution.md §9.7)"
+            "executor tlb: {h} page hit(s), {m} unit walk(s), {f} page directory flush(es) by a table write or an invalidate (llm/design/vfio/execution.md §9.7)"
         ));
         if let Some(a) = self.fb.bar2_area() {
             s.push(a.summary());
         }
         if let Some(m) = &self.ctrl.mirror {
             s.push(m.summary());
+            s.extend(m.uvm_line());
+            s.extend(self.ctrl.late_work_line());
             s.push(m.preemption_summary());
             s.push(m.zcull_summary());
         }
         if let Some(p) = self.ctrl.channels.preemption_summary() {
             s.push(p);
         }
+        s.extend(self.fb.store_summary());
         if let Some(z) = self.ctrl.channels.zcull_summary() {
             s.push(z);
         }
@@ -1248,12 +1248,25 @@ impl BootModel {
         }
     }
 
+    /// A new GSP-RM hands out empty page directories for BAR1 and BAR2: what the previous
+    /// driver left there points to page tables it has freed. nova-core takes a valid entry as
+    /// its own (Linux 7.4 nova-core/mm/vmm.rs), so its BAR1 mappings after a re-probe would
+    /// go through those.
+    fn clear_bar_roots(&mut self) {
+        for bar in [1, 3] {
+            if let Some(root) = self.bar_root(bar) {
+                self.fb.write(root, &[0; 0x1000]);
+            }
+        }
+    }
+
     /// The work of a flush point (bar2area.rs `Point`: a flush, the MMU invalidate, the GSP
     /// command-queue doorbell, a doorbell or the clock settling an owed flush): the BAR2
     /// memfd sync, then the BAR1 pool's untracked pages. It settles an owed flush.
     fn flush_point(&mut self, mem: &GuestMemory, point: crate::bar2area::Point) {
         let root = self.bar_root(3);
         let t0 = std::time::Instant::now();
+        self.fb.bar2_flush_begins();
         if self.fb.bar2_sync(root, Some(mem)) {
             let ns = t0.elapsed().as_nanos() as u64;
             if let Some(a) = self.fb.bar2_area_mut() {
@@ -1262,7 +1275,21 @@ impl BootModel {
         }
         crate::dlock::work("flush point", "BAR2 full sync".into(), t0.elapsed());
         let t1 = std::time::Instant::now();
-        crate::bar1pool::sync_untracked(&mut self.fb);
+        // The GSP command queue and an invalidate start no engine of the host card, unless
+        // its MMU walks the guest's own tables; an RPC that does start one merges before it
+        // runs (`service_queues`; llm/design/vfio/bar1-pool.md §18).
+        let paced = match point {
+            crate::bar2area::Point::GspQueueHead => true,
+            crate::bar2area::Point::MmuInvalidate => {
+                !self.ctrl.mirror.as_ref().is_some_and(|m| m.walks_guest_tables())
+            }
+            _ => false,
+        };
+        if paced {
+            crate::bar1pool::sync_untracked_paced(&mut self.fb);
+        } else {
+            crate::bar1pool::sync_untracked(&mut self.fb);
+        }
         crate::dlock::work("flush point", "BAR1 replica merges".into(), t1.elapsed());
         self.fb.bar2_flush_settled(point.settle());
     }
@@ -1274,7 +1301,11 @@ impl BootModel {
         mem: &GuestMemory,
         cause: crate::bar2area::Settle,
     ) -> bool {
-        if !self.fb.bar2_flush_pending() {
+        let owed = match cause {
+            crate::bar2area::Settle::Doorbell => self.fb.bar2_flush_told(),
+            _ => self.fb.bar2_flush_pending(),
+        };
+        if !owed {
             return false;
         }
         self.flush_point(mem, crate::bar2area::Point::of(cause));
@@ -1312,14 +1343,45 @@ impl BootModel {
             // With the BAR2 memfd only the trapped pages reach here: the guest RM's flush
             // read (kbusFlushSingle_GV100), its point for "BAR2 writes visible to the GPU".
             // By default it only marks the sync owed; the next hand-over settles it
-            // (bar2area.rs `DeferredFlush`, docs/caraxes/display-pacing.md).
+            // (bar2area.rs `DeferredFlush`, llm/design/vfio/display-pacing.md).
             self.fb.bar2_note_trapped();
             if !self.fb.bar2_defer_flush() {
                 self.flush_point(mem, crate::bar2area::Point::FlushRead);
             }
         }
+        // nv_gpu_ops.c:5719-5733 maps Hopper usermode through BAR1. Its BAR1 PTE
+        // names the VF-relative register in gb202/dev_vm.h:27, not guest RAM.
+        if bar == 1 && write && data.len() == 4 {
+            if let Some(doorbell_pa) = self.chip.data().registers.bar1_usermode_doorbell_pa {
+                let mut probe = [0; 4];
+                if self.fb.bar_access(mem, root, offset, &mut probe, false) == Target::Sys(doorbell_pa) {
+                    let token = u32::from_le_bytes(data.try_into().expect("four bytes"));
+                    let chid = token & 0xfff;
+                    // gb202/dev_vm.h:27-32: vector, runlist ID and runlist-doorbell bit.
+                    let channel = self.ctrl.channels.channel_for_token(token);
+                    let runlist = channel.and_then(|ch| {
+                        self.chip.data().device_info.engines.iter()
+                            .find(|e| e.rm_engine_type == ch.engine_type)
+                            .map(|e| e.runlist)
+                    });
+                    if token & !0x407f_0fff != 0
+                        || token & (1 << 30) == 0
+                        || runlist != Some((token >> 16) & 0x7f)
+                    {
+                        return format!("BAR1 usermode doorbell {token:#x} -> {doorbell_pa:#x}: unsupported token/runlist; refused");
+                    }
+                    let key = channel.expect("validated runlist and channel").chid;
+                    let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+                    if self.ctrl.channels.pending(&gm, key) {
+                        let notes = self.doorbell_value(mem, token);
+                        return format!("BAR1 usermode doorbell {token:#x} -> {doorbell_pa:#x}: {}", notes.join("; "));
+                    }
+                    return format!("BAR1 usermode doorbell {token:#x} -> {doorbell_pa:#x}: no pending channel {chid}");
+                }
+            }
+        }
         let held = if write && bar == 1 {
-            self.gp_put_barrier(mem, root, offset, data.len())
+            self.gp_put_barrier(root, offset, data.len())
         } else {
             String::new()
         };
@@ -1329,8 +1391,13 @@ impl BootModel {
             private_refused_line(refused + 1, pa);
             return format!("fb {pa:#x} REFUSED: the device's private pages");
         }
-        if bar == 3 && !write {
-            self.publish_flush_page(offset, t);
+        if bar == 3 {
+            if let Some(a) = self.fb.bar2_area_mut() {
+                a.note_trapped_access(offset, data.len(), write);
+            }
+            if !write {
+                self.publish_flush_page(offset, t);
+            }
         }
         match t {
             Target::Fb(pa) => format!("fb {pa:#x}{held}"),
@@ -1366,158 +1433,8 @@ impl BootModel {
     /// that really starts the work: a guest GPPut store into a mirrored channel's USERD
     /// reaches the host channel's USERD at once, and a loaded host channel may fetch it
     /// before the doorbell. So the store waits until the shadow worker applied every plan
-    /// submitted so far (display-e.md §9). With `CARAXES_ALLOC_LAZY=1` the invalidates
-    /// before the store may not even be planned yet, so the store plans them first
-    /// (docs/caraxes/bar1-pool.md §9). Returns the trace's note, empty when it did not wait.
-    /// One `[diagnostic]` line for a KMD runlist update (control 0x20801111, kmdrunlist.rs):
-    /// what the request names and lists, and which enabled mirror TSGs of the queue's engine
-    /// the list leaves out, with their unfetched work as the guest's USERD shows it. Read
-    /// only: the control stays an acknowledgement and nothing reaches the host.
-    fn kmd_runlist_note(&mut self, mem: &GuestMemory, h_client: u32, params: &[u8]) -> String {
-        use crate::kmdrunlist::{self as k, Listed};
-        /// TSGs named per line beyond the list itself.
-        const MAX_ABSENT: usize = 16;
-        let Some(r) = k::Request::decode(params) else {
-            return format!(
-                "kmd runlist: {} parameter bytes, expected {} [diagnostic]",
-                params.len(),
-                k::PARAMS_SIZE
-            );
-        };
-        let queue = self.kmd_queues.get(&(h_client, r.h_queue)).copied();
-        let engine = queue.map(|q| q[0]);
-        let mut s = format!(
-            "kmd runlist: queue {:#x} ({}) number {} flags {:?} value {:#x}; memory {:#x}, {} entries, list of {} at {:#x}",
-            r.h_queue,
-            queue.map_or("allocation not seen".to_string(), |q| format!(
-                "engine {:#x}, alloc words {:#x} {:#x}",
-                q[0], q[1], q[2]
-            )),
-            r.number,
-            r.flags,
-            r.value,
-            r.h_memory,
-            r.entry_count,
-            r.list_len,
-            r.list_offset
-        );
-        let Some(m) = self.gspmem.memories.get(&(h_client, r.h_memory)) else {
-            s.push_str(": the memory is not registered [diagnostic]");
-            return s;
-        };
-        let d = k::decode_list(&r, m.length, |off, buf| {
-            crate::gspmem::read_registered(mem, m, off, buf)
-        });
-        if let Some(e) = d.error {
-            s.push_str(&format!(": {e} ({:#x} bytes) [diagnostic]", m.length));
-            return s;
-        }
-        if d.capped {
-            s.push_str(&format!(" (capped at {})", k::MAX_LIST));
-        }
-        if d.truncated {
-            s.push_str(&format!(" (truncated: the list leaves the {:#x}-byte memory)", m.length));
-        }
-        let reg = &self.ctrl.channels;
-        let mirror = self.ctrl.mirror.as_ref();
-        let chids_of = |key: (u32, u32)| -> Vec<u32> {
-            reg.channels()
-                .filter(|c| (c.h_client, c.h_parent) == key)
-                .map(|c| c.chid)
-                .collect()
-        };
-        let mut listed_tsgs: BTreeSet<(u32, u32)> = BTreeSet::new();
-        s.push_str(": [");
-        for (i, l) in d.listed.iter().enumerate() {
-            if i > 0 {
-                s.push_str("; ");
-            }
-            let e = match l {
-                Listed::Entry(e) => e,
-                Listed::OutOfTable(index) => {
-                    s.push_str(&format!("#{index} outside the table"));
-                    continue;
-                }
-            };
-            let key = (e.h_client, e.handle);
-            let (what, tsg) = if let Some((_, eng)) = reg.tsg(key) {
-                (format!("tsg engine {eng:#x} chids {:?}", chids_of(key)), Some(key))
-            } else if let Some(c) = reg.channels().find(|c| (c.h_client, c.h_object) == key) {
-                (format!("channel chid {} of tsg {:#x}", c.chid, c.h_parent), Some((c.h_client, c.h_parent)))
-            } else {
-                ("unknown handle".to_string(), None)
-            };
-            let host = tsg
-                .and_then(|t| mirror.and_then(|m| m.host_tsg_of(reg, t)))
-                .map_or("no host TSG".to_string(), |h| format!("host TSG {h:#x}"));
-            if let Some(t) = tsg {
-                listed_tsgs.insert(t);
-            }
-            s.push_str(&format!(
-                "#{} {:#x}/{:#x} {what}, {host}{}{} raw {:02x?}",
-                e.index,
-                e.h_client,
-                e.handle,
-                e.timeslice_us.map_or(String::new(), |t| format!(", timeslice {t} us")),
-                e.ctx_value.map_or(String::new(), |v| format!(", ctx value {v}")),
-                e.raw
-            ));
-        }
-        s.push(']');
-        // Enabled mirror TSGs of the queue's engine the list leaves out.
-        let rc = &self.ctrl.dstate.rc;
-        let mut absent: BTreeMap<(u32, u32), Vec<(u32, Option<Target>)>> = BTreeMap::new();
-        for c in reg.channels().filter(|c| c.mirrored && !c.stopped) {
-            let key = (c.h_client, c.h_parent);
-            let Some((_, eng)) = reg.tsg(key) else { continue };
-            if engine.is_some_and(|e| e != eng) || listed_tsgs.contains(&key) || !rc.channel_enabled(reg, c) {
-                continue;
-            }
-            absent.entry(key).or_default().push((c.chid, c.userd));
-        }
-        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
-        let (mut pending, mut named) = (0usize, 0usize);
-        s.push_str(&format!(
-            "; enabled mirror TSGs of {} not in the list: {}",
-            engine.map_or("any engine (queue engine unknown)".to_string(), |e| format!("engine {e:#x}")),
-            absent.len()
-        ));
-        for (key, chans) in &absent {
-            let mut work = Vec::new();
-            for (chid, userd) in chans {
-                let word = |o: u64| match userd {
-                    Some(Target::Fb(pa)) => gm.read_u32(Target::Fb(pa + o)),
-                    Some(Target::Sys(pa)) => gm.read_u32(Target::Sys(pa + o)),
-                    _ => None,
-                };
-                // USERD GPGet 0x88 and GPPut 0x8C (clc46f.h:61-62), the guest's page.
-                if let (Some(g), Some(p)) = (word(0x88), word(0x8C)) {
-                    if g != p {
-                        work.push(format!("chid {chid} GPGet {g} GPPut {p}"));
-                    }
-                }
-            }
-            if !work.is_empty() {
-                pending += 1;
-            }
-            if named < MAX_ABSENT {
-                named += 1;
-                s.push_str(&format!(
-                    " {:#x}/{:#x}{}",
-                    key.0,
-                    key.1,
-                    if work.is_empty() { " (idle)".to_string() } else { format!(" (PENDING: {})", work.join(", ")) }
-                ));
-            }
-        }
-        if absent.len() > named {
-            s.push_str(&format!(" and {} more", absent.len() - named));
-        }
-        s.push_str(&format!("; {pending} of them with unfetched work [diagnostic]"));
-        s
-    }
-
-    fn gp_put_barrier(&mut self, mem: &GuestMemory, root: u64, va: u64, len: usize) -> String {
+    /// submitted so far (display-e.md §9). Returns the trace's note, empty when it did not wait.
+    fn gp_put_barrier(&mut self, root: u64, va: u64, len: usize) -> String {
         let Some(m) = self.ctrl.mirror.as_ref() else {
             return String::new();
         };
@@ -1536,11 +1453,7 @@ impl BootModel {
             // Only the plans of the store's own shadow root (invgate.rs): another root's
             // walk in the worker does not hold this store.
             let root = m.gp_put_root(reg, pa, len);
-            let mut gm = crate::channel::GpuMem {
-                fb: &mut self.fb,
-                sys: mem,
-            };
-            m.plans_barrier(reg, &mut gm, root);
+            m.plans_barrier(root);
         }
         format!(
             " ({GP_PUT_HELD} {} us until the shadow worker applied its plans)",
@@ -1567,7 +1480,7 @@ impl BootModel {
         self
     }
 
-    /// The doorbell token pool of `n` tokens (`CARAXES_DOORBELL_TOKENS`, tokens.rs). Call
+    /// The doorbell token pool of `n` tokens (tokens.rs). Call
     /// after `with_host` and `with_exec`, which build the dispatcher.
     pub fn with_doorbell_tokens(mut self, n: usize) -> Self {
         self.ctrl.channels.tokens = Some(crate::tokens::TokenPool::new(n));
@@ -1580,7 +1493,9 @@ impl BootModel {
             fb: &mut self.fb,
             sys: mem,
         };
-        self.ctrl.complete_held_rings(&mut gm)
+        let mut notes = self.ctrl.complete_held_rings(&mut gm);
+        notes.extend(self.uvm_answers(mem));
+        notes
     }
 
     /// The mirror's ring gate, when there is a mirror.
@@ -1596,6 +1511,8 @@ impl BootModel {
             sys: mem,
         };
         let mut notes = self.ctrl.doorbell_pool(&mut gm, token, false);
+        self.fb.set_ring_scope(None);
+        notes.extend(self.uvm_answers(mem));
         notes.extend(self.scan_channel_errors(mem, false));
         notes
     }
@@ -1611,8 +1528,115 @@ impl BootModel {
             sys: mem,
         };
         let mut notes = self.ctrl.doorbell(&mut gm, value);
+        self.fb.set_ring_scope(None);
+        notes.extend(self.uvm_answers(mem));
         notes.extend(self.scan_channel_errors(mem, false));
         notes
+    }
+
+    /// Whether nothing is pending that a doorbell would have to wait for (early.rs).
+    pub fn early_quiet(&self) -> bool {
+        self.ctrl.mirror.as_ref().is_some_and(|m| m.early_quiet()) && !self.fb.bar2_flush_told()
+    }
+
+    /// What pool token slot `slot` needs to ring the card before the device lock (early.rs),
+    /// right after a full ring of it with [`Self::early_quiet`]: its channel's host token, and
+    /// until when the full ring's checks stand. `None` when a ring of this channel has work of
+    /// its own.
+    pub fn early_token(&mut self, slot: usize) -> Option<crate::early::Armed> {
+        let chid = self.ctrl.channels.tokens.as_ref()?.chid(crate::tokens::TokenPool::token(slot))?;
+        let token = self.ctrl.mirror.as_ref()?.early_token(chid)?;
+        Some(crate::early::Armed { token, until: self.early_until(chid)? })
+    }
+
+    /// [`Self::early_token`] of the channels a token names that is not the pool's, when the
+    /// device keeps the USERDs of all of them. Two on Windows, most of the time: the guest rings
+    /// with the host's token, whose ChID also names another guest channel (ctrl.rs `route_token`).
+    pub fn early_named(&mut self, token: u32) -> Option<(crate::early::Armed, crate::early::Named)> {
+        let (mut until, mut named) = (None, Vec::new());
+        for chid in self.ctrl.doorbell_targets(token) {
+            let (token, userd) = self.ctrl.mirror.as_ref()?.early_named(chid)?;
+            let end = self.early_until(chid)?;
+            until = Some(until.map_or(end, |u: std::time::Instant| u.min(end)));
+            named.push(crate::early::Private { chid, token, userd });
+        }
+        Some((crate::early::Armed { token, until: until? }, named.into()))
+    }
+
+    /// Until when a ring of channel `chid` finds no memory to write back: `None` while its
+    /// BAR2 pages are compared at every doorbell ([`Self::bar2_doorbell_sync`]) or it sees
+    /// replicas of the BAR1 pool.
+    fn early_until(&mut self, chid: u32) -> Option<std::time::Instant> {
+        let mut until = std::time::Instant::now() + crate::early::ARMED_FOR;
+        if self.fb.bar2_area().is_some() {
+            let (seen, memory) = self.fb.bar2_area().map(|a| (a.flush_is_seen(), a.flush_is_memory()))?;
+            let e = self.bar2_observed(chid)?;
+            if !(seen || memory && e.by_message) {
+                return None;
+            }
+            until = until.min(e.compared.filter(|_| !e.ring_here)? + crate::bar2area::DOORBELL_RECHECK);
+        }
+        if self.fb.pool_mut().as_ref().is_some_and(|p| p.has_replicas()) && !self.pool_observed(chid)?.is_empty() {
+            return None;
+        }
+        Some(until)
+    }
+
+    /// The card's doorbell page for early rings, once the mirror mapped it.
+    pub fn early_page(&self, mem: crate::guestmem::MemView) -> Option<crate::early::Page> {
+        Some(crate::early::Page {
+            page: self.ctrl.mirror.as_ref()?.doorbell_page()?,
+            flush: self.fb.bar2_area().and_then(|a| a.deferred_flush()),
+            posted: self.ctrl.mirror.as_ref()?.ring_gate(),
+            mem,
+        })
+    }
+
+    /// Whether the card still has entries of slot `slot`'s channel to fetch; `None` without one.
+    pub fn early_unfetched(&mut self, mem: &GuestMemory, slot: usize) -> Option<bool> {
+        let chid = self.ctrl.channels.tokens.as_ref()?.chid(crate::tokens::TokenPool::token(slot))?;
+        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+        self.ctrl.channels.unfetched(&gm, chid)
+    }
+
+    /// The channels rung lately, other than those of `slots` and `named`, with a doorbell unrung.
+    pub fn early_others_pending(&mut self, mem: &GuestMemory, slots: &[usize], named: &[u32]) -> Vec<u32> {
+        let reg = &self.ctrl.channels;
+        let skip: Vec<u32> = slots.iter()
+            .filter_map(|s| reg.tokens.as_ref()?.chid(crate::tokens::TokenPool::token(*s)))
+            .chain(named.iter().copied())
+            .collect();
+        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+        reg.pending_within(&gm, crate::um_page::IN_USE, &skip)
+    }
+
+    /// `n` early rings of slot `slot` since its last full ring.
+    pub fn note_early(&mut self, slot: usize, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let token = crate::tokens::TokenPool::token(slot);
+        let chid = self.ctrl.channels.tokens.as_mut().and_then(|p| {
+            p.stats.eventfd_rings += n;
+            p.stats.eventfd_writes += n;
+            p.chid(token)
+        });
+        if let Some(chid) = chid {
+            self.note_early_of(chid, n);
+        }
+    }
+
+    /// The channels rung lately that [`crate::early::ByToken::beside`] looks at.
+    pub fn early_watch(&self) -> Vec<(u32, u64, u32)> {
+        self.ctrl.channels.watch_within(crate::um_page::IN_USE)
+    }
+
+    /// `n` early rings of channel `chid` since its last full ring.
+    pub fn note_early_of(&mut self, chid: u32, n: u64) {
+        if let Some(m) = self.ctrl.mirror.as_mut() {
+            m.note_early(chid, n);
+            self.ctrl.channels.forget_rung(chid);
+        }
     }
 
     /// BAR0 offset of the usermode doorbell (`NOTIFY_CHANNEL_PENDING`).
@@ -1632,12 +1656,6 @@ impl BootModel {
 
     pub fn chip(&self) -> &'static dyn Chip {
         self.chip
-    }
-
-    /// Retained graphics capture on request; no RC or GPU-state change is needed.
-    pub fn gr_capture_lines(&mut self, mem: &GuestMemory, chid: u32) -> Vec<String> {
-        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
-        self.ctrl.mirror.as_ref().map_or_else(Vec::new, |m| m.gr_capture_notes(&gm, chid))
     }
 
     /// The FB address space the guest is told (the profile size without a reservation).
@@ -1674,6 +1692,7 @@ impl BootModel {
             fresh.stats = p.stats;
             fresh
         });
+        self.layout = self.card_layout;
         // The old mirror frees its host objects when the old model drops (Mirror::drop).
         let mut fresh = BootModel::new(self.chip, self.layout, self.identity.clone());
         if let Some(h) = host {
@@ -1694,16 +1713,22 @@ impl BootModel {
                 }
             };
         }
+        if let Some(p) = self.uvm.take() {
+            fresh.set_uvm_port(p.after_reset());
+        }
         self.fb.carry_bar1_pool(&fresh.fb);
         self.fb.carry_bar2_area(&mut fresh.fb);
+        self.fb.carry_store(&mut fresh.fb);
         fresh.host_control = host_control;
         fresh.set_rpc_diagnostics(self.ctrl.rpc_diagnostics);
         fresh.ctrl.channels.tokens = tokens;
+        fresh.ctrl.channels.scanned = self.ctrl.channels.scanned;
         // The persistent settings (ECC and MIG mode) survive, and what was pending applies.
         fresh.ctrl.families.after_reset(&self.ctrl.families);
         fresh.transport = self.transport;
         fresh.auto_guest = self.auto_guest;
         fresh.rpc_eventfd = self.rpc_eventfd.take();
+        fresh.gsp_page = self.gsp_page.take();
         fresh.rpc_eventfd_stats = self.rpc_eventfd_stats;
         // The reads without the lock keep their state object (the server found it once);
         // nothing is in flight after the reset.
@@ -1717,6 +1742,7 @@ impl BootModel {
     /// nothing runs on the slot. Returns the log line of the slot's clear, with one.
     pub fn wipe_for_next_client(&mut self) -> Result<Option<String>, String> {
         self.fb.wipe_bar2_area();
+        self.fb.wipe_store();
         let Some((hm, _)) = &self.exec else {
             return Ok(None);
         };
@@ -1807,7 +1833,7 @@ impl BootModel {
         };
         let mut notes = Vec::new();
         let finish_started = crate::profile::on().then(std::time::Instant::now);
-        let lock_started = crate::dlock::stats_enabled().then(std::time::Instant::now);
+        let lock_started = crate::flight::on().then(std::time::Instant::now);
         if pending.records.is_none() {
             let Some(result) = service.take(pending.request.ticket)? else {
                 self.pending_host = Some(pending);
@@ -1822,12 +1848,7 @@ impl BootModel {
                     "",
                 );
             }
-            let a = self.ctrl.finish_host_control(
-                pending.client,
-                pending.object,
-                &pending.request,
-                result,
-            );
+            let a = self.ctrl.finish_host_control(&pending.request, result);
             if let Some(t) = pending.control_started {
                 crate::profile::record(
                     crate::profile::Key::Control(pending.request.cmd),
@@ -1884,7 +1905,7 @@ impl BootModel {
         if let Some(t) = lock_started {
             crate::dlock::work(
                 "rpc finish",
-                format!("ctrl {:#x}", pending.request.cmd),
+                format!("ctrl {:#x}", pending.request.cmd).into(),
                 t.elapsed(),
             );
         }
@@ -1927,11 +1948,8 @@ impl BootModel {
         prefix[v::RM_CONTROL_STATUS..v::RM_CONTROL_STATUS + 4]
             .copy_from_slice(&a.status.to_le_bytes());
         if let (true, Some(f)) = (cmd & v::CMD_GSS_LEGACY_BIT != 0, frame.rmctrl_flags) {
-            let flags = crate::nvml::legacy_reply_flags(cmd, a.status);
-            prefix[f..f + 4].copy_from_slice(&flags.to_le_bytes());
-            if let (true, Some(r)) = (flags != 0, frame.access_right) {
-                prefix[r..r + 4].copy_from_slice(&0u32.to_le_bytes());
-            }
+            // The guest would cache the answer, whatever the next request, by CACHEABLE here.
+            prefix[f..f + 4].fill(0);
         }
         let mut out = a.params;
         out.resize(size, 0);
@@ -1942,6 +1960,7 @@ impl BootModel {
     fn status_available(&mut self) {
         self.gsp_swgen0 = true;
         self.events_posted = true;
+        self.publish_gsp();
         if self.ctrl.display.enabled {
             crate::display::engine::ticker().raise_gsp();
         } else {
@@ -2046,18 +2065,6 @@ impl BootModel {
         self.fw.queue_registers()
     }
 
-    /// Whether the BAR1 pool's poll after a trapped BAR0 write at `off` merges the
-    /// replicas (bar1pool.rs `poll_at`; docs/caraxes/bar1-pool.md §16). A replica is merged
-    /// before an engine starts to consume, as BAR2 data is (bar2-memfd.md §3 rule 3): at the
-    /// hand-overs that settle an owed flush (a channel doorbell, the GSP command queue, a BAR2
-    /// bind, the flush clock; boot.rs `flush_point`) and at an MMU invalidate for the table
-    /// replicas (`sync_untracked_tables`). Among the trapped BAR0 writes only a display
-    /// channel's `PUT` starts an engine the device models itself (the display engine reads its
-    /// pushbuffer's surfaces, notifiers and semaphores from the FB): the channels' USERD
-    /// pages [`crate::display::CORE_USERD`, `USERD_END`). Every other write (the display's
-    /// interrupt acks, the interrupt tree, L2 and FB flushes (the FB flush marks the owed
-    /// flush), the GSP falcon, PRAMIN, PTIMER, doorbells with their own path) merges nothing:
-    /// SotTR run E merged 8 replicas (600 us) after each of 54700 display interrupt acks.
     pub fn pool_merge_after(&self, off: u64) -> bool {
         (crate::display::CORE_USERD..crate::display::USERD_END).contains(&off)
     }
@@ -2251,6 +2258,7 @@ impl BootModel {
         }
         if self.vf.handles(off) {
             notes.extend(self.vf.write32(off, v));
+            self.fault_get_written();
             return Some(notes);
         }
         match self.reg(off) {
@@ -2296,6 +2304,8 @@ impl BootModel {
                     sys: mem,
                 };
                 notes.extend(self.ctrl.doorbell(&mut gm, v));
+                self.fb.set_ring_scope(None);
+                notes.extend(self.uvm_answers(mem));
             }
             Some(Reg::MmuInvalidate) => {
                 notes.extend(self.mmu_invalidate_write(v, mem));
@@ -2357,13 +2367,18 @@ impl BootModel {
                             }
                             Err(e) => notes.push(format!("wpr meta: {e}")),
                         }
+                        self.clear_bar_roots();
                         notes.extend(self.gsp_started(mem));
                     }
                     Some(BootEvent::CmdQueueDoorbell { libos_args_pa: pa }) => {
                         // An RPC may name memory the guest filled through BAR2, and on a
                         // GSP system the runlist submits are RPCs (bar2area.rs
                         // `Point::GspQueueHead`).
-                        self.flush_point(mem, crate::bar2area::Point::GspQueueHead);
+                        if self.fb.bar2_area_mut().is_some_and(|a| a.spares_message()) {
+                            crate::bar1pool::sync_untracked_paced(&mut self.fb);
+                        } else {
+                            self.flush_point(mem, crate::bar2area::Point::GspQueueHead);
+                        }
                         self.doorbells += 1;
                         self.libos_args_pa = Some(pa);
                         notes.push(format!(
@@ -2393,8 +2408,11 @@ impl BootModel {
         self.mmu_invalidate.2 = v;
         self.fast.set_trigger(self.regs.mmu_invalidate, v);
         if v & (1 << 31) != 0 {
-            // The executor's cached translations end at every invalidate (fb.rs `ExecTlb`).
-            self.fb.exec_tlb_flush();
+            // The executor's cached translations of what it names end here (fb.rs `ExecTlb`).
+            let named = (v & 2 == 0).then(|| {
+                crate::pdbwatch::register_pdb(self.mmu_invalidate.0, self.mmu_invalidate.1)
+            });
+            self.fb.exec_tlb_invalidate(named);
             // NV_PFB_PRI_MMU_INVALIDATE_PDB: ADDR 31:4 in 4 KiB units, APERTURE
             // 1:0; UPPER_PDB adds bits 51:32 (fb-model.md §4d).
             let pdb = ((self.mmu_invalidate.0 as u64 >> 4) << 12)
@@ -2413,7 +2431,7 @@ impl BootModel {
             // The parts of an invalidate in the device lock's work table (dlock.rs).
             let mut t = std::time::Instant::now();
             let mut part = |name: &str| {
-                crate::dlock::work("invalidate", name.to_string(), t.elapsed());
+                crate::dlock::work("invalidate", name.to_string().into(), t.elapsed());
                 t = std::time::Instant::now();
             };
             let host_walks = self.ctrl.mirror.as_ref().is_some_and(|m| m.walks_guest_tables());
@@ -2432,9 +2450,6 @@ impl BootModel {
             self.fb.flush();
             part("FB flush");
             // The root watch (pdbwatch.rs, fix 2 of run P17): the guest names the root it uses.
-            let named = (v & 2 == 0).then(|| {
-                crate::pdbwatch::register_pdb(self.mmu_invalidate.0, self.mmu_invalidate.1)
-            });
             self.ctrl.channels.note_guest_invalidate(named);
             let forwarded = self.ctrl.mirror_invalidate(&mut self.fb, Some(pdb));
             part("host invalidates");
@@ -2477,7 +2492,7 @@ impl BootModel {
         notes
     }
 
-    /// The invalidate page's trigger (`CARAXES_INVALIDATE_PAGE=1`, inv_page.rs): the three
+    /// The invalidate page's trigger (inv_page.rs): the three
     /// words as the guest stored them in memory, applied as the trapped writes are.
     pub fn mmu_invalidate_from_page(
         &mut self,
@@ -2498,7 +2513,7 @@ impl BootModel {
         (notes, hold)
     }
 
-    /// The BAR2 memfd before a doorbell of the channels `chids` (docs/caraxes/bar2-memfd.md
+    /// The BAR2 memfd before a doorbell of the channels `chids` (llm/design/vfio/bar2-memfd.md
     /// §3, rule 4): a channel doorbell (`NV_VIRTUAL_FUNCTION_DOORBELL`, turing/tu102/
     /// dev_vm.h:229) is where an engine starts to consume, so everything the rung channels
     /// could observe must be in VRAM first, flushed or not (the card orders a doorbell after
@@ -2510,19 +2525,48 @@ impl BootModel {
     ///   back ([`Self::bar2_observed`]); none, no sync.
     fn bar2_doorbell_sync(&mut self, mem: &GuestMemory, chids: &[u32]) {
         if self.settle_deferred_flush(mem, crate::bar2area::Settle::Doorbell) {
+            found(Late::Flush, 1);
             return;
         }
-        let mut keys = Vec::new();
+        let now = std::time::Instant::now();
+        // A compare stands for a while when the guest's flush is seen; with the flush page as
+        // memory, when all the channel could observe is handed over by a message anyway.
+        let (seen, memory) = self.fb.bar2_area().map_or((false, false), |a| (a.flush_is_seen(), a.flush_is_memory()));
+        let mut known: Vec<u32> = Vec::new();
         let mut unknown = false;
+        let mut fresh = (seen || memory) && !chids.is_empty();
         for &chid in chids {
             match self.bar2_observed(chid) {
-                Some(k) => keys.extend(k),
-                None => unknown = true,
+                Some(e) => {
+                    fresh &= !e.ring_here
+                        && (seen || e.by_message)
+                        && e.compared.is_some_and(|t| now.saturating_duration_since(t) < crate::bar2area::DOORBELL_RECHECK);
+                    known.push(chid);
+                }
+                None => {
+                    // The software executor reads what BAR2 holds: a channel that stays there
+                    // needs no compare of its own.
+                    fresh &= self.ctrl.stays_software(chid)
+                        && self.bar2_compared.is_some_and(|t| now.saturating_duration_since(t) < crate::bar2area::DOORBELL_RECHECK);
+                    unknown = true;
+                }
             }
         }
+        if fresh {
+            if let Some(a) = self.fb.bar2_area_mut() {
+                a.note_doorbell_spared();
+            }
+            return;
+        }
+        let mut keys: Vec<u64> = Vec::new();
         if unknown {
             keys = self.fb.bar2_area().map(|a| a.live_keys()).unwrap_or_default();
         } else {
+            for chid in &known {
+                if let Some(e) = self.bar2_observe.get(chid) {
+                    keys.extend_from_slice(&e.pages);
+                }
+            }
             keys.sort_unstable();
             keys.dedup();
         }
@@ -2532,12 +2576,21 @@ impl BootModel {
         if !keys.is_empty() {
             self.fb.bar2_sync_pages(Some(mem), &keys);
         }
+        if unknown {
+            self.bar2_compared = Some(now);
+        }
+        for chid in &known {
+            if let Some(e) = self.bar2_observe.get_mut(chid) {
+                e.compared = Some(now);
+            }
+        }
     }
 
     /// [`Self::bar2_doorbell_sync`] for a doorbell write of `token` (the channels it rings,
     /// `Dispatcher::doorbell_targets`), or for the token-less doorbell (`None`: the channels
     /// with newly published GPFIFO entries). Nothing without the BAR2 memfd.
     fn bar2_before_ring(&mut self, mem: &GuestMemory, token: Option<u32>) {
+        crate::latework::begin();
         let replicas = self.fb.pool_mut().as_ref().is_some_and(|p| p.has_replicas());
         if self.fb.bar2_area().is_none() && !replicas {
             return;
@@ -2558,23 +2611,53 @@ impl BootModel {
     /// The same hand-over for channels identified by private USERD polling, rather than
     /// by a doorbell token. The caller has already checked which channels are pending.
     fn bar2_before_ring_chids(&mut self, mem: &GuestMemory, chids: &[u32]) {
+        crate::latework::begin();
         let replicas = self
             .fb
             .pool_mut()
             .as_ref()
             .is_some_and(|p| p.has_replicas());
         // A flush owed is settled by the BAR2 sync below with every replica merged.
-        let owed = self.fb.bar2_flush_pending();
+        let owed = self.fb.bar2_flush_told();
         if self.fb.bar2_area().is_some() {
             self.bar2_doorbell_sync(mem, chids);
         }
         if replicas && !owed {
             self.pool_before_ring(chids);
         }
+        let scope = self.ring_scope(chids, replicas);
+        self.fb.set_ring_scope(scope);
+    }
+
+    /// What the publications of private USERDs in the ring of `chids` have to compare
+    /// ([`crate::fb::RingScope`]); `None` when no channel has one, or the device cannot name a
+    /// channel's memory.
+    fn ring_scope(&mut self, chids: &[u32], replicas: bool) -> Option<crate::fb::RingScope> {
+        self.fb.bar2_area()?;
+        let mirror = self.ctrl.mirror.as_ref()?;
+        if !chids.iter().any(|&c| mirror.has_private_userd(c)) {
+            return None;
+        }
+        self.observed_scope(chids, replicas)
+    }
+
+    fn observed_scope(&mut self, chids: &[u32], replicas: bool) -> Option<crate::fb::RingScope> {
+        let mut s = crate::fb::RingScope { chids: chids.to_vec(), bar2: Vec::new(), replicas: Vec::new() };
+        for &chid in chids {
+            s.bar2.extend_from_slice(&self.bar2_observed(chid)?.pages);
+            if replicas {
+                s.replicas.extend(self.pool_observed(chid)?);
+            }
+        }
+        for v in [&mut s.bar2, &mut s.replicas] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        Some(s)
     }
 
     /// The BAR1 pool's replicas before a doorbell of the channels `chids`
-    /// (docs/caraxes/bar1-pool.md §16): on the card both BAR1 mappings of a page reach the
+    /// (llm/design/vfio/bar1-pool.md §16): on the card both BAR1 mappings of a page reach the
     /// same VRAM, so a guest write through a replica's area must reach the home before the
     /// rung channels' engines can see it. The replicas whose home the channels could observe
     /// (the doorbell rule's set, [`Self::pool_observed`]) are merged home; none, no read.
@@ -2593,12 +2676,14 @@ impl BootModel {
                 }
             }
         }
+        crate::dlock::work("doorbell", "find the BAR1 replicas the channel sees".into(), t0.elapsed());
         if gs.is_empty() {
             return;
         }
         let gs: Vec<u64> = gs.into_iter().collect();
+        let t0 = std::time::Instant::now();
         crate::bar1pool::merge_to_home(&mut self.fb, &gs);
-        crate::dlock::work("doorbell", "BAR1 replicas the channel sees".into(), t0.elapsed());
+        crate::dlock::work("doorbell", "read the BAR1 replicas the channel sees".into(), t0.elapsed());
     }
 
     /// The area pages of the BAR1 pool's replicas whose home channel `chid` could observe:
@@ -2640,7 +2725,7 @@ impl BootModel {
     }
 
     /// The live BAR2 memfd pages channel `chid` could observe (the doorbell rule,
-    /// docs/caraxes/bar2-memfd.md §3, rule 4), ascending; `None` when the device cannot name
+    /// llm/design/vfio/bar2-memfd.md §3, rule 4), ascending; `None` when the device cannot name
     /// the channel's memory (no such channel, no VAS root, no cached walk of it): then every
     /// live page counts. Its memory is
     ///
@@ -2662,7 +2747,7 @@ impl BootModel {
     ///
     /// The ranges are cached per channel while the channel, its root, the walk's leaves and
     /// table pages and the set-B ranges stay; the pages while the live set stays as well.
-    fn bar2_observed(&mut self, chid: u32) -> Option<Vec<u64>> {
+    fn bar2_observed(&mut self, chid: u32) -> Option<&ObserveEntry> {
         let reg = &self.ctrl.channels;
         let ch = reg.channel(chid)?;
         let Some(Target::Fb(root)) = reg.vas_key_of(ch).and_then(|k| reg.vas_root(k)) else {
@@ -2680,12 +2765,12 @@ impl BootModel {
             excl.map_or(0, |(g, _)| g),
         ];
         let live_gen = self.fb.bar2_area()?.live_generation();
-        if let Some(e) = self
+        if self
             .bar2_observe
             .get(&chid)
-            .filter(|e| e.stamp == stamp && e.live_gen == live_gen)
+            .is_some_and(|e| e.stamp == stamp && e.live_gen == live_gen)
         {
-            return Some(e.pages.clone());
+            return self.bar2_observe.get(&chid);
         }
         let live = self.fb.bar2_area()?.live_keys();
         let exclude = excl.map_or(Vec::new(), |(_, r)| r.to_vec());
@@ -2697,16 +2782,41 @@ impl BootModel {
             .fb
             .with_walk(Target::Fb(root), |c| live.iter().filter(|&&k| c.watches(k)).count())
             .unwrap_or(0);
+        let ring_here = self.ring_behind_bar2(chid, root, &live);
+        let own = crate::ptcache::keys_in(&self.ctrl.channels.channel(chid)?.structures, &pages);
+        let mapped = self.fb.with_walk(Target::Fb(root), |c| c.observed_keys(&exclude, &pages)).flatten();
+        let by_message = own.len() == pages.len() && mapped.is_some_and(|m| m.is_empty());
         self.fb.bar2_area_mut()?.note_observe_set(pages.len(), tables);
         self.bar2_observe.insert(
             chid,
             ObserveEntry {
                 stamp,
                 live_gen,
-                pages: pages.clone(),
+                pages,
+                ring_here,
+                by_message,
+                compared: None,
             },
         );
-        Some(pages)
+        self.bar2_observe.get(&chid)
+    }
+
+    /// Whether channel `chid`'s GPFIFO (a VA of the tree at `root`) or its USERD is among the
+    /// live BAR2 pages `live`; true as well when the device cannot tell where one of them is.
+    fn ring_behind_bar2(&self, chid: u32, root: u64, live: &[u64]) -> bool {
+        let Some(ch) = self.ctrl.channels.channel(chid) else {
+            return true;
+        };
+        let Some(userd) = ch.userd else {
+            return true;
+        };
+        let (lo, hi) = (ch.gpfifo_va, ch.gpfifo_va.saturating_add(ch.gpfifo_entries as u64 * 8));
+        let ring = self.fb.with_walk(Target::Fb(root), |c| {
+            let mapped = c.unit_leaves(lo & !((2 << 20) - 1)).iter().any(|&(va, _, size, _)| va <= lo && lo < va + size);
+            mapped.then(|| c.observed_keys(&[(0, lo), (hi, u64::MAX)], live)).flatten()
+        });
+        ring.flatten().is_none_or(|k| !k.is_empty())
+            || !crate::ptcache::keys_in(&[(userd, USERD_SIZE as u64)], live).is_empty()
     }
 
     /// The keys among `keys` (ascending page keys, FB page numbers and guest-RAM pages with
@@ -2739,45 +2849,61 @@ impl BootModel {
     pub fn doorbell_from_page(&mut self, mem: &GuestMemory, hint: Option<u32>) -> (usize, Vec<String>) {
         if let Some(v) = hint {
             self.bar2_before_ring(mem, Some(v));
+            crate::flight::note("ring ready", v.into(), 0);
             let mut gm = crate::channel::GpuMem {
                 fb: &mut self.fb,
                 sys: mem,
             };
             let mut notes = self.ctrl.doorbell(&mut gm, v);
+            self.fb.set_ring_scope(None);
+            notes.extend(self.uvm_answers(mem));
             notes.extend(self.scan_channel_errors(mem, false));
             return (1, notes);
         }
-        {
-            let gm = crate::channel::GpuMem {
-                fb: &mut self.fb,
-                sys: mem,
-            };
-            let any = self
-                .ctrl
-                .channels
-                .channels()
-                .map(|c| c.chid)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .any(|c| self.ctrl.channels.pending(&gm, c));
-            if !any {
-                return (0, Vec::new());
-            }
+        let pending = self.pending_channels(mem);
+        if pending.is_empty() {
+            return (0, Vec::new());
         }
-        let notes = self.doorbell_pending(mem);
-        let rung = notes.first().map_or(0, |n| crate::um_page::pending_count(n));
-        (rung, notes)
+        (pending.len(), self.ring_pending(mem, &pending))
+    }
+
+    fn pending_channels(&mut self, mem: &GuestMemory) -> Vec<u32> {
+        self.ctrl.pending_channels(&crate::channel::GpuMem {
+            fb: &mut self.fb,
+            sys: mem,
+        })
+    }
+
+    /// The channels rung within `age` that have a doorbell unrung.
+    pub fn pending_within(&mut self, mem: &GuestMemory, age: std::time::Duration) -> Vec<u32> {
+        let gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+        self.ctrl.channels.pending_within(&gm, age, &[])
+    }
+
+    /// Whether the device ran a channel itself within `age`.
+    pub fn ran_within(&self, age: std::time::Duration) -> bool {
+        self.ctrl.channels.ran_within(age)
     }
 
     /// A token-less doorbell from the ioeventfd path (device.rs): ring every channel with
     /// newly published GPFIFO entries (`Dispatcher::doorbell_pending`).
     pub fn doorbell_pending(&mut self, mem: &GuestMemory) -> Vec<String> {
-        self.bar2_before_ring(mem, None);
+        crate::latework::begin();
+        let pending = self.pending_channels(mem);
+        self.ring_pending(mem, &pending)
+    }
+
+    /// Ring the channels `pending`. Finding them reads each channel's GPPut in VRAM, a bus
+    /// round trip, so the callers do it once.
+    pub(crate) fn ring_pending(&mut self, mem: &GuestMemory, pending: &[u32]) -> Vec<String> {
+        self.bar2_before_ring_chids(mem, pending);
         let mut gm = crate::channel::GpuMem {
             fb: &mut self.fb,
             sys: mem,
         };
-        let mut notes = self.ctrl.doorbell_pending(&mut gm);
+        let mut notes = self.ctrl.ring_pending(&mut gm, pending);
+        self.fb.set_ring_scope(None);
+        notes.extend(self.uvm_answers(mem));
         notes.extend(self.scan_channel_errors(mem, false));
         notes
     }
@@ -2951,8 +3077,8 @@ impl BootModel {
                     "checksum"
                 };
                 let t_rpc = crate::profile::on().then(std::time::Instant::now);
-                // The device lock's work table and the hold's tags (dlock.rs).
-                let work = crate::dlock::stats_enabled().then(|| {
+                // The device lock's work for the flight recorder (dlock.rs).
+                let work = crate::flight::on().then(|| {
                     (
                         std::time::Instant::now(),
                         rpc::work_key(h.function, &msg.payload),
@@ -2984,6 +3110,11 @@ impl BootModel {
                     }
                     continue;
                 }
+                if rpc::may_start_an_engine(h.function, &msg.payload) {
+                    let t = std::time::Instant::now();
+                    crate::bar1pool::sync_untracked(&mut self.fb);
+                    crate::dlock::work("rpc", "BAR1 replica merges".into(), t.elapsed());
+                }
                 let reply: Option<(u32, Vec<u8>)> = match h.function {
                     rpc::FN_GSP_SET_SYSTEM_INFO => {
                         // BAR addresses for BUS_GET_PCI_BAR_INFO come from here.
@@ -3002,7 +3133,7 @@ impl BootModel {
                         None
                     }
                     // 615 on: one GMCAPI request in place of the four init RPCs
-                    // (docs/caraxes/gsp-transport-615.md §4-5); its id lies above the RPC
+                    // (llm/design/vfio/gsp-transport-615.md §4-5); its id lies above the RPC
                     // function numbers, so a 610 guest never reaches these arms.
                     crate::gmcapi::CMD_GSP_INIT if msg.gmcapi.is_some() => {
                         Some(self.gsp_init(&msg, &mut notes))
@@ -3017,6 +3148,7 @@ impl BootModel {
                         self.suspended = Some(flags);
                         let m0 = self.fw.read32(GSP_MAILBOX0).unwrap_or(0);
                         self.fw.write32(GSP_MAILBOX0, m0 | GSP_PROCESSOR_SUSPENDED, mem);
+                        self.fw.gsp_suspended();
                         notes.push(format!(
                             "gmcapi GSP_SUSPEND flags {}: no response (fire and forget); MAILBOX0 {m0:#x} -> {:#x} (processor suspended)",
                             crate::gspboot::describe_suspend(flags),
@@ -3054,7 +3186,7 @@ impl BootModel {
                         Some((rpc::NV_OK, crate::ver::static_info_for_guest(info)))
                     }
                     rpc::FN_GSP_RM_CONTROL => {
-                        // rpc_gsp_rm_control_v03_00 (docs/caraxes/gsp-abi-610.md) in the
+                        // rpc_gsp_rm_control_v03_00 (llm/design/vfio/gsp-abi-610.md) in the
                         // guest's frame: the params at 40, or at 24 for 570.144
                         // (crate::ver::RmControlFrame).
                         let p = &msg.payload;
@@ -3114,11 +3246,11 @@ impl BootModel {
                                     Err(crate::ctrl::ControlFlow::Deferred(request)) => {
                                         self.pending_host = Some(PendingHostControl {
                                             request, header: h, prefix: p[..at].to_vec(), frame,
-                                            client: w(v::RM_CONTROL_H_CLIENT), object: h_object, size,
+                                            size,
                                             records: None, rpc_started: t_rpc, control_started: t_ctl,
                                         });
                                         if let Some((start, key)) = work {
-                                            crate::dlock::work("rpc prepare", key, start.elapsed());
+                                            crate::dlock::work("rpc prepare", key.into(), start.elapsed());
                                         }
                                         break;
                                     }
@@ -3133,16 +3265,17 @@ impl BootModel {
                             self.host_fault = Some(error);
                             break;
                         }
-                        if cmd == crate::recorded::FIFO_WINDOWS_1111 {
-                            let line = self.kmd_runlist_note(mem, w(v::RM_CONTROL_H_CLIENT), params);
-                            notes.push(line);
-                        }
                         // A recorded ZCULL BIND is on the host context (or taken back from
                         // it) before the reply, as on the card (zcull.rs).
                         if cmd == v::CMD_GR_CTXSW_ZCULL_BIND {
                             let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
                             notes.extend(self.ctrl.zcull_apply(&mut gm));
                         }
+                        if !self.ctrl.dstate.rc.resumed.is_empty() {
+                            let mut gm = crate::channel::GpuMem { fb: &mut self.fb, sys: mem };
+                            notes.extend(self.ctrl.start_resumed(&mut gm));
+                        }
+                        self.restart_faults();
                         if self.rusd.enabled() && a.status == rpc::NV_OK {
                             if cmd == v::CMD_INTERNAL_INIT_USER_SHARED_DATA {
                                 let abi = crate::ver::guest();
@@ -3196,17 +3329,11 @@ impl BootModel {
                         if a.label == "unanswered" && self.unanswered.len() < MAX_UNANSWERED {
                             self.unanswered.push(a.note.clone());
                         }
-                        if cmd & v::CMD_GSS_LEGACY_BIT != 0 && frame.rmctrl_flags.is_some() {
-                            let flags = crate::nvml::legacy_reply_flags(cmd, a.status);
-                            if flags != 0 {
-                                notes.push(format!("ctrl {cmd:#x}: reply rmctrlFlags {flags:#x} (the guest caches it)"));
-                            }
-                        }
                         let reply = Self::control_reply(p[..at.min(p.len())].to_vec(), frame, cmd, size, a);
                         Some((rpc::NV_OK, reply))
                     }
                     rpc::FN_GSP_RM_ALLOC => {
-                        // rpc_gsp_rm_alloc_v03_00 (docs/caraxes/gsp-abi-610.md). The alloc
+                        // rpc_gsp_rm_alloc_v03_00 (llm/design/vfio/gsp-abi-610.md). The alloc
                         // status goes into rpc_result as well (gsp-rpc-protocol.md §5).
                         let p = &msg.payload;
                         let w = |o: usize| dword(p, o);
@@ -3279,12 +3406,6 @@ impl BootModel {
                             None => self.ctrl.alloc(h_client, h_object, h_parent, h_class, params),
                         },
                         };
-                        // The KMD's runlist queues (class 0xB297): engine type and two words,
-                        // for the diagnostic of control 0x20801111 only; at most 64 kept.
-                        if h_class == 0xB297 && a.status == rpc::NV_OK && params.len() >= 12 && self.kmd_queues.len() < 64 {
-                            let word = |o: usize| u32::from_le_bytes(params[o..o + 4].try_into().unwrap());
-                            self.kmd_queues.insert((h_client, h_object), [word(0), word(4), word(8)]);
-                        }
                         if let Some(t) = t_alloc {
                             crate::profile::record(
                                 crate::profile::Key::Alloc(h_class),
@@ -3370,10 +3491,8 @@ impl BootModel {
                             notes.extend(self.ctrl.settle_builds_for_free(&mut gm, h_client, h_object));
                         }
                         let a = self.ctrl.free(h_client, h_object);
-                        self.kmd_queues
-                            .retain(|(c, h), _| !(*c == h_client && (h_object == h_client || *h == h_object)));
                         // Shadow VA spaces the free handed to the teardown: drop their
-                        // cached walks (docs/caraxes/host-resources.md).
+                        // cached walks (llm/design/vfio/host-resources.md).
                         if let Some(m) = self.ctrl.mirror.as_mut() {
                             for r in m.take_reaped_roots() {
                                 self.fb.unwatch_tables(crate::fb::Target::Fb(r));
@@ -3512,6 +3631,7 @@ impl BootModel {
                         let p = &msg.payload;
                         let m0 = self.fw.read32(GSP_MAILBOX0).unwrap_or(0);
                         self.fw.write32(GSP_MAILBOX0, m0 | GSP_PROCESSOR_SUSPENDED, mem);
+                        self.fw.gsp_suspended();
                         notes.push(format!(
                             "unloading guest driver: bInPMTransition {} bGc6Entering {} newLevel {}; MAILBOX0 {m0:#x} -> {:#x} (processor suspended) [guest]",
                             p.first().copied().unwrap_or(0),
@@ -3519,7 +3639,9 @@ impl BootModel {
                             u32::from_le_bytes(p.get(4..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 4])),
                             m0 | GSP_PROCESSOR_SUSPENDED
                         ));
-                        Some((rpc::NV_OK, msg.payload.clone()))
+                        // These are input fields. rpcUnloadingGuestDriver_v1F_07 (rpc.c)
+                        // returns only status, as does nova-core's UnloadingGuestDriverReply.
+                        Some((rpc::NV_OK, Vec::new()))
                     }
                     rpc::FN_INIT_GSP_TRACE_CRASH_BUFFER => {
                         let p = &msg.payload;
@@ -3638,11 +3760,7 @@ impl BootModel {
                     }
                 }
                 if let Some((t_work, work_key)) = work {
-                    let spent = t_work.elapsed();
-                    if spent >= std::time::Duration::from_millis(1) {
-                        crate::dlock::tag(|| format!("rpc {work_key} {} ms", spent.as_millis()));
-                    }
-                    crate::dlock::work("rpc", work_key, spent);
+                    crate::dlock::work("rpc", work_key.into(), t_work.elapsed());
                 }
                 if let Some(t) = t_rpc {
                     crate::profile::record(
@@ -3671,7 +3789,28 @@ impl BootModel {
         if !held {
             self.async_status_pending = false;
         }
+        notes.extend(self.wake_preempted(mem));
         notes
+    }
+
+    /// The guest switched a TSG off in this pass and it is off the engine (rc.rs
+    /// `switch_group`): the guest's listener on RUNLIST_PREEMPT_COMPLETE hears it, with the
+    /// event the request named. The Windows kernel driver waits 2 s for that and then resets
+    /// the channel.
+    fn wake_preempted(&mut self, mem: &GuestMemory) -> Vec<String> {
+        let events = std::mem::take(&mut self.ctrl.dstate.rc.preempted);
+        let items: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                self.ctrl
+                    .listeners
+                    .wake(nvrm_sys::NV2080_NOTIFIERS_RUNLIST_PREEMPT_COMPLETE, &event.to_le_bytes())
+            })
+            .collect();
+        if items.is_empty() {
+            return Vec::new();
+        }
+        self.post_unsolicited(mem, &items)
     }
 
     fn link_queues(
@@ -3746,12 +3885,12 @@ const GSP_PROCESSOR_SUSPENDED: u32 = 0x8000_0000;
 const NV_ERR_BUFFER_TOO_SMALL: u32 = 0x02;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1F;
 
-/// The 615 transport (docs/caraxes/gsp-transport-615.md): message queue v2 with the
+/// The 615 transport (llm/design/vfio/gsp-transport-615.md): message queue v2 with the
 /// pointers in the NV_PGSP_QUEUE_* and MSGQ_* registers, linked when GSP-RM starts, and
 /// the GMCAPI init.
 impl BootModel {
     /// Serve `transport` whatever the guest shows (a pin for tests; the device pins
-    /// through `--guest-abi`/`CARAXES_GUEST_ABI`, [`crate::ver::pinned`]).
+    /// through `--guest-abi`/`LVFIO_GUEST_ABI`, [`crate::ver::pinned`]).
     pub fn with_transport(mut self, transport: GspTransport) -> Self {
         self.transport = transport;
         self.auto_guest = false;
@@ -3769,7 +3908,7 @@ impl BootModel {
     }
 
     /// Read the guest's ABI from what it prepared for its GSP boot (decision D14: the guest
-    /// chooses; docs/research/one-abi-binary-2026-09-28.md), before the queues link: RMARGS
+    /// chooses; llm/research/one-abi-binary-2026-09-28.md), before the queues link: RMARGS
     /// (`GSP_ARGUMENTS_CACHED`) opening with the magic "GSP " is a 615 or later guest (message
     /// queue v2 and the GMCAPI init), provisionally 615 until it names its driver in
     /// `GMCAPI_CMD_GSP_INIT` ([`BootModel::guest_from_driver`]); without it the queues are
@@ -3842,7 +3981,7 @@ impl BootModel {
         if !self.auto_guest {
             if (frame == ElementFrame::Pre610) != g.older().is_some() {
                 notes.push(format!(
-                    "guest ABI: ERROR the guest frames its elements as {frame:?}, but the device is pinned to {g} (unset CARAXES_GUEST_ABI and --guest-abi to let the guest choose)"
+                    "guest ABI: ERROR the guest frames its elements as {frame:?}, but the device is pinned to {g} (unset LVFIO_GUEST_ABI and --guest-abi to let the guest choose)"
                 ));
             }
             return;
@@ -3881,7 +4020,7 @@ impl BootModel {
     }
 
     /// Take the head writes through the ioeventfd from here as well
-    /// (`CARAXES_RPC_IOEVENTFD=1`): `fd` is a duplicate of the reactor's eventfd; it is
+    /// (`LVFIO_RPC_IOEVENTFD=1`): `fd` is a duplicate of the reactor's eventfd; it is
     /// made non-blocking (the flag is the shared file description's, which the polling
     /// reactor sets as well).
     pub fn with_rpc_eventfd(mut self, fd: std::fs::File) -> std::io::Result<Self> {
@@ -3895,6 +4034,53 @@ impl BootModel {
         }
         self.rpc_eventfd = Some(fd);
         Ok(self)
+    }
+
+    /// The guest reads the GSP falcon's registers from `page` (gsppage.rs).
+    pub fn set_gsp_page(&mut self, page: Arc<crate::gsppage::GspPage>) {
+        self.gsp_page = Some(page);
+    }
+
+    /// The BAR0 page of the queues' registers, if the guest may read it from memory: not with the
+    /// GSP's heartbeat in it, which counts without a store.
+    pub fn gsp_page_base(&self) -> Result<u64, String> {
+        let page = |r: u64| r & !(crate::intr_page::PAGE - 1);
+        let base = page(self.fw.queue_registers().ok_or("no queue registers")?.cmd_head);
+        if self.fw.heartbeats().is_some_and(|h| h.iter().any(|&r| page(r) == base)) {
+            return Err("this chip's GSP counts its heartbeat in the page, a store shows none".into());
+        }
+        Ok(base)
+    }
+
+    /// Whether the firmware model answers `off`: a store there can move the GSP's falcon.
+    pub fn firmware_register(&self, off: u64) -> bool {
+        self.fw.handles(off & !3)
+    }
+
+    /// What a trapped read of the GSP falcon's register `off` answers.
+    pub fn gsp_register(&mut self, off: u64) -> Option<u32> {
+        let v = self.read32(off)?;
+        let routed = self.ctrl.display.enabled;
+        Some(match off {
+            GSP_IRQSTAT if self.gsp_swgen0 => v | GSP_SWGEN0,
+            GSP_IRQMASK | GSP_IRQDEST if routed => v | GSP_SWGEN0,
+            _ => v,
+        })
+    }
+
+    /// Write the registers of the GSP page that change without a store of the guest: the
+    /// queues' pointers, the interrupt of a message sent unasked, and the mailbox in which the
+    /// answer to a driver's unload stops the processor.
+    pub fn publish_gsp(&mut self) {
+        let Some(page) = self.gsp_page.clone() else {
+            return;
+        };
+        let queues = self.fw.queue_registers().map(|r| [r.cmd_tail, r.msg_head]);
+        for off in [GSP_IRQSTAT, GSP_IRQMASK, GSP_IRQDEST, GSP_MAILBOX0].into_iter().chain(queues.into_iter().flatten()) {
+            if let Some(v) = self.gsp_register(off).filter(|_| page.covers(off)) {
+                page.set(off, v);
+            }
+        }
     }
 
     /// The head writes counted by the eventfd since it was last read (0 without one).
@@ -4058,7 +4244,7 @@ impl BootModel {
             if let Ok(rmargs) = Self::find_rmargs(mem, pa, &mut probe) {
                 if crate::msgq::v2::rmargs_is_v2(mem, rmargs) == Some(true) {
                     notes.push(format!(
-                        "guest ABI: ERROR the guest's RMARGS at {rmargs:#x} carry the 615 magic \"GSP \"; this device is pinned to guest ABI {} with the 610 transport (unset CARAXES_GUEST_ABI and --guest-abi, or pin 615)",
+                        "guest ABI: ERROR the guest's RMARGS at {rmargs:#x} carry the 615 magic \"GSP \"; this device is pinned to guest ABI {} with the 610 transport (unset LVFIO_GUEST_ABI and --guest-abi, or pin 615)",
                         crate::ver::guest()
                     ));
                     return notes;
@@ -4201,7 +4387,7 @@ impl BootModel {
             self.cpu_cmd_head = 0;
             notes.push(format!("rpc ioeventfd: {early} head write(s) before the link (msgqTxCreate's 0)"));
         }
-        let q = {
+        let mut q = {
             let qm = QueueMemory::new(mem, &pages);
             QueueStateV2::link(&qm, &args, self.cpu_cmd_head)?
         };
@@ -4213,15 +4399,21 @@ impl BootModel {
             args.shared_mem_pa,
             u64::from(args.page_table_entry_count) * 8,
         ));
+        q.page = self.gsp_page.as_ref().zip(self.fw.queue_registers()).map(|(page, r)| crate::msgq::v2::QueuePage {
+            page: page.clone(),
+            cmd_tail: r.cmd_tail,
+            msg_head: r.msg_head,
+        });
         self.pages = pages;
         self.queues = Some(crate::msgq::QueueState::from_v2(q));
+        self.publish_gsp();
         self.pending = None;
         Ok(notes)
     }
 
     /// The guest registry keys the device needs (gspboot.rs `missing_guest_keys`): each
     /// warning goes to the trace and to the device log, where a boot check reads it.
-    fn guest_key_warnings(&self, entries: &[(String, crate::gmcapi::RegValue)], notes: &mut Vec<String>) {
+    fn guest_key_warnings(&mut self, entries: &[(String, crate::gmcapi::RegValue)], notes: &mut Vec<String>) {
         // The keys are OpenRM's module options; nova-core (a 570 guest) sends its own three
         // (Linux 7.2.7 gsp/commands.rs `SetRegistry`) and runs no CeUtils or watchdog.
         if crate::ver::older_guest() == Some(570) {
@@ -4229,7 +4421,8 @@ impl BootModel {
         }
         // With compression per VM slice a Linux guest needs scrub on free, the reverse of
         // the quickstart key (compression.rs `guest_key_warnings`).
-        let slice = crate::compression::GuestView::of(&self.layout, self.chip.data()).is_some();
+        let slice = crate::compression::GuestView::of(&self.card_layout, self.chip.data()).is_some();
+        self.fit_compression(slice && !crate::compression::scrub_off(entries));
         let compression = if slice {
             crate::compression::guest_key_warnings(entries)
         } else {
@@ -4242,6 +4435,15 @@ impl BootModel {
         {
             crate::guest_log!("{w}");
             notes.push(w);
+        }
+    }
+
+    /// Tell this guest about compression or not. The registry comes before every answer the
+    /// guest decides compression by, and the host's side is the same either way.
+    fn fit_compression(&mut self, on: bool) {
+        if self.layout.compressible != on {
+            self.layout.compressible = on;
+            self.ctrl.set_layout(self.layout);
         }
     }
 
@@ -4369,7 +4571,7 @@ pub(crate) mod tests {
         ];
         let scrubbing = vec![key("RmDisableGlobalCeUtils", 1), key("RmRcWatchdog", 0)];
         let warn = |layout: crate::fb::FbLayout, e: &[(String, RegValue)]| {
-            let b = BootModel::new(f.chip, layout, f.identity(4 << 30));
+            let mut b = BootModel::new(f.chip, layout, f.identity(4 << 30));
             let mut notes = Vec::new();
             b.guest_key_warnings(e, &mut notes);
             notes
@@ -4381,6 +4583,17 @@ pub(crate) mod tests {
         let w = warn(on, &quickstart);
         assert!(w.len() == 1 && w[0].contains("kern_mem_sys.c:480-495"), "{w:?}");
         assert!(warn(on, &scrubbing).is_empty());
+        // The guest with the key is told no compression; without it, or after a reset, it is.
+        let mut b = BootModel::new(f.chip, on, f.identity(4 << 30));
+        let told = |b: &BootModel| (b.ctrl.compression().is_some(), b.layout.compressible, b.ctrl.dstate.zbc_slice.is_some());
+        assert_eq!(told(&b), (true, true, true));
+        b.guest_key_warnings(&quickstart, &mut Vec::new());
+        assert_eq!(told(&b), (false, false, false));
+        b.guest_key_warnings(&scrubbing, &mut Vec::new());
+        assert_eq!(told(&b), (true, true, true));
+        b.guest_key_warnings(&quickstart, &mut Vec::new());
+        b.reset();
+        assert_eq!(told(&b), (true, true, true));
     }
 
     /// NV_PTIMER_TIME_0/1 run on the device clock, the usermode TIME_0/1's base, and a
@@ -4503,7 +4716,7 @@ pub(crate) mod tests {
         assert_eq!(b.doorbells(), 0);
     }
 
-    /// nova-core's GSP exchange (Linux 7.2.7, firmware 570.144; docs/caraxes/nova-guest.md):
+    /// nova-core's GSP exchange (Linux 7.2.7, firmware 570.144; llm/design/vfio/nova-guest.md):
     /// pre-610 elements (RPC header at 0x30, checksum 0x20, seqNum 0x24, elemCount 0x28),
     /// SET_SYSTEM_INFO and SET_REGISTRY without reply, then the events
     /// GSP_RUN_CPU_SEQUENCER (empty) and GSP_INIT_DONE in that order, GET_GSP_STATIC_INFO
@@ -4511,7 +4724,7 @@ pub(crate) mod tests {
     /// with the processor-suspended bit, and a re-probe (new Booter Load, fresh queues)
     /// that links again. Once with the guest ABI read from the guest (no pin: RMARGS
     /// without the 615 magic, then the first element's pre-610 frame), once pinned by
-    /// `CARAXES_GUEST_ABI=570`; one binary for both.
+    /// `LVFIO_GUEST_ABI=570`; one binary for both.
     #[test]
     fn nova_570_boot_through_the_queue() {
         use crate::ver::{GuestAbi, TestGuest};
@@ -4527,7 +4740,7 @@ pub(crate) mod tests {
         assert!(!notes.iter().any(|n| n.contains("ERROR") || n.contains("WARNING guest registry")), "{notes:?}");
     }
 
-    /// nvdriver's exchange (firmware 580.178.04; docs/vfio/nvdriver.md) is nova-core's
+    /// nvdriver's exchange (firmware 580.178.04; llm/design/vfio/nvdriver.md) is nova-core's
     /// with 580's sizes: the 936-byte `GspSystemInfo` chooses the guest ABI, the static info
     /// has 0x700 bytes and the control parameters sit at 40.
     #[test]
@@ -4642,7 +4855,7 @@ pub(crate) mod tests {
         assert_eq!(status(0).0, crate::ver::v570::EV_GSP_RUN_CPU_SEQUENCER);
         assert_eq!(status(0).1, 32 + 40);
         assert_eq!(status(1).0, rpc::EV_GSP_INIT_DONE);
-        assert_eq!(status(1).1, 32 + 4);
+        assert_eq!(status(1).1, 32);
         assert!(notes.iter().any(|n| n.contains("GSP_SET_SYSTEM_INFO") && n.contains("checksum ok")), "{notes:?}");
         send(&mut cmd, rpc::FN_GET_GSP_STATIC_INFO, &vec![0u8; guest.static_info]);
         b.write32(queue_head, 0, &mem).unwrap();
@@ -4676,6 +4889,7 @@ pub(crate) mod tests {
         send(&mut cmd, crate::gsprpc::FN_UNLOADING_GUEST_DRIVER, &[0u8; 8]);
         b.write32(queue_head, 0, &mem).unwrap();
         assert_eq!(status(4).0, crate::gsprpc::FN_UNLOADING_GUEST_DRIVER);
+        assert_eq!(status(4).1, 32);
         assert_ne!(b.read32(gsp + falcon::MAILBOX0).unwrap() & GSP_PROCESSOR_SUSPENDED, 0);
         // Booter Unload, then the re-probe: fresh queues from the CPU, a new Booter Load.
         b.write32(sec2 + falcon::MAILBOX0, 0xff, &mem);
@@ -4692,6 +4906,44 @@ pub(crate) mod tests {
         assert_eq!(status(1).0, rpc::EV_GSP_INIT_DONE);
         let _ = std::fs::remove_file(path);
         first
+    }
+
+    /// The page directories of BAR1 and BAR2 are empty once a new GSP has started, whatever the
+    /// previous driver mapped there.
+    #[test]
+    fn a_new_gsp_finds_empty_bar_roots() {
+        let f = crate::fixture::rtx2070();
+        let mut b = BootModel::new(f.chip, crate::fb::FbLayout::plain(1 << 30), f.identity(1 << 30));
+        b.clear_bar_roots(); // no boot yet, no roots
+        b.wpr = Some(WprLayout { non_wpr_heap_offset: 0x3000_0000, ..Default::default() });
+        for root in [0x3000_0000u64, 0x3000_1000] {
+            assert!(b.fb.write(root + 0xFF8, &[0x55; 8]));
+        }
+        b.clear_bar_roots();
+        for root in [0x3000_0000u64, 0x3000_1000] {
+            let mut entry = [0xFF; 8];
+            assert!(b.fb.read(root + 0xFF8, &mut entry));
+            assert_eq!(entry, [0; 8]);
+        }
+    }
+
+    #[test]
+    fn gb206_bar1_usermode_mapping_requires_a_matching_channel() {
+        let f = crate::fixture::rtx5060ti();
+        let mut b = BootModel::new(f.chip, crate::fb::FbLayout::plain(4 << 30), f.identity(4 << 30));
+        b.wpr = Some(WprLayout { non_wpr_heap_offset: 0x10_0000, ..Default::default() });
+        let (root, pd3, pd2, pd1, pd0, pt) = (0x10_1000, 0x10_2000, 0x10_3000, 0x10_4000, 0x10_5000, 0x10_6000);
+        for (from, to) in [(root, pd3), (pd3, pd2), (pd2, pd1), (pd1, pd0)] {
+            assert!(b.fb.write_u64(from, to | 2));
+        }
+        // hopper/gh100/dev_mmu.h:81-128: the high half selects the small PT.
+        assert!(b.fb.write_u64(pd0 + 8, pt | 2));
+        assert!(b.fb.write_u64(pt + 8 * 0x80, 0x30000 | 5));
+        let mem = GuestMemory::new();
+        let token = 0x4001_0001u32;
+        assert_eq!(b.fb.bar_access(&mem, root, 0x80090, &mut [0; 4], false), Target::Sys(0x30090));
+        let note = b.bar_access(&mem, 1, 0x80090, &mut token.to_le_bytes(), true);
+        assert!(note.contains("unsupported token/runlist; refused"), "{note}");
     }
 
     /// nouveau's order (Linux 7.2.7 r570 path): GSP_SET_SYSTEM_INFO and SET_REGISTRY are
@@ -4941,15 +5193,15 @@ pub(crate) mod tests {
     }
 
     /// Guest memory holding what the 615.71.09 guest prepared before its GSP boot, as
-    /// captured from guest RAM (caraxes/runs/guest-driver-2026-09-24/615.71.09/unlinked/):
+    /// captured from guest RAM (llm/runs/guest-driver-2026-09-24/):
     /// the WPR meta at 0x769c000, the libos init arguments at 0x769d000, RMARGS
     /// (`GSP_ARGUMENTS_CACHED`) at 0x769e000, and the 129-page shared queue buffer at
     /// 0x88a00000 with the page table and the v2 command-queue header.
     pub(crate) fn guest_615(tag: &str) -> (GuestMemory, std::path::PathBuf) {
         use std::io::Write;
-        const RUN: &str = "../../caraxes/runs/guest-driver-2026-09-24/615.71.09/unlinked";
+        const RUN: &str = "tests/fixtures/guest-615.71.09";
         let read = |f: &str| std::fs::read(format!("{RUN}/{f}")).unwrap();
-        let path = std::env::temp_dir().join(format!("nvgpu-boot615-{tag}-{}", std::process::id()));
+        let path = crate::msgq::tests::own_path(&format!("nvgpu-boot615-{tag}"));
         let mut f = std::fs::File::options()
             .read(true)
             .write(true)
@@ -5011,7 +5263,7 @@ pub(crate) mod tests {
 
         // The guest links its status queue, queues GSP_INIT and rings.
         let slot0 = std::fs::read(
-            "../../caraxes/runs/guest-driver-2026-09-24/615.71.09/linked/gmcapi-gsp-init-slot0.bin",
+            "tests/fixtures/guest-615.71.09/gmcapi-gsp-init-slot0.bin",
         )
         .unwrap();
         assert!(mem.write(0x88a0_0000 + 0x2000, &slot0));
@@ -5051,7 +5303,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The command-queue head writes through the ioeventfd (`CARAXES_RPC_IOEVENTFD=1`):
+    /// The command-queue head writes through the ioeventfd (`LVFIO_RPC_IOEVENTFD=1`):
     /// the count without the values. msgqTxCreate's write before the boot is taken at the
     /// link; each later write is served with the head reconstructed from the ring, as the
     /// trapped write with its value would be; a write that published nothing while linked
@@ -5079,7 +5331,7 @@ pub(crate) mod tests {
         assert!(notes.iter().any(|n| n.starts_with("queues linked (v2)")), "{notes:?}");
         // GSP_INIT published at slot 0: head 1, served as the trapped write.
         let slot0 = std::fs::read(
-            "../../caraxes/runs/guest-driver-2026-09-24/615.71.09/linked/gmcapi-gsp-init-slot0.bin",
+            "tests/fixtures/guest-615.71.09/gmcapi-gsp-init-slot0.bin",
         )
         .unwrap();
         assert!(mem.write(0x88a0_0000 + 0x2000, &slot0));
@@ -5130,8 +5382,10 @@ pub(crate) mod tests {
         assert_eq!(b.cmd_head_from_ring(&mem).0, None);
         let st = b.rpc_eventfd_stats;
         assert_eq!((st.writes, st.elements, st.before_link, st.recreated), (5, 2, 2, 1));
-        // The reset keeps the eventfd and the counters.
+        // The reset keeps the eventfd and the counters, and that scans look for lost doorbells.
+        b.ctrl.channels.scanned = true;
         b.reset();
+        assert!(b.ctrl.channels.scanned);
         guest_write(3);
         assert_eq!(b.take_rpc_writes(), 3);
         assert_eq!(b.rpc_eventfd_stats.writes, 5);
@@ -5172,7 +5426,7 @@ pub(crate) mod tests {
             assert_eq!(b.transport(), GspTransport::MsgqV2, "{notes:?}");
             assert_eq!(crate::ver::guest(), crate::ver::GuestAbi::V615);
             let slot0 = std::fs::read(
-                "../../caraxes/runs/guest-driver-2026-09-24/615.71.09/linked/gmcapi-gsp-init-slot0.bin",
+                "tests/fixtures/guest-615.71.09/gmcapi-gsp-init-slot0.bin",
             )
             .unwrap();
             assert!(mem.write(0x88a0_0000 + 0x2000, &slot0));
@@ -5362,27 +5616,6 @@ pub(crate) mod tests {
         assert!(g.b.unanswered.is_empty(), "{:?}", g.b.unanswered);
     }
 
-    /// The RC self-test (`CARAXES_RC_SELFTEST`): nothing before the 615 import is bound,
-    /// then one SIMULATED record per period, in the journal and as one GOE record.
-    #[test]
-    fn the_rc_selftest_journals_and_writes_one_goe_record() {
-        let mut g = Guest615::boot("rcselftest");
-        g.b.ctrl.dstate.rc.selftest = Some(crate::rc::SelfTest {
-            period: std::time::Duration::from_secs(3600),
-            last: None,
-            sent: 0,
-        });
-        g.b.scan_channel_errors(&g.mem, false);
-        assert!(g.b.ctrl.dstate.rc.journal.is_empty(), "not before the import is bound");
-        goe_import(&mut g);
-        let notes = g.b.scan_channel_errors(&g.mem, false);
-        g.b.scan_channel_errors(&g.mem, false);
-        let j = &g.b.ctrl.dstate.rc.journal;
-        assert_eq!(j.len(), 1, "{notes:?}");
-        assert!(j[0].chid.is_none() && j[0].text.contains("SIMULATED"), "{:?}", j[0]);
-        assert_eq!(g.mem.read_u32(GOE_HEADER + 4), Some(1), "{notes:?}");
-    }
-
     /// The guest physical address of the GOE header [`goe_import`] registers.
     const GOE_HEADER: u64 = 0x88a7_0000;
 
@@ -5459,7 +5692,7 @@ pub(crate) mod tests {
             q.b.set_rpc_diagnostics(diagnostics);
             let (notes, success) = q.rpc(
                 crate::gsprpc::FN_DUMP_PROTOBUF_COMPONENT,
-                &vec![0u8; crate::gsprpc::DUMP_FIXED],
+                &[0u8; crate::gsprpc::DUMP_FIXED],
             );
             assert_eq!(notes.iter().any(|n| n.starts_with("rx seq ")), diagnostics);
             assert_eq!(notes.iter().any(|n| n.starts_with("tx seq ")), diagnostics);
@@ -5747,6 +5980,49 @@ pub(crate) mod tests {
         let r = Guest615::reply(&el, rpc::FN_GSP_RM_CONTROL).unwrap().1;
         let count = u32::from_le_bytes(r[v::RM_CONTROL_PARAMS..][..4].try_into().unwrap());
         assert_eq!((count, goe_records(&g)), (3, 2), "{notes:?}");
+        // The channel's reset by its driver ends it once; a channel that is gone has no end.
+        g.drain();
+        g.b.write32(GSP_IRQSCLR, GSP_SWGEN0, &g.mem);
+        for chid in [6, 6, 7] {
+            g.b.ctrl.dstate.rc.guest_reset(chid, 1);
+        }
+        g.b.scan_channel_errors(&g.mem, false);
+        let ends: Vec<_> = g
+            .drain()
+            .into_iter()
+            .filter_map(|e| Guest615::reply(&[e], crate::events::EV_RC_TRIGGERED))
+            .map(|(_, rc)| [4, 16].map(|o| u32::from_le_bytes(rc[o..o + 4].try_into().unwrap())))
+            .collect();
+        assert_eq!(ends, [[6, crate::gspmem::XID_RESET_CHANNEL]]);
+    }
+
+    /// A driver's unload stops the GSP's processor in answer to a message. The driver then polls
+    /// MAILBOX0 for it, on the GSP page without a trap (nova-core gives up after 5 s).
+    #[test]
+    fn an_unload_reaches_the_gsp_page() {
+        use crate::gsppage::{GspPage, Touched};
+        let mut g = Guest615::boot("gsp-page-unload");
+        let identity = crate::fixture::rtx2070().chip.data().identity;
+        let intr = crate::intr_page::IntrPage::create(
+            16 << 20,
+            0xb8_1000,
+            identity,
+            crate::intr::IntrShared::new(),
+            crate::intr_page::Config::default(),
+        )
+        .unwrap();
+        let page = GspPage::create(&intr, g.b.gsp_page_base().unwrap()).unwrap();
+        g.b.set_gsp_page(page.clone());
+        page.refresh(Touched::All, 0, |reg| g.b.gsp_register(reg).unwrap_or(0));
+        assert_eq!(page.get(GSP_MAILBOX0) & GSP_PROCESSOR_SUSPENDED, 0);
+        g.rpc(crate::gsprpc::FN_UNLOADING_GUEST_DRIVER, &[0u8; 8]);
+        // What Bar0 does after the store that rang.
+        g.b.publish_gsp();
+        assert_ne!(page.get(GSP_MAILBOX0) & GSP_PROCESSOR_SUSPENDED, 0);
+        let base = page.area().0;
+        for reg in (base..base + 0x1000).step_by(4).filter(|r| !(0xC00..0xD00).contains(&(r & 0xFFF))) {
+            assert_eq!(page.get(reg), g.b.gsp_register(reg).unwrap_or(0), "{reg:#x}");
+        }
     }
 
     /// B3, B7 and B5 against the captured 615 guest: the opt-in and the registry of the
@@ -5804,7 +6080,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Fail closed: a device pinned to 610 (`CARAXES_GUEST_ABI=610`) facing the captured
+    /// Fail closed: a device pinned to 610 (`LVFIO_GUEST_ABI=610`) facing the captured
     /// 615 guest does not link anything at Booter-Load, names the mismatch, and keeps the
     /// QUEUE_* registers the falcon's.
     #[test]
@@ -5854,11 +6130,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn memfd_model(defer: bool) -> (BootModel, u64, crate::bar2area::SharedView) {
-        memfd_model_with_store(defer, None)
+        memfd_model_with_store(defer, false, None)
     }
 
     fn memfd_model_with_store(
         defer: bool,
+        memory: bool,
         store: Option<Box<dyn crate::fb::FbStore>>,
     ) -> (BootModel, u64, crate::bar2area::SharedView) {
         use crate::bar2area::{Bar2Area, Config};
@@ -5882,9 +6159,9 @@ pub(crate) mod tests {
         b.fb.write_u64(pt + 8 * 2, pte(x));
         b.fb.write_u64(pt + 8 * 0x1f, pte(base + 0x2_0000));
         let cfg = Config {
-            traps: vec![0x1f000],
+            traps: if memory { Vec::new() } else { vec![0x1f000] },
             defer_flush: defer,
-            flush_page_memory: false,
+            flush_page_memory: memory,
         };
         let area = Bar2Area::create(0x20000, &cfg).unwrap();
         let guest = area.mem.map_again().unwrap();
@@ -5983,7 +6260,7 @@ pub(crate) mod tests {
         u64::from_le_bytes(w)
     }
 
-    /// The flush read of BAR2 0x1f000 (docs/caraxes/display-pacing.md): with the deferral
+    /// The flush read of BAR2 0x1f000 (llm/design/vfio/display-pacing.md): with the deferral
     /// it answers without the sync, the device's reads still see the guest's bytes, and
     /// the next doorbell, MMU invalidate or the flush clock writes them to VRAM first.
     #[test]
@@ -6078,7 +6355,7 @@ pub(crate) mod tests {
         assert!(!b.fb.bar2_flush_pending());
     }
 
-    /// `CARAXES_BAR2_MEMFD_DEFER_FLUSH=0`: every flush read syncs, as before.
+    /// Without the deferral every flush read syncs.
     #[test]
     fn without_the_deferral_every_flush_read_syncs() {
         let (mut b, x, guest) = memfd_model(false);
@@ -6092,7 +6369,7 @@ pub(crate) mod tests {
         assert!(b.fb.bar2_area().unwrap().summary().contains("flush reads sync at once"));
     }
 
-    /// The BAR2 memfd's sync points (bar2area.rs `Point`, docs/caraxes/bar2-memfd.md §1):
+    /// The BAR2 memfd's sync points (bar2area.rs `Point`, llm/design/vfio/bar2-memfd.md §1):
     /// `NV_UFLUSH_FB_FLUSH` with PENDING syncs (without the deferral) or marks the sync owed
     /// (with it), and completes; a write without PENDING does nothing.
     #[test]
@@ -6158,6 +6435,23 @@ pub(crate) mod tests {
         assert_eq!(vram_u64(&b, x), 0x22);
         assert!(!b.fb.bar2_flush_pending());
         assert_eq!(point(&b, Point::GspQueueHead), 1);
+        // Once the guest's flush is seen, a message soon after a full sync needs none, unless a
+        // flush says there is something.
+        for _ in 1..crate::bar2area::FLUSH_READS {
+            b.bar_access(&mem, 3, 0x1f000, &mut d, false);
+        }
+        b.write32(head, 0, &mem).unwrap();
+        guest.store_word(2, 0, 0x23);
+        b.write32(head, 0, &mem).unwrap();
+        assert_eq!((vram_u64(&b, x), point(&b, Point::GspQueueHead)), (0x22, 2));
+        assert_eq!(b.fb.bar2_area().unwrap().stats().messages_spared, 1);
+        b.bar_access(&mem, 3, 0x1f000, &mut d, false);
+        b.write32(head, 0, &mem).unwrap();
+        assert_eq!((vram_u64(&b, x), point(&b, Point::GspQueueHead)), (0x23, 3));
+        guest.store_word(2, 0, 0x24);
+        std::thread::sleep(crate::bar2area::DOORBELL_RECHECK);
+        b.write32(head, 0, &mem).unwrap();
+        assert_eq!((vram_u64(&b, x), point(&b, Point::GspQueueHead)), (0x24, 4));
         guest.store_word(2, 0, 0x33);
         let v = b.bar2_block;
         b.write32(r.bar2_block, v, &mem).unwrap();
@@ -6165,7 +6459,7 @@ pub(crate) mod tests {
         assert_eq!(point(&b, Point::Bar2Bind), 1);
     }
 
-    /// The doorbell rule's world (docs/caraxes/bar2-memfd.md §3, rule 4): `memfd_model`
+    /// The doorbell rule's world (llm/design/vfio/bar2-memfd.md §3, rule 4): `memfd_model`
     /// (BAR2 page 2 -> FB `x`) plus BAR2 page 3 -> `z` and, with `pt_in_bar2`, BAR2 page 4
     /// -> the channel VAS's page table `pt`; a VAS rooted at `root` mapping VA 0x1000_0000
     /// -> `y` (never behind BAR2) and, with `maps_x`, VA 0x1000_1000 -> `x`; channel 5 in
@@ -6175,6 +6469,7 @@ pub(crate) mod tests {
         b: BootModel,
         guest: crate::bar2area::SharedView,
         mem: GuestMemory,
+        root: u64,
         x: u64,
         z: u64,
         pt: u64,
@@ -6182,11 +6477,23 @@ pub(crate) mod tests {
 
     const DB_BASE: u64 = 0x400_0000;
 
+    /// The late-work line of the ring open on this thread, alone (latework.rs).
+    fn late_line() -> String {
+        let mut s = crate::latework::Stats::default();
+        s.end(false, std::time::Duration::ZERO);
+        s.line(&crate::latework::Beside { early: 0, gp_put_held: 0, unnamed: &Default::default() })
+    }
+
     fn doorbell_world(maps_x: bool, pt_in_bar2: bool, userd: u64, inst: u64, walk: bool) -> DoorbellWorld {
+        doorbell_world_of(false, maps_x, pt_in_bar2, userd, inst, walk)
+    }
+
+    /// `memory`: the flush page is memory.
+    fn doorbell_world_of(memory: bool, maps_x: bool, pt_in_bar2: bool, userd: u64, inst: u64, walk: bool) -> DoorbellWorld {
         use nvrm_sys::RmAbi;
         type Abi = nvrm_sys::V610;
         let mem = GuestMemory::new();
-        let (mut b, x, guest) = memfd_model(true);
+        let (mut b, x, guest) = memfd_model_with_store(true, memory, None);
         // Settle the flush the model's set-up left standing, so only the rule acts below.
         b.settle_deferred_flush(&mem, crate::bar2area::Settle::Clock);
         let base = DB_BASE;
@@ -6216,7 +6523,7 @@ pub(crate) mod tests {
         let (bar2, _) = b.layout.bar_roots().unwrap();
         assert!(b.fb.bar2_sync(Some(bar2), Some(&mem)));
         if walk {
-            b.fb.walk_update(Some(&mem), Target::Fb(root), false, 1 << 16);
+            b.fb.walk_update(Some(&mem), Target::Fb(root), 1 << 16);
         }
         let reg = &mut b.ctrl.channels;
         reg.record_alloc(1, 0x10, 0x20, v::FERMI_VASPACE_A, &[]);
@@ -6241,7 +6548,7 @@ pub(crate) mod tests {
         }
         reg.record_alloc(1, 0x10, 0x40, 0xC46F, &p).unwrap();
         assert_eq!(reg.channel(chid).unwrap().structures, vec![(Target::Fb(inst), 0x1000)]);
-        DoorbellWorld { b, guest, mem, x, z, pt }
+        DoorbellWorld { b, guest, mem, root, x, z, pt }
     }
 
     impl DoorbellWorld {
@@ -6252,6 +6559,29 @@ pub(crate) mod tests {
         }
         fn stats(&self) -> crate::bar2area::Bar2Stats {
             self.b.fb.bar2_area().unwrap().stats()
+        }
+        /// The late-work line of one ring's hand-over (latework.rs), as a host channel's.
+        fn hand_over(&mut self) -> String {
+            self.b.bar2_before_ring(&self.mem, Some(5));
+            late_line()
+        }
+        /// The guest reads its flush page (BAR2 0x1f000, trapped).
+        fn flush_read(&mut self) {
+            let mut d = [0u8; 4];
+            self.b.bar_access(&self.mem, 3, 0x1f000, &mut d, false);
+        }
+        /// The device has seen how this guest flushes.
+        fn see_flush(&mut self) {
+            for _ in 0..crate::bar2area::FLUSH_READS {
+                self.b.fb.bar2_area_mut().unwrap().note_trapped_access(0x1f000, 4, false);
+            }
+        }
+        /// Channel 5's last compare is within the bound, however slow the test runs, or past it.
+        fn compared(&mut self, within: bool) {
+            let (now, hour) = (std::time::Instant::now(), std::time::Duration::from_secs(3600));
+            let bound = crate::bar2area::DOORBELL_RECHECK;
+            let e = self.b.bar2_observe.get_mut(&5).unwrap();
+            e.compared = if within { Some(now + hour) } else { now.checked_sub(bound) };
         }
         fn vram(&self, pa: u64) -> u64 {
             vram_u64(&self.b, pa)
@@ -6300,7 +6630,7 @@ pub(crate) mod tests {
         b.fb.write_u64(gpd1, vid(gpd0));
         b.fb.write_u64(gpd0 + 16 * 0x80 + 8, vid(gpt));
         b.fb.write_u64(gpt + 8, pte(x));
-        b.fb.walk_update(Some(&mem), Target::Fb(root), false, 1 << 16);
+        b.fb.walk_update(Some(&mem), Target::Fb(root), 1 << 16);
         let reg = &mut b.ctrl.channels;
         reg.record_alloc(1, 0x10, 0x20, v::FERMI_VASPACE_A, &[]);
         let mut pd = [0u8; 24];
@@ -6324,23 +6654,36 @@ pub(crate) mod tests {
         reg.record_alloc(1, 0x10, 0x40, 0xC46F, &p).unwrap();
         // The guest writes through the replica's area page (its own mapping at 0x2000).
         b.fb.write_raw(pool0 + 0x2000, &0x22u64.to_le_bytes());
-        assert_eq!(b.fb.read_u64(x), Some(0x11), "not merged yet");
+        let home = |b: &BootModel| {
+            let mut w = [0u8; 8];
+            assert!(b.fb.read_home(x, &mut w));
+            u64::from_le_bytes(w)
+        };
+        assert_eq!(home(&b), 0x11, "not merged yet");
         let at = b.regs.usermode_doorbell;
         b.write32(at, 5, &mem).unwrap();
-        assert_eq!(b.fb.read_u64(x), Some(0x22), "the write reached the home before the ring");
+        assert_eq!(home(&b), 0x22, "the write reached the home before the ring");
         let s = b.fb.pool_mut().as_ref().unwrap().stats.clone();
         assert_eq!((s.ring_merges, s.ring_replicas, s.ring_to_home), (1, 1, 1));
         // The next doorbell reads the area again, finds nothing new.
         b.write32(at, 5, &mem).unwrap();
         let s = b.fb.pool_mut().as_ref().unwrap().stats.clone();
         assert_eq!((s.ring_merges, s.ring_replicas, s.ring_to_home), (2, 2, 1));
+        // The ring's late-work record: the replica read, and carried home once written.
+        b.bar2_before_ring(&mem, Some(5));
+        let l = late_line();
+        assert!(l.contains(" compared=1 late=0 ") && l.contains("compared bar2=0/0 bar1=1/1 tables=0/0;"), "{l}");
+        b.fb.write_raw(pool0 + 0x2008, &0x44u64.to_le_bytes());
+        b.bar2_before_ring(&mem, Some(5));
+        let l = late_line();
+        assert!(l.contains(" late=1 ") && l.contains(" bar1=1/1 userd"), "{l}");
         // The channel's VAS no longer maps x: its doorbells merge nothing.
         b.fb.write_u64(gpt + 8, 0);
-        b.fb.walk_update(Some(&mem), Target::Fb(root), false, 1 << 16);
+        b.fb.walk_update(Some(&mem), Target::Fb(root), 1 << 16);
         b.fb.write_raw(pool0 + 0x2000, &0x33u64.to_le_bytes());
         b.write32(at, 5, &mem).unwrap();
-        assert_eq!(b.fb.read_u64(x), Some(0x22));
-        assert_eq!(b.fb.pool_mut().as_ref().unwrap().stats.ring_replicas, 2);
+        assert_eq!(home(&b), 0x22);
+        assert_eq!(b.fb.pool_mut().as_ref().unwrap().stats.ring_replicas, 4);
     }
 
     /// A doorbell with no flush owed syncs only what its channel could observe: the page its
@@ -6361,6 +6704,159 @@ pub(crate) mod tests {
         );
         assert!(!w.b.fb.bar2_flush_pending());
         assert!(w.b.fb.bar2_area().unwrap().summary().contains("1 partial sync(s) (1 page compare(s)"));
+    }
+
+    /// The guest's flush read as NVIDIA's driver does it (`pReadToFlush`), a few times: from then
+    /// on the device sees every flush, so a doorbell within [`DOORBELL_RECHECK`] of the last
+    /// compare of its channel's pages compares nothing. A write the guest flushed is a flush
+    /// owed, settled at the next doorbell in full; one it did not flush is found by the first
+    /// compare after the bound.
+    ///
+    /// [`DOORBELL_RECHECK`]: crate::bar2area::DOORBELL_RECHECK
+    #[test]
+    fn a_guest_whose_flush_is_seen_is_compared_once_per_bound() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(true, false, y_userd, inst, true);
+        let x = w.x;
+        for n in 0..crate::bar2area::FLUSH_READS {
+            assert!(!w.b.fb.bar2_area().unwrap().flush_is_seen(), "after {n} read(s)");
+            w.flush_read();
+        }
+        assert!(w.b.fb.bar2_area().unwrap().flush_is_seen());
+        // The owed flush is settled by the first doorbell, the second compares x.
+        w.ring();
+        w.ring();
+        let s = w.stats();
+        assert_eq!((s.settled_doorbell, s.doorbell_syncs, s.doorbells_spared), (1, 1, 0));
+        // Within the bound: no compare, unless a flush says there is something.
+        w.compared(true);
+        w.guest.store_word(2, 0, 0xD1);
+        w.ring();
+        let s = w.stats();
+        assert_eq!((s.doorbell_syncs, s.doorbells_spared, w.vram(x)), (1, 1, 0));
+        w.flush_read();
+        w.ring();
+        assert_eq!((w.stats().settled_doorbell, w.vram(x)), (2, 0xD1), "a flushed write is there at the doorbell");
+        // After the bound the doorbell compares again.
+        w.guest.store_word(2, 0, 0xD2);
+        w.compared(false);
+        w.ring();
+        let s = w.stats();
+        assert_eq!((s.doorbell_syncs, w.vram(x)), (2, 0xD2));
+        // Another guest after a reset starts without the assumption.
+        w.b.reset();
+        assert!(!w.b.fb.bar2_area().unwrap().flush_is_seen());
+    }
+
+    /// A guest that does not read the trapped page (nouveau flushes elsewhere) or uses it for an
+    /// object of its own is compared at every doorbell, and so is a channel whose USERD the guest writes through
+    /// BAR2, whatever the guest's flush: it need not flush that before it rings.
+    #[test]
+    fn every_doorbell_compares_without_a_seen_flush_or_with_the_ring_behind_bar2() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(true, false, y_userd, inst, true);
+        w.b.bar_access(&w.mem, 3, 0x1f010, &mut [0u8; 4], true);
+        w.see_flush();
+        assert!(!w.b.fb.bar2_area().unwrap().flush_is_seen());
+        w.ring();
+        for _ in 0..3 {
+            w.ring();
+        }
+        assert_eq!((w.stats().doorbell_syncs, w.stats().doorbells_spared), (3, 0));
+        let mut w = doorbell_world(false, false, DB_BASE + 0x11_0000, inst, true);
+        let z = w.z;
+        w.see_flush();
+        for put in 1..4u64 {
+            w.guest.store_word(3, 0x8C / 8, put << 32);
+            w.ring();
+            assert_eq!(w.vram(z + 0x88) >> 32, put);
+        }
+        assert_eq!((w.stats().doorbell_syncs, w.stats().doorbells_spared), (3, 0));
+    }
+
+    /// A channel's doorbell may pass the device lock (early.rs) only while the last compare of
+    /// its BAR2 pages stands: never for a guest whose flush is not seen, nor with its ring
+    /// behind BAR2, and at most until the next compare is due.
+    #[test]
+    fn an_early_ring_stands_on_the_last_compare_of_the_channels_pages() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(true, false, y_userd, inst, true);
+        w.ring();
+        assert_eq!(w.b.early_until(5), None, "the guest's flush is not seen");
+        w.see_flush();
+        let until = w.b.early_until(5).expect("compared at the ring");
+        assert!(until <= w.b.bar2_observe[&5].compared.unwrap() + crate::bar2area::DOORBELL_RECHECK);
+        w.b.bar2_observe.get_mut(&5).unwrap().compared = None;
+        assert_eq!(w.b.early_until(5), None, "never compared");
+        let mut w = doorbell_world(false, false, DB_BASE + 0x11_0000, inst, true);
+        w.see_flush();
+        w.ring();
+        assert_eq!(w.b.early_until(5), None, "its USERD is behind BAR2");
+        assert_eq!(w.b.early_until(6), None, "no such channel");
+        assert!(!w.b.early_quiet(), "no host channels at all");
+    }
+
+    /// The flush page as memory: no flush is seen, so a doorbell compares what its channel could
+    /// observe and leaves the rest to the other hand-overs and the clock. Only where that is
+    /// nothing but the channel's instance structures does a compare stand for a while.
+    #[test]
+    fn with_the_flush_page_as_memory_a_doorbell_compares_only_its_channels_pages() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world_of(true, true, false, y_userd, inst, true);
+        let (x, z) = (w.x, w.z);
+        assert!(w.b.fb.bar2_flush_pending() && !w.b.fb.bar2_flush_told());
+        for n in 1..4u64 {
+            w.guest.store_word(2, 0, n);
+            w.guest.store_word(3, 0, n);
+            w.ring();
+            assert_eq!((w.vram(x), w.vram(z)), (n, 0), "every doorbell, only what the channel sees");
+        }
+        let s = w.stats();
+        assert_eq!((s.settled_doorbell, s.doorbell_syncs, s.doorbells_spared), (0, 3, 0));
+        assert_eq!(w.b.early_until(5), None, "its VAS maps a page behind BAR2");
+        assert!(w.b.settle_deferred_flush(&w.mem, crate::bar2area::Settle::Clock));
+        assert_eq!(w.vram(z), 3, "the clock finds the rest");
+        // The channel's instance block behind BAR2, and nothing else of it.
+        let mut w = doorbell_world_of(true, false, false, y_userd, DB_BASE + 0x11_0000, true);
+        w.ring();
+        assert!(w.b.bar2_observe[&5].by_message && w.b.early_until(5).is_some());
+        w.compared(true);
+        w.ring();
+        assert_eq!((w.stats().doorbell_syncs, w.stats().doorbells_spared), (1, 1));
+        w.guest.store_word(3, 0, 7);
+        w.compared(false);
+        w.ring();
+        assert_eq!(w.vram(w.z), 7);
+        // Its USERD behind BAR2: compared at every doorbell.
+        let mut w = doorbell_world_of(true, false, false, DB_BASE + 0x11_0000, inst, true);
+        for put in 1..4u64 {
+            w.guest.store_word(3, 0x8C / 8, put << 32);
+            w.ring();
+            assert_eq!(w.vram(w.z + 0x88) >> 32, put);
+        }
+        assert_eq!(w.b.early_until(5), None);
+    }
+
+    /// What the hand-over before a ring finds is in the ring's record: a page changed behind
+    /// BAR2, a compare that found nothing, an owed flush with what its full sync wrote back.
+    #[test]
+    fn a_ring_records_what_its_hand_over_found() {
+        let mut w = doorbell_world(true, false, DB_BASE + 0x50_0000, DB_BASE + 0x60_0000, true);
+        w.guest.store_word(2, 0, 0xA1);
+        let l = w.hand_over();
+        assert!(l.contains(" late=1 ") && l.contains(" bar2=1/1 bar1=0/0 tables=0/0;") && l.contains(" flush=0/0 "), "{l}");
+        assert!(l.contains(" bar2=1/1 flush"), "{l}");
+        let l = w.hand_over();
+        assert!(l.contains(" compared=1 late=0 ") && l.contains(" bar2=0/0 flush"), "{l}");
+        // Another BAR2 page, which the channel does not see: the owed flush writes it back.
+        w.guest.store_word(3, 0, 0xB1);
+        w.flush_read();
+        let l = w.hand_over();
+        assert!(l.contains(" late=1 ") && l.contains(" bar2=1/1 flush=1/1 "), "{l}");
+        // A doorbell the software executor took counts apart.
+        w.ring();
+        let l = w.b.ctrl.late.line(&crate::latework::Beside { early: 0, gp_put_held: 0, unnamed: &Default::default() });
+        assert!(l.contains("looked_at=0 ") && l.contains(" software=1 repeated=0;"), "{l}");
     }
 
     /// Nothing the channel could observe is behind BAR2: no sync at its doorbell. Once its
@@ -6384,7 +6880,7 @@ pub(crate) mod tests {
         let r = w.b.regs;
         w.b.write32(r.mmu_invalidate, 0x8000_0005, &w.mem).unwrap();
         assert_eq!((w.vram(x), w.vram(z)), (0, 0));
-        w.b.fb.walk_update(Some(&w.mem), Target::Fb(DB_BASE + 0x30_0000), false, 1 << 16);
+        w.b.fb.walk_update(Some(&w.mem), Target::Fb(DB_BASE + 0x30_0000), 1 << 16);
         w.guest.store_word(2, 1, 0xA3);
         w.guest.store_word(3, 1, 0xB3);
         w.ring();
@@ -6439,6 +6935,54 @@ pub(crate) mod tests {
         assert!(s.table_sync_pages >= 1);
         // The walk re-reads the written table page (marked dirty by the sync).
         assert!(w.b.fb.tables_dirty(Target::Fb(DB_BASE + 0x30_0000)));
+    }
+
+    /// A table page a walk links in is read from the BAR2 memfd before any compare saw it. When
+    /// the guest puts the old bytes back before the next compare, that finds no change, and the
+    /// walk must drop the leaf all the same. A sync without a write leaves the walk clean.
+    #[test]
+    fn a_new_table_page_put_back_before_its_first_compare_is_read_again() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(false, true, y_userd, inst, false);
+        let root = Target::Fb(w.root);
+        w.guest.store_word(4, 2, ((DB_BASE + 0x70_0000) >> 12 << 8) | 1);
+        let leaves = |w: &DoorbellWorld| {
+            w.b.fb.walk_update(Some(&w.mem), root, 1 << 16);
+            w.b.fb.with_walk(root, |c| c.leaf_count()).unwrap()
+        };
+        assert_eq!(leaves(&w), 2);
+        w.guest.store_word(4, 2, 0);
+        w.b.fb.bar2_sync_tables(None, Some(&w.mem));
+        assert_eq!(leaves(&w), 1);
+        w.b.fb.bar2_sync_tables(None, Some(&w.mem));
+        assert_eq!(w.b.fb.with_walk(root, |c| c.is_dirty()), Some(false));
+    }
+
+    /// An invalidate of one page directory compares the table pages of that walk alone; what
+    /// the guest wrote to another walk's waits for that one's compare, and is not lost.
+    #[test]
+    fn a_compare_of_named_roots_leaves_the_other_walks_for_later() {
+        let (y_userd, inst) = (DB_BASE + 0x50_0000, DB_BASE + 0x60_0000);
+        let mut w = doorbell_world(false, true, y_userd, inst, false);
+        let root = Target::Fb(w.root);
+        w.guest.store_word(4, 2, ((DB_BASE + 0x70_0000) >> 12 << 8) | 1);
+        let leaves = |w: &DoorbellWorld| {
+            w.b.fb.walk_update(Some(&w.mem), root, 1 << 16);
+            w.b.fb.with_walk(root, |c| c.leaf_count()).unwrap()
+        };
+        assert_eq!(leaves(&w), 2);
+        w.guest.store_word(4, 2, 0);
+        let other = w.root + 0x1000_0000;
+        w.b.fb.sync_tables_of(Some(&[other]), None, Some(&w.mem));
+        assert_eq!(leaves(&w), 2);
+        w.b.fb.sync_tables_of(Some(&[w.root]), None, Some(&w.mem));
+        assert_eq!(leaves(&w), 1);
+        // The same for a page compared before: the change is found by the root's own compare.
+        w.guest.store_word(4, 2, ((DB_BASE + 0x70_0000) >> 12 << 8) | 1);
+        w.b.fb.sync_tables_of(Some(&[other]), None, Some(&w.mem));
+        assert_eq!(leaves(&w), 1);
+        w.b.fb.sync_tables_of(Some(&[w.root]), None, Some(&w.mem));
+        assert_eq!(leaves(&w), 2);
     }
 
     /// The walks' live table pages (fb.rs `bar2_sync_tables`): an invalidate with the walks'
@@ -6607,13 +7151,49 @@ pub(crate) mod tests {
         std::fs::remove_file(path).ok();
     }
 
-    /// Observe the backing Store's flush before either old/new-ring commit word is
-    /// published. Guest GPPut changes during capture must not replace either sample.
+    /// A private publication in a ring that names its channels' memory compares those pages
+    /// after its sample, and no others; a flush the guest told, or a channel the ring is not
+    /// about, has all of them compared.
     #[test]
-    fn private_userd_data_is_flushed_before_both_captured_ring_publications() {
+    fn a_private_publication_compares_the_pages_its_ring_names() {
+        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("bar2-scoped-ring");
+        let guest_userd = base + 0x2000;
+        assert!(mem.write(guest_userd, &[0u8; 0x100]));
+        let host: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
+        let slot = crate::mirror::UserdSlot::for_test(crate::hostmem::HostUserd::for_test(host), guest_userd, 32);
+        let mut w = doorbell_world(true, false, DB_BASE + 0x50_0000, DB_BASE + 0x60_0000, true);
+        let scope = w.b.observed_scope(&[5], false);
+        assert!(scope.as_ref().is_some_and(|s| s.bar2.contains(&(w.x >> 12)) && !s.bar2.contains(&(w.z >> 12))));
+        w.b.fb.set_ring_scope(scope);
+        assert!(w.b.fb.ring_scope_of(6).is_none());
+        w.guest.store_word(2, 0, 0x2222);
+        w.guest.store_word(3, 0, 0x3333);
+        assert!(mem.write(guest_userd + 0x8c, &1u32.to_le_bytes()));
+        let scope = w.b.fb.ring_scope_of(5);
+        assert!(scope.is_some());
+        let mut gm = crate::channel::GpuMem { fb: &mut w.b.fb, sys: &mem };
+        assert_eq!(slot.publish_scoped_for_test(&mut gm, scope), Ok(1));
+        assert_eq!((w.vram(w.x), w.vram(w.z)), (0x2222, 0));
+        w.flush_read();
+        assert!(w.b.fb.ring_scope_of(5).is_none(), "a flush the guest told is settled in full");
+        assert!(mem.write(guest_userd + 0x8c, &2u32.to_le_bytes()));
+        assert_eq!(slot.publish_for_test(&mut crate::channel::GpuMem { fb: &mut w.b.fb, sys: &mem }), Ok(2));
+        assert_eq!(w.vram(w.z), 0x3333);
+        std::fs::remove_file(path).ok();
+    }
+
+    /// Observe the backing Store's flush before either old/new-ring commit word is
+    /// published. Guest GPPut changes during the sync must not replace either sample.
+    #[test]
+    fn private_userd_data_is_flushed_before_both_ring_publications() {
         struct FenceStore {
             inner: crate::fb::HostRamStore,
             hosts: [usize; 2],
+            /// Both ring snapshots already exist at the flush: submissions stored there stay
+            /// pending.
+            #[allow(clippy::type_complexity)]
+            later: Option<(std::sync::Arc<GuestMemory>, [(u64, u32); 2])>,
+            #[allow(clippy::type_complexity)]
             flushes: std::sync::Arc<std::sync::Mutex<Vec<(u64, [u32; 2])>>>,
         }
         impl crate::fb::FbStore for FenceStore {
@@ -6634,9 +7214,13 @@ pub(crate) mod tests {
                     .lock()
                     .unwrap()
                     .push((u64::from_le_bytes(data), puts));
+                if let Some((mem, puts)) = &self.later {
+                    assert!(puts.iter().all(|(at, put)| mem.write(*at, &put.to_le_bytes())));
+                }
             }
         }
         let (mem, _, base, path) = crate::msgq::tests::queue_fixture("bar2-private-migrate");
+        let mem = std::sync::Arc::new(mem);
         let (old_guest, new_guest) = (base + 0x2000, base + 0x3000);
         for guest in [old_guest, new_guest] {
             assert!(mem.write(guest, &[0u8; 0x100]));
@@ -6653,46 +7237,31 @@ pub(crate) mod tests {
         let flushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut b, x, guest) = memfd_model_with_store(
             true,
+            false,
             Some(Box::new(FenceStore {
                 inner: crate::fb::HostRamStore::default(),
                 hosts,
+                later: Some((mem.clone(), [(old_guest + 0x8c, 3), (new_guest + 0x8c, 4)])),
                 flushes: flushes.clone(),
             })),
         );
-        assert!(mem.write(old_guest + 0x8c, &1u32.to_le_bytes()));
-        assert!(mem.write(new_guest + 0x8c, &2u32.to_le_bytes()));
         guest.store_word(2, 0, 0x3333);
         let mut word = [0u8; 4];
         b.bar_access(&mem, 3, 0x1f000, &mut word, false);
         assert!(b.fb.bar2_flush_pending());
+        assert!(mem.write(old_guest + 0x8c, &1u32.to_le_bytes()));
+        assert!(mem.write(new_guest + 0x8c, &2u32.to_le_bytes()));
         flushes.lock().unwrap().clear();
-        let mut captures = Vec::new();
         assert_eq!(
-            slot.capture_for_test(
-                &mut crate::channel::GpuMem {
-                    fb: &mut b.fb,
-                    sys: &mem
-                },
-                |va, _, _, put| {
-                    captures.push((va, put));
-                    if va == 0x10000 {
-                        // Both ring snapshots already exist. These later submissions remain
-                        // pending even though this sync can conservatively copy their data.
-                        assert!(mem.write(old_guest + 0x8c, &3u32.to_le_bytes()));
-                        assert!(mem.write(new_guest + 0x8c, &4u32.to_le_bytes()));
-                        guest.store_word(2, 0, 0x4444);
-                    }
-                }
-            ),
-            Ok((1, false))
+            slot.publish_for_test(&mut crate::channel::GpuMem { fb: &mut b.fb, sys: &mem }),
+            Ok(1)
         );
-        assert_eq!(captures, [(0x10000, 1), (0x20000, 2)]);
-        assert_eq!(vram_u64(&b, x), 0x4444);
+        assert_eq!(vram_u64(&b, x), 0x3333);
         let observed = flushes.lock().unwrap();
         assert!(!observed.is_empty(), "Store was flushed before publication");
         assert!(observed
             .iter()
-            .all(|&(bytes, puts)| bytes == 0x4444 && puts == [0, 0]));
+            .all(|&(bytes, puts)| bytes == 0x3333 && puts == [0, 0]));
         drop(observed);
         // SAFETY: only this test accesses its leaked host pages.
         assert_eq!(
@@ -6711,6 +7280,7 @@ pub(crate) mod tests {
         let mut plain = crate::fb::FakeFb::new(1 << 20).with_store(Box::new(FenceStore {
             inner: crate::fb::HostRamStore::default(),
             hosts,
+            later: None,
             flushes: flushes.clone(),
         }));
         assert_eq!(

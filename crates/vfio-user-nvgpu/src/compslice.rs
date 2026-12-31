@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Real compression per VM slice (decision D16b, docs/caraxes/README.md; the research in
-//! docs/research/compression-isolation-2026-09-28.md). `CARAXES_COMPRESSION=slice` allocates
-//! the VRAM reservation compressed and lets the shadow map the guest's compressible kinds
-//! into it. Off (the default) keeps D16: no compressible kind reaches the host.
+//! Real compression per VM slice (decision D16b, llm/design/vfio/overview.md; the research in
+//! llm/research/compression-isolation-2026-09-28.md). The shadow maps the guest's
+//! compressible kinds into the VRAM reservation. `LVFIO_COMPRESSION=off` keeps D16: no
+//! compressible kind reaches the host. The default is compression where the host grants it.
+//!
+//! **The CPU's view.** The reservation itself is allocated uncompressed. A CPU window takes the
+//! kind of its object, and a page keeps its compression state when the guest reuses it. Through
+//! a compressible window the CPU read such a page's new raw words "decompressed": page tables in
+//! memory that Time Spy had rendered to came out as pairs of equal words (2026-12-24, host Xid
+//! 31 and 109 in Steel Nomad). The host's rules are read from a compressed object of one page.
 //!
 //! **Why the slice is isolated.** The host RM runs Turing in 1:1 comptag mode (`FB_GET_INFO`
 //! index `1TO1_COMPTAG_ENABLED` is 1 on the RTX 2070,
-//! caraxes/reference/rtx2070/kmd-controls-2026-09-26.md:42). A compressed allocation gets no
+//! vfio/reference/rtx2070/kmd-controls-2026-09-26.tsv). A compressed allocation gets no
 //! comptag range there, only the mark "physically based" (`ctagId` -1,
-//! `kmemsysAllocComprResources_KERNEL`, kern_mem_sys.c:456-503). Every compressible PTE the
-//! host RM writes then carries COMPTAGLINE = 1 + SPA[35:16] of its own physical page
+//! `kmemsysAllocComprResources_KERNEL`, kern_mem_sys.c:456-503); a compressible kind mapped
+//! onto an uncompressed allocation is treated the same (mem_mgr.c:2598-2616). Every
+//! compressible PTE the host RM writes then carries COMPTAGLINE = 1 + SPA\[35:16\] of its own physical page
 //! (`memmgrGetKindComprForGpu_KERNEL`, mem_mgr.c:2598-2616; `kgmmuFieldSetKindCompTags`,
 //! kern_gmmu.c:975-996; `memmgrDetermineComptag_TU102`, mem_mgr_tu102.c:505-513;
 //! `_BITS_FROM_SPA` 35:16, tu102/dev_fb_addendum.h:27). A comptag line belongs to whoever
@@ -33,12 +40,12 @@
 //!   scrub-on-free (kern_mem_sys.c:480-496), in 1:1 mode its scrubber writes every freed page
 //!   through a compressible (kind 0x09) alias of the FB (mem_mgr_gm107.c:1523-1527,
 //!   mem_scrub.c:152-155, mem_utils_gm107.c:843, channel_utils.c:1096-1099), and PMA hands
-//!   out scrubbed pages only (phys_mem_allocator.c:686-693). The device also writes the
-//!   whole slice through its own compressible BAR1 windows after the allocation and before
-//!   the free (hostmem.rs `clear_slice`; `CARAXES_COMPRESSION_CLEAR=0` skips it).
+//!   out scrubbed pages only (phys_mem_allocator.c:686-693). The device also writes zeros
+//!   over the whole slice after the allocation and before the free (hostmem.rs
+//!   `clear_slice`), but leaves the comptags to the host.
 //!
-//! The slice also counts as a ZBC-kind surface on the host (`ZBC_SKIP_ZBCREFCOUNT` left
-//! `_NO`, checked in [`Grant::verdict`]), so the host keeps the VM's ZBC entries (zbc.rs)
+//! The compressed page also counts as a ZBC-kind surface on the host (`ZBC_SKIP_ZBCREFCOUNT`
+//! left `_NO`, checked in [`Grant::verdict`]), so the host keeps the VM's ZBC entries (zbc.rs)
 //! while its compressed surfaces may reference them.
 //!
 //! Line numbers are those of the host driver's open source, 615.71.09.
@@ -46,17 +53,15 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
-/// The knob: `slice` or `off` (the default).
-pub const ENV: &str = "CARAXES_COMPRESSION";
+/// The knob: `slice` or `off`; unset, compression is on where the host grants it.
+pub const ENV: &str = "LVFIO_COMPRESSION";
 
 /// One comptag line per 64 KiB on TU10x (`comprPageShift` 16).
 pub const COMPR_PAGE: u64 = 0x1_0000;
-/// `NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` (tu102/dev_mmu.h:106): the
-/// reservation's own kind (`NVOS32_ATTR_COMPR_DISABLE_PLC_ANY`, `memmgrChooseKind_TU102`,
-/// mem_mgr_tu102.c:250-258), the kind the host scrubber writes with. Without post-L2
-/// compression, a write through the device's own BAR1 windows lands in DRAM as written,
-/// so physical readers (page walks, USERD, instance blocks) see what the device wrote.
-pub const KIND_RESERVATION: u32 = 0x09;
+/// `NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` (tu102/dev_mmu.h:106): the kind
+/// of the page the rules are read from (`NVOS32_ATTR_COMPR_DISABLE_PLC_ANY`,
+/// `memmgrChooseKind_TU102`, mem_mgr_tu102.c:250-258), the one the host scrubber writes with.
+pub const KIND_COMPRESSED: u32 = 0x09;
 /// `NVOS32_ATTR_COMPR` (nvos.h:988-994), bits 13:12 of `NV_MEMORY_ALLOCATION_PARAMS::attr`.
 pub const ATTR_COMPR_SHIFT: u32 = 12;
 pub const ATTR_COMPR_DISABLE_PLC_ANY: u32 = 3;
@@ -94,9 +99,16 @@ pub fn compressible(kind: u8) -> bool {
 }
 
 /// The D16b allowlist: the uncompressed kinds 0x00-0x06 and the compressible 0x08-0x0E.
-/// INVALID (0x07) and anything above 0x0F are never mapped; SMSKED_MESSAGE (0x0F) maps as GENERIC_MEMORY.
+/// INVALID (0x07) and anything above 0x0F are never mapped, SMSKED_MESSAGE is [`message`].
 pub fn allowlisted(kind: u8) -> bool {
     kind <= 0x06 || compressible(kind)
+}
+
+/// SMSKED_MESSAGE: no memory lies behind such a page. A shader's write to it is a message to the
+/// compute scheduler (CUDA graphs with a loop on the card), and the address is ignored
+/// (kernel_graphics_object.c `kgrobjSetComputeMmio_IMPL`).
+pub fn message(kind: u8) -> bool {
+    kind == SMSKED_MESSAGE
 }
 
 /// The uncompressed twin of a kind: `memmgrGetUncompressedKind_TU102` with
@@ -115,7 +127,7 @@ pub fn uncompressed(kind: u8) -> Option<u8> {
 }
 
 /// The comptag line the host RM writes for a compressible PTE of physical page `spa`:
-/// 1 + SPA[35:16] (`memmgrDetermineComptag_TU102`, mem_mgr_tu102.c:505-513).
+/// 1 + SPA\[35:16\] (`memmgrDetermineComptag_TU102`, mem_mgr_tu102.c:505-513).
 pub fn comptag_line(spa: u64) -> u32 {
     1 + ((spa >> 16) & 0xF_FFFF) as u32
 }
@@ -123,15 +135,33 @@ pub fn comptag_line(spa: u64) -> u32 {
 /// The switch's value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
-    #[default]
+    /// D16: the guest is told there is no compression.
     Off,
+    /// The default: compression where the card, the mode and the host's grant allow it, else off.
+    #[default]
+    IfGranted,
+    /// Asked for: a start without it is refused.
     Slice,
 }
 
-/// Parse [`ENV`]: unset, empty, `0` or `off` is off; `slice` is on; anything else is an error.
+impl Mode {
+    /// The mode of a device that `can` (host execution on a VRAM reservation, with the card's
+    /// compression facts known) or cannot compress: the default falls back to off.
+    pub fn on_device(self, can: bool) -> Mode {
+        if self == Mode::IfGranted && !can {
+            Mode::Off
+        } else {
+            self
+        }
+    }
+}
+
+/// Parse [`ENV`]: unset or empty is the default; `0` or `off` is off; `slice` is on; anything
+/// else is an error.
 pub fn parse(v: Option<&str>) -> Result<Mode, String> {
     match v.map(str::trim) {
-        None | Some("") | Some("0") | Some("off") => Ok(Mode::Off),
+        None | Some("") => Ok(Mode::IfGranted),
+        Some("0") | Some("off") => Ok(Mode::Off),
         Some("slice") => Ok(Mode::Slice),
         Some(o) => Err(format!(
             "{ENV}={o:?} is not a compression mode: expected slice or off"
@@ -173,6 +203,12 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// The same grant for `[base, base + size)`. Only for one that passed [`Grant::verdict`]:
+    /// in 1:1 mode every page of the card has its own comptag line, whoever allocated it how.
+    pub fn for_slice(&self, base: u64, size: u64) -> Self {
+        Grant { base, size, coverage_64k: (size / COMPR_PAGE) as u32, ..self.clone() }
+    }
+
     /// `NVOS32_ATTR_COMPR` of the returned attributes.
     pub fn attr_compr(&self) -> u32 {
         (self.attr >> ATTR_COMPR_SHIFT) & 3
@@ -215,9 +251,9 @@ impl Grant {
                 self.attr2
             ));
         }
-        if self.kind != KIND_RESERVATION {
+        if self.kind != KIND_COMPRESSED {
             why.push(format!(
-                "the allocation's kind is {:#x}, not {KIND_RESERVATION:#x} (compressible without post-L2 compression)",
+                "the allocation's kind is {:#x}, not {KIND_COMPRESSED:#x} (compressible without post-L2 compression)",
                 self.kind
             ));
         }
@@ -250,7 +286,7 @@ impl Grant {
     pub fn describe(&self) -> String {
         let (lo, hi) = self.lines();
         format!(
-            "compression granted for [{:#x}, {:#x}): attr {:#x} (COMPR {}), attr2 {:#x} (ZBC {}: {}), kind {:#x}, surface ATTRS {:#x}, coverage {} x 64 KiB = {} MiB of {} MiB, coverage lines {}/{} format {} (1/1/1: physically based), 1TO1_COMPTAG {}, COMPRESSION_SIZE {:#x}; the slice's comptag lines [{lo:#x}, {hi:#x}] ({} lines)",
+            "compression: the host's grant for the page [{:#x}, {:#x}): attr {:#x} (COMPR {}), attr2 {:#x} (ZBC {}: {}), kind {:#x}, surface ATTRS {:#x}, coverage {} x 64 KiB = {} MiB of {} MiB, coverage lines {}/{} format {} (1/1/1: physically based), 1TO1_COMPTAG {}, COMPRESSION_SIZE {:#x}; the slice's comptag lines [{lo:#x}, {hi:#x}] ({} lines)",
             self.base,
             self.base + self.size,
             self.attr,
@@ -277,9 +313,8 @@ impl Grant {
     }
 }
 
-/// `NV_MMU_PTE_KIND_SMSKED_MESSAGE` and `_GENERIC_MEMORY` (turing/tu102/dev_mmu.h).
+/// `NV_MMU_PTE_KIND_SMSKED_MESSAGE` (turing/tu102/dev_mmu.h).
 const SMSKED_MESSAGE: u8 = 0x0F;
-const GENERIC_MEMORY: u8 = 0x06;
 
 /// What the filter does with a guest kind on its way into a shadow mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,13 +439,6 @@ impl Policy {
     /// compressible map the host widens to the physical page (2 MiB here,
     /// virt_mem_allocator_gm107.c:743-756), sysmem has no compression on Turing.
     pub fn kind_use(&self, kind: u8, size: u64, vid_off: Option<u64>) -> KindUse {
-        // SMSKED_MESSAGE (0x0F, the compute object's SM scheduling messages): mapped with
-        // GENERIC_MEMORY (0x06), the uncompressed kind CUDA ran with before D16b (the leaf
-        // then took the uncompressed reservation's own kind). Without an override it would
-        // now take the slice's compressible 0x09.
-        if kind == SMSKED_MESSAGE {
-            return KindUse::Map(GENERIC_MEMORY);
-        }
         if !allowlisted(kind) {
             return KindUse::Refuse("kind outside the Turing allowlist (0x00-0x06, 0x08-0x0E)");
         }
@@ -557,7 +585,7 @@ pub(crate) fn test_grant(base: u64, size: u64) -> Grant {
         size,
         attr: 0x1180_1000,
         attr2: 0x10_0006,
-        kind: KIND_RESERVATION,
+        kind: KIND_COMPRESSED,
         surface_attrs: SURFACE_INFO_ATTRS_COMPR,
         coverage_64k: (size / COMPR_PAGE) as u32,
         line_min: 1,
@@ -580,9 +608,23 @@ mod tests {
         test_grant(BASE, SIZE)
     }
 
+    /// The grant of one compressed page holds for a slice anywhere on the card.
     #[test]
-    fn the_switch_is_off_unless_slice() {
-        assert_eq!(parse(None), Ok(Mode::Off));
+    fn the_grant_of_a_page_holds_for_the_slice() {
+        let g = test_grant(0x1_f000_0000, COMPR_PAGE).for_slice(BASE, SIZE);
+        assert_eq!(g, grant());
+        assert_eq!(g.verdict(), Ok(()));
+        assert_eq!((g.covered(), g.lines()), (SIZE, (comptag_line(BASE), comptag_line(BASE + SIZE - 1))));
+    }
+
+    #[test]
+    fn the_switch_is_on_where_granted_unless_set() {
+        assert_eq!(parse(None), Ok(Mode::IfGranted));
+        assert_eq!(parse(Some("")), Ok(Mode::IfGranted));
+        assert_eq!(Mode::IfGranted.on_device(true), Mode::IfGranted);
+        assert_eq!(Mode::IfGranted.on_device(false), Mode::Off);
+        assert_eq!(Mode::Slice.on_device(false), Mode::Slice, "asked for: main.rs refuses the start");
+        assert_eq!(Mode::Off.on_device(true), Mode::Off);
         assert_eq!(parse(Some("off")), Ok(Mode::Off));
         assert_eq!(parse(Some("0")), Ok(Mode::Off));
         assert_eq!(parse(Some("slice")), Ok(Mode::Slice));
@@ -665,12 +707,9 @@ mod tests {
         assert_eq!(down(0x0A, 0x20_0000, Some(0x30_0000)), 0x02); // past the coverage
         assert_eq!(down(0x0B, 0x1_0000, Some(0x40_0000)), 0x01); // just past
         assert_eq!(p.kind_use(0x0D, 0x1_0000, Some(0x3F_0000)), KindUse::Map(0x0D)); // last page
-        for k in [0x07u8, 0x10, 0xFE] {
+        for k in [0x07u8, 0x0F, 0x10, 0xFE] {
             assert!(matches!(p.kind_use(k, 0x1_0000, Some(0)), KindUse::Refuse(_)), "{k:#x}");
         }
-        // SMSKED_MESSAGE maps uncompressed generic, on slice pages and in guest RAM.
-        assert_eq!(p.kind_use(0x0F, 0x1_0000, Some(0)), KindUse::Map(0x06));
-        assert_eq!(p.kind_use(0x0F, 0x1000, None), KindUse::Map(0x06));
     }
 
     fn block(page: u64, line: u32, kind: u32) -> PteBlock {

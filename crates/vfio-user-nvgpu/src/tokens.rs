@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The doorbell token pool (`CARAXES_DOORBELL_TOKENS=N`, docs/caraxes/doorbell-token-pool.md).
+//! The doorbell token pool (llm/design/vfio/doorbell-token-pool.md), on with host execution.
 //!
 //! The guest rings a channel by writing its work-submit token to the usermode doorbell
 //! (`NVC361_NOTIFY_CHANNEL_PENDING`, BAR0 0xbb0090 on TU106). libcuda reads that token from
@@ -18,13 +18,10 @@
 //! so a pool token is never a guest or host token and the other way round. Slots are
 //! handed out lowest first: KVM compares a written value against the ioeventfds of one
 //! address in registration order, about 25 ns per entry passed
-//! (caraxes/runs/doorbell-tokens-2026-09-24/kvm-ioeventfd-probe.txt), and slot 0 is
+//! (the doorbell-tokens experiment), and slot 0 is
 //! registered first.
 
 use std::collections::BTreeMap;
-
-/// The switch: `CARAXES_DOORBELL_TOKENS=N` offers N pool tokens.
-pub const TOKENS_ENV: &str = "CARAXES_DOORBELL_TOKENS";
 
 /// The first pool token. Bits 31:23 set: outside every `NV_CTRL_VF_DOORBELL` encoding.
 pub const TOKEN_BASE: u32 = 0xCA70_0000;
@@ -34,7 +31,7 @@ pub const TOKEN_BASE: u32 = 0xCA70_0000;
 /// reply to `VFIO_USER_DEVICE_GET_REGION_IO_FDS` is one message.
 pub const MAX_TOKENS: usize = vfio_user::SCM_MAX_FD as usize;
 
-/// The pool size for `CARAXES_DOORBELL_TOKENS=on`: every value that misses the pool (a
+/// The pool size with host execution: every value that misses the pool (a
 /// first ring, a UVM channel's own token) passes all N entries before it exits, about
 /// 25 ns each, so N stays near the number of channels a guest keeps.
 pub const DEFAULT_TOKENS: usize = 64;
@@ -90,33 +87,6 @@ pub fn own_on_page(
         .iter()
         .filter(|&&c| c != chid)
         .all(|&c| page_of(c) != Some(page))
-}
-
-/// The pool size `CARAXES_DOORBELL_TOKENS` asks for: `None` when unset, empty or 0.
-pub fn requested() -> Result<Option<usize>, String> {
-    let Ok(v) = std::env::var(TOKENS_ENV) else {
-        return Ok(None);
-    };
-    parse(&v)
-}
-
-fn parse(v: &str) -> Result<Option<usize>, String> {
-    let v = v.trim();
-    if v.is_empty() || v == "0" || v == "off" {
-        return Ok(None);
-    }
-    if v == "on" {
-        return Ok(Some(DEFAULT_TOKENS));
-    }
-    let n: usize = v
-        .parse()
-        .map_err(|_| format!("{TOKENS_ENV}={v:?}: a number of tokens, 1 to {MAX_TOKENS}, or on"))?;
-    if n > MAX_TOKENS {
-        return Err(format!(
-            "{TOKENS_ENV}={n}: at most {MAX_TOKENS} (SCM_MAX_FD: the reply that hands the client one eventfd per token is one socket message)"
-        ));
-    }
-    Ok(Some(n))
 }
 
 /// Whether `token` lies in the pool's value range (assigned or not).
@@ -271,7 +241,7 @@ impl TokenPool {
     }
 }
 
-// The guest-token ioeventfds (docs/caraxes/doorbell-token-pool.md (g)), with the boot
+// The guest-token ioeventfds (llm/design/vfio/doorbell-token-pool.md (g)), with the boot
 // model: the set is derived from the engines the device offers ([`GuestTokens::auto`]).
 // Each value `runlist << 16 | chid` is one datamatch sub-region of the doorbell register
 // with its own eventfd; a write of such a value ends in its eventfd, and the device rings it
@@ -399,106 +369,9 @@ impl GuestTokens {
     }
 }
 
-/// An unchanged automatic runlist selection plus optional exact guest-token values.
-/// The base is always registered first; extras use only its remaining FD budget.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GuestTokenPlan {
-    base: GuestTokens,
-    extra_values: Vec<u32>,
-}
-
-impl GuestTokenPlan {
-    /// Keep the automatic set unchanged when no sparse values were requested.
-    pub fn base_only(base: GuestTokens) -> Self {
-        Self { base, extra_values: Vec::new() }
-    }
-
-    /// Add valid exact `(runlist, chid)` values in priority order until `budget` is full.
-    /// `budget` is the guest-token share of one vfio-user reply, after pool tokens and
-    /// other eventfds (MSI re-arm and RPC head) have been reserved by the caller.
-    /// Existing base values and repeated requests are deduplicated. Invalid requests
-    /// fail even if an earlier request already used the last spare descriptor.
-    pub fn with_extra_values(
-        base: GuestTokens,
-        reported_chids: u32,
-        budget: usize,
-        requested: &[(u32, u32)],
-    ) -> Result<Self, String> {
-        base.check()?;
-        if budget > MAX_TOKENS || base.len() > budget {
-            return Err(format!(
-                "guest tokens: base {} and budget {budget} must fit one reply of {MAX_TOKENS} FDs",
-                base.len()
-            ));
-        }
-        if base.chids > reported_chids {
-            return Err(format!(
-                "guest tokens: base covers {} ChIDs but only {reported_chids} are reported",
-                base.chids
-            ));
-        }
-        let selected = base.runlists();
-        let mut extra_values = Vec::new();
-        for &(runlist, chid) in requested {
-            if runlist > TOKEN_RUNLIST_MAX || !selected.contains(&runlist) {
-                return Err(format!("guest tokens: sparse runlist {runlist} is not selected"));
-            }
-            if chid >= 1 << TOKEN_VECTOR_BITS || chid >= reported_chids {
-                return Err(format!(
-                    "guest tokens: sparse ChID {chid} is outside the 12-bit field or {reported_chids} reported channels"
-                ));
-            }
-            let value = guest_token(runlist, chid);
-            if chid < base.chids || extra_values.contains(&value) {
-                continue;
-            }
-            if base.len() + extra_values.len() < budget {
-                extra_values.push(value);
-            }
-        }
-        Ok(Self { base, extra_values })
-    }
-
-    pub fn base(&self) -> &GuestTokens {
-        &self.base
-    }
-
-    pub fn extra_values(&self) -> &[u32] {
-        &self.extra_values
-    }
-
-    pub fn len(&self) -> usize {
-        self.base.len() + self.extra_values.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Registration order: every original base token, then the accepted sparse values.
-    pub fn values(&self) -> Vec<u32> {
-        let mut values = self.base.values();
-        values.extend_from_slice(&self.extra_values);
-        values
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn switch_values() {
-        assert_eq!(parse(""), Ok(None));
-        assert_eq!(parse("0"), Ok(None));
-        assert_eq!(parse("off"), Ok(None));
-        assert_eq!(parse("on"), Ok(Some(DEFAULT_TOKENS)));
-        assert_eq!(parse(" 16 "), Ok(Some(16)));
-        assert_eq!(parse("253"), Ok(Some(253)));
-        assert!(parse("254").unwrap_err().contains("SCM_MAX_FD"));
-        assert!(parse("256").is_err());
-        assert!(parse("many").is_err());
-    }
 
     #[test]
     fn pool_tokens_are_never_doorbell_encodings() {
@@ -670,85 +543,6 @@ mod tests {
                 assert_eq!(t.runlists(), order[..budget / super::AUTO_CHIDS as usize], "budget {budget}");
                 assert!(t.len() <= budget, "budget {budget}");
             }
-        }
-    }
-
-    #[test]
-    fn sparse_values_spend_only_spare_fds_after_the_unchanged_base() {
-        use super::{GuestTokenPlan, GuestTokens};
-        let engines = [
-            ("gr0", 0, true), ("ce2", 1, true), ("ce3", 2, true),
-            ("ce4", 3, true), ("nvenc0", 7, true),
-        ];
-        let wanted = [(0, 55), (2, 56)];
-
-        // No pool, one MSI-rearm FD: 253 - 1 = 252 guest-token FDs. The
-        // five-runlist base uses 250; both observed values fit behind it.
-        let base = GuestTokens::auto(&engines, 512, 252).unwrap();
-        assert_eq!((base.runlists(), base.chids, base.len()), (vec![0, 1, 7, 2, 3], 50, 250));
-        let old = base.values();
-        let plan = GuestTokenPlan::with_extra_values(base, 512, 252, &wanted).unwrap();
-        assert_eq!(plan.base().values(), old);
-        assert_eq!(plan.extra_values(), &[0x37, 0x20038]);
-        assert_eq!(&plan.values()[..old.len()], old.as_slice());
-        assert_eq!(plan.len() + 1, super::MAX_TOKENS);
-
-        // One fewer descriptor admits only the first requested extra. Neither
-        // case can steal a base token or displace an engine/runlist.
-        let base = GuestTokens::auto(&engines, 512, 251).unwrap();
-        let plan = GuestTokenPlan::with_extra_values(base, 512, 251, &wanted).unwrap();
-        assert_eq!(plan.extra_values(), &[0x37]);
-        assert_eq!(plan.base().runlists(), vec![0, 1, 7, 2, 3]);
-        assert_eq!(plan.len(), 251);
-        let base = GuestTokens::auto(&engines, 512, 240).unwrap();
-        let plan = GuestTokenPlan::with_extra_values(base, 512, 240, &wanted).unwrap();
-        assert_eq!(plan.base().runlists(), vec![0, 1, 7, 2, 3]);
-        assert!(plan.extra_values().is_empty(), "no FD may be taken from the fifth runlist");
-
-        // With a 64-slot pool, MSI and RPC reservations, runlist 2 is absent
-        // from the base; requesting it is refused rather than stealing a slot.
-        let budget = super::MAX_TOKENS - 64 - 1 - 1;
-        let base = GuestTokens::auto(&engines, 512, budget).unwrap();
-        assert_eq!(base.runlists(), vec![0, 1, 7]);
-        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, budget, &wanted).is_err());
-        let plan = GuestTokenPlan::with_extra_values(base, 512, budget, &wanted[..1]).unwrap();
-        assert_eq!(plan.extra_values(), &[0x37]);
-        assert!(64 + 1 + 1 + plan.len() <= super::MAX_TOKENS);
-    }
-
-    #[test]
-    fn sparse_plan_validates_fields_deduplicates_and_matches_base_at_every_budget() {
-        use super::{GuestTokenPlan, GuestTokens};
-        let engines = [
-            ("gr0", 0, true), ("ce2", 1, true), ("ce3", 2, true),
-            ("ce4", 3, true), ("nvenc0", 7, true),
-        ];
-        let base = GuestTokens::auto(&engines, 512, 252).unwrap();
-        let plan = GuestTokenPlan::with_extra_values(
-            base.clone(), 512, 252, &[(0, 5), (0, 55), (0, 55), (2, 56)],
-        ).unwrap();
-        assert_eq!(plan.extra_values(), &[0x37, 0x20038]);
-        assert!(GuestTokenPlan::with_extra_values(base.clone(), 56, 252, &[(2, 56)]).is_err());
-        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, 252, &[(0, 4096)]).is_err());
-        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, 252, &[(128, 55)]).is_err());
-        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, 252, &[(4, 55)]).is_err());
-        assert!(GuestTokenPlan::with_extra_values(base.clone(), 512, 254, &[]).is_err());
-        assert!(GuestTokenPlan::with_extra_values(base, 512, 249, &[]).is_err());
-
-        for budget in 0..=super::MAX_TOKENS {
-            let Some(base) = GuestTokens::auto(&engines, 512, budget) else { continue };
-            let old = base.values();
-            let mut wanted = vec![(0, 55)];
-            if base.runlists().contains(&2) {
-                wanted.push((2, 56));
-            }
-            let plan = GuestTokenPlan::with_extra_values(base.clone(), 512, budget, &wanted).unwrap();
-            assert_eq!(plan.base(), &base, "budget {budget}");
-            assert_eq!(&plan.values()[..old.len()], old.as_slice(), "budget {budget}");
-            assert_eq!(plan.base().runlists(), base.runlists(), "budget {budget}");
-            assert_eq!(plan.len(), plan.values().len(), "budget {budget}");
-            assert!(plan.len() <= budget, "budget {budget}");
-            assert!(plan.extra_values().iter().all(|v| !old.contains(v)), "budget {budget}");
         }
     }
 }

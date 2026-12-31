@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Which `GSP_RM_ALLOC` classes the device refuses (docs/caraxes/gsp-plan/classes.md
+//! Which `GSP_RM_ALLOC` classes the device refuses (llm/design/vfio/gsp-plan/classes.md
 //! §5, §8): fail closed, with the status GSP-RM's resource server gives, instead of
 //! acknowledging every class.
 //!
@@ -12,7 +12,7 @@
 //! with `NV_ERR_INVALID_CLASS` under a channel (the class and engine lookup of
 //! src/nvidia/src/kernel/gpu/fifo/channel_descendant.c:185-233). The database is the
 //! chip's (`[classes]` of chip.toml: the union of the generic list and the chip's two
-//! lists of g_gpu_class_list.c, which caraxes/tools/gsp-classlist.py derives from the open
+//! lists of g_gpu_class_list.c, which vfio/tools/gsp-classlist.py derives from the open
 //! tree and checks). A stock kernel applies the same check first, on its own narrower
 //! run-time list, so a correct guest never sends such a class; the refusal keeps a
 //! modified or confused guest from creating phantom objects.
@@ -51,7 +51,7 @@ pub const REFUSED: &[(u32, u32, &str)] = &[
 /// (its class database is the Windows build's, so a stock Windows guest sends them): the
 /// device records them like any GPU-parented object. 0xB297 (no public header): the 617.14
 /// KMD allocates it under its subdevice with 12 bytes of parameters at adapter start, and
-/// unloads GSP-RM when it is refused (caraxes/runs/win11-2026-09-25/night-2026-09-25/
+/// unloads GSP-RM when it is refused (llm/runs/win11-2026-09-25/README.md
 /// WINDOWS-LOOP.md, Y8).
 pub const WINDOWS_ONLY: &[u32] = &[0xB297];
 
@@ -180,7 +180,7 @@ mod tests {
         crate::fixture::rtx5060ti().chip.data()
     }
 
-    /// GB206's database is the open RM's (chips/gb206/chip.toml, caraxes/tools/
+    /// GB206's database is the open RM's (chips/gb206/chip.toml, vfio/tools/
     /// gsp-classlist.py): what the N gate's guest allocates and the chip's own channel
     /// classes are accepted, a class of another chip is refused as GSP-RM refuses it.
     #[test]
@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(db.ids.len(), 128);
         assert!(db.source.contains("615.71.09") && db.source.contains("GB206"));
         let ch = gb206().channel;
-        // The N gate (caraxes/runs/blackwell-2026-09-24/n4d/device-events.txt), the channel
+        // The N gate (the blackwell experiment), the channel
         // classes, the other Blackwell channel class, the 3D class and the usermode class.
         for c in [
             0x0000, 0x0080, 0x2080, 0x90F1, 0xA06C, ch.gpfifo, ch.uvm_sw, 0xC96F, 0xCE97, 0xC761,
@@ -224,7 +224,7 @@ mod tests {
         );
     }
 
-    /// What the open RM lists and the cards do not report (docs/vfio/versatility.md, "The
+    /// What the open RM lists and the cards do not report (llm/design/vfio/versatility.md, "The
     /// class database"): the tables carry the union, the cards' own lists are subsets, and
     /// the difference is the same on both but for FABRIC_VASPACE_A, which only GB206 lists.
     #[test]
@@ -233,7 +233,7 @@ mod tests {
             c.classes.as_ref().unwrap().ids.iter().copied().collect()
         };
         // RTX 5060 Ti: the lab capture's GPU_GET_CLASSLIST.
-        let capture = include_str!("../../../caraxes/reference/gb206/rm-tools/lab-rm-query.txt");
+        let capture = include_str!("../../../vfio/reference/gb206/rm-tools/lab-rm-query.txt");
         let card: std::collections::BTreeSet<u32> = capture
             .lines()
             .filter_map(|l| l.strip_prefix("class 0x"))

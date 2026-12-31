@@ -48,7 +48,7 @@ struct uvm_unregister_gpu_params {
     uint32_t rm_status;
 };
 
-// "GPU-9bd7b93d-3d23-c074-6704-984ef33ab7a7" -> 16 bytes.
+// Parse a GPU UUID into 16 bytes.
 static int parse_uuid(const char *s, uint8_t out[16])
 {
     int n = 0;

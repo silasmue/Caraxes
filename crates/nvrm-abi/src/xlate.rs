@@ -1180,8 +1180,7 @@ pub fn nested_cmds() -> &'static [u32] {
 /// Controls the host refuses and advertises with CF_BLOCK to the guest.
 ///
 /// The first group preserves host-owned process attribution (ctrl0000proc.h).
-/// The second contains untranslated FD inputs (ctrl0000unix.h, os.c).
-/// The last is the Linux driver's embeddedParamCopyIn switch minus controls
+/// The second is the Linux driver's embeddedParamCopyIn switch minus controls
 /// handled by nested_ptrs. Their user pointers would address the backend.
 /// Add translation and tests before enabling one; native RM privilege checks
 /// do not make an untranslated process address safe to forward.
@@ -1189,10 +1188,6 @@ pub fn blocked_ctrls() -> &'static [u32] {
     &[
         0x901,      // SET_SUB_PROCESS_ID
         0x902,      // DISABLE_SUB_PROCESS_USERD_ISOLATION
-        0x3d08,     // GET_EXPORT_OBJECT_INFO
-        0x3d0a,     // CREATE_EXPORT_OBJECT_FD
-        0x3d0b,     // EXPORT_OBJECTS_TO_FD
-        0x3d0c,     // IMPORT_OBJECTS_FROM_FD
         0x127,      // NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS
         0x130,      // NV0000_CTRL_CMD_SYSTEM_EXECUTE_ACPI_METHOD
         0x602,      // NV0000_CTRL_CMD_NVD_GET_DUMP
@@ -1243,8 +1238,15 @@ pub fn ctrl_fd_offset(cmd: u32) -> Option<u32> {
         // 20 bytes. Resolve the input FD to the exporting OFD.
         0x3d06 => Some(0),
 
-        // Other Unix FD-input controls are refused by blocked_ctrls until
-        // translated. 0x3d04 declares an output FD, not a token to resolve.
+        // The calls behind cuMemExportToShareableHandle and Vulkan's opaque FDs
+        // (ctrl0000unix.h:253, 291, 354, 431): an open ctl FD each, which the
+        // driver looks up and never makes itself (os.c).
+        0x3d08 => Some(0),  // GET_EXPORT_OBJECT_INFO
+        0x3d0a => Some(72), // CREATE_EXPORT_OBJECT_FD: hDevice, maxObjects, metadata[64], fd
+        0x3d0b => Some(0),  // EXPORT_OBJECTS_TO_FD
+        0x3d0c => Some(0),  // IMPORT_OBJECTS_FROM_FD
+
+        // 0x3d04 declares an output FD, not a token to resolve.
         _ => None,
     }
 }
@@ -1253,7 +1255,7 @@ pub fn ctrl_fd_offset(cmd: u32) -> Option<u32> {
 /// them. Same contract as `nested_cmds()`: whoever adds a match arm above
 /// adds the number here, and `collect()` asserts the two agree.
 pub fn ctrl_fd_cmds() -> &'static [u32] {
-    &[0x3d05, 0x3d06]
+    &[0x3d05, 0x3d06, 0x3d08, 0x3d0a, 0x3d0b, 0x3d0c]
 }
 
 /// Which pointers sit inside the params buffer of this RM_CONTROL command?
@@ -2088,23 +2090,22 @@ mod ctrl_fd_tests {
         );
     }
 
-    /// Pin ctrl0000unix.h's NvS32 inputs: EXPORT_OBJECT_TO_FD @16,
-    /// IMPORT_OBJECT_FROM_FD @0. Both live in the control params buffer.
+    /// Pin ctrl0000unix.h's NvS32 inputs, all in the control params buffer.
     #[test]
-    fn the_two_known_controls_keep_their_offsets() {
-        assert_eq!(ctrl_fd_offset(0x3d05), Some(16));
-        assert_eq!(ctrl_fd_offset(0x3d06), Some(0));
-        assert_eq!(ctrl_fd_cmds(), &[0x3d05, 0x3d06]);
+    fn the_known_controls_keep_their_offsets() {
+        for (cmd, off) in [(0x3d05, 16), (0x3d06, 0), (0x3d08, 0), (0x3d0a, 72), (0x3d0b, 0), (0x3d0c, 0)] {
+            assert_eq!(ctrl_fd_offset(cmd), Some(off), "{cmd:#x}");
+            assert!(ctrl_fd_cmds().contains(&cmd), "{cmd:#x}");
+            assert!(!ctrl_blocked(cmd), "{cmd:#x}");
+        }
+        assert_eq!(ctrl_fd_cmds().len(), 6);
     }
 
-    /// Neighboring FD controls have no translation descriptor.
-    /// Input-FD controls are blocked; 0x3d04 declares an output FD.
+    /// 0x3d04 declares an output FD: no translation descriptor.
     #[test]
-    fn the_unannotated_neighbours_stay_unannotated() {
-        for cmd in [0x3d04u32, 0x3d08, 0x3d0a, 0x3d0b, 0x3d0c] {
-            assert_eq!(ctrl_fd_offset(cmd), None, "{cmd:#x}");
-            assert!(!ctrl_fd_cmds().contains(&cmd), "{cmd:#x}");
-        }
+    fn the_unannotated_neighbour_stays_unannotated() {
+        assert_eq!(ctrl_fd_offset(0x3d04), None);
+        assert!(!ctrl_fd_cmds().contains(&0x3d04));
         // And an ordinary control carries no fd at all.
         assert_eq!(ctrl_fd_offset(0x101), None);
     }

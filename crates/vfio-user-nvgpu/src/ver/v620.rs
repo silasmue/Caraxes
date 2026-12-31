@@ -5,7 +5,7 @@
 //!
 //! Paths are relative to the open-gpu-kernel-modules tree at tag 620.85.02; `sdk/` is
 //! `src/common/sdk/nvidia/inc`. The list of differences is the delta of the two GSP ABI
-//! snapshots (`caraxes/tools/gsp-abi.py diff`), not a reading of the headers.
+//! snapshots (`vfio/tools/gsp-abi.py diff`), not a reading of the headers.
 //!
 //! - The transport and the init handshake are 615's (message queue v2, GMCAPI init).
 //!   `GSP_ARGUMENTS_CACHED` grew from 184 to 200 bytes at its end; the queue arguments

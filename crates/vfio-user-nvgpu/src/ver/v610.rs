@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Driver 610.57.04: the GSP RPC vocabulary, message layouts, RM classes, control
-//! numbers and control parameter layouts the device speaks (docs/caraxes/versatility.md,
+//! numbers and control parameter layouts the device speaks (llm/design/vfio/versatility.md,
 //! "Driver-version axis").
 //!
 //! Paths are relative to `vendor/open-gpu-kernel-modules` at tag 610.57.04; `sdk/`
 //! is `src/common/sdk/nvidia/inc`. GSP message offsets are the compiler-measured ones
-//! of docs/caraxes/gsp-abi-610.md (a), checked in the tests below. Control layouts
+//! of llm/design/vfio/gsp-abi-610.md (a), checked in the tests below. Control layouts
 //! come from the typed bindings in `nvrm_sys::v610` wherever those exist.
 
 use core::mem::{offset_of, size_of};
@@ -30,7 +30,7 @@ pub mod display;
 pub mod public;
 
 /// The CPU-GSP transport of this version: message queue v0, checksummed elements, the
-/// four init RPCs (docs/caraxes/gsp-rpc-protocol.md).
+/// four init RPCs (llm/history/gsp-rpc-protocol-610.md).
 pub const GSP_TRANSPORT: super::GspTransport = super::GspTransport::MsgqV1;
 
 // ---------------------------------------------------------------------------------
@@ -86,11 +86,9 @@ pub const RM_CONTROL_STATUS: usize = 12;
 pub const RM_CONTROL_PARAMS_SIZE: usize = 16;
 pub const RM_CONTROL_RPC_FLAGS: usize = 20;
 pub const RM_CONTROL_RMCTRL_FLAGS: usize = 24;
-pub const RM_CONTROL_RMCTRL_ACCESS_RIGHT: usize = 28;
 pub const RM_CONTROL_PARAMS: usize = 40;
 /// GSS legacy controls (bit 15 of the command): the guest caches the reply when its
-/// `rmctrlFlags` carry CACHEABLE (rpc.c:10903-10909 of 610, :10899-10905 of 615;
-/// nvml.rs `legacy_reply_flags`).
+/// `rmctrlFlags` carry CACHEABLE (rpc.c:10903-10909 of 610, :10899-10905 of 615).
 pub const CMD_GSS_LEGACY_BIT: u32 = 0x8000;
 
 /// `rpc_gsp_rm_alloc_v03_00`.
@@ -194,7 +192,7 @@ pub const SI_H_INTERNAL_CLIENT: usize = 0x608;
 pub const SI_H_INTERNAL_DEVICE: usize = 0x60C;
 pub const SI_H_INTERNAL_SUBDEVICE: usize = 0x610;
 pub const SI_BUS_RESET_REQUIRED: usize = 0x638;
-/// `bIsMigSupported` (gsp_static_config.h:113; docs/caraxes/gsp-abi-610.md): read by
+/// `bIsMigSupported` (gsp_static_config.h:113; llm/design/vfio/gsp-abi-610.md): read by
 /// gpuValidateMIGSupport_KERNEL (gpu.c:7706-7716) on a chip with PDB_PROP_GPU_MIG_SUPPORTED.
 pub const SI_IS_MIG_SUPPORTED: usize = 0x5D5;
 /// `fwWprLayoutOffset.nonWprHeapOffset`/`.frtsOffset`: read by the kernel RM only with
@@ -387,6 +385,8 @@ pub const KEPLER_CHANNEL_GROUP_A: u32 = 0xA06C;
 /// (nvos.h:3223-3234, `NV_CTXSHARE_ALLOCATION_PARAMETERS`).
 pub const FERMI_CONTEXT_SHARE_A: u32 = 0x9067;
 pub const CTXSHARE_HVASPACE: usize = 0;
+pub const CTXSHARE_FLAGS: usize = 4;
+pub const CTXSHARE_SUBCTX_ID: usize = 8;
 
 // ---------------------------------------------------------------------------------
 // Controls of the phase-5 dispatcher (ctrl.rs; sdk/ctrl/ctrl2080/*.h).
@@ -647,7 +647,7 @@ pub const CE_FAULT_METHOD_BUFFER_SIZE: usize = 0;
 /// the shim. ROUTE_TO_PHYSICAL in both; PRIVILEGED in 610 (export flags 0x145,
 /// src/nvidia/generated/g_subdevice_nvoc.c:11827), NON_PRIVILEGED in 615 (0x149, 615
 /// g_subdevice_nvoc.c:12008), and the 615 libcuda asks it at cuInit for every CE
-/// (caraxes/runs/cutover-615-2026-09-24/v1/cuda/guest/v1-615/cuda-managed.rm.tsv:214-228).
+/// (the cutover-615 experiment).
 pub const CMD_CE_GET_LCE_SHIM_INFO: u32 = 0x2080_2A0C;
 /// `NV2080_CTRL_CE_GET_LCE_SHIM_INFO_PARAMS` {ceEngineType (in), shimInstance (out),
 /// shimLocalLceIdx (out)}, three NvU32 (ctrl2080ce.h:370-374). Not in the generated
@@ -896,7 +896,7 @@ pub const FECS_EVENT_RECORD_SIZE: u32 = 6 * 4 + 5 * 8 + 13 * 4 + 4;
 pub const CTX_ENGINE_FECS_EVENT: usize = 0x17;
 
 // ---------------------------------------------------------------------------------
-// nvidia-smi controls (nvml.rs; docs/caraxes/nvml.md).
+// nvidia-smi controls (nvml.rs; llm/design/vfio/nvml.md).
 
 pub const CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_INTERNAL_GPU_GET_SMC_MODE: u32 = 0x2080_0A4C;
@@ -949,7 +949,7 @@ pub const THERMAL_MAX_INSNS: usize = 32;
 pub const FB_INFO_SIZE_INDICES: &[u32] = &[0x7, 0x8, 0x9, 0xA, 0x16, 0x20];
 
 // ---------------------------------------------------------------------------------
-// Host memory (hostmem.rs, docs/caraxes/memory-model.md): the VRAM reservation and the
+// Host memory (hostmem.rs, llm/design/vfio/memory-model.md): the VRAM reservation and the
 // guest-RAM OS descriptors on the host RM. The host driver is this version as well
 // (`nvrm_sys::assert_driver_version` when the host RM client opens).
 
@@ -990,7 +990,7 @@ pub const FORWARD: &[(u32, &str)] = &[
     // FB_GET_OFFLINED_PAGES 0x20801322 and FB_GET_REMAPPED_ROWS 0x20801344 carry host FB
     // pages and DRAM rows: filtered forwards of `public::PUBLIC` since 2026-09-24.
     (0x2080_1357, "FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT"),
-    // Sent by the 615 guest's nvidia-smi (caraxes/runs/transport-615-2026-09-24/boot/
+    // Sent by the 615 guest's nvidia-smi (the transport-615 experiment
     // device-events.txt:1114, 8208 bytes). Not new in 615: 610.57.04 has the same control
     // and layout (sdk/ctrl/ctrl2080/ctrl2080fb.h:2990-3014; `nvrm_sys::v610` and `v615`
     // both 8208 bytes, hostabi.rs tests), NON_PRIVILEGED and ROUTE_TO_PHYSICAL (flags 0x58,
@@ -1008,13 +1008,13 @@ pub const FORWARD: &[(u32, &str)] = &[
     (0x2080_3801, "GRMGR_GET_GR_FS_INFO"),
     (0x2080_2068, "PERF_GET_CURRENT_PSTATE"),
     (0x2080_2087, "PERF_GET_VID_ENG_PERFMON_SAMPLE"),
-    // Group F1 of docs/caraxes/gsp-plan/b-host-forwardable.md (§2, §3): NON_PRIVILEGED
+    // Group F1 of llm/design/vfio/gsp-plan/b-host-forwardable.md (§2, §3): NON_PRIVILEGED
     // ROUTE_TO_PHYSICAL subdevice getters whose answer is card truth, with no handle,
     // address, PID or other client's state; the params have the same sizeof and text in
     // 610.57.04 and 615.71.09 (§2). NOT_SUPPORTED from a GeForce host is passed on: it is
     // what the real card says.
     (0x2080_0133, "GPU_QUERY_ECC_CONFIGURATION"),
-    // Seen in the 595 guest's nvidia-smi run (caraxes/runs/guest-driver-2026-09-24/
+    // Seen in the 595 guest's nvidia-smi run (llm/runs/guest-driver-2026-09-24/
     // 595-static/device-events.txt:12, unanswered until 2026-09-24): the board LED.
     (0x2080_0153, "GPU_QUERY_ILLUM_SUPPORT"),
     (0x2080_0154, "GPU_GET_ILLUM"),
@@ -1040,10 +1040,10 @@ pub const FORWARD: &[(u32, &str)] = &[
     (0x2080_3404, "ECC_GET_REPAIR_STATUS"),
     (0x2080_3406, "ECC_GET_UNREPAIRABLE_MEMORY_FLAG"),
     (0x2080_81F3, "GPU_IS_RESET_COUPLED"),
-    // Unanswered in the guest control sweep of 2026-09-25 (caraxes/runs/coverage-2026-09-25/
-    // extra/work/ctlsweep-table-out.txt; docs/caraxes/coverage-map.md §3). NON_PRIVILEGED
+    // Unanswered in the guest control sweep of 2026-09-25 (llm/runs/coverage-2026-09-25/README.md
+    // extra/work/ctlsweep-table-out.txt; llm/design/vfio/coverage-map.md §3). NON_PRIVILEGED
     // ROUTE_TO_PHYSICAL getters of the card's own configuration (flags 0x48 to 0x50048,
-    // caraxes/abi/gsp-6*/controls.tsv), with the same layout in 610.57.04 and 615.71.09, and no
+    // vfio/abi/gsp-6*/controls.tsv), with the same layout in 610.57.04 and 615.71.09, and no
     // handle, address, PID or other client's state in the answer. The other fourteen of the
     // sweep are chip-table rows (chips/tu106/controls.toml).
     //
@@ -1071,8 +1071,9 @@ pub const FORWARD: &[(u32, &str)] = &[
 /// Answered index by index (nvml.rs `bus_get_info_v2`).
 pub const CMD_BUS_GET_INFO_V2: u32 = 0x2080_1823;
 
-/// The params sizes of [`BINAPI`], from the firmware's control table (gsp/tu10x-controls-615.71.09.tsv)
-/// and every guest's request; 0x20810108 has another size in 620.85.02.
+/// Request sizes from the GL/EGL and nvidia-smi traces cited at [`BINAPI`].
+/// The 620.85.02 host's nvidia-smi -q recorded 1376 for 0x20810108
+/// (smiq-620/controls-sizes.tsv, TU106, 2026-12-30), as did the guest (s23c.trace:809).
 pub const BINAPI_SIZES: &[(u32, usize)] = &[
     (0x2081_0107, 2),
     (CMD_BINAPI_0108, 992),
@@ -1081,8 +1082,8 @@ pub const BINAPI_SIZES: &[(u32, usize)] = &[
     (0x2081_0111, 4),
 ];
 
-/// The [`LEGACY`] rows whose size is another one in the 620.85.02 firmware (its control
-/// table in gsp_tu10x.bin; every other row has the same size there).
+/// Additional [`LEGACY`] request sizes recorded by nvidia-smi -q on the TU106
+/// (620.85.02, 2026-12-30, smiq-620/controls-sizes.tsv, both NV_OK).
 pub const LEGACY_SIZES_620: &[(u32, usize)] = &[(0x2080_853A, 17392), (0x2080_A61A, 13876)];
 
 /// GSS-legacy controls (NV2080 categories 0x85 THERMAL, 0x90 CLK, 0xA0 PERF, 0xA6
@@ -1137,7 +1138,7 @@ pub const LEGACY: &[(u32, usize, &str)] = &[
     // What libnvidia-encode and libnvcuvid send when a session opens (0x65, 0x63, perf
     // 0x28) and closes (0x64); natively NV_OK (matrix/traces/610.57.04/nvenc.jsonl:2059-2205,
     // :6325; nvdec.jsonl). Unanswered, NvEncOpenEncodeSessionEx fails with
-    // NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY (docs/caraxes/video-engines.md §2).
+    // NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY (llm/design/vfio/video-engines.md §2).
     (0x2080_8163, 4, "gpu 0x63 (video session open)"),
     (0x2080_8164, 4, "gpu 0x64 (video session close)"),
     (0x2080_8165, 1, "gpu 0x65 (video)"),
@@ -1145,7 +1146,7 @@ pub const LEGACY: &[(u32, usize, &str)] = &[
 ];
 
 // ---------------------------------------------------------------------------------
-// nvidia-uvm controls and the channel emulation (uvm.rs, channel.rs; docs/caraxes/uvm.md).
+// nvidia-uvm controls and the channel emulation (uvm.rs, channel.rs; llm/design/vfio/uvm.md).
 
 pub const CMD_INTERNAL_UVM_REGISTER_ACCESS_CNTR_BUFFER: u32 = 0x2080_0A1D;
 pub const CMD_INTERNAL_UVM_UNREGISTER_ACCESS_CNTR_BUFFER: u32 = 0x2080_0A1E;
@@ -1273,7 +1274,7 @@ pub const ADDR_SYSMEM: u32 = 1;
 pub const ADDR_FBMEM: u32 = 2;
 
 // ---------------------------------------------------------------------------------
-// The CUDA path (cuda.rs; docs/caraxes/testing.md §8, experiments.md E5c).
+// The CUDA path (cuda.rs; llm/design/vfio/testing.md §8, experiments.md E5c).
 
 /// `NV2080_CTRL_CMD_INTERNAL_STATIC_GRMGR_GET_SKYLINE_INFO` (ctrl2080internal.h:1982),
 /// INTERNAL: the guest kernel asks for it from `GPU_GET_SKYLINE_INFO` when its MIG
@@ -1305,7 +1306,7 @@ pub const PROMOTE_ENTRY_SIZE: usize = 32;
 pub const PROMOTE_MAX_ENTRIES: usize = 16;
 pub const PROMOTE_PARAMS_SIZE: usize = PROMOTE_ENTRIES + PROMOTE_ENTRY_SIZE * PROMOTE_MAX_ENTRIES;
 /// Controls of the context path that real GSP acts on and that the device, without a
-/// host channel, only acknowledges (docs/caraxes/cuda-lookahead.md C2, C25-C27, C29,
+/// host channel, only acknowledges (llm/design/vfio/cuda-lookahead.md C2, C25-C27, C29,
 /// X3, X6, I-10; flags from g_*_nvoc.c).
 pub const CMD_INTERNAL_PERF_BOOST_SET_2X: u32 = 0x2080_0A9A;
 /// `NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X` {NvBool flags; NvU32 duration}
@@ -1345,7 +1346,7 @@ mod tests {
     use super::*;
     use crate::ver::measured;
 
-    const GSP_ABI: &str = include_str!("../../../../docs/vfio/gsp-abi-610.md");
+    const GSP_ABI: &str = include_str!("../../../../llm/design/vfio/gsp-abi-610.md");
 
     /// Every hand-written GSP message offset against the compiler-measured tables.
     #[test]
@@ -1372,7 +1373,6 @@ mod tests {
         assert_eq!(field(c, "paramsSize"), RM_CONTROL_PARAMS_SIZE);
         assert_eq!(field(c, "rmapiRpcFlags"), RM_CONTROL_RPC_FLAGS);
         assert_eq!(field(c, "rmctrlFlags"), RM_CONTROL_RMCTRL_FLAGS);
-        assert_eq!(field(c, "rmctrlAccessRight"), RM_CONTROL_RMCTRL_ACCESS_RIGHT);
         assert_eq!(field(c, "params"), RM_CONTROL_PARAMS);
 
         let a = "rpc_gsp_rm_alloc_v03_00";
@@ -1694,6 +1694,6 @@ mod tests {
             CMD_BUS_GET_PCI_BAR_INFO,
             ffi::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO
         );
-        assert_eq!(nvrm_sys::DRIVER_VERSION, DRIVER_VERSION);
+        assert_eq!(DRIVER_VERSION, nvrm_sys::DriverVersion::V610.as_str());
     }
 }

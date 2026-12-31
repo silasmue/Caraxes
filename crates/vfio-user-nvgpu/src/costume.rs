@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The costume board `rtx5060ti-on-tu106` (docs/caraxes/costume-5060.md), as the tests
+//! The costume board `rtx5060ti-on-tu106` (llm/design/vfio/costume-5060.md), as the tests
 //! pin it: the RTX 5060 Ti's PCI identity and name, every answer a capability is derived
 //! from the TU106's. The costume is board data (`boards/rtx5060ti-on-tu106.toml`, with the
 //! generic `ids_from` overlay of config.rs); no code path knows it, so these tests compare
@@ -56,7 +56,7 @@ fn pci_ids_are_the_5060_ti_and_the_layout_the_tu106() {
 
 /// With the whole GB206 config space the Turing RM's fixed-offset read of
 /// NV_XVE_LINK_CAPABILITIES lands in Device Capabilities 2 and yields width 25 (what the
-/// first GPU run showed, caraxes/runs/costume-2026-09-24/gb206-layout/): the reason the
+/// first GPU run showed, the costume experiment): the reason the
 /// costume takes only the ids.
 #[test]
 fn the_gb206_layout_would_break_the_turing_link_read() {

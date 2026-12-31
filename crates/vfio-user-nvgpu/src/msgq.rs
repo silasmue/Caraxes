@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! The GSP message queues in guest RAM, from the GSP side
-//! (docs/caraxes/gsp-rpc-protocol.md §1-2, docs/caraxes/gsp-abi-610.md (a) and (d)).
+//! (llm/history/gsp-rpc-protocol-610.md §1-2, llm/design/vfio/gsp-abi-610.md (a) and (d)).
 //!
 //! The shared buffer is 0x81000 bytes of non-contiguous guest pages; page 0 holds
 //! the page table. The CPU's command queue starts at `cmdQueueOffset`, our status
@@ -12,7 +12,7 @@
 //!
 //! Memory ordering follows the transaction discipline of the guest's
 //! `message_queue_cpu.c` (store fence before `msgqTxSubmitBuffers`, :599-610) and of
-//! upstream nova-core (docs/caraxes/nova-vgpu-upstream.md §5): the four pointer words
+//! upstream nova-core: the four pointer words
 //! are accessed as 32-bit atomics in the shared mapping. A producer's pointer is loaded
 //! with `Acquire` before any slot it covers is read (the payload is visible once the
 //! pointer is), and our own pointers are stored with `Release` after the slots are
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::guestmem::GuestMemory;
 
-/// Message queue v2, the transport from driver 615 on (docs/caraxes/gsp-transport-615.md):
+/// Message queue v2, the transport from driver 615 on (llm/design/vfio/gsp-transport-615.md):
 /// a second implementation behind [`QueueState`], selected when the boot model links
 /// the queues of a 615 guest ([`QueueState::from_v2`]).
 pub mod v2;
@@ -337,7 +337,7 @@ pub const MAX_HELD: usize = 64;
 /// `0xFFFF_FFFF` to `0` as long as the two values are less than 2^31 apart, which the
 /// element sequence numbers of one queue always are. Equal values are not before each
 /// other. The same rule is upstream's semaphore test (`value.wrapping_sub(target) <
-/// 0x8000_0000`, nova-vgpu-upstream.md §4 item 4).
+/// 0x8000_0000`).
 pub fn seq_before(a: u32, b: u32) -> bool {
     let d = b.wrapping_sub(a);
     d != 0 && d < 0x8000_0000
@@ -948,10 +948,18 @@ pub(crate) mod tests {
     use std::fs::File;
     use std::io::Write;
 
+    /// A path of its own for every call. Two tests on one path take each other's pages away: the
+    /// second `truncate` ends the first one's mapping (SIGBUS, or zeros where its data was).
+    pub(crate) fn own_path(name: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("{name}-{}-{n}", std::process::id()))
+    }
+
     /// A guest-memory stand-in: one file mapped at `base`, page table for a
     /// 0x81000-byte queue buffer whose pages follow the table contiguously.
     pub(crate) fn queue_fixture(tag: &str) -> (GuestMemory, Vec<u64>, u64, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("nvgpu-msgq-{tag}-{}", std::process::id()));
+        let path = own_path(&format!("nvgpu-msgq-{tag}"));
         let mut f = File::options()
             .read(true)
             .write(true)

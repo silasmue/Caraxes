@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Opt-in RM user shared data (`CARAXES_RUSD=1`). This is virtual model state,
+//! Opt-in RM user shared data (`LVFIO_RUSD=1`). This is virtual model state,
 //! not a physical GPU sample: modeled clocks 1410/7000/1245/1410 MHz, P0, 40 C.
 //! Only populated clock, pstate and GPU/board temperature sections are polled.
 //! Utilization, ECC, power, remapping, PCI counters, fans and processes stay invalid.
@@ -16,7 +16,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-pub const ENV: &str = "CARAXES_RUSD";
+pub const ENV: &str = "LVFIO_RUSD";
 pub const SEQ_START: u64 = 0xFF00_0000_0000_0000;
 const MIN_INTERVAL_MS: u32 = 100;
 const CLOCK: u64 = 1;
@@ -119,7 +119,7 @@ impl State {
 
     /// At most one publication per deadline; delays never cause catch-up bursts.
     fn due(&mut self, now: Instant, now_ns: u64) {
-        if !self.next.is_some_and(|deadline| now >= deadline) {
+        if self.next.is_none_or(|deadline| now < deadline) {
             return;
         }
         let ok = self.page.as_ref().is_some_and(|p| {

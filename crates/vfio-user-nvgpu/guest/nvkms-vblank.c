@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 /*
- * nvkms-vblank: exercise the vblank (LAST_DATA) half of the Caraxes display clock
- * (docs/caraxes/display-cd.md). It opens /dev/nvidia-modeset as an NVKMS client, allocates
+ * nvkms-vblank: exercise the vblank (LAST_DATA) half of the Leandro VFIO display clock
+ * (llm/design/vfio/display-cd.md). It opens /dev/nvidia-modeset as an NVKMS client, allocates
  * the device and asks NVKMS_IOCTL_NOTIFY_VBLANK for one api head N times; each request
  * registers an RM vblank callback (NV9010-style, nvApiHeadRegisterVBlankCallback), which
  * makes the guest kernel enable FE_RM_INTR_EN_HEAD_TIMING.LAST_DATA, and the unicast fd

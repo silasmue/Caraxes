@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! The Turing firmware-boot model (experiment E2): everything the CPU expects to see
 //! from GFW, FWSEC, Booter and the GSP RISC-V core, without any firmware running
-//! (docs/caraxes/gsp-boot-turing.md, init-map.md phase 4, experiments.md E2). The
-//! same `_TU102` HALs boot GA10x and AD10x (docs/caraxes/other-architectures.md §1),
+//! (llm/design/vfio/gsp-boot-turing.md, init-map.md phase 4, experiments.md E2). The
+//! same `_TU102` HALs boot GA10x and AD10x (llm/design/vfio/other-architectures.md §1),
 //! so a chip of those families reuses this with its own `boot.toml`; Hopper and
 //! Blackwell boot through GSP-FMC and need a model of their own.
 //!
@@ -91,7 +91,7 @@ pub struct TuringBootData {
     pub gsp: FalconSpec,
     pub sec2: FalconSpec,
     /// The PMU falcon, which the CPU-RM path of the Windows driver drives (the ACR unload;
-    /// caraxes/runs/win11-2026-09-25/night-2026-09-25/ANALYSIS-gsp-path.md); the GSP-RM
+    /// llm/runs/win11-2026-09-25/README.md); the GSP-RM
     /// path never touches it.
     #[serde(default)]
     pub pmu: Option<FalconSpec>,
@@ -99,7 +99,7 @@ pub struct TuringBootData {
     #[serde(default)]
     pub pmc_enable: Option<u64>,
     /// What a falcon's `ENGCTL` reads after a stall request (default 0x200; the
-    /// `CARAXES_FALCON_STALLACK` environment variable wins).
+    /// `LVFIO_FALCON_STALLACK` environment variable wins).
     #[serde(default)]
     pub stallack: Option<u32>,
     pub falcon_block_size: u64,
@@ -122,7 +122,7 @@ pub struct TuringBootData {
     pub wpr1_addr_lo: Option<u64>,
     #[serde(default)]
     pub wpr1_addr_hi: Option<u64>,
-    /// The PMU `BOOTVEC` of the ACR unload bootloader (`unload_bl.bin`, IMEM tag 0x100):
+    /// The PMU `BOOTVEC` of the ACR unload bootloader (run P at 115.32):
     /// its halt tears WPR1 and WPR2 down.
     #[serde(default)]
     pub acr_unload_bootvec: Option<u32>,
@@ -280,9 +280,7 @@ impl TuringBoot {
 
     /// The FWSEC side effects. The command is decoded from the FWSEC data image in guest
     /// RAM: the DMEMMAPPER (v3, "DMAP") holds `init_cmd` at +0x2C and the command input
-    /// buffer's offset at +0x08 (nova-core firmware/fwsec.rs `FalconAppifDmemmapperV3`; on the
-    /// RTX 2070's VBIOS the app interface table at data + 0xE0 names it at + 0x390, on the
-    /// synthetic image at + 0x20). Only FRTS (0x15) creates WPR2, from the FRTS region's
+    /// buffer's offset at +0x08 (nova-core firmware/fwsec.rs `FalconAppifDmemmapperV3`). Only FRTS (0x15) creates WPR2, from the FRTS region's
     /// `addr` (4 KiB units) at command input + 0x20; SB (0x19) and the rest leave it. Without
     /// a readable mapper the start counts as FRTS, as before.
     fn fwsec_done(&mut self, mem: &GuestMemory) -> Vec<String> {
@@ -375,6 +373,10 @@ impl FirmwareBoot for TuringBoot {
     fn libos_args_pa(&self) -> Option<u64> {
         let (m0, m1) = self.gsp.mailbox();
         Some(((m1 as u64) << 32) | m0 as u64).filter(|&pa| pa != 0)
+    }
+
+    fn heartbeats(&self) -> Option<[u64; 2]> {
+        self.d.heartbeat
     }
 
     fn queue_registers(&self) -> Option<super::QueueRegisters> {
@@ -493,7 +495,7 @@ impl FirmwareBoot for TuringBoot {
             match self.sec2.write32(off - self.d.sec2.base, v) {
                 Some(Event::Reset) => w.notes.push(format!("sec2 reset {}", self.sec2.resets())),
                 // Booter Load or Unload by its own signal, not by the SEC2 run count
-                // (docs/caraxes/gsp-plan/boot-exchange.md §4): the Load argument is the
+                // (llm/design/vfio/gsp-plan/boot-exchange.md §4): the Load argument is the
                 // GspFwWprMeta (its magic, gsp_fw_wpr_meta.h:214), the Unload argument 0
                 // or a GspFwSRMeta, which a resume's Load passes too
                 // (kernel_gsp_tu102.c:346-366, 491-515); without the WPR meta magic the
@@ -656,7 +658,7 @@ mod tests {
     }
 
     /// The PMU falcon as the Windows driver drives it for the ACR unload (run P,
-    /// ANALYSIS-gsp-path.md §1): the host card's identity registers, the descriptor through
+    /// llm/runs/win11-2026-09-25/README.md): the host card's identity registers, the descriptor through
     /// DMEMC with auto-increment, FBIF at +0xE00, a start halts with IRQSTAT HALT and
     /// MAILBOX0 0, and NV_PMC_ENABLE bit 13 rising resets it.
     #[test]
@@ -723,21 +725,25 @@ mod tests {
         assert_eq!(b.read32(d.gsp.base + falcon::IRQSTAT), Some(0));
     }
 
-    /// Guest RAM at `pa` holding the RTX 2070 VBIOS's FWSEC (app 0x85) DMEM image, 0x420
-    /// bytes from the PROM window (0x66564 + IMEM 0x9800), with `cmd` patched into the
-    /// DMEMMAPPER and `frts_4k` into the FRTS region, as a driver patches it.
+    /// Synthetic v3 mapper and command input, as in vfio/tools/synth-vbios.py.
     fn fwsec_guest(
         tag: &str,
         pa: u64,
         cmd: u32,
         frts_4k: u32,
-    ) -> Option<(GuestMemory, std::path::PathBuf)> {
+    ) -> (GuestMemory, std::path::PathBuf) {
         use std::io::Write;
-        let window = crate::fixture::rtx2070_prom_window()?;
-        let mut data = window[0x6FD64..0x6FD64 + 0x420].to_vec();
-        data[0x390 + 0x2C..][..4].copy_from_slice(&cmd.to_le_bytes());
-        data[0x3E0 + 0x20..][..4].copy_from_slice(&frts_4k.to_le_bytes());
-        let path = std::env::temp_dir().join(format!("nvgpu-fwsec-{tag}-{}", std::process::id()));
+        let mut data = [0u8; 0x100];
+        for (offset, value) in [
+            (0x20, DMAP_SIGNATURE),
+            (0x24, DMAP_VERSION),
+            (0x20 + DMAP_CMD_IN, 0x80),
+            (0x20 + DMAP_INIT_CMD, cmd),
+            (0x80 + FRTS_REGION_ADDR, frts_4k),
+        ] {
+            data[offset as usize..][..4].copy_from_slice(&value.to_le_bytes());
+        }
+        let path = crate::msgq::tests::own_path(&format!("nvgpu-fwsec-{tag}"));
         let mut f = std::fs::File::options()
             .read(true)
             .write(true)
@@ -749,11 +755,11 @@ mod tests {
         let mut mem = GuestMemory::new();
         mem.map(pa, 0x1000, 0, &f).unwrap();
         assert!(mem.write(pa, &data));
-        Some((mem, path))
+        (mem, path)
     }
 
-    /// The loader descriptor the Windows driver writes (run P): dataDmaBase `pa`, dataSize
-    /// 0x420; then the start.
+    /// Synthetic loader descriptor: dataDmaBase `pa`, dataSize
+    /// 0x100; then the start.
     fn fwsec_start(b: &mut TuringBoot, pa: u64, mem: &GuestMemory) -> BootWrite {
         let gsp = data().gsp.base;
         b.write32(gsp + falcon::ENGINE, 1, mem);
@@ -763,7 +769,7 @@ mod tests {
             let v = match i {
                 16 => pa as u32,
                 17 => (pa >> 32) as u32,
-                18 => 0x420,
+                18 => 0x100,
                 _ => 0,
             };
             b.write32(gsp + falcon::DMEMD0, v, mem);
@@ -771,22 +777,18 @@ mod tests {
         b.write32(gsp + falcon::CPUCTL, 2, mem).unwrap()
     }
 
-    /// The real VBIOS's FWSEC data image: the mapper is found at +0x390 (the app interface
-    /// table at +0xE0 names it). SB (0x19, what Windows most likely runs) leaves WPR2 down;
-    /// FRTS (0x15) raises it from the FRTS region.
+    /// SB leaves WPR2 down. FRTS raises it from the command input.
     #[test]
     fn fwsec_command_decides_wpr2() {
         let d = data();
         let pa = 0x1_7FC4_5000;
-        let Some((mem, path)) = fwsec_guest("sb", pa, FWSEC_CMD_SB, 0) else {
-            return;
-        };
+        let (mem, path) = fwsec_guest("sb", pa, FWSEC_CMD_SB, 0);
         assert_eq!(
-            fwsec_command(&mem, pa, 0x420),
+            fwsec_command(&mem, pa, 0x100),
             Some(FwsecCmd {
-                at: 0x390,
+                at: 0x20,
                 cmd: 0x19,
-                cmd_in: 0x3E0
+                cmd_in: 0x80
             })
         );
         let mut b = TuringBoot::new(d, 8 << 30);
@@ -803,9 +805,7 @@ mod tests {
         );
         std::fs::remove_file(path).ok();
 
-        let Some((mem, path)) = fwsec_guest("frts", pa, FWSEC_CMD_FRTS, 0x1_FDE00) else {
-            return;
-        };
+        let (mem, path) = fwsec_guest("frts", pa, FWSEC_CMD_FRTS, 0x1_FDE00);
         let mut b = TuringBoot::new(d, 8 << 30);
         let w = fwsec_start(&mut b, pa, &mem);
         assert!(
@@ -824,10 +824,7 @@ mod tests {
     /// and SEC2 from the falcon capture), and both captures merge into one table.
     #[test]
     fn falcon_identity_registers_are_the_capture() {
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../caraxes/reference/rtx2070/"
-        );
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vfio/reference/rtx2070/");
         let list =
             format!("{dir}bar0-registers-2026-09-25.txt,{dir}falcon-pmu-sec2-2026-09-25.txt");
         let cap = crate::bar0::CapturedRegisters::load(std::path::Path::new(&list)).unwrap();
@@ -855,9 +852,7 @@ mod tests {
         let d = data();
         let pmu = d.pmu.as_ref().unwrap().base;
         let pa = 0x1_7FC4_5000;
-        let Some((mem, path)) = fwsec_guest("unload", pa, FWSEC_CMD_FRTS, 0x1_FDE00) else {
-            return;
-        };
+        let (mem, path) = fwsec_guest("unload", pa, FWSEC_CMD_FRTS, 0x1_FDE00);
         let mut b = TuringBoot::new(d, 8 << 30);
         fwsec_start(&mut b, pa, &mem);
         assert_ne!(b.read32(d.wpr2_addr_hi), Some(0));

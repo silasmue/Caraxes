@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! The access log: one line per region access, DMA map, interrupt setup or
 //! reset, with a monotonic timestamp, so that a run can be read against
-//! docs/caraxes/init-map.md. The summary counts accesses per region and lists
+//! llm/design/vfio/init-map.md. The summary counts accesses per region and lists
 //! BAR0 offsets that have no name in the register map.
 
 use std::collections::BTreeMap;
@@ -23,7 +23,7 @@ pub enum Dir {
     Write,
 }
 
-/// Which region accesses get a trace line (`CARAXES_TRACE_ACCESSES`).
+/// Which region accesses get a trace line (`LVFIO_TRACE_ACCESSES`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accesses {
     None,
@@ -33,7 +33,7 @@ pub enum Accesses {
 }
 
 impl Accesses {
-    /// Unset or `1`: all; `0`: none; `bar0:<lo>-<hi>` (hex with 0x, or decimal): that
+    /// `1`: all; unset or `0`: none; `bar0:<lo>-<hi>` (hex with 0x, or decimal): that
     /// BAR0 range. Anything else is refused (fail closed: a typo must not trace nothing).
     pub fn parse(v: Option<&str>) -> Result<Self> {
         let num = |t: &str| match t.strip_prefix("0x") {
@@ -41,13 +41,13 @@ impl Accesses {
             None => t.parse().ok(),
         };
         match v {
-            None | Some("1") => Ok(Accesses::All),
-            Some("0") => Ok(Accesses::None),
+            Some("1") => Ok(Accesses::All),
+            None | Some("0") => Ok(Accesses::None),
             Some(r) => {
                 let range = r.strip_prefix("bar0:").and_then(|x| x.split_once('-'));
                 match range.and_then(|(lo, hi)| Some((num(lo)?, num(hi)?))) {
                     Some((lo, hi)) if lo < hi => Ok(Accesses::Bar0(lo, hi)),
-                    _ => anyhow::bail!("CARAXES_TRACE_ACCESSES={r:?}: 0, 1 or bar0:<lo>-<hi>"),
+                    _ => anyhow::bail!("LVFIO_TRACE_ACCESSES={r:?}: 0, 1 or bar0:<lo>-<hi>"),
                 }
             }
         }
@@ -75,10 +75,10 @@ pub struct Trace {
     /// write): where a guest driver's CPU traffic through the apertures lands (the BAR1
     /// pool covers only its first MiBs).
     by_mib: BTreeMap<(u32, u64, bool), u64>,
-    /// `CARAXES_TRACE_ACCESSES=0`: count the region accesses but write no line per
+    /// `LVFIO_TRACE_ACCESSES=0` (the default): count the region accesses but write no line per
     /// access (events are still written). Every trapped access otherwise formats and
-    /// writes one line on the guest's MMIO round trip (docs/caraxes/mapping.md §6).
-    /// `CARAXES_TRACE_ACCESSES=bar0:<lo>-<hi>` writes the lines of BAR0 accesses in
+    /// writes one line on the guest's MMIO round trip (llm/design/vfio/mapping.md §6).
+    /// `LVFIO_TRACE_ACCESSES=bar0:<lo>-<hi>` writes the lines of BAR0 accesses in
     /// [lo, hi) only (a diagnostic, e.g. the display block 0x610000-0x700000).
     accesses: Accesses,
     last_flush: Instant,
@@ -92,7 +92,7 @@ pub struct Trace {
 
 /// The trace's largest size in MiB (0: no limit): every line of it is caused by the guest.
 /// The largest trace of the real runs has 126 MiB.
-pub const MAX_ENV: &str = "CARAXES_TRACE_MAX_MIB";
+pub const MAX_ENV: &str = "LVFIO_TRACE_MAX_MIB";
 const MAX_MIB: u64 = 8192;
 
 /// The size limit in bytes from [`MAX_ENV`]'s value.
@@ -136,6 +136,15 @@ pub fn value(data: &[u8]) -> String {
     }
 }
 
+/// When the first trace of this process started ([`micros`]).
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// The trace's clock for a line that is written later, by another thread: a note of the event
+/// thread waits until the device's next access.
+pub fn micros() -> u128 {
+    START.get().map_or(0, |t| t.elapsed().as_micros())
+}
+
 impl Trace {
     pub fn new(path: Option<&Path>) -> Result<Self> {
         let out = match path {
@@ -146,15 +155,16 @@ impl Trace {
             }
             None => None,
         };
+        let start = Instant::now();
         Ok(Trace {
             out,
-            start: Instant::now(),
+            start: *START.get_or_init(|| start),
             reads: [0; 9],
             writes: [0; 9],
             unnamed: BTreeMap::new(),
             bar0: std::collections::HashMap::new(),
             by_mib: BTreeMap::new(),
-            accesses: Accesses::parse(std::env::var("CARAXES_TRACE_ACCESSES").ok().as_deref())?,
+            accesses: Accesses::parse(std::env::var("LVFIO_TRACE_ACCESSES").ok().as_deref())?,
             last_flush: Instant::now(),
             last_space_check: Instant::now(),
             written: 0,
@@ -206,7 +216,7 @@ impl Trace {
         if let Some(out) = &mut self.out {
             let _ = writeln!(out, "{t:>12} {text}");
             // Flushed at event lines and at most every 100 ms, not after every line (one
-            // write syscall per trapped access; CARAXES_TRACE_FLUSH=0 until 2026-09-30).
+            // write syscall per trapped access; LVFIO_TRACE_FLUSH=0 until 2026-09-30).
             if text.starts_with('E') || self.last_flush.elapsed().as_millis() >= 100 {
                 let _ = out.flush();
                 self.last_flush = Instant::now();
@@ -360,7 +370,7 @@ mod tests {
     /// room (the stop below `TRACE_MIN_FREE` needs a nearly full filesystem to show).
     #[test]
     fn the_space_guard_keeps_tracing_with_room() {
-        let p = std::env::temp_dir().join(format!("caraxes-trace-guard-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("lvfio-trace-guard-{}", std::process::id()));
         let mut t = super::Trace::new(Some(&p)).unwrap();
         let free = super::free_bytes(t.out.as_ref().unwrap().get_ref());
         assert!(free.is_some());
@@ -378,7 +388,7 @@ mod tests {
         assert_eq!(super::max_bytes(Some("0")).unwrap(), u64::MAX);
         assert!(super::max_bytes(Some("8G")).is_err() && super::max_bytes(Some("")).is_err());
 
-        let p = std::env::temp_dir().join(format!("caraxes-trace-size-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("lvfio-trace-size-{}", std::process::id()));
         let mut t = super::Trace::new(Some(&p)).unwrap();
         t.max = 100;
         t.line(&"a".repeat(36));
@@ -407,7 +417,7 @@ mod tests {
     #[test]
     fn event_sink_is_independent_of_access_filter_and_tracks_stop() {
         let p = std::env::temp_dir().join(format!(
-            "caraxes-trace-events-{}",
+            "lvfio-trace-events-{}",
             std::process::id()
         ));
         let mut trace = super::Trace::new(Some(&p)).unwrap();
@@ -423,7 +433,7 @@ mod tests {
     #[test]
     fn events_keep_order_and_flush_when_accesses_are_filtered() {
         let p = std::env::temp_dir().join(format!(
-            "caraxes-trace-event-order-{}", std::process::id()
+            "lvfio-trace-event-order-{}", std::process::id()
         ));
         let mut trace = super::Trace::new(Some(&p)).unwrap();
         trace.accesses = Accesses::None;
@@ -445,7 +455,7 @@ mod tests {
     #[test]
     fn absent_or_stopped_event_sink_preserves_access_counts() {
         let p = std::env::temp_dir().join(format!(
-            "caraxes-trace-event-stop-{}", std::process::id()
+            "lvfio-trace-event-stop-{}", std::process::id()
         ));
         for stopped in [false, true] {
             let mut trace = super::Trace::new(if stopped { Some(&p) } else { None }).unwrap();
@@ -489,7 +499,8 @@ mod tests {
 
     #[test]
     fn access_filter_parses_and_selects() {
-        assert_eq!(Accesses::parse(None).unwrap(), Accesses::All);
+        assert_eq!(Accesses::parse(Some("1")).unwrap(), Accesses::All);
+        assert_eq!(Accesses::parse(None).unwrap(), Accesses::None);
         assert_eq!(Accesses::parse(Some("0")).unwrap(), Accesses::None);
         let a = Accesses::parse(Some("bar0:0x610000-0x700000")).unwrap();
         assert_eq!(a, Accesses::Bar0(0x610000, 0x700000));

@@ -1,9 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-# Host-side test of caraxes-dmem-cap against a fake cgroup and DRM tree and a fake nvidia-smi
+# Host-side test of leandro-dmem-cap against a fake cgroup and DRM tree and a fake nvidia-smi
 # (no root, no GPU, no VM). The real interfaces are exercised in the guest
-# (docs/research/dmem-cap-2026-09-29.md, caraxes/runs/dmem-2026-09-29/README.md).
+# (llm/research/dmem-cap-2026-09-29.md, llm/runs/dmem-2026-09-29/README.md).
 # Usage: test.sh [SCRATCH_DIR]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -41,7 +41,7 @@ case "$*" in
 esac
 N
 chmod +x "$T/bin/nvidia-smi"
-run() { env PATH="$T/bin:$PATH" CARAXES_DMEM_CGROOT="$CG" CARAXES_DMEM_DRM="$DRM" CARAXES_DMEM_CONF="$T/conf" "$here/caraxes-dmem-cap" "$@"; }
+run() { env PATH="$T/bin:$PATH" LVFIO_DMEM_CGROOT="$CG" LVFIO_DMEM_DRM="$DRM" LVFIO_DMEM_CONF="$T/conf" "$here/leandro-dmem-cap" "$@"; }
 maxval() { awk -v r="$REG" '$1 == r { print $2 }' "$CG$mgr/app.slice/dmem.max"; }
 
 # delegate: +dmem down to user-UID.slice, idempotent

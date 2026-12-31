@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-# Guest side of the Caraxes phase C compositor check (docs/caraxes/display-cd.md): start
+# Guest side of the Leandro VFIO phase C compositor check (llm/design/vfio/display-cd.md): start
 # Weston on card0 with the DRM backend (atomic KMS), run a Wayland client whose frame
 # callbacks and wp_presentation feedback are measured, stop Weston, print the logs.
 # Usage (as root): weston-pace.sh [mode, e.g. 640x480 or 1920x1080@60] [seconds] [renderer]

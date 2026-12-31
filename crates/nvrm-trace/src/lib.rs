@@ -10,6 +10,10 @@
 // Each export has the safety contract of the libc symbol it interposes.
 // A panic at an extern "C" boundary aborts instead of unwinding into C.
 #![allow(clippy::missing_safety_doc)]
+// `open` and `openat` take their mode as a fixed argument: stable Rust cannot define variadic
+// functions, and both supported ABIs pass it in the same register. rustc 1.101 denies this by
+// default; older compilers do not know the lint.
+#![allow(unknown_lints, invalid_runtime_symbol_definitions)]
 
 mod fdtable;
 mod log;

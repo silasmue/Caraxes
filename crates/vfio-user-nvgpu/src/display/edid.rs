@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The EDID of the emulated DisplayPort monitor (docs/caraxes/display-ab.md, gate D3).
+//! The EDID of the emulated DisplayPort monitor (llm/design/vfio/display-ab.md, gate D3).
 //!
 //! Base block (EDID 1.4, DisplayPort interface, 8 bpc, RGB 4:4:4):
 //! - DTD 1 (preferred): 1920x1080 at 60 Hz, CTA-861 timing (148.5 MHz, 2200x1125);
@@ -102,16 +102,16 @@ pub fn monitor_edid() -> Vec<u8> {
         // 640x480 at 60 Hz only.
         established: [0x20, 0x00, 0x00],
         standard: Vec::new(),
-        name: "Caraxes DP".to_string(),
+        name: "Leandro DP".to_string(),
         ..EdidSpec::first_monitor()
     };
     let mut b = spec
         .build()
-        .expect("the Caraxes monitor EDID is a valid spec");
+        .expect("the Leandro VFIO monitor EDID is a valid spec");
     b.truncate(128);
     b[72..90].copy_from_slice(&mode_720p60().encode().expect("720p60 encodes"));
     b[90..108].copy_from_slice(&mode_1080p50().encode().expect("1080p50 encodes"));
-    b[108..126].copy_from_slice(&name_descriptor("Caraxes DP"));
+    b[108..126].copy_from_slice(&name_descriptor("Leandro DP"));
     b[126] = 1;
     b[127] = checksum_byte(&b[..127]);
     b.extend_from_slice(&cta_block());
@@ -119,14 +119,14 @@ pub fn monitor_edid() -> Vec<u8> {
 }
 
 /// The EDID of a second monitor on the same connector (phase D's EDID-change hotplug,
-/// docs/caraxes/display-cd.md): product 3, name "Caraxes DP2", and 800x600 at 60 Hz
+/// llm/design/vfio/display-cd.md): product 3, name "Leandro DP2", and 800x600 at 60 Hz
 /// added to the established timings, so the new mode list tells the two apart.
 pub fn monitor_edid_alt() -> Vec<u8> {
     let mut b = monitor_edid();
     b[10] = 0x03;
     b[11] = 0x00;
     b[35] |= 0x01;
-    b[108..126].copy_from_slice(&name_descriptor("Caraxes DP2"));
+    b[108..126].copy_from_slice(&name_descriptor("Leandro DP2"));
     b[127] = checksum_byte(&b[..127]);
     b
 }
@@ -157,20 +157,18 @@ mod tests {
         assert_eq!(mode_720p60().refresh_mhz(), 60_000);
     }
 
-    /// The guest's `/sys/class/drm/card0-DP-1/edid` of run b3 (display-ab.md, gate D3) is
-    /// byte-identical to what the device serves.
+    /// The display gate and AUX replay use the same monitor specification.
     #[test]
     fn edid_is_what_the_guest_exposed() {
-        let guest =
-            include_bytes!("../../../dp-sink/tests/transcripts/caraxes-dp-monitor.edid.bin");
-        assert_eq!(monitor_edid(), guest.to_vec());
+        let guest = include_bytes!("../../../dp-sink/tests/transcripts/guest-dp-monitor.edid.bin");
+        assert_eq!(monitor_edid().as_slice(), guest);
     }
 
     /// edid-decode (the second parser of gate D3), when it is installed.
     #[test]
     fn edid_decode_accepts_it() {
         let tool = std::env::var("EDID_DECODE").unwrap_or_else(|_| "edid-decode".into());
-        let dir = std::env::temp_dir().join(format!("caraxes-edid-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lvfio-edid-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("monitor.bin");
         std::fs::write(&path, monitor_edid()).unwrap();

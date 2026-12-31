@@ -2,7 +2,7 @@
 //! The FSP firmware-boot model (GH100-style Chain-of-Trust boot, used by GB20x):
 //! everything the CPU expects to see from FSP, GSP-FMC/ACR and the GSP RISC-V core
 //! when the 610.57.04 kernel RM boots GSP-RM on a Blackwell GB20x part, without any
-//! firmware running (docs/caraxes/gsp-boot-blackwell.md).
+//! firmware running (llm/design/vfio/gsp-boot-blackwell.md).
 //!
 //! The sequence the model answers (`kgspBootstrap_GH100`, the GB206 HAL;
 //! kernel_gsp_gh100.c:853-1037):
@@ -32,6 +32,18 @@ use super::{BootEvent, BootWrite, FirmwareBoot};
 use crate::falcon::{self, Falcon};
 use crate::guestmem::GuestMemory;
 use crate::ver::common as v;
+
+/// `GSP_FMC_BOOT_PARAMS` from driver 615 on: `NV_ABI_STABLE`, with a magic, its size and room
+/// between the members (arch/nvalloc/common/inc/gsp/gspifpub.h:127-149 of 615.71.09, the same
+/// offsets in 620.85.02). The FSP reads it before the guest's version is known, so the magic
+/// decides, not the guest ABI.
+mod fmc_stable {
+    pub const MAGIC: u32 = u32::from_be_bytes(*b" CMF");
+    pub const SIZE: usize = 256;
+    pub const GSP_RM_DESC_SIZE: usize = 0x44;
+    pub const GSP_RM_DESC_OFFSET: usize = 0x48;
+    pub const BOOT_ARGS_OFFSET: usize = 0x88;
+}
 
 /// The FSP registers of `boot.toml` `[fsp]`.
 #[derive(Clone, Debug, Deserialize)]
@@ -90,6 +102,11 @@ pub struct FspBootData {
     pub falcon_block_size: u64,
     /// `NV_PGSP_QUEUE_HEAD(0)`: the command-queue doorbell.
     pub gsp_queue_head: u64,
+    /// `NV_PGSP_QUEUE_TAIL(0)` and `NV_PGSP_MSGQ_HEAD/TAIL(0)`: the other pointers of the message
+    /// queues, in registers from driver 615 on (turing.rs has the same three).
+    pub gsp_queue_tail: u64,
+    pub gsp_msgq_head: u64,
+    pub gsp_msgq_tail: u64,
     /// `NV_PRISCV_RISCV_CPUCTL` of the GSP (absolute).
     pub gsp_riscv_cpuctl: u64,
     pub fsp: FspRegs,
@@ -340,6 +357,8 @@ enum Phase {
     Reset,
     /// COT processed: target mask released, lockdown released, GSP-RM "running".
     GspRunning,
+    /// Shutdown complete, with the target mask still released.
+    GspHalted,
 }
 
 /// The FSP boot model of one card.
@@ -497,7 +516,7 @@ impl FspBoot {
     /// start GSP-RM.
     fn boot_gsp(&mut self, cot: Cot, mem: &GuestMemory, w: &mut BootWrite) {
         let fmc = cot.gsp_boot_args;
-        let mut p = [0u8; v::FMC_PARAMS_SIZE];
+        let mut p = [0u8; fmc_stable::SIZE];
         if fmc == u64::MAX || !mem.read(fmc, &mut p) {
             w.notes.push(format!(
                 "fsp: GSP_FMC_BOOT_PARAMS at {fmc:#x} not mapped; GSP stays down"
@@ -505,14 +524,16 @@ impl FspBoot {
             return;
         }
         self.fmc_params_pa = Some(fmc);
+        // From 615 on the block names itself; before that it starts with the init parameters.
+        let (at_size, at_desc, at_libos) = if p[..4] == fmc_stable::MAGIC.to_le_bytes() {
+            (fmc_stable::GSP_RM_DESC_SIZE, fmc_stable::GSP_RM_DESC_OFFSET, fmc_stable::BOOT_ARGS_OFFSET)
+        } else {
+            (v::FMC_GSP_RM_DESC_SIZE, v::FMC_GSP_RM_DESC_OFFSET, v::FMC_BOOT_ARGS_OFFSET)
+        };
         let u64_at = |o: usize| u64::from_le_bytes(p[o..o + 8].try_into().unwrap());
-        let meta = u64_at(v::FMC_GSP_RM_DESC_OFFSET);
-        let meta_size = u32::from_le_bytes(
-            p[v::FMC_GSP_RM_DESC_SIZE..v::FMC_GSP_RM_DESC_SIZE + 4]
-                .try_into()
-                .unwrap(),
-        );
-        let libos = u64_at(v::FMC_BOOT_ARGS_OFFSET);
+        let meta = u64_at(at_desc);
+        let meta_size = u32::from_le_bytes(p[at_size..at_size + 4].try_into().unwrap());
+        let libos = u64_at(at_libos);
         self.libos_args_pa = Some(libos);
         w.notes.push(format!(
             "fsp: GSP_FMC_BOOT_PARAMS {fmc:#x}: gspRmDesc {meta:#x} ({meta_size} bytes), libos args {libos:#x}"
@@ -568,6 +589,9 @@ impl FspBoot {
             }
             Err(e) => w.notes.push(format!("acr: {e}")),
         }
+        // GSP-FMC clears both boot address mailboxes (nova-core gsp/hal/gh100.rs,
+        // GspMbox::lockdown_released_or_error), including the previous suspend bit.
+        self.gsp.set_mailbox(0, 0);
         self.phase = Phase::GspRunning;
         self.gsp.set_riscv_active(true);
         w.notes
@@ -674,6 +698,30 @@ impl FspBoot {
 }
 
 impl FirmwareBoot for FspBoot {
+    // kgspTeardown_GH100 and nova-core's FspUnloadBundle wait for RISC-V to halt.
+    fn gsp_suspended(&mut self) {
+        self.phase = Phase::GspHalted;
+        self.gsp.set_riscv_active(false);
+        self.libos_args_pa = None;
+        // The next _kgspBootGspRm checks WPR2 before it sends another COT
+        // (kernel_gsp.c:6522-6551; kgspIsWpr2Up_GB100).
+        self.wpr2 = (0, 0);
+    }
+
+    /// From `GSP_FMC_BOOT_PARAMS`: the COT command carries them, no mailbox does.
+    fn libos_args_pa(&self) -> Option<u64> {
+        self.libos_args_pa
+    }
+
+    fn queue_registers(&self) -> Option<super::QueueRegisters> {
+        Some(super::QueueRegisters {
+            cmd_head: self.d.gsp_queue_head,
+            cmd_tail: self.d.gsp_queue_tail,
+            msg_head: self.d.gsp_msgq_head,
+            msg_tail: self.d.gsp_msgq_tail,
+        })
+    }
+
     fn handles(&self, off: u64) -> bool {
         self.timer_reg(off)
             || self.in_gsp(off)
@@ -712,7 +760,7 @@ impl FirmwareBoot for FspBoot {
             // _kgspLockdownReleasedOrFmcError, kernel_gsp_gh100.c:500-547).
             o if o == self.d.gsp.base + falcon::HWCFG2 => {
                 HWCFG2_RISCV
-                    | if running {
+                    | if self.phase != Phase::Reset {
                         0
                     } else {
                         HWCFG2_RISCV_BR_PRIV_LOCKDOWN

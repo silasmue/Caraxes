@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //
-// Guest probe for display phase E (docs/caraxes/display-e.md): does the NVIDIA EGL/GLES
+// Guest probe for display phase E (llm/design/vfio/display-e.md): does the NVIDIA EGL/GLES
 // driver render on the GPU? Opens the EGL default display (the device platform when no
 // window system is set), makes a WxH pbuffer with a GLES2 context, and for each of N
 // frames clears it to a frame-dependent colour and glFinish()es; at the end clears to

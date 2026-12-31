@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Guest side of the vblank (LAST_DATA) check (docs/caraxes/display-cd.md): hold a mode
+# Guest side of the vblank (LAST_DATA) check (llm/design/vfio/display-cd.md): hold a mode
 # with kmsflip --keep, ask NVKMS for N vblank notifications, report their spacing.
 # Usage (root): vblank-check.sh [count] [mode-index]
 set -u

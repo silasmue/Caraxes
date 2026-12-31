@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The guest DMA table (decision D13, docs/caraxes/sysmem-iova.md §4,
-//! docs/caraxes/memory-model.md): which host IOVA range each piece of guest RAM
+//! The guest DMA table (decision D13, llm/design/vfio/sysmem-iova.md §4,
+//! llm/design/vfio/memory-model.md): which host IOVA range each piece of guest RAM
 //! has. The device builds it when it registers guest RAM with the host RM, the
-//! guest module `caraxes_dma_range` installs it as the GPU's `dma_range_map`, and
+//! guest module `leandro_dma_range` installs it as the GPU's `dma_range_map`, and
 //! from then on every sysmem address the guest hands the device is an IOVA, which
 //! the device translates back to a guest physical address for its own accesses
 //! ([`crate::guestmem::GuestMemory::translate`]).
 //!
 //! The published format is the module's parameter, one line:
 //! `cpu_start:dma_start:size[,...]`, hex without `0x`, sorted by guest physical
-//! address (guest-module/caraxes_dma_range/README.md, "Parameters").
+//! address (guest-module/leandro_dma_range/README.md, "Parameters").
 
 use std::fmt;
 
@@ -23,7 +23,7 @@ pub struct DmaRange {
     pub size: u64,
 }
 
-/// The module's limits (caraxes_dma_range.c `CDR_MAX_RANGES`, README "Validation").
+/// The module's limits (leandro_dma_range.c `CDR_MAX_RANGES`, README "Validation").
 pub const MAX_RANGES: usize = 64;
 const SIZE_GRANULE: u64 = 2 << 20;
 /// Where [`DmaTable::with_alias`] puts the guest's swiotlb pool: 960 GiB, below the
@@ -186,7 +186,7 @@ impl DmaTable {
     /// physical GPU never uses the guest's flush buffer (the host owns the flush
     /// register); `alias_iova` should lie where the host IOMMU domain maps nothing
     /// (between 4 GiB and 2^40), so that a stray access faults. See
-    /// docs/caraxes/memory-model.md §2.
+    /// llm/design/vfio/memory-model.md §2.
     pub fn with_alias(&self, gpa: u64, size: u64, alias_iova: u64) -> Result<Self, String> {
         let start = gpa & !(SIZE_GRANULE - 1);
         let end = (gpa + size).div_ceil(SIZE_GRANULE) * SIZE_GRANULE;
@@ -228,7 +228,7 @@ impl DmaTable {
     /// of the launcher) that give guest RAM other DMA addresses than this table does: the
     /// swiotlb alias of [`Self::with_alias`], which also covers up to 2 MiB of ordinary
     /// guest RAM around the pool (the rounding). The guest hands the device those
-    /// addresses for any buffer that lands there (docs/caraxes/memory-model.md §2, "The
+    /// addresses for any buffer that lands there (llm/design/vfio/memory-model.md §2, "The
     /// alias in the device", the Xid 31 of 2026-09-24).
     ///
     /// Refused unless `guest` describes exactly this table's guest RAM, every entry either
@@ -263,7 +263,7 @@ impl DmaTable {
         Ok(aliases)
     }
 
-    /// The `ranges=` value of `caraxes_dma_range`.
+    /// The `ranges=` value of `leandro_dma_range`.
     pub fn module_param(&self) -> String {
         self.ranges
             .iter()

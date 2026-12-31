@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-# Guest (as the desktop user, with sudo), display phase E (docs/caraxes/display-e.md): the
+# Guest (as the desktop user, with sudo), display phase E (llm/design/vfio/display-e.md): the
 # before/after measurement set in one go, printing one line per number.
 #   eglprobe 1080p (GPU clear + readback), Weston GL frame callbacks at 1080p60 with the
 #   7 ms and 12 ms repaint windows, Vulkan present (vkprobe-wl --present 120, twice),

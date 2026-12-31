@@ -2,14 +2,14 @@
 #
 # The GB206 firmware-boot model (src/chip/boot_fsp.rs): the registers and constants of
 # the FSP Chain-of-Trust boot a 610.57.04 guest runs on GB20x, without any firmware
-# running (docs/caraxes/gsp-boot-blackwell.md). Values come from the 610.57.04 sources
+# running (llm/design/vfio/gsp-boot-blackwell.md). Values come from the 610.57.04 sources
 # (the guest driver), not from the capture: the capture reads no register. Paths are
 # relative to vendor/open-gpu-kernel-modules/src; headers to
 # src/common/inc/swref/published/.
 #
 # Sequence (kgspBootstrap_GH100 is the GB206 HAL, nvidia/generated/g_kernel_gsp_nvoc.c:748;
 # nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c:853-1037), in the order of
-# docs/caraxes/gsp-boot-blackwell.md section 2:
+# llm/design/vfio/gsp-boot-blackwell.md section 2:
 #  1. kfspWaitForSecureBoot_GB202 polls NV_THERM_I2CS_SCRATCH for 0xFF (twice).
 #  2. FSP messages over EMEM channel 0: CAPS_QUERY (clock boost), CLOCK_BOOST, COT.
 #  3. kfspWaitForGspTargetMaskReleased_GH100: GSP HWCFG2 non-zero, not 0xBADF41xx.
@@ -25,6 +25,11 @@ falcon_block_size = 0x2000
 # NV_PGSP_QUEUE_HEAD(0) (turing/tu102/dev_gsp.h:38; kgspSetCmdQueueHead_TU102 is the GB206
 # HAL, g_kernel_gsp_nvoc.c:706).
 gsp_queue_head = 0x0011_0C00
+# The other queue pointers, in registers from driver 615 on (turing/tu102/dev_gsp.h:41-47; every
+# chip uses them, kern_gpu_tu102.c:596-605 of 615).
+gsp_queue_tail = 0x0011_0C04
+gsp_msgq_head = 0x0011_0C80
+gsp_msgq_tail = 0x0011_0C84
 # NV_PRISCV_RISCV_CPUCTL = 0x111000 + 0x388 (ampere/ga102/dev_riscv_pri.h:32-34), read by
 # kflcnIsRiscvActive_GA102 (nvidia/src/kernel/gpu/falcon/arch/ampere/kernel_falcon_ga102.c:47-56;
 # HAL nvidia/generated/g_kernel_falcon_nvoc.c:403).

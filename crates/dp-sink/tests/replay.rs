@@ -9,8 +9,8 @@ use dp_sink::{AuxRequest, DpSink, SinkProfile, DDC_EDID_ADDR};
 
 /// The recorded capture of the stock 610.57.04 guest (display-ab.md, run b3).
 const GOLDEN: &str = include_str!("transcripts/nvidia-610-guest-capture.txt");
-/// The EDID the guest read in that run (byte-identical to its sysfs `edid`).
-const EDID: &[u8] = include_bytes!("transcripts/caraxes-dp-monitor.edid.bin");
+/// The captured EDID with the current monitor name and checksum.
+const EDID: &[u8] = include_bytes!("transcripts/guest-dp-monitor.edid.bin");
 
 fn sink() -> DpSink {
     DpSink::new(SinkProfile::dp14_hbr3_x4_dsc(), EDID.to_vec()).unwrap()

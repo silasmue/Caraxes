@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Driver 615.71.09: the display control vocabulary (docs/caraxes/display-615.md §3).
+//! Driver 615.71.09: the display control vocabulary (llm/design/vfio/display-615.md §3).
 //!
 //! The 610.57.04 vocabulary (`ver/v610/display.rs`) with the items that differ overridden
 //! here. Between the two trees only three display control headers changed
@@ -9,7 +9,7 @@
 //! and capability defines were added that NVKMS already defined itself). The table
 //! `display-layouts.txt` is the gcc measurement of the 615.71.09 headers for the structs
 //! the 610 table lists plus the new and changed ones
-//! (caraxes/runs/display-615-2026-09-24/abi/gen.py); the test below checks that every
+//! (the display-615 experiment); the test below checks that every
 //! number the 610 table and this one share is either equal or overridden here.
 //!
 //! What changed for the controls the device answers:

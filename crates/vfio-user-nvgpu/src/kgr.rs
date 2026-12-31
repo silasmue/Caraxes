@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! KernelGraphics static info (docs/caraxes/phase5-rpcs.md rows 39-52) and the
+//! KernelGraphics static info (llm/history/phase5-rpcs-610.md rows 39-52) and the
 //! split-VAS PDE copy (row 35): the `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_*`
 //! controls that `kgraphicsLoadStaticInfo_KERNEL` sends on its temporary subdevice
 //! (src/nvidia/src/kernel/gpu/gr/kernel_graphics.c:1160-1580), plus the teardown
@@ -274,7 +274,7 @@ pub const GR_INFO_INDEX_SM_VERSION: usize = 0x0C;
 
 static SM_VERSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
-/// The SM-version rungs of the costume ladder (docs/caraxes/costume-ladder.md):
+/// The SM-version rungs of the costume ladder (llm/design/vfio/costume-ladder.md):
 /// `--sm-version <major>.<minor>` makes every GR info answer report that SM version
 /// instead of the executing chip's. Set once, before the first control.
 pub fn set_sm_version_override(v: u32) -> Result<(), String> {
@@ -1372,10 +1372,7 @@ mod tests {
             }
         }
 
-        assert!(
-            v::FS_MAX_GPC >= 32,
-            "all u32 mask bits fit the guest arrays"
-        );
+        const { assert!(v::FS_MAX_GPC >= 32, "all u32 mask bits fit the guest arrays") };
         for guest in [GuestAbi::V610, GuestAbi::V615] {
             let _guest = TestGuest::set(guest);
             let fs = &crate::ver::layouts().fs;

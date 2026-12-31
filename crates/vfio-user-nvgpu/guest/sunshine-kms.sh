@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Guest: Sunshine with capture=kms against the Caraxes display while Weston shows a client
-# (docs/caraxes/display-cd.md, the display gate's capture stage). Sunshine probes its
+# Guest: Sunshine with capture=kms against the Leandro VFIO display while Weston shows a client
+# (llm/design/vfio/display-cd.md, the display gate's capture stage). Sunshine probes its
 # encoders at start by capturing test frames from the display; its log says whether the
 # KMS capture found the plane and produced frames. Usage (root): sunshine-kms.sh [mode] [secs]
 set -u

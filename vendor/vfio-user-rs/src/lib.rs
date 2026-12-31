@@ -26,7 +26,6 @@ use vm_memory::{ByteValued, FileOffset};
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 mod bar_shmem;
-pub mod local_irq;
 
 #[macro_use]
 extern crate serde_derive;
@@ -54,8 +53,6 @@ pub enum Command {
     DmaWrite = 12,
     DeviceReset = 13,
     UserDirtyPages = 14,
-    /// Private Caraxes extension, valid only after explicit VERSION negotiation.
-    LocalIrq = 0x8000,
     /// Private extension, valid only after VERSION negotiation: a request is in the
     /// shared slot (bar_shmem.rs). Header only, without a reply.
     RegionShmemKick = 0x8001,
@@ -562,8 +559,12 @@ struct Capabilities {
     /// VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS is understood.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sparse_mmap_fds: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    x_caraxes_local_irq: Option<LocalIrqCapability>,
+    /// Not in the specification: a sparse mmap area whose descriptor refuses a writable
+    /// mapping is mapped read-only. A client that does not say so may map every area with
+    /// the region's access flags, fail there and drop the areas of the whole region, as
+    /// QEMU 11.2 does (hw/vfio/region.c, `vfio_region_mmap`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    x_readonly_mmap_fds: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     x_region_shmem: Option<RegionShmemCapability>,
 }
@@ -581,26 +582,6 @@ impl RegionShmemCapability {
     const V1: Self = Self { version: 1 };
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-struct LocalIrqCapability {
-    versions: Vec<u16>,
-    layouts: Vec<String>,
-    transports: Vec<String>,
-    owner: String,
-    page: String,
-    irq: String,
-    supports_reset_epochs: bool,
-}
-
-impl LocalIrqCapability {
-    fn v1() -> Self {
-        Self { versions: vec![1], layouts: vec!["tu106-exact-page-v1".into()],
-            transports: vec!["shm-fold-v1".into()], owner: "vmm".into(),
-            page: "vmm-private-tree-page-v1".into(), irq: "single-msi".into(),
-            supports_reset_epochs: true }
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Default)]
 struct CapabilitiesData {
     capabilities: Capabilities,
@@ -613,7 +594,7 @@ impl Default for Capabilities {
             max_data_xfer_size: default_max_data_xfer_size(),
             migration: default_migration_capabilities(),
             sparse_mmap_fds: false,
-            x_caraxes_local_irq: None,
+            x_readonly_mmap_fds: false,
             x_region_shmem: None,
         }
     }
@@ -621,7 +602,6 @@ impl Default for Capabilities {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClientOptions {
-    pub local_irq_required: bool,
     /// Offer the server to pass region accesses through shared memory. The server
     /// decides; without its consent they stay on the socket.
     pub region_shmem: bool,
@@ -633,7 +613,6 @@ pub struct Client {
     num_irqs: u32,
     resettable: bool,
     regions: Vec<Region>,
-    local_irq_negotiated: bool,
     region_shmem: Option<bar_shmem::ClientSlot>,
 }
 
@@ -652,7 +631,9 @@ pub struct Region {
 }
 
 impl Region {
-    /// The file, and the offset in it, to map sparse area `index` from.
+    /// The file, and the offset in it, to map sparse area `index` from. A file that is open
+    /// for reading only, or sealed against writing, must be mapped read-only: the client
+    /// tells the server that it does (`x_readonly_mmap_fds`).
     pub fn sparse_area_file(&self, index: usize) -> Option<FileOffset> {
         let area = self.sparse_areas.get(index)?;
         if !self.sparse_area_files.is_empty() {
@@ -769,8 +750,6 @@ pub enum Error {
     InvalidInput,
     #[error("No_reply bit unexpectedly set for command: {0:?}")]
     UnexpectedNoReply(Command),
-    #[error("Terminal local IRQ session failure: {0}")]
-    LocalIrqTerminal(&'static str),
     /// The shared slot failed; the connection is closed.
     #[error("Error accessing a region through shared memory: {0}")]
     RegionShmem(#[source] std::io::Error),
@@ -889,7 +868,6 @@ impl Client {
             num_irqs: 0,
             resettable: false,
             regions: Vec::new(),
-            local_irq_negotiated: false,
             region_shmem: None,
         };
 
@@ -903,12 +881,13 @@ impl Client {
     fn negotiate_version(&mut self, options: ClientOptions) -> Result<(), Error> {
         // "VFIO_USER_VERSION", capabilities: max_msg_fds is what this side can
         // receive in one message, sparse_mmap_fds that it takes one descriptor per
-        // sparse mmap area; the other capabilities keep their defaults.
+        // sparse mmap area, x_readonly_mmap_fds that it maps each as its descriptor
+        // allows (see Region::sparse_area_file); the others keep their defaults.
         let caps = CapabilitiesData {
             capabilities: Capabilities {
                 max_msg_fds: CLIENT_MAX_MSG_FDS,
                 sparse_mmap_fds: true,
-                x_caraxes_local_irq: options.local_irq_required.then(LocalIrqCapability::v1),
+                x_readonly_mmap_fds: true,
                 x_region_shmem: options.region_shmem.then_some(RegionShmemCapability::V1),
                 ..Default::default()
             },
@@ -935,7 +914,7 @@ impl Client {
             IoSlice::new(version_data.as_bytes_with_nul()),
         ];
 
-        if options.local_irq_required || options.region_shmem {
+        if options.region_shmem {
             // A short VERSION frame would make private extension negotiation ambiguous.
             self.stream.write_all(version.as_slice()).map_err(Error::StreamWrite)?;
             self.stream.write_all(version_data.as_bytes_with_nul()).map_err(Error::StreamWrite)?;
@@ -978,12 +957,6 @@ impl Client {
             serde_json::from_slice(&server_version_data[0..server_version_data.len() - 1])
                 .map_err(Error::DeserializeCapabilites)?;
 
-        self.local_irq_negotiated = options.local_irq_required
-            && server_caps.capabilities.x_caraxes_local_irq.as_ref()
-                == Some(&LocalIrqCapability::v1());
-        if options.local_irq_required && !self.local_irq_negotiated {
-            return Err(Error::UnsupportedFeature);
-        }
         if options.region_shmem
             && server_caps.capabilities.x_region_shmem == Some(RegionShmemCapability::V1)
         {
@@ -1001,8 +974,6 @@ impl Client {
 
         Ok(())
     }
-
-    pub fn local_irq_negotiated(&self) -> bool { self.local_irq_negotiated }
 
     /// Whether region accesses of up to 8 bytes go through shared memory.
     pub fn region_shmem(&self) -> bool {
@@ -1044,65 +1015,8 @@ impl Client {
     }
 
     /// Poll-only clone; callers must never read from this descriptor.
-    pub fn local_irq_liveness_stream(&self) -> std::io::Result<UnixStream> {
+    pub fn liveness_stream(&self) -> std::io::Result<UnixStream> {
         self.stream.try_clone()
-    }
-
-    fn local_irq_request(&mut self, op:u16, token:u64, epoch:u64, ticket:u64,
-        max_payload:u32) -> Result<(Vec<u8>,Vec<File>),Error> {
-        if !self.local_irq_negotiated { return Err(Error::UnsupportedFeature); }
-        let result=(|| {
-        let header=Header{message_id:self.next_message_id.0,command:Command::LocalIrq as u16,
-            message_size:48,flags:HeaderFlags::Command as u32,..Default::default()};
-        let mut request=[0u8;48];request[..16].copy_from_slice(header.as_slice());
-        request[16..20].copy_from_slice(b"LIRQ");
-        request[20..22].copy_from_slice(&1u16.to_le_bytes());
-        request[22..24].copy_from_slice(&op.to_le_bytes());
-        request[24..32].copy_from_slice(&token.to_le_bytes());
-        request[32..40].copy_from_slice(&epoch.to_le_bytes());
-        request[40..48].copy_from_slice(&ticket.to_le_bytes());
-        self.next_message_id+=Wrapping(1);
-        self.stream.write_all(&request).map_err(Error::StreamWrite)?;
-        let (reply,payload,fds)=self.recv_reply(&header,max_payload)?;
-        if reply.flags != HeaderFlags::Reply as u32 || reply.error != 0 {
-            return Err(Error::ErrorReply{command:Command::LocalIrq,errno:reply.error});
-        }
-        Ok((payload,fds))
-        })();
-        if result.is_err() {
-            self.local_irq_negotiated=false;
-            let _=self.stream.shutdown(std::net::Shutdown::Both);
-        }
-        result
-    }
-
-    fn local_irq_invalid(&mut self,detail:&'static str)->Error {
-        self.local_irq_negotiated=false;
-        let _=self.stream.shutdown(std::net::Shutdown::Both);
-        Error::InvalidReply(Command::LocalIrq,detail)
-    }
-
-    pub fn local_irq_prepare(&mut self) -> Result<local_irq::Prepared,Error> {
-        let (payload,mut fds)=self.local_irq_request(1,0,0,0,128)?;
-        if payload.len()!=128 || fds.len()!=2 {
-            return Err(self.local_irq_invalid("prepare size or FD count"));
-        }
-        let metadata=local_irq::Metadata::decode(&payload)
-            .map_err(|_|self.local_irq_invalid("prepare metadata"))?;
-        let event_fd=fds.pop().unwrap();let queue_fd=fds.pop().unwrap();
-        Ok(local_irq::Prepared{metadata,queue_fd,event_fd})
-    }
-
-    pub fn local_irq_commit(&mut self,token:u64,epoch:u64,ticket:u64)->Result<(),Error>{
-        let (payload,fds)=self.local_irq_request(2,token,epoch,ticket,0)?;
-        if !payload.is_empty() || !fds.is_empty(){return Err(self.local_irq_invalid("commit reply"));}
-        Ok(())
-    }
-
-    pub fn local_irq_abort(&mut self,token:u64)->Result<(),Error>{
-        let (payload,fds)=self.local_irq_request(3,token,0,0,0)?;
-        if !payload.is_empty() || !fds.is_empty(){return Err(self.local_irq_invalid("abort reply"));}
-        Ok(())
     }
 
     pub fn dma_map(
@@ -1807,19 +1721,8 @@ impl Client {
 }
 
 pub trait ServerBackend {
-    /// Explicit opt-in: generic backends never advertise this private extension.
-    fn local_irq_offer(&self) -> bool { false }
-    fn local_irq_prepare(&mut self) -> Result<local_irq::PreparedServer, std::io::Error> {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-    fn local_irq_commit(&mut self, _token:u64, _epoch:u64, _ticket:u64)
-        -> Result<(), std::io::Error> { Err(std::io::ErrorKind::Unsupported.into()) }
-    fn local_irq_abort(&mut self, _token:u64) -> Result<(), std::io::Error> {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-    fn local_irq_disconnected(&mut self) {}
-    /// Publish all causes of the just completed command before its reply.
-    fn local_irq_before_reply(&mut self) -> Result<(), std::io::Error> { Ok(()) }
+    /// The session ended, by the client or by an error. Called once per accepted client.
+    fn disconnected(&mut self) {}
     fn region_read(
         &mut self,
         _region: u32,
@@ -1870,8 +1773,9 @@ pub struct SparseArea {
     pub area: vfio_region_sparse_mmap_area,
     /// `None`: the area lies in the region's `mmap_fd`. An area with a
     /// descriptor of its own, for example one that only allows reading, is
-    /// offered to clients with the `sparse_mmap_fds` capability. Others do not
-    /// learn of it, so `region_read` and `region_write` must still handle it.
+    /// offered to clients with the `sparse_mmap_fds` capability, and if it cannot be
+    /// mapped writable, with `x_readonly_mmap_fds` too. Others do not learn of it,
+    /// so `region_read` and `region_write` must still handle it.
     pub fd: Option<SparseAreaFd>,
 }
 
@@ -1880,6 +1784,20 @@ pub struct ServerRegion {
     pub region_info: vfio_region_info,
     pub sparse_areas: Vec<SparseArea>,
     pub mmap_fd: Option<RawFd>,
+}
+
+/// Whether `mmap()` would refuse a shared writable mapping of `fd`: it is open for reading
+/// only, or a memfd sealed against new writable mappings.
+fn refuses_writable_mapping(fd: RawFd) -> bool {
+    // SAFETY: both only read the state of a descriptor and return an error for a bad one.
+    let (flags, seals) = unsafe {
+        (
+            libc::fcntl(fd, libc::F_GETFL),
+            libc::fcntl(fd, libc::F_GET_SEALS),
+        )
+    };
+    (flags >= 0 && flags & libc::O_ACCMODE != libc::O_RDWR)
+        || (seals > 0 && seals & (libc::F_SEAL_WRITE | libc::F_SEAL_FUTURE_WRITE) != 0)
 }
 
 /// Whether KVM would refuse `b` as a duplicate of `a` (both of one region):
@@ -1912,27 +1830,17 @@ pub struct Server {
     client_max_msg_fds: AtomicU32,
     /// The client's sparse_mmap_fds capability.
     client_sparse_mmap_fds: AtomicBool,
+    /// The client's x_readonly_mmap_fds capability.
+    client_readonly_mmap_fds: AtomicBool,
     /// Take region accesses through shared memory, spinning for at most this long after
     /// one.
     region_shmem: Option<Duration>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LocalIrqPhase { Off, Negotiated, Prepared, Active }
+#[derive(Default)]
 struct SessionContext {
     version_seen: bool,
-    phase: LocalIrqPhase,
-    token: u64,
-    epoch: u64,
-    producer: Option<local_irq::QueueProducer>,
     region_shmem: Option<bar_shmem::ServerSlot>,
-}
-impl Default for SessionContext {
-    fn default() -> Self { Self { version_seen:false,phase:LocalIrqPhase::Off,token:0,epoch:0,producer:None,
-        region_shmem:None } }
-}
-impl SessionContext {
-    fn terminal(&self) -> bool { self.producer.as_ref().is_some_and(|p|p.is_terminal()) }
 }
 
 /// Optional CPU-for-latency wait before the server's unchanged blocking header receive.
@@ -2037,6 +1945,7 @@ impl Server {
             views: Vec::new(),
             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
             client_sparse_mmap_fds: AtomicBool::new(false),
+            client_readonly_mmap_fds: AtomicBool::new(false),
             region_shmem: None,
         })
     }
@@ -2059,6 +1968,7 @@ impl Server {
             views: Vec::new(),
             client_max_msg_fds: AtomicU32::new(default_max_msg_fds()),
             client_sparse_mmap_fds: AtomicBool::new(false),
+            client_readonly_mmap_fds: AtomicBool::new(false),
             region_shmem: None,
         }
     }
@@ -2236,7 +2146,8 @@ impl Server {
     /// descriptors that go with it. Areas with a descriptor of their own need
     /// VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS, which "the server may only include"
     /// if the client advertised `sparse_mmap_fds`; a client that did not, or that
-    /// takes fewer descriptors, gets the areas in `mmap_fd` alone.
+    /// takes fewer descriptors, gets the areas in `mmap_fd` alone. One that did not
+    /// advertise `x_readonly_mmap_fds` gets no area that it could not map writable.
     fn sparse_mmap_cap(&self, region: &ServerRegion) -> (Vec<u8>, Vec<RawFd>) {
         // The structures the client reads the list back through, in the order it
         // reads them.
@@ -2253,7 +2164,12 @@ impl Server {
             [header.as_slice(), sparse.as_slice()].concat()
         };
 
-        let areas = &region.sparse_areas;
+        let readonly = self.client_readonly_mmap_fds.load(Ordering::Relaxed);
+        let areas: Vec<_> = region
+            .sparse_areas
+            .iter()
+            .filter(|a| readonly || !a.fd.is_some_and(|f| refuses_writable_mapping(f.fd)))
+            .collect();
         if self.client_sparse_mmap_fds.load(Ordering::Relaxed)
             && areas.iter().any(|a| a.fd.is_some())
         {
@@ -2292,7 +2208,7 @@ impl Server {
             }
         }
 
-        let areas: Vec<_> = areas.iter().filter(|a| a.fd.is_none()).collect();
+        let areas: Vec<_> = areas.into_iter().filter(|a| a.fd.is_none()).collect();
         if areas.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -2365,17 +2281,12 @@ impl Server {
                     client_capabilities.capabilities.sparse_mmap_fds,
                     Ordering::Relaxed,
                 );
+                self.client_readonly_mmap_fds.store(
+                    client_capabilities.capabilities.x_readonly_mmap_fds,
+                    Ordering::Relaxed,
+                );
 
                 let mut server_capabilities = CapabilitiesData::default();
-                if backend.local_irq_offer()
-                    && client_capabilities.capabilities.x_caraxes_local_irq.as_ref()
-                        == Some(&LocalIrqCapability::v1())
-                    && client_capabilities.capabilities.max_msg_fds >= 2
-                {
-                    server_capabilities.capabilities.x_caraxes_local_irq =
-                        Some(LocalIrqCapability::v1());
-                    session.phase = LocalIrqPhase::Negotiated;
-                }
                 let mut slot_fd = None;
                 if let (Some(limit), Some(RegionShmemCapability::V1)) = (
                     self.region_shmem,
@@ -2418,9 +2329,6 @@ impl Server {
                     stream
                         .send_with_fd(bytes.as_slice(), fd.as_raw_fd())
                         .map_err(Error::SendWithFd)?;
-                } else if session.phase == LocalIrqPhase::Negotiated {
-                    stream.write_all(server_version.as_slice()).map_err(Error::StreamWrite)?;
-                    stream.write_all(server_version_data.as_bytes_with_nul()).map_err(Error::StreamWrite)?;
                 } else {
                     // Preserve generic VERSION serialization and send behavior.
                     let _ = stream.write_vectored(&bufs).map_err(Error::StreamWrite)?;
@@ -2430,61 +2338,6 @@ impl Server {
                     "Sent server version: major = {} minor = {} capabilities = {:?}",
                     server_version.major, server_version.minor, server_capabilities.capabilities
                 );
-            }
-            Command::LocalIrq => {
-                if header.message_size != 48 || header.flags != HeaderFlags::Command as u32
-                    || !fds.is_empty() || session.phase == LocalIrqPhase::Off
-                { return Err(Error::LocalIrqTerminal("bad local IRQ request")); }
-                let mut request=[0u8;32];
-                stream.read_exact(&mut request).map_err(Error::StreamRead)?;
-                if &request[0..4] != b"LIRQ" || u16::from_le_bytes(request[4..6].try_into().unwrap()) != 1 {
-                    return Err(Error::LocalIrqTerminal("bad local IRQ magic/version"));
-                }
-                let op=u16::from_le_bytes(request[6..8].try_into().unwrap());
-                let token=u64::from_le_bytes(request[8..16].try_into().unwrap());
-                let epoch=u64::from_le_bytes(request[16..24].try_into().unwrap());
-                let ticket=u64::from_le_bytes(request[24..32].try_into().unwrap());
-                match op {
-                    1 if session.phase == LocalIrqPhase::Negotiated && token==0 && epoch==0 && ticket==0 => {
-                        let prepared=backend.local_irq_prepare().map_err(Error::Backend)?;
-                        session.producer=Some(prepared.producer.clone());
-                        session.phase=LocalIrqPhase::Prepared;
-                        prepared.metadata.validate().map_err(|_|Error::LocalIrqTerminal("invalid prepared metadata"))?;
-                        prepared.producer.attach_terminal_stream(stream).map_err(Error::StreamRead)?;
-                        if prepared.producer.metadata()!=&prepared.metadata
-                            || self.client_max_msg_fds.load(Ordering::Relaxed)<2
-                        {return Err(Error::LocalIrqTerminal("prepared transport mismatch"));}
-                        let queue_fd=prepared.producer.queue_fd().map_err(Error::StreamRead)?;
-                        let event_fd=prepared.producer.event_fd().map_err(Error::StreamRead)?;
-                        session.token=prepared.metadata.token;session.epoch=prepared.metadata.epoch;
-                        let reply=Header{message_id:header.message_id,command:header.command,
-                            message_size:144,flags:HeaderFlags::Reply as u32,..Default::default()};
-                        let mut buf=Vec::with_capacity(144);buf.extend_from_slice(reply.as_slice());
-                        buf.extend_from_slice(&prepared.metadata.wire());
-                        let sent=stream.send_with_fds(&[buf.as_slice()],&[queue_fd.as_raw_fd(),event_fd.as_raw_fd()])
-                            .map_err(Error::SendWithFd)?;
-                        if sent!=buf.len(){return Err(Error::LocalIrqTerminal("short prepare reply"));}
-                    }
-                    2 if session.phase == LocalIrqPhase::Prepared && token==session.token
-                        && epoch==session.epoch && ticket==0
-                        && session.producer.as_ref().unwrap().published_tail()==0 => {
-                        backend.local_irq_commit(token,epoch,ticket).map_err(Error::Backend)?;
-                        backend.local_irq_before_reply().map_err(|_|Error::LocalIrqTerminal("commit fence"))?;
-                        session.phase=LocalIrqPhase::Active;
-                        let reply=Header{message_id:header.message_id,command:header.command,
-                            message_size:16,flags:HeaderFlags::Reply as u32,..Default::default()};
-                        stream.write_all(reply.as_slice()).map_err(Error::StreamWrite)?;
-                    }
-                    3 if session.phase == LocalIrqPhase::Prepared && token==session.token
-                        && epoch==0 && ticket==0 => {
-                        backend.local_irq_abort(token).map_err(Error::Backend)?;
-                        session.producer=None;session.phase=LocalIrqPhase::Negotiated;
-                        let reply=Header{message_id:header.message_id,command:header.command,
-                            message_size:16,flags:HeaderFlags::Reply as u32,..Default::default()};
-                        stream.write_all(reply.as_slice()).map_err(Error::StreamWrite)?;
-                    }
-                    _ => return Err(Error::LocalIrqTerminal("local IRQ state/token")),
-                }
             }
             // The request is in the slot, where the serve loop looks next.
             Command::RegionShmemKick => {
@@ -2512,17 +2365,15 @@ impl Server {
                     return Err(Error::InvalidInput);
                 }
 
-                let result = backend.dma_map(
+                backend
+                    .dma_map(
                         DmaMapFlags::from_bits_truncate(cmd.flags),
                         cmd.offset,
                         cmd.address,
                         cmd.size,
                         fds.pop(),
-                    );
-                if session.phase == LocalIrqPhase::Active {
-                    backend.local_irq_before_reply().map_err(|_|Error::LocalIrqTerminal("DMA map fence"))?;
-                }
-                result.map_err(Error::Backend)?;
+                    )
+                    .map_err(Error::Backend)?;
 
                 if header.no_reply() {
                     return Ok(());
@@ -2548,15 +2399,13 @@ impl Server {
                     .read_exact(&mut cmd.as_mut_slice()[size_of::<Header>()..])
                     .map_err(Error::StreamRead)?;
 
-                let result = backend.dma_unmap(
+                backend
+                    .dma_unmap(
                         DmaUnmapFlags::from_bits_truncate(cmd.flags),
                         cmd.address,
                         cmd.size,
-                    );
-                if session.phase == LocalIrqPhase::Active {
-                    backend.local_irq_before_reply().map_err(|_|Error::LocalIrqTerminal("DMA unmap fence"))?;
-                }
-                result.map_err(Error::Backend)?;
+                    )
+                    .map_err(Error::Backend)?;
 
                 if header.no_reply() {
                     return Ok(());
@@ -2809,11 +2658,9 @@ impl Server {
                     return Err(Error::UnsupportedFeature);
                 }
 
-                let result = backend.set_irqs(cmd.index, cmd.flags, cmd.start, cmd.count, fds);
-                if session.phase == LocalIrqPhase::Active {
-                    backend.local_irq_before_reply().map_err(|_|Error::LocalIrqTerminal("IRQ fence"))?;
-                }
-                result.map_err(Error::Backend)?;
+                backend
+                    .set_irqs(cmd.index, cmd.flags, cmd.start, cmd.count, fds)
+                    .map_err(Error::Backend)?;
 
                 if header.no_reply() {
                     return Ok(());
@@ -2850,11 +2697,9 @@ impl Server {
                 }
 
                 let mut data = vec![0u8; count as usize];
-                let result = backend.region_read(region, offset, &mut data);
-                if session.phase == LocalIrqPhase::Active {
-                    backend.local_irq_before_reply().map_err(|_|Error::LocalIrqTerminal("region read fence"))?;
-                }
-                result.map_err(Error::Backend)?;
+                backend
+                    .region_read(region, offset, &mut data)
+                    .map_err(Error::Backend)?;
 
                 let reply = RegionAccess {
                     header: Header {
@@ -2890,11 +2735,9 @@ impl Server {
 
                 let mut data = vec![0u8; count as usize];
                 stream.read_exact(&mut data).map_err(Error::StreamRead)?;
-                let result = backend.region_write(region, offset, &data);
-                if session.phase == LocalIrqPhase::Active {
-                    backend.local_irq_before_reply().map_err(|_|Error::LocalIrqTerminal("region write fence"))?;
-                }
-                result.map_err(Error::Backend)?;
+                backend
+                    .region_write(region, offset, &data)
+                    .map_err(Error::Backend)?;
 
                 if header.no_reply() {
                     return Ok(());
@@ -2917,11 +2760,7 @@ impl Server {
                     .map_err(Error::StreamWrite)?;
             }
             Command::DeviceReset => {
-                let result=backend.reset();
-                if session.phase == LocalIrqPhase::Active {
-                    backend.local_irq_before_reply().map_err(|_|Error::LocalIrqTerminal("reset fence"))?;
-                }
-                result.map_err(Error::Backend)?;
+                backend.reset().map_err(Error::Backend)?;
 
                 if header.no_reply() {
                     return Ok(());
@@ -2949,7 +2788,6 @@ impl Server {
         &self,
         backend: &mut dyn ServerBackend,
         slot: &mut bar_shmem::ServerSlot,
-        phase: LocalIrqPhase,
     ) -> Result<(), Error> {
         let access = slot.request().map_err(Error::RegionShmem)?;
         if access.region as usize >= self.regions.len() {
@@ -2963,17 +2801,11 @@ impl Server {
         } else {
             backend.region_read(access.region, access.offset, bytes)
         };
-        if phase == LocalIrqPhase::Active {
-            backend.local_irq_before_reply().map_err(|_|Error::LocalIrqTerminal("region fence"))?;
-        }
         match result {
             Ok(()) => slot.reply(Ok(u64::from_le_bytes(data))),
             Err(e) => {
                 error!("Error handling region access {access:x?}: {e}");
                 slot.reply(Err(e.raw_os_error().unwrap_or(libc::EIO) as u32));
-                if phase == LocalIrqPhase::Active {
-                    return Err(Error::Backend(e));
-                }
             }
         }
         Ok(())
@@ -2997,13 +2829,13 @@ impl Server {
         let (mut stream, _) = self.listener.accept().map_err(Error::SocketAccept)?;
         self.client_max_msg_fds.store(default_max_msg_fds(), Ordering::Relaxed);
         self.client_sparse_mmap_fds.store(false, Ordering::Relaxed);
+        self.client_readonly_mmap_fds.store(false, Ordering::Relaxed);
         let mut session=SessionContext::default();
         let result=(|| {
             loop {
-                if session.terminal(){return Err(Error::LocalIrqTerminal("producer fault"));}
                 if let Some(slot) = &mut session.region_shmem {
                     if slot.wait(&stream) {
-                        self.serve_region_shmem(backend, slot, session.phase)?;
+                        self.serve_region_shmem(backend, slot)?;
                         continue;
                     }
                 } else {
@@ -3014,17 +2846,11 @@ impl Server {
                     slot.awake();
                 }
                 let Some((header, fds)) = received else {
-                    if session.terminal(){return Err(Error::LocalIrqTerminal("producer fault"));}
                     info!("Connection closed");
                     break;
                 };
                 if let Err(e) = self.handle_command(backend, &mut stream, header, fds, &mut session) {
                     error!("Error handling command: {:?}: {e}", header.command);
-                    if session.phase == LocalIrqPhase::Prepared
-                        || session.phase == LocalIrqPhase::Active
-                        || header.command == Command::LocalIrq as u16
-                        || matches!(e,Error::LocalIrqTerminal(_))
-                    {return Err(e);}
                     let reply = Header {
                         message_id: header.message_id,
                         command: header.command,
@@ -3037,10 +2863,7 @@ impl Server {
             }
             Ok(())
         })();
-        if session.phase == LocalIrqPhase::Prepared || session.phase == LocalIrqPhase::Active {
-            if let Some(p)=&session.producer {p.terminal();}
-        }
-        backend.local_irq_disconnected();
+        backend.disconnected();
         result
     }
 }
@@ -3092,7 +2915,6 @@ mod tests {
                 num_irqs: 0,
                 resettable: !expected,
                 regions: Vec::new(),
-                local_irq_negotiated: false,
                 region_shmem:None,
             };
             assert!(client.get_regions().unwrap().is_empty());
@@ -3719,151 +3541,10 @@ mod tests {
         }
     }
 
-    struct LocalBackend {
-        producer: Option<local_irq::QueueProducer>,
-        metadata: Option<local_irq::Metadata>,
-        active: bool,
-        just_committed: bool,
-        fail_write: bool,
-        disconnects: Arc<std::sync::atomic::AtomicU32>,
-        writes: Arc<std::sync::atomic::AtomicU32>,
-    }
-
-    impl LocalBackend {
-        fn new(fail_write: bool, disconnects: Arc<std::sync::atomic::AtomicU32>) -> Self {
-            Self { producer:None,metadata:None,active:false,just_committed:false,fail_write,disconnects,
-                writes:Arc::new(AtomicU32::new(0)) }
-        }
-    }
-
-    impl ServerBackend for LocalBackend {
-        fn local_irq_offer(&self)->bool {true}
-        fn local_irq_prepare(&mut self)->Result<local_irq::PreparedServer,std::io::Error>{
-            let metadata=local_irq::Metadata::fresh(0,0xb81000,0xb82000,[0;8],1000,true)?;
-            let producer=local_irq::QueueProducer::create(&metadata)
-                .map_err(std::io::Error::other)?;
-            self.producer=Some(producer.clone());self.metadata=Some(metadata.clone());
-            Ok(local_irq::PreparedServer{metadata,producer})
-        }
-        fn local_irq_commit(&mut self,token:u64,epoch:u64,_ticket:u64)->Result<(),std::io::Error>{
-            let m=self.metadata.as_ref().unwrap();
-            if token!=m.token || epoch!=m.epoch {return Err(std::io::ErrorKind::InvalidInput.into());}
-            self.active=true;self.just_committed=true;Ok(())
-        }
-        fn local_irq_abort(&mut self,token:u64)->Result<(),std::io::Error>{
-            if self.metadata.as_ref().is_none_or(|m|m.token!=token){return Err(std::io::ErrorKind::InvalidInput.into());}
-            self.producer=None;self.metadata=None;Ok(())
-        }
-        fn local_irq_disconnected(&mut self){
-            self.disconnects.fetch_add(1,Ordering::Relaxed);
-            self.producer=None;self.metadata=None;self.active=false;
-        }
-        fn local_irq_before_reply(&mut self)->Result<(),std::io::Error>{
-            if self.just_committed {self.just_committed=false;return Ok(());}
-            if self.active {self.producer.as_ref().unwrap().reserve()
-                .and_then(|r|r.publish(local_irq::RecordKind::Hints([7;8])))
-                .map_err(std::io::Error::other)?;}
-            Ok(())
-        }
-        fn region_read(&mut self,_:u32,_:u64,data:&mut[u8])->Result<(),std::io::Error>{data.fill(0x5a);Ok(())}
-        fn region_write(&mut self,_:u32,_:u64,_:&[u8])->Result<(),std::io::Error>{
-            self.writes.fetch_add(1,Ordering::Relaxed);
-            if self.fail_write {Err(std::io::ErrorKind::Other.into())}else{Ok(())}
-        }
-        fn dma_map(&mut self,_:DmaMapFlags,_:u64,_:u64,_:u64,_:Option<File>)->Result<(),std::io::Error>{Ok(())}
-        fn dma_unmap(&mut self,_:DmaUnmapFlags,_:u64,_:u64)->Result<(),std::io::Error>{Ok(())}
-        fn reset(&mut self)->Result<(),std::io::Error>{Ok(())}
-        fn set_irqs(&mut self,_:u32,_:u32,_:u32,_:u32,_:Vec<File>)->Result<(),std::io::Error>{Ok(())}
-    }
-
     fn local_test_path(tag:&str)->PathBuf {
-        std::env::temp_dir().join(format!("vfio-local-irq-{tag}-{}-{}.sock",
+        std::env::temp_dir().join(format!("vfio-user-test-{tag}-{}-{}.sock",
             std::process::id(),std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()))
-    }
-
-    #[test]
-    fn local_irq_version_prepare_two_fds_commit_and_reply_fence(){
-        let path=local_test_path("complete");
-        let server=Server::new(&path,false,Vec::new(),vec![region(0,4096)]).unwrap();
-        let disconnects=Arc::new(AtomicU32::new(0));let seen=disconnects.clone();
-        let worker=std::thread::spawn(move||server.run(&mut LocalBackend::new(false,seen)));
-        let mut client=Client::new_with_options(&path,ClientOptions{local_irq_required:true,..Default::default()}).unwrap();
-        assert!(client.local_irq_negotiated());
-        let prepared=client.local_irq_prepare().unwrap();
-        assert_eq!(prepared.metadata.initial_ticket,0);
-        let mut consumer=local_irq::QueueConsumer::map(&prepared).unwrap();
-        client.local_irq_commit(prepared.metadata.token,prepared.metadata.epoch,0).unwrap();
-        let mut data=[0;4];client.region_read(0,0,&mut data).unwrap();
-        assert_eq!(data,[0x5a;4]);
-        let ticket=consumer.published_tail().unwrap();
-        assert_eq!(ticket,1,"backend fence publishes before RPC reply");
-        assert_eq!(consumer.drain_through(ticket).unwrap()[0].kind,
-            local_irq::RecordKind::Hints([7;8]));
-        drop(client);let outcome=worker.join().unwrap();assert!(outcome.is_ok(),"{outcome:?}");
-        assert_eq!(disconnects.load(Ordering::Relaxed),1);
-    }
-
-    #[test]
-    fn local_irq_default_is_generic_and_required_refuses_unsupported_peer(){
-        let path=local_test_path("generic");
-        let server=Server::new(&path,false,Vec::new(),vec![region(0,4096)]).unwrap();
-        let worker=std::thread::spawn(move||server.run(&mut NullBackend));
-        assert!(matches!(Client::new_with_options(&path,ClientOptions{local_irq_required:true,..Default::default()}),
-            Err(Error::UnsupportedFeature)));
-        assert!(worker.join().unwrap().is_ok());
-
-        let path=local_test_path("optout");
-        let server=Server::new(&path,false,Vec::new(),vec![region(0,4096)]).unwrap();
-        let worker=std::thread::spawn(move||server.run(&mut LocalBackend::new(false,Arc::new(AtomicU32::new(0)))));
-        let client=Client::new(&path).unwrap();
-        assert!(!client.local_irq_negotiated());
-        assert!(!client.region_shmem());
-        drop(client);assert!(worker.join().unwrap().is_ok());
-    }
-
-    #[test]
-    fn local_irq_backend_error_after_grant_closes_connection(){
-        let path=local_test_path("error");
-        let server=Server::new(&path,false,Vec::new(),vec![region(0,4096)]).unwrap();
-        let disconnects=Arc::new(AtomicU32::new(0));let seen=disconnects.clone();
-        let worker=std::thread::spawn(move||server.run(&mut LocalBackend::new(true,seen)));
-        let mut client=Client::new_with_options(&path,ClientOptions{local_irq_required:true,..Default::default()}).unwrap();
-        let prepared=client.local_irq_prepare().unwrap();
-        client.local_irq_commit(prepared.metadata.token,prepared.metadata.epoch,0).unwrap();
-        assert!(client.region_write(0,0,&[1]).is_err());
-        assert!(worker.join().unwrap().is_err());
-        assert_eq!(disconnects.load(Ordering::Relaxed),1);
-    }
-
-    #[test]
-    fn local_irq_prepare_rejects_missing_fd_and_private_error_reply(){
-        for error in [false,true] {
-            let (stream,mut peer)=UnixStream::pair().unwrap();
-            let server=std::thread::spawn(move||{
-                let mut request=[0u8;48];peer.read_exact(&mut request).unwrap();
-                assert_eq!(&request[16..20],b"LIRQ");
-                assert_eq!(u16::from_le_bytes(request[22..24].try_into().unwrap()),1);
-                let message_id=u16::from_ne_bytes(request[0..2].try_into().unwrap());
-                let reply=Header{message_id,command:Command::LocalIrq as u16,
-                    message_size:if error {16}else{144},
-                    flags:HeaderFlags::Reply as u32 | if error {HeaderFlags::Error as u32}else{0},
-                    error:if error {EINVAL as u32}else{0}};
-                if error {peer.write_all(reply.as_slice()).unwrap();}
-                else {
-                    let mut buf=Vec::from(reply.as_slice());buf.extend_from_slice(&[0;128]);
-                    let fd=eventfd();
-                    peer.send_with_fds(&[buf.as_slice()],&[fd.as_raw_fd()]).unwrap();
-                }
-            });
-            let mut client=Client{stream,next_message_id:Wrapping(0),num_irqs:0,
-                resettable:false,regions:Vec::new(),local_irq_negotiated:true,
-                region_shmem:None};
-            let result=client.local_irq_prepare();
-            if error {assert!(matches!(result,Err(Error::ErrorReply{command:Command::LocalIrq,errno}) if errno==EINVAL as u32));}
-            else {assert!(matches!(result,Err(Error::InvalidReply(Command::LocalIrq,"prepare size or FD count"))));}
-            server.join().unwrap();
-        }
     }
 
     fn region(index: u32, size: u64) -> ServerRegion {
@@ -4059,7 +3740,12 @@ mod tests {
     /// A memory file of `pages` pages, each filled with `fill` plus its number.
     fn memory_file(pages: u8, fill: u8) -> File {
         // SAFETY: plain syscall; the result is checked before use
-        let fd = unsafe { libc::memfd_create(c"vfio-user-test".as_ptr(), libc::MFD_CLOEXEC) };
+        let fd = unsafe {
+            libc::memfd_create(
+                c"vfio-user-test".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
         assert!(fd >= 0);
         // SAFETY: a new descriptor owned by nobody else
         let mut file = unsafe { File::from_raw_fd(fd) };
@@ -4192,6 +3878,52 @@ mod tests {
             .store(false, Ordering::Relaxed);
         let (cap, fds) = server.sparse_mmap_cap(&apart);
         assert!(cap.is_empty() && fds.is_empty());
+    }
+
+    /// A page that refuses a writable mapping is only offered to a client that says it
+    /// maps read-only then; the others in the region stay.
+    #[test]
+    fn test_readonly_areas_only_for_clients_that_map_them_so() {
+        let path =
+            std::env::temp_dir().join(format!("vfio-user-ro-areas-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (own, sealed) = (memory_file(8, 0), memory_file(3, 0));
+        let read_only = File::open(format!("/proc/self/fd/{}", sealed.as_raw_fd())).unwrap();
+        assert!(!refuses_writable_mapping(sealed.as_raw_fd()));
+        // SAFETY: a plain syscall on a descriptor of this test.
+        let rc = unsafe {
+            libc::fcntl(
+                sealed.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_FUTURE_WRITE,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(refuses_writable_mapping(sealed.as_raw_fd()));
+        assert!(refuses_writable_mapping(read_only.as_raw_fd()));
+        assert!(!refuses_writable_mapping(own.as_raw_fd()));
+
+        let server = Server::new(&path, false, Vec::new(), Vec::new()).unwrap();
+        server.client_sparse_mmap_fds.store(true, Ordering::Relaxed);
+        server.client_max_msg_fds.store(16, Ordering::Relaxed);
+        let region = two_file_region(&own, &sealed);
+        let areas = |server: &Server| {
+            let (cap, fds) = server.sparse_mmap_cap(&region);
+            let info = vfio_region_info {
+                size: 0x8000,
+                cap_offset: size_of::<vfio_region_info>() as u32,
+                ..Default::default()
+            };
+            let id = u16::from_ne_bytes([cap[0], cap[1]]) as u32;
+            (id, fds, Client::parse_region_caps(&cap, &info).unwrap().sparse_areas.len())
+        };
+        assert_eq!(
+            areas(&server),
+            (VFIO_REGION_INFO_CAP_SPARSE_MMAP, vec![own.as_raw_fd()], 1)
+        );
+        server.client_readonly_mmap_fds.store(true, Ordering::Relaxed);
+        let (id, fds, n) = areas(&server);
+        assert_eq!((id, fds.len(), n), (VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS, 2, 3));
     }
 
     /// A region none of whose areas the client can take is not offered for mmap at
@@ -4397,7 +4129,6 @@ mod tests {
             num_irqs: 0,
             resettable: false,
             regions: Vec::new(),
-            local_irq_negotiated: false,
             region_shmem:None,
         };
         let fake = std::thread::spawn(move || {
@@ -4659,7 +4390,6 @@ mod tests {
             num_irqs: 0,
             resettable: false,
             regions: Vec::new(),
-            local_irq_negotiated: false,
             region_shmem: Some(bar_shmem::ClientSlot::new(&fd).unwrap()),
         };
         (client, worker)

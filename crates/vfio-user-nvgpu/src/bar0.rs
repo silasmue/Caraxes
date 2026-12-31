@@ -4,7 +4,7 @@
 //!
 //! Experiment E0 answers only what the driver reads before it needs a GSP: the
 //! three boot registers that select the chip and the runtime variant
-//! (docs/caraxes/driver-modes.md), the PCI config-space mirror (`NV_PCFG`) that
+//! (llm/design/vfio/driver-modes.md), the PCI config-space mirror (`NV_PCFG`) that
 //! the kernel RM uses instead of real config cycles (kernel-rm-hw-surface.md),
 //! and the PROM window through which the driver reads the VBIOS
 //! (gsp-boot-turing.md); both windows sit where the chip data puts them. With the
@@ -28,7 +28,7 @@ use crate::guestmem::GuestMemory;
 pub const SIZE: u64 = 16 << 20;
 
 /// The boot registers every NVIDIA GPU answers at the same offsets: the driver
-/// reads them before it knows the chip (docs/caraxes/driver-modes.md).
+/// reads them before it knows the chip (llm/design/vfio/driver-modes.md).
 pub const NV_PMC_BOOT_0: u64 = 0x0000_0000;
 pub const NV_PMC_BOOT_1: u64 = 0x0000_0004;
 pub const NV_PMC_BOOT_42: u64 = 0x0000_0A00;
@@ -53,11 +53,11 @@ pub enum WriteEffect {
 }
 
 /// BAR0 registers of the physical card, captured once through the host RM
-/// (`caraxes/tools/hostreg-read.c`, EXEC_REG_OPS READ_32) and kept in the board's reference
-/// directory (`caraxes/reference/rtx2070/bar0-registers-<date>.txt`: `#` header lines, then
+/// (`vfio/tools/hostreg-read.c`, EXEC_REG_OPS READ_32) and kept in the board's reference
+/// directory (`vfio/reference/rtx2070/bar0-registers-<date>.txt`: `#` header lines, then
 /// `offset value` in hex). They answer reads of offsets that no model owns and nothing
 /// latched: the Windows driver's chip-identification reads before its GSP decision
-/// (caraxes/runs/win11-2026-09-25/README.md, "The Windows driver's first contact"). A
+/// (llm/runs/win11-2026-09-25/README.md, "The Windows driver's first contact"). A
 /// modelled register is never overridden.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapturedRegisters {
@@ -188,18 +188,17 @@ pub struct Bar0 {
     /// The interrupt page (host execution): page 0 and the interrupt tree's page are memory the guest
     /// maps (intr_page.rs); a trapped access there goes to that memory too.
     page: Option<std::sync::Arc<crate::intr_page::IntrPage>>,
-    /// `CARAXES_DISPLAY_PAGE=1`: the display front-end page 0x611000 is memory too
-    /// (display/fe_page.rs).
+    /// The display front-end page 0x611000 is memory the guest reads (display/fe_page.rs).
     fe_page: Option<std::sync::Arc<crate::display::fe_page::FePage>>,
-    /// The MMU invalidate page (`CARAXES_INVALIDATE_PAGE=1`, inv_page.rs).
+    /// The MMU invalidate page (inv_page.rs).
     inv_page: Option<std::sync::Arc<crate::inv_page::InvPage>>,
-    /// The usermode page (`CARAXES_USERMODE_PAGE=1`, um_page.rs).
+    /// The usermode page (um_page.rs).
     um_page: Option<std::sync::Arc<crate::um_page::UmPage>>,
-    /// The display kick page (`CARAXES_DISPLAY_KICK_PAGE=1`, display/chan_page.rs).
-    chan_page: Option<std::sync::Arc<crate::display::chan_page::ChanPage>>,
-    /// The optional exact read-only window USERD pages. Unlike `chan_page`, every
-    /// guest write to them stays on the ordinary trapped BAR0 path.
+    /// The read-only window USERD pages: every guest write to them stays on the ordinary
+    /// trapped BAR0 path.
     ro_chan_page: Option<std::sync::Arc<crate::display::ro_chan_page::RoChanPage>>,
+    /// The GSP falcon's page, which the guest only reads (gsppage.rs).
+    gsp_page: Option<std::sync::Arc<crate::gsppage::GspPage>>,
 }
 
 impl Bar0 {
@@ -225,8 +224,8 @@ impl Bar0 {
             fe_page: None,
             inv_page: None,
             um_page: None,
-            chan_page: None,
             ro_chan_page: None,
+            gsp_page: None,
         }
     }
 
@@ -236,39 +235,12 @@ impl Bar0 {
         self
     }
 
-    pub fn owns_intr_page(&self, page: &std::sync::Arc<crate::intr_page::IntrPage>) -> bool {
-        self.page.as_ref().is_some_and(|owner| std::sync::Arc::ptr_eq(owner, page))
-    }
-
-    /// Serve the window channels' USERD pages from their memory (display/chan_page.rs).
-    pub fn with_chan_page(
-        mut self,
-        page: std::sync::Arc<crate::display::chan_page::ChanPage>,
-    ) -> Result<Self, String> {
-        if self.ro_chan_page.is_some() {
-            return Err("writable display kick page overlaps read-only window page".into());
-        }
-        if let Some(boot) = &mut self.boot {
-            boot.ctrl.display.attach_chan_page(page.clone());
-        }
-        self.chan_page = Some(page);
-        Ok(self)
-    }
-
-    pub(crate) fn chan_page(&self) -> Option<std::sync::Arc<crate::display::chan_page::ChanPage>> {
-        self.chan_page.clone()
-    }
-
     /// Attach a guest-specific, read-only window page after the boot model is
-    /// present, before the sparse area is offered to a VMM. The legacy writable
-    /// kick-page area overlaps it and is therefore incompatible.
+    /// present, before the sparse area is offered to a VMM.
     pub fn with_ro_chan_page(
         mut self,
         page: std::sync::Arc<crate::display::ro_chan_page::RoChanPage>,
     ) -> Result<Self, String> {
-        if self.chan_page.is_some() {
-            return Err("read-only window page overlaps the writable kick page".into());
-        }
         if !self.page.as_ref().is_some_and(|intr| page.belongs_to(intr)) {
             return Err("read-only window page belongs to a different interrupt memfd".into());
         }
@@ -280,6 +252,9 @@ impl Bar0 {
 
     /// Erase the old client's mapped register image before ending its backend.
     pub fn clear_ro_chan_page(&self) {
+        if let Some(page) = &self.gsp_page {
+            page.clear();
+        }
         if let Some(page) = &self.ro_chan_page {
             page.clear();
         }
@@ -300,9 +275,43 @@ impl Bar0 {
         }
     }
 
+    /// The guest reads the GSP falcon's page from `page` (gsppage.rs).
+    pub fn with_gsp_page(mut self, page: std::sync::Arc<crate::gsppage::GspPage>) -> Result<Self, String> {
+        let boot = self.boot.as_mut().ok_or("the GSP page needs the boot model")?;
+        if boot.gsp_page_base()? != page.area().0 {
+            return Err("not the page of the queues' registers".into());
+        }
+        boot.set_gsp_page(page.clone());
+        self.gsp_page = Some(page);
+        self.publish_gsp_page(crate::gsppage::Touched::All, 0);
+        Ok(self)
+    }
+
+    /// Bring the GSP page up to what a trapped read answers now.
+    fn publish_gsp_page(&mut self, t: crate::gsppage::Touched, stored: u64) {
+        let Some(page) = self.gsp_page.clone().filter(|_| t != crate::gsppage::Touched::Nothing) else {
+            return;
+        };
+        page.refresh(t, stored, |reg| self.gsp_dword(reg));
+        if let Some(b) = self.boot.as_mut() {
+            b.publish_gsp();
+        }
+    }
+
+    /// The dword of the GSP falcon's page at `reg`, as [`Self::dword_at`] finds it.
+    fn gsp_dword(&mut self, reg: u64) -> u32 {
+        (self.boot.as_mut().and_then(|b| b.gsp_register(reg)))
+            .or_else(|| self.latched.get(&reg).copied())
+            .or_else(|| self.captured.as_ref().and_then(|c| c.get(reg)))
+            .unwrap_or(0)
+    }
+
     /// Serve the usermode page from its memory (um_page.rs).
     pub fn with_um_page(mut self, page: std::sync::Arc<crate::um_page::UmPage>) -> Self {
         self.um_page = Some(page);
+        if let Some(b) = self.boot.as_mut() {
+            b.ctrl.channels.scanned = true;
+        }
         self
     }
 
@@ -343,10 +352,7 @@ impl Bar0 {
     }
 
     /// Attach the E2 boot model.
-    pub fn with_boot_model(mut self, mut boot: BootModel) -> Self {
-        if let Some(page) = &self.chan_page {
-            boot.ctrl.display.attach_chan_page(page.clone());
-        }
+    pub fn with_boot_model(mut self, boot: BootModel) -> Self {
         self.boot = Some(boot);
         self
     }
@@ -394,10 +400,6 @@ impl Bar0 {
         if let Some(boot) = self.boot.as_mut() {
             boot.retire_host_control()?;
         }
-        if let Some(page) = &self.chan_page {
-            // Device serialization excludes a legacy scan/kick/completion here.
-            page.reset();
-        }
         if let Some(page) = &self.ro_chan_page {
             // Erase the previous guest's image before rebuilding its model. A
             // failed reattachment cannot leave old register values mapped.
@@ -414,9 +416,6 @@ impl Bar0 {
         // the guest enabled the vector and never serviced it).
         if let Some(b) = self.boot.as_mut() {
             b.reset();
-            if let Some(page) = &self.chan_page {
-                b.ctrl.display.attach_chan_page(page.clone());
-            }
             if let Some(page) = &self.ro_chan_page {
                 b.ctrl.display.attach_ro_chan_page(page.clone()).map_err(|e| {
                     format!("read-only window page: reset attachment failed with erased image: {e}")
@@ -425,6 +424,7 @@ impl Bar0 {
         } else if self.ro_chan_page.is_some() {
             return Err("read-only window page: boot model disappeared after erasing image".into());
         }
+        self.publish_gsp_page(crate::gsppage::Touched::All, 0);
         if let Some(p) = &self.page {
             p.reset();
         }
@@ -449,9 +449,6 @@ impl Bar0 {
             return p.read32(reg);
         }
         if let Some(p) = self.um_page.as_ref().filter(|p| p.covers(reg)) {
-            return p.read32(reg);
-        }
-        if let Some(p) = self.chan_page.as_ref().filter(|p| p.covers(reg)) {
             return p.read32(reg);
         }
         if self.pcfg.contains(&reg) {
@@ -518,6 +515,23 @@ impl Bar0 {
         offset: u64,
         data: &[u8],
     ) -> WriteEffect {
+        let effect = self.write_model(cfg, mem, offset, data);
+        if let Some(page) = self.gsp_page.as_ref() {
+            let v = data.try_into().ok().map(u32::from_le_bytes);
+            let boot = self.boot.as_ref();
+            let t = page.touched(offset, v, |off| off & !3 == NV_PMC_ENABLE || boot.is_some_and(|b| b.firmware_register(off)));
+            self.publish_gsp_page(t, offset);
+        }
+        effect
+    }
+
+    fn write_model(
+        &mut self,
+        cfg: &mut ConfigSpace,
+        mem: &GuestMemory,
+        offset: u64,
+        data: &[u8],
+    ) -> WriteEffect {
         if let Some(p) = self.page.as_ref().filter(|p| p.covers(offset)) {
             // The tree page: applied at once with the register's semantics (exact mode,
             // intr_page.rs); page 0: stored as the guest would store it.
@@ -525,13 +539,13 @@ impl Bar0 {
             return WriteEffect::Model;
         }
         if let Some(p) = self.fe_page.as_ref().filter(|p| {
-            p.covers(offset) || (p.exact_readonly() && !data.is_empty()
+            p.covers(offset) || (!data.is_empty()
                 && offset < p.area().0 + p.area().1
                 && offset.checked_add(data.len() as u64).is_some_and(|end| end > p.area().0))
         }) {
-            // Exact accesses must fit wholly inside the FE mapping. Do not partially
+            // Accesses must fit wholly inside the FE mapping. Do not partially
             // apply a crossing access or report a rejected write as a model update.
-            if p.exact_readonly() && !p.covers_range(offset, data.len()) {
+            if !p.covers_range(offset, data.len()) {
                 return WriteEffect::Dropped;
             }
             p.write(offset, data);
@@ -543,11 +557,6 @@ impl Bar0 {
         }
         if let Some(p) = self.um_page.as_ref().filter(|p| p.covers(offset)) {
             // A doorbell lands in the page; the reactor finds it.
-            p.write(offset, data);
-            return WriteEffect::Model;
-        }
-        if let Some(p) = self.chan_page.as_ref().filter(|p| p.covers(offset)) {
-            // A kick lands in the page; the reactor runs it.
             p.write(offset, data);
             return WriteEffect::Model;
         }
@@ -637,7 +646,7 @@ mod tests {
         )
         .unwrap();
         let base = crate::display::WIN_USERD + 4 * crate::intr_page::PAGE;
-        let ro = std::sync::Arc::new(RoChanPage::create(&intr, base).unwrap());
+        let ro = std::sync::Arc::new(RoChanPage::create_all(&intr).unwrap());
         let board = crate::board::Board::load("rtx2070").unwrap();
         let mut boot = BootModel::new(
             f.chip,
@@ -678,14 +687,73 @@ mod tests {
         assert!(bar0.reset().unwrap_err().contains("boot model disappeared"));
         assert!(ro.read(off, &mut mapped));
         assert_eq!(mapped, [0; 4]);
+    }
 
-        let writable = crate::display::chan_page::ChanPage::create(&intr).unwrap();
-        assert!(bar0.with_chan_page(writable.clone()).err().unwrap().contains("overlaps"));
-        let forward = Bar0::new(crate::fixture::rtx2070().chip, Vec::new(), None)
-            .with_intr_page(intr)
-            .with_chan_page(writable)
-            .unwrap();
-        assert!(forward.with_ro_chan_page(ro).err().unwrap().contains("overlaps"));
+    /// A boot of a 615 guest up to its first message, and what a driver does to the falcon around
+    /// it: after every store each word of the GSP page is what a trapped read answers.
+    #[test]
+    fn the_gsp_page_reads_as_a_trapped_read() {
+        use crate::falcon::*;
+        use crate::gsppage::{GspPage, Touched};
+        const GSP: u64 = 0x11_0000;
+        const SEC2: u64 = 0x84_0000;
+        let f = crate::fixture::rtx2070();
+        let intr = crate::intr_page::IntrPage::create(
+            16 << 20,
+            0xb8_1000,
+            f.chip.data().identity,
+            crate::intr::IntrShared::new(),
+            crate::intr_page::Config::default(),
+        )
+        .unwrap();
+        let page = GspPage::create(&intr, GSP).unwrap();
+        let (mem, path) = crate::boot::tests::guest_615("gsp-page");
+        let boot = BootModel::new(f.chip, crate::fb::FbLayout::plain(4 << 30), f.identity(4 << 30))
+            .with_transport(crate::ver::GspTransport::MsgqV2);
+        let (plain, mut cfg) = parts();
+        let mut bar0 = plain.with_boot_model(boot).with_intr_page(intr).with_gsp_page(page.clone()).unwrap();
+        // The data ports advance at a read; the page has 0 there.
+        let port = |rel: u64| (IMEMC0..IMEMC0 + 64).contains(&rel) && rel % 16 == 4 || (DMEMC0..DMEMC0 + 64).contains(&rel) && rel % 8 == 4;
+        let same = |bar0: &mut Bar0, cfg: &ConfigSpace, at: &str| {
+            for rel in (0..0x1000).step_by(4).filter(|&r| !port(r)) {
+                let mut b = [0u8; 4];
+                bar0.read(cfg, &mem, GSP + rel, &mut b);
+                assert_eq!(page.get(GSP + rel), u32::from_le_bytes(b), "{at}: {rel:#x}");
+            }
+        };
+        same(&mut bar0, &cfg, "at the start");
+        let slot0 = std::fs::read(
+            "tests/fixtures/guest-615.71.09/gmcapi-gsp-init-slot0.bin",
+        )
+        .unwrap();
+        assert!(mem.write(0x88a0_0000 + 0x2000, &slot0));
+        let (head, tail, msg_head, msg_tail) = (GSP + 0xC00, GSP + 0xC04, GSP + 0xC80, GSP + 0xC84);
+        let stores = [
+            (GSP + ENGINE, 1), (GSP + ENGINE, 0), (GSP + IMEMC0, 1 << 24), (GSP + IMEMC0 + 4, 0x1234),
+            (GSP + DMEMC0, 1 << 24 | 0x100), (GSP + DMEMC0 + 4, 7), (GSP + DMEMC0 + 4, 8), (GSP + 0x624, 0x190),
+            (GSP + CPUCTL, 2), (GSP + DMATRFCMD, 0x610), (GSP + 0x3E8, 5), (head, 0),
+            (GSP + MAILBOX0, 0x0769_d000), (GSP + MAILBOX1, 0),
+            (SEC2 + MAILBOX0, 0x0769_c000), (SEC2 + MAILBOX1, 0), (SEC2 + CPUCTL, 2),
+            (msg_tail, 0), (head, 1), (GSP + 4, 1 << 6), (msg_tail, 1),
+        ];
+        for (at, v) in stores {
+            bar0.write(&mut cfg, &mem, at, &u32::to_le_bytes(v));
+            same(&mut bar0, &cfg, &format!("after {at:#x} = {v:#x}"));
+        }
+        assert_eq!((page.get(tail), page.get(msg_head)), (1, 1), "a message taken and answered");
+        bar0.write(&mut cfg, &mem, GSP + 0x44, &[0xAB]);
+        same(&mut bar0, &cfg, "after a byte");
+        // A message is two stores of the queues' registers: two words and the six that move alone.
+        let none = |_: u64| false;
+        assert_eq!((page.touched(head, Some(1), none), page.touched(SEC2, None, none)), (Touched::Word, Touched::Nothing));
+        assert_eq!((page.touched(SEC2 + DMEMC0 + 4, None, |_| true), page.touched(SEC2 + CPUCTL, None, |_| true)), (Touched::Nothing, Touched::All));
+        // The queue created anew, then a reset: nothing of the old session stays.
+        bar0.write(&mut cfg, &mem, head, &[0; 4]);
+        same(&mut bar0, &cfg, "after the link went");
+        bar0.reset().unwrap();
+        same(&mut bar0, &cfg, "after a reset");
+        assert_eq!((page.get(GSP + MAILBOX0), page.get(msg_head)), (0, 0));
+        let _ = std::fs::remove_file(path);
     }
 
     /// This changes the process-global display Setup, so run it alone:
@@ -710,7 +778,7 @@ mod tests {
         )
         .unwrap();
         let base = crate::display::WIN_USERD + 4 * crate::intr_page::PAGE;
-        let ro = std::sync::Arc::new(RoChanPage::create(&intr, base).unwrap());
+        let ro = std::sync::Arc::new(RoChanPage::create_all(&intr).unwrap());
         let boot = BootModel::new(
             f.chip,
             crate::fb::FbLayout::plain(4 << 30),
@@ -738,12 +806,12 @@ mod tests {
 
     #[test]
     fn exact_ro_fallback_drops_whole_crossing_access_without_partial_mutation() {
-        use crate::display::fe_page::{FePage, Mode, FE_PAGE};
+        use crate::display::fe_page::{FePage, FE_PAGE};
         let intr = crate::intr_page::IntrPage::create(
             16 << 20, 0xb8_1000, crate::fixture::rtx2070().chip.data().identity,
             crate::intr::IntrShared::new(), crate::intr_page::Config::default(),
         ).unwrap();
-        let page = FePage::create_with_mode(&intr, Mode::ExactReadOnly, Box::new(|| {})).unwrap();
+        let page = FePage::create_with(&intr, Box::new(|| {})).unwrap();
         let (bar0, mut cfg) = parts();
         let mut bar0 = bar0.with_fe_page(page.clone());
         let mem = GuestMemory::new();
@@ -901,7 +969,7 @@ mod tests {
 
         // The house card's capture parses and is the presented TU106's.
         let house = CapturedRegisters::parse(include_str!(
-            "../../../caraxes/reference/rtx2070/bar0-registers-2026-09-25.txt"
+            "../../../vfio/reference/rtx2070/bar0-registers-2026-09-25.txt"
         ))
         .unwrap();
         assert_eq!(house.len(), 7941);
@@ -909,29 +977,25 @@ mod tests {
         assert_eq!(house.get(0x1373A0), Some(0xA));
     }
 
-    /// The card's PROM window (IFR header at 0, the image chain at 0x28600) is served at
-    /// its real offsets; the device locates its PCI image through the IFR.
     #[test]
-    fn the_ifr_headed_prom_window_is_served_as_on_the_card() {
-        let Some(window) = crate::fixture::rtx2070_prom_window() else {
-            return;
-        };
+    fn the_ifr_headed_prom_window_is_served_at_its_original_offsets() {
+        let window = crate::fixture::prom_window();
         let f = crate::fixture::rtx2070();
-        let mut bar0 = Bar0::new(f.chip, vec![0x55, 0xAA], Some(window.to_vec()));
+        let mut bar0 = Bar0::new(f.chip, vec![0x55, 0xAA], Some(window.clone()));
         let cfg = f.config();
         let mut b = [0u8; 4];
         bar0.read(&cfg, &GuestMemory::new(), NV_PROM_DATA, &mut b);
         assert_eq!(&b, b"NVGI");
-        bar0.read(&cfg, &GuestMemory::new(), NV_PROM_DATA + 0x28600, &mut b);
+        bar0.read(&cfg, &GuestMemory::new(), NV_PROM_DATA + 0x4000, &mut b);
         assert_eq!(b[..2], [0x55, 0xAA]);
-        bar0.read(&cfg, &GuestMemory::new(), NV_PROM_DATA + 0x78000, &mut b);
+        bar0.read(&cfg, &GuestMemory::new(), NV_PROM_DATA + 0x80000, &mut b);
         assert_eq!(&b, b"NVGI", "the second copy");
         bar0.read(&cfg, &GuestMemory::new(), NV_PROM_DATA + 0xFFFFC, &mut b);
         assert_eq!(u32::from_le_bytes(b), 0xFFFF_FFFF);
         let i = bar0.vbios_image().unwrap();
-        assert_eq!((i.offset, i.device, i.bit), (0x28600, 0x1F02, Some(0x1B0)));
+        assert_eq!((i.offset, i.device, i.bit), (0x4000, 0x1F02, Some(0x80)));
         // An image that starts with 55 AA is found at 0, as before.
-        let plain = Bar0::new(f.chip, window[0x28600..0x48200].to_vec(), None);
+        let plain = Bar0::new(f.chip, window[0x4000..0x4200].to_vec(), None);
         assert_eq!(plain.vbios_image().unwrap().offset, 0);
     }
 
@@ -940,7 +1004,7 @@ mod tests {
     #[test]
     fn pmc_enable_latches_and_resets_the_pmu() {
         let house = CapturedRegisters::parse(include_str!(
-            "../../../caraxes/reference/rtx2070/bar0-registers-2026-09-25.txt"
+            "../../../vfio/reference/rtx2070/bar0-registers-2026-09-25.txt"
         ))
         .unwrap();
         let (bar0, mut cfg) = parts();
@@ -980,7 +1044,7 @@ mod tests {
     #[test]
     fn unmodelled_falcon_registers_read_the_capture() {
         let house = CapturedRegisters::parse(include_str!(
-            "../../../caraxes/reference/rtx2070/bar0-registers-2026-09-25.txt"
+            "../../../vfio/reference/rtx2070/bar0-registers-2026-09-25.txt"
         ))
         .unwrap();
         let (bar0, mut cfg) = parts();

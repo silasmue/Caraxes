@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! The guest's ZCULL context-switch binding on the host GR context
-//! (docs/research/zcull-bind-2026-10-13.md).
+//! (llm/research/zcull-bind-2026-10-13.md).
 //!
 //! A graphics client binds a buffer to its channel with `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND`
 //! {mode SEPARATE_BUFFER, VA}: the card then saves the ZCULL tables into that buffer at a
@@ -47,11 +47,11 @@ use std::time::Instant;
 const NV_OK: u32 = 0;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 
-/// `CARAXES_ZCULL_BIND=1` applies the guest's binding to the host context. Off by default:
+/// `LVFIO_ZCULL_BIND=1` applies the guest's binding to the host context. Off by default:
 /// with it on, a Windows guest's Fire Strike ran into display-driver timeouts (TDRs) in
-/// three of five runs, with no host Xid (docs/research/zcull-bind-2026-10-13.md). Without
+/// three of five runs, with no host Xid (llm/research/zcull-bind-2026-10-13.md). Without
 /// it the BIND is recorded and every host context stays in NO_CTXSW, as before.
-pub const ENV: &str = "CARAXES_ZCULL_BIND";
+pub const ENV: &str = "LVFIO_ZCULL_BIND";
 
 /// `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` and its params {hClient @0, hChannel @4, vMemPtr
 /// @8, zcullMode @16}, 24 bytes with the trailing alignment (615 tree:

@@ -15,7 +15,7 @@
 //! wholly in the reservation and carry an uncompressible kind; a sysmem leaf must lie
 //! wholly in a registered guest-RAM descriptor. Anything else is refused, counted and
 //! logged with VA, PA, aperture and reason, and never mapped (D16/D17 isolation).
-//! With real compression per slice (`CARAXES_COMPRESSION=slice`, decision D16b,
+//! With real compression per slice (`LVFIO_COMPRESSION=slice`, decision D16b,
 //! compslice.rs) the kind filter is the D16b allowlist instead: compressible kinds map on
 //! covered slice pages and are downgraded elsewhere, and the shadow samples the host PTEs
 //! it made against the slice's comptag lines.
@@ -29,11 +29,10 @@
 //! refuses (a VA collision with the host RM's own set-B buffers) or that touches an
 //! excluded set-B range falls back to one exactly-sized virtual object per leaf.
 //!
-//! **Mapping package (docs/caraxes/mapping.md, 2026-09-24).**
+//! **Mapping package (llm/design/vfio/mapping.md, 2026-09-24).**
 //! - *Incremental.* The walk is the cached walk of ptcache.rs: only the table pages the
 //!   guest wrote are read again, and only the 2 MiB units whose leaves changed are
-//!   diffed. `CARAXES_SHADOW_ALWAYS_RESYNC=1` walks and diffs everything at every
-//!   request (the reference).
+//!   diffed.
 //! - *Coalesced.* New leaves that are contiguous in VA and in the backing (same region
 //!   object, memory handle, page size and kind, adjacent offsets) are mapped with one
 //!   `RM_MAP_MEMORY_DMA`. A later change of part of such a run unmaps only that part (the
@@ -47,12 +46,14 @@
 //!   host RM never holds its GPU lock over a teardown of thousands of mappings (parallel.md
 //!   §2.4: half a million mappings in one free held it for minutes).
 //!
-//! **Fewer host RM calls (docs/caraxes/memory-model.md §7, 2026-09-25).**
+//! **Fewer host RM calls (llm/design/vfio/memory-model.md §7, 2026-09-25).**
 //! - *Gather descriptors.* A VA-contiguous stretch of 4 KiB sysmem leaves whose guest pages
 //!   are scattered (the guest driver's page pool hands them out one by one, mapping.md §2)
 //!   is mapped from one gather descriptor (hostmem.rs `gather`): the stretch's pages, each
 //!   the filter's answer, back to back in one OS descriptor, so one `RM_MAP_MEMORY_DMA`
-//!   maps the whole stretch. The descriptor is freed when its last mapping is gone.
+//!   maps the whole stretch. The descriptor is freed when its last mapping is gone. For GPU
+//!   cacheable leaves the gather is also the one address of its pages on the card, in every
+//!   shadow VA space (cachehome.rs).
 //! - *Whole-region frees.* When the guest empties a 2 MiB region that holds at least
 //!   [`BULK_MIN_RUNS`] runs, the shadow frees the region object with its mappings in one
 //!   `RM_FREE` (the RM unmaps them itself) instead of one NVOS47 per run; the teardown does
@@ -67,6 +68,12 @@
 //!   run in it unmapped by the RM, goes on a bounded per-VAS free list instead of being
 //!   freed, and the next need of the same region and page class takes it back: two RM
 //!   calls fewer per churned region.
+//! - *Blocks.* Consecutive 2 MiB regions that one plan fills with video memory, each wholly
+//!   and with pages of one size, get one virtual object together, up to [`BLOCK_UNITS_MAX`]
+//!   regions, and one map per piece that is contiguous in the backing; units the guest
+//!   empties together go in one unmap, a block that loses its last leaf in one free. A
+//!   64 MiB allocation was 32 objects and 32 maps, its free 32 unmaps (`ShadowVas::fill_blocks`
+//!   and `ShadowVas::empty_blocks`).
 //! - *Counted.* Every RM call of the shadow is counted by kind with its time ([`RmCalls`]),
 //!   per sync line and in the summary.
 //!
@@ -77,20 +84,20 @@
 //! `NVOS32_ALLOC_FLAGS_SPARSE`), so the host card does the same, and nothing else is ever
 //! sparse on the host:
 //! - *Exact ranges.* A range is cut into pieces one object each can hold without the RM
-//!   rounding it ([`sparse_pieces`]): whole 2 MiB units, 64 KiB aligned pieces inside a
+//!   rounding it (`sparse_pieces`): whole 2 MiB units, 64 KiB aligned pieces inside a
 //!   unit, 4 KiB pieces. The host's answer is checked against the request.
 //! - *Mapped over.* A leaf the guest maps over sparse VA is mapped into the sparse object
 //!   that holds it; the RM keeps the rest sparse and returns the leaf's VA to sparse at the
 //!   unmap (`gvaspaceUnmap_IMPL`). No other VA changes on the way there or back.
 //! - *No longer sparse.* An object goes when a VA in it is neither sparse in the guest nor
-//!   under a leaf mapped into it ([`ShadowVas::sparse_holds`]): freed whole, what is still
+//!   under a leaf mapped into it (`ShadowVas::sparse_holds`): freed whole, what is still
 //!   sparse made again, the leaves it held mapped again. A leaf that cannot be mapped into
 //!   its object (the host, the budget) ends the object the same way, so a VA never reads
 //!   zero where the guest has a page or nothing.
 //! - *Beside leaves.* A sparse object and a 2 MiB region object cannot share a region. A
 //!   region that holds sparse VA, or held some since the VAS was made, has no region
 //!   object: each coalesced run of its other leaves gets a virtual object of exactly its
-//!   size ([`RunObj`]; a single leaf a per-leaf object), so a run is still one map call. A
+//!   size (`RunObj`; a single leaf a per-leaf object), so a run is still one map call. A
 //!   region object that is there when the first sparse range arrives is freed and its
 //!   leaves mapped again that way; they are unmapped meanwhile (counted, with the time).
 //!   A run object over VA that turns sparse later is replaced the same way.
@@ -99,13 +106,13 @@
 //!   stays refused is not mirrored and faults, as every sparse range did before. Set-B
 //!   ranges and VA the layout cannot mirror are left out the same way.
 //!
-//! **ZCULL save buffers (zcull.rs, docs/research/zcull-bind-2026-10-13.md, 2026-10-13).** A
+//! **ZCULL save buffers (zcull.rs, llm/research/zcull-bind-2026-10-13.md, 2026-10-13).** A
 //! host GR context may save its ZCULL tables into a guest buffer of this VA space at every
 //! context switch. The leases ([`ShadowVas::zcull`]) bind a context only while every byte of
 //! the buffer is a mirrored leaf ([`ShadowVas::covered`]), and every path that takes a host
 //! mapping away (a leaf's unmap, the whole run of a refused split, a region, sparse or run
 //! object freed whole, the teardown) takes the binding back first
-//! ([`ShadowVas::zcull_before_unmap`]): a save into an unmapped VA would be a GR MMU fault of
+//! (`ShadowVas::zcull_before_unmap`): a save into an unmapped VA would be a GR MMU fault of
 //! that context on the host. Sparse VA is no leaf: a buffer with a sparse page is not bound,
 //! because its save would be dropped and its restore would load zeros.
 
@@ -120,6 +127,7 @@ use crate::compslice::{self, KindUse, Policy, PteBlock};
 use crate::fb::{FakeFb, Target};
 use crate::guestmem::GuestMemory;
 use crate::hostmem::HostMemory;
+use crate::owntables;
 
 /// The granularity of the region virtual objects: one PD0 entry (2 MiB).
 pub const REGION: u64 = 2 << 20;
@@ -129,28 +137,47 @@ const LOG_PER_SYNC: usize = 24;
 const MAX_LEAVES: usize = 4 << 20;
 /// Changed units a front remembers for the report of a fault.
 const RECENT_UNITS: usize = 8192;
-/// Malformed table entries (ptcache.rs) from which a root counts as a wrong one and none of
-/// its leaves is mapped. A driver's tree has none; P17's PD1 installed as the root had hundreds.
+/// Malformed table entries (ptcache.rs) from which a root can count as a wrong one
+/// ([`wrong_root`]); P17's PD1 installed as the root had hundreds.
 const WRONG_ROOT_MALFORMED: usize = 16;
+
+/// A root that is no root: none of its leaves is mapped. It holds more malformed entries than
+/// leaves. A running tree may show some too, for instance a table page the guest has linked and
+/// not written yet: those entries are not followed, and the rest of the tree stays. Until
+/// 2026-12-24 sixteen of them took the whole tree away from channels that ran (host Xid 31).
+fn wrong_root(malformed: usize, leaves: usize) -> bool {
+    malformed >= WRONG_ROOT_MALFORMED && malformed > leaves
+}
 /// Teardown: RM calls per batch, and the pause after each batch.
 pub const TEARDOWN_BATCH: usize = 64;
 pub const TEARDOWN_PAUSE: Duration = Duration::from_millis(2);
 
 /// The default per-device budget of live RM mappings (`--map-budget`): sized so that a
 /// teardown at the budget, in batches, stays in the seconds and never holds the host GPU
-/// lock for more than one batch (docs/caraxes/mapping.md §2).
+/// lock for more than one batch (llm/design/vfio/mapping.md §2).
 pub const DEFAULT_MAP_BUDGET: usize = 32768;
 
-/// The budget with `CARAXES_SYSMEM_GPU_CACHE=1`. A GPU cacheable leaf is never gathered
-/// ([`ShadowVas::gather_stretches`]), so scattered guest RAM costs one RM mapping per page:
+/// The budget with `LVFIO_SYSMEM_GPU_CACHE=1`, set while GPU cacheable leaves were never
+/// gathered and scattered guest RAM cost one RM mapping per page:
 /// 3DMark Time Spy ran past [`DEFAULT_MAP_BUDGET`] while it loaded, and its first draw
 /// faulted on a page that was refused. A teardown at this budget takes about 7 s, in the
 /// same batches (measured: 26421 mappings in 1.3 s).
 pub const CACHED_MAP_BUDGET: usize = 4 * DEFAULT_MAP_BUDGET;
 
+/// The budget on page tables of our own (owntables.rs), where a mapping is a record of the
+/// device and one PTE, and every scattered page of guest RAM is one: Steel Nomad had 113324 in
+/// one VA space when it ran past [`CACHED_MAP_BUDGET`] and faulted. 4 GiB of single 4 KiB
+/// pages, less than 100 MiB of records. No RM call depends on it, so neither does the host's
+/// lock; the tables' VRAM and BAR1 window have the host's floors (`table_chunk`).
+pub const OWN_MAP_BUDGET: usize = 1 << 20;
+
 /// Empty region objects a shadow VAS keeps for reuse at most (each is a 2 MiB VA reservation
 /// with no mapping and no backing, freed with the VAS).
 pub const REGION_POOL_MAX: usize = 64;
+
+/// The most regions one block spans (128 MiB): bounds what one host RM call maps, and what is
+/// mapped again when a block has to go (`ShadowVas::fill_blocks`).
+pub const BLOCK_UNITS_MAX: usize = 64;
 
 /// Refused per-leaf objects in one region and sync after which the rest of the region's
 /// leaves are left unmapped in that sync (no split storm: before, a refused region object
@@ -181,7 +208,10 @@ pub const SPARSE_REFUSALS_PER_SYNC: usize = 16;
 pub const SHADOW_VA_END: u64 = 1 << 47;
 /// A big page: the alignment of the sparse objects that take 64 KiB leaves.
 const BIG_PAGE: u64 = 0x1_0000;
-/// Regions remembered as having held sparse VA at most ([`ShadowVas::sparse_units`]).
+/// `NV_MMU_PTE_KIND_GENERIC_MEMORY`: what a leaf without a kind of its own gets on our own page
+/// tables.
+const KIND_GENERIC: u8 = 0x06;
+/// Regions remembered as having held sparse VA at most (`ShadowVas::sparse_units`).
 pub const SPARSE_UNITS_MAX: usize = 4096;
 
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START`/`_SIZE` (g_gpu_vaspace_nvoc.h:90-91): the range a
@@ -205,9 +235,6 @@ pub const HOST_AREA_SIZE: u64 = 64 << 20;
 pub const VAS_ALLOW_ZERO_ADDRESS: u32 = 1 << 8;
 /// The RM's start of a VAS created with base 0 and without [`VAS_ALLOW_ZERO_ADDRESS`].
 pub const RM_RESERVED_VA_BASE: u64 = 1 << 20;
-/// `CARAXES_SHADOW_FENCE=1`: default-layout shadow VA spaces fence the guest RM's kernel range
-/// ([`Layout::fenced`]); off by default (Linux's layout is unchanged).
-pub const FENCE_ENV: &str = "CARAXES_SHADOW_FENCE";
 /// The fenced range above [`GUEST_RM_VA_BASE`]: Windows' kernel-RM buffers lay there in runs
 /// P18-P23 (up to 0x1_21e4_0000); 512 MiB leaves room for many more contexts.
 pub const FENCE_SIZE: u64 = 512 << 20;
@@ -244,6 +271,12 @@ pub struct Layout {
     /// `[lo, hi)` held by host placeholder objects from the VAS's creation ([`Layout::fenced`]):
     /// the host's own buffers land above it; guest leaves inside take their region from it.
     pub fence: Option<(u64, u64)>,
+    /// The RM's part of a VA space on page tables of ours (owntables.rs `RM_RANGE`): the host's
+    /// own buffers land there, and no guest leaf can. `None`: the RM's tables.
+    pub rm_range: Option<(u64, u64)>,
+    /// A VA space of the guest's nvidia-uvm with replayable faults (uvmhost.rs): on page tables of
+    /// ours, and without the RM's part, so the context buffers are ours to map.
+    pub faults: bool,
     /// The owned-GFXP slots' private VA window (gfxpslot.rs `SLOT_VA_BASE`): above every VA a
     /// guest allocator gives out, never mirrored, so no guest leaf can land on a slot VA.
     pub slot_window: Option<(u64, u64)>,
@@ -277,9 +310,28 @@ impl Layout {
             va_base: base,
             host_area: (base, GUEST_RM_VA_BASE),
             host_server: (server, server + SERVER_RM_VA_SIZE),
-            fence: None,
-            slot_window: None,
+            ..Layout::default()
         }
+    }
+
+    /// The layout on page tables of ours, for every kind of channel: the RM has a range of its
+    /// own, so nothing of the host's can land on a guest VA and no fence is needed.
+    pub fn own_tables() -> Self {
+        Layout {
+            host_area: (owntables::RM_VA, owntables::RM_VA + owntables::RM_SIZE),
+            rm_range: Some(owntables::RM_RANGE),
+            ..Layout::default()
+        }
+    }
+
+    /// [`Layout::own_tables`] with replayable faults.
+    pub fn uvm() -> Self {
+        Layout { faults: true, ..Layout::own_tables() }
+    }
+
+    /// Whether the host's own buffers have an area no guest leaf can touch.
+    pub fn has_host_area(&self) -> bool {
+        self.host_area.0 < self.host_area.1
     }
 
     /// The same layout with the owned-GFXP slot VA window `window` held out of the mirror.
@@ -295,6 +347,9 @@ impl Layout {
         let hit = |(a, b): (u64, u64)| lo < b && hi > a;
         if self.slot_window.is_some_and(hit) {
             return Some("in the owned-GFXP slot VA window");
+        }
+        if self.rm_range.is_some_and(hit) {
+            return Some("in the host RM's part of a VA space on our own page tables");
         }
         if self.va_base == 0 {
             return None;
@@ -332,6 +387,7 @@ impl Layout {
         let mut v: Vec<(u64, u64)> = exclude.to_vec();
         v.push((SHADOW_VA_END, u64::MAX));
         v.extend(self.slot_window);
+        v.extend(self.rm_range);
         if self.va_base != 0 {
             v.extend([(0, self.va_base), self.host_area, self.host_server]);
         }
@@ -344,7 +400,7 @@ impl Layout {
 /// host in the unit tests. [`HostMemory`] implements it with the RM escapes. The ZCULL
 /// binding of a host GR context into this VA space is among them (zcull.rs): the shadow
 /// takes it back before it unmaps its range.
-pub trait ShadowHost: crate::zcull::Host {
+pub trait ShadowHost: crate::zcull::Host + owntables::Host {
     /// `NV50_MEMORY_VIRTUAL` fixed at `va` (hostmem.rs `alloc_virtual_fixed`).
     fn alloc_virtual_fixed(
         &mut self,
@@ -354,6 +410,11 @@ pub trait ShadowHost: crate::zcull::Host {
         page_bytes: Option<u64>,
         force_align: bool,
     ) -> Result<u32, u32>;
+    /// A placeholder of the fence at exactly `[va, va + size)` on 4 KiB boundaries, never mapped
+    /// (hostmem.rs `alloc_placeholder`).
+    fn alloc_placeholder(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32> {
+        self.alloc_virtual_fixed(vas, va, size, Some(0x1000), true)
+    }
     /// A sparse `NV50_MEMORY_VIRTUAL` at exactly `[va, va + size)` (hostmem.rs
     /// `alloc_sparse_fixed`): its unmapped VA reads zero without a fault.
     fn alloc_sparse_fixed(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32>;
@@ -378,11 +439,14 @@ pub trait ShadowHost: crate::zcull::Host {
     fn free_object(&mut self, handle: u32) -> Result<(), u32>;
     /// `NV0080_CTRL_CMD_DMA_INVALIDATE_TLB` of the VA space.
     fn invalidate_vas(&self, vas: u32) -> u32;
-    /// A gather descriptor over the pages `(registered descriptor, offset)`, in this order
-    /// (hostmem.rs `gather`).
-    fn gather(&mut self, pages: &[(u32, u64)]) -> Result<u32, String>;
+    /// A gather descriptor over the pages `(registered descriptor, offset)`, in this order;
+    /// `cached`: for GPU cacheable maps (hostmem.rs `gather`).
+    fn gather(&mut self, pages: &[(u32, u64)], cached: bool) -> Result<u32, String>;
     /// Free a gather descriptor.
     fn free_gather(&mut self, handle: u32) -> u32;
+    /// Page tables of ours are about to map guest RAM GPU cacheable (hostmem.rs
+    /// `before_own_cacheable_map`): evict the L2; its status.
+    fn before_own_cacheable_map(&self) -> u32;
     /// `NV0080_CTRL_CMD_DMA_GET_PTE_INFO` of `va` in the VA space `vas` (read-only; the
     /// D16b audit, compslice.rs).
     fn pte_info(&self, vas: u32, va: u64) -> Result<[PteBlock; 5], u32>;
@@ -398,6 +462,9 @@ impl ShadowHost for HostMemory {
         force_align: bool,
     ) -> Result<u32, u32> {
         HostMemory::alloc_virtual_fixed(self, vas, va, size, page_bytes, force_align)
+    }
+    fn alloc_placeholder(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32> {
+        HostMemory::alloc_placeholder(self, vas, va, size)
     }
     fn alloc_sparse_fixed(&mut self, vas: u32, va: u64, size: u64) -> Result<u32, u32> {
         HostMemory::alloc_sparse_fixed(self, vas, va, size)
@@ -426,16 +493,22 @@ impl ShadowHost for HostMemory {
     fn invalidate_vas(&self, vas: u32) -> u32 {
         HostMemory::invalidate_vas(self, vas)
     }
-    fn gather(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
-        HostMemory::gather(self, pages)
+    fn gather(&mut self, pages: &[(u32, u64)], cached: bool) -> Result<u32, String> {
+        HostMemory::gather(self, pages, cached)
     }
     fn free_gather(&mut self, handle: u32) -> u32 {
         HostMemory::free_gather(self, handle)
+    }
+    fn before_own_cacheable_map(&self) -> u32 {
+        HostMemory::before_own_cacheable_map(self)
     }
     fn pte_info(&self, vas: u32, va: u64) -> Result<[PteBlock; 5], u32> {
         HostMemory::pte_info(self, vas, va)
     }
 }
+
+/// A plan that takes the worker this long gets a line with its host calls.
+pub const SLOW_PLAN: Duration = Duration::from_millis(20);
 
 /// The kinds of host RM call the shadow makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,6 +549,7 @@ impl RmCalls {
         let dt = t0.elapsed();
         self.n[c as usize] += 1;
         self.us[c as usize] += dt.as_micros() as u64;
+        crate::flight::span(CALL_NAMES[c as usize], t0, 0, 0);
         crate::profile::record(
             crate::profile::Key::Shadow(CALL_NAMES[c as usize]),
             dt,
@@ -493,7 +567,7 @@ impl RmCalls {
         self.n.iter().sum()
     }
 
-    fn since(&self, before: &RmCalls) -> RmCalls {
+    pub fn since(&self, before: &RmCalls) -> RmCalls {
         let mut d = RmCalls::default();
         for i in 0..KINDS {
             d.n[i] = self.n[i] - before.n[i];
@@ -598,24 +672,16 @@ fn host_target(sys_mem: &GuestMemory, t: &Target, size: u64) -> Option<Target> {
 pub struct Leaf {
     pub target: Target,
     pub size: u64,
-    /// The guest PTE's kind, carried into the shadow mapping as a kind override
-    /// (`kind_override`) for every uncompressed kind: the engines check a surface's kind
-    /// against its layout (Xid 13 "3D-Z KIND Violation" for a Z surface, display-e.md;
-    /// "2D KIND Violation" for a pitch surface, SotTR 2026-09-28).
     pub kind: u8,
     /// Mapped GPU cacheable on the host: guest RAM whose guest PTE is not volatile, with
-    /// `CARAXES_SYSMEM_GPU_CACHE=1` ([`ShadowFront::sys_cache`]). Otherwise the mapping
+    /// `LVFIO_SYSMEM_GPU_CACHE=1` ([`ShadowFront::sys_cache`]). Otherwise the mapping
     /// keeps the host allocation's attribute, which is volatile for guest RAM.
     pub cached: bool,
+    /// The access the guest takes away (ptcache.rs `PROT_*`), on a VA space with replayable
+    /// faults ([`Layout::faults`]): the guest's nvidia-uvm waits for the fault. 0 elsewhere.
+    pub prot: u8,
 }
 
-/// The kind a shadow mapping overrides to: the guest's, for every uncompressed Turing kind
-/// (0x00 PITCH, 0x01-0x05 depth/stencil, 0x06 GENERIC_16BX2). Without it a leaf keeps the
-/// backing object's kind: a pitch surface in the reservation became block-linear generic
-/// and the 2D engine faulted (Xid 13 "2D KIND Violation" on FERMI_TWOD_A, SotTR's first
-/// frames, 2026-09-28). The host RM accepts any kind the chip supports as an override,
-/// vidmem or sysmem (virtual_mem.c:1319-1328). Compressible kinds never get here:
-/// [`map_kind`] decides for them, and for every kind with compression per slice (D16b).
 pub fn kind_override(kind: u8) -> Option<u8> {
     (0x00..=0x06).contains(&kind).then_some(kind)
 }
@@ -627,13 +693,20 @@ pub fn kind_override(kind: u8) -> Option<u8> {
 /// render targets. They were refused until 2026-12-22, so the first draw of 3DMark Time
 /// Spy into one ended in a host Xid 31. With a policy it is [`Policy::kind_use`]: every mapping
 /// then carries an explicit kind, so none takes the compressed reservation's own kind
-/// 0x09. `vid_off` is the leaf's reservation offset when it resolved to vidmem.
+/// 0x09. The message kind stays what it is, or a shader's message would be a write to memory.
+/// `vid_off` is the leaf's reservation offset when it resolved to vidmem.
 fn map_kind(
     kind: u8,
     size: u64,
     vid_off: Option<u64>,
     comp: Option<&Policy>,
 ) -> Result<(Option<u8>, Option<&'static str>), &'static str> {
+    if compslice::message(kind) {
+        return match vid_off {
+            Some(_) => Ok((Some(kind), None)),
+            None => Err("the scheduler's message kind on guest RAM"),
+        };
+    }
     match comp.map(|p| p.kind_use(kind, size, vid_off)) {
         None if compslice::compressible(kind) => {
             Ok((compslice::uncompressed(kind), Some("no compression for this VM (D16)")))
@@ -683,6 +756,8 @@ struct Run {
     /// ([`ShadowVas::stored`]).
     off: u64,
     snoop: bool,
+    /// Mapped GPU cacheable: its pages have their home in `h_mem` (cachehome.rs).
+    cached: bool,
 }
 
 /// A sparse host object `[start, end)`, keyed by its start ([`ShadowVas::sparse`]).
@@ -695,12 +770,20 @@ struct SparseObj {
 /// A plain virtual object over exactly one coalesced run of leaves `[start, end)`, keyed by
 /// its start ([`ShadowVas::run_objs`]): what a region that holds sparse VA has instead of a
 /// region object. `runs` counts the RM mappings in it (a partial unmap splits the run; the
-/// object goes with its last piece).
+/// object goes with its last piece). One that spans several whole regions is a block
+/// ([`ShadowVas::fill_blocks`]): its regions have no region object, and it may hold more
+/// than one run.
 #[derive(Clone, Copy, Debug)]
 struct RunObj {
     end: u64,
     handle: u32,
     runs: usize,
+}
+
+impl RunObj {
+    fn is_block(&self, start: u64) -> bool {
+        self.end - start > REGION
+    }
 }
 
 /// One unit for [`ShadowVas::apply`] to work on: a plan's unit with everything it should
@@ -710,6 +793,18 @@ struct Work<'a> {
     unit: u64,
     want: std::borrow::Cow<'a, [ToMap]>,
     full: bool,
+}
+
+/// Whether `units` (ascending) holds `unit`.
+fn holds_unit(units: &[(u64, Vec<ToMap>)], unit: u64) -> bool {
+    units.binary_search_by_key(&unit, |u| u.0).is_ok()
+}
+
+/// Put `m` into `want` (ascending by VA) unless it has a leaf there.
+fn also_want(want: &mut std::borrow::Cow<[ToMap]>, m: ToMap) {
+    if let Err(i) = want.binary_search_by_key(&m.va, |w| w.va) {
+        want.to_mut().insert(i, m);
+    }
 }
 
 /// What one sync did about sparse ranges, for its note.
@@ -745,7 +840,7 @@ pub struct SparseStats {
     pub cut: u64,
     pub cut_leaves: u64,
     pub inside: u64,
-    /// Run objects made ([`RunObj`]).
+    /// Run objects made (`RunObj`).
     pub run_objects: u64,
 }
 
@@ -758,9 +853,10 @@ struct MappedLeaf {
     map_kind: Option<u8>,
 }
 
-/// A leaf to map: VA, leaf, backing handle, offset in it, snoop (sysmem), and the kind
-/// override the filter chose ([`map_kind`]; part of the diff, so a policy change maps the
-/// leaf again).
+/// A leaf to map: VA, leaf, backing handle, offset in it, snoop (sysmem), the kind override
+/// the filter chose ([`map_kind`]; part of the diff, so a policy change maps the leaf
+/// again), and whether it is mapped GPU cacheable ([`Leaf::cached`], unless its pages' home
+/// does not allow it: cachehome.rs `place`).
 #[derive(Clone, Copy, Debug)]
 struct ToMap {
     va: u64,
@@ -769,12 +865,19 @@ struct ToMap {
     off: u64,
     snoop: bool,
     map_kind: Option<u8>,
+    cached: bool,
 }
 
 /// Group sorted leaves into runs one RM call can map: contiguous VA, same page size and
 /// kind, same backing handle and snoop, adjacent offsets, and inside one region (a run
 /// never crosses its 2 MiB virtual object). Returns index ranges into `items`.
 fn coalesce(items: &[ToMap]) -> Vec<std::ops::Range<usize>> {
+    coalesce_in(items, REGION)
+}
+
+/// [`coalesce`] for a virtual object of another size: a run never crosses a multiple of
+/// `bound` (a power of two).
+fn coalesce_in(items: &[ToMap], bound: u64) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < items.len() {
@@ -784,12 +887,13 @@ fn coalesce(items: &[ToMap]) -> Vec<std::ops::Range<usize>> {
             let ok = n.va == p.va + p.leaf.size
                 && n.leaf.size == p.leaf.size
                 && n.leaf.kind == p.leaf.kind
-                && n.leaf.cached == p.leaf.cached
+                && n.leaf.prot == p.leaf.prot
+                && n.cached == p.cached
                 && n.map_kind == p.map_kind
                 && n.h_mem == p.h_mem
                 && n.snoop == p.snoop
                 && n.off == p.off + p.leaf.size
-                && n.va & !(REGION - 1) == items[i].va & !(REGION - 1);
+                && n.va & !(bound - 1) == items[i].va & !(bound - 1);
             if !ok {
                 break;
             }
@@ -889,7 +993,7 @@ pub struct ShadowStats {
     pub syncs: u64,
     /// Resync requests answered without a walk (no page-table write since the last).
     pub skipped: u64,
-    /// Syncs that walked the whole tree (the first sync, always-resync).
+    /// Syncs that walked the whole tree (the first sync).
     pub full_walks: u64,
     /// Syncs that re-read tables in guest sysmem (unwatchable), and the nodes re-read.
     pub sys_syncs: u64,
@@ -918,6 +1022,12 @@ pub struct ShadowStats {
     pub regions_freed: u64,
     pub regions_refused: u64,
     pub leaf_objects: u64,
+    /// Blocks made (`ShadowVas::fill_blocks`), the regions they span, blocks freed whole when the
+    /// guest emptied them, and blocks taken apart (their other leaves mapped again).
+    pub blocks: u64,
+    pub block_units: u64,
+    pub blocks_emptied: u64,
+    pub blocks_broken: u64,
     /// Region objects freed whole with their mappings, and the runs they held.
     pub bulk_frees: u64,
     pub bulk_runs: u64,
@@ -994,6 +1104,11 @@ pub struct MapBudget {
     /// The most live mappings the device had at once.
     pub peak: Arc<AtomicUsize>,
     pub limit: usize,
+    /// The live mappings on page tables of our own and the most there were: a count of their
+    /// own, so that they leave the RM's budget to the VA spaces that need it.
+    own: (Arc<AtomicUsize>, Arc<AtomicUsize>),
+    /// Where the device's GPU cacheable guest pages are mapped from.
+    homes: crate::cachehome::CacheHomes,
 }
 
 impl MapBudget {
@@ -1002,6 +1117,8 @@ impl MapBudget {
             live: Arc::new(AtomicUsize::new(0)),
             peak: Arc::new(AtomicUsize::new(0)),
             limit,
+            own: Default::default(),
+            homes: Default::default(),
         }
     }
 
@@ -1011,14 +1128,33 @@ impl MapBudget {
         MapBudget::new(if sys_cache { CACHED_MAP_BUDGET } else { DEFAULT_MAP_BUDGET })
     }
 
+    /// The same device's budget for a VA space on page tables of our own.
+    pub fn on_own_tables(&self) -> Self {
+        let (live, peak) = self.own.clone();
+        MapBudget { live, peak, limit: OWN_MAP_BUDGET, ..self.clone() }
+    }
+
     /// For the exit log.
     pub fn line(&self) -> String {
-        format!(
+        let mut line = format!(
             "RM mappings: {} live now, at most {} at once, budget {}",
             self.live(),
             self.peak.load(Ordering::Relaxed),
             self.limit
-        )
+        );
+        let own_peak = self.own.1.load(Ordering::Relaxed);
+        if own_peak > 0 {
+            line += &format!(
+                "; on our own tables: {} live now, at most {own_peak} at once, budget {OWN_MAP_BUDGET}",
+                self.own.0.load(Ordering::Relaxed)
+            );
+        }
+        line
+    }
+
+    /// The same for the GPU cacheable pages (cachehome.rs).
+    pub fn homes_line(&self) -> String {
+        self.homes.lock().line()
     }
 
     pub fn live(&self) -> usize {
@@ -1072,20 +1208,40 @@ pub struct Plan {
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.units.is_empty() && self.notes.is_empty() && self.sparse.is_none()
+        !self.maps() && self.notes.is_empty()
+    }
+
+    /// Whether applying it to page tables of our own takes some microseconds only.
+    pub fn is_small(&self) -> bool {
+        self.sparse.is_none() && self.units.len() <= 64 && self.units.iter().map(|(_, w)| w.len()).sum::<usize>() <= 1024
+    }
+
+    /// Whether it changes mappings, not only notes.
+    pub fn maps(&self) -> bool {
+        !self.units.is_empty() || self.sparse.is_some()
     }
 }
 
-/// `CARAXES_SYSMEM_GPU_CACHE=1` (settings.rs; off by default).
+/// The card does not write its L2 through ([`refuse_sys_cache`]).
+static SYS_CACHE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LVFIO_SYSMEM_GPU_CACHE=1` (settings.rs; off by default), on a card whose L2 writes through.
 pub fn sys_cache_enabled() -> bool {
-    std::env::var("CARAXES_SYSMEM_GPU_CACHE").as_deref() == Ok("1")
+    std::env::var("LVFIO_SYSMEM_GPU_CACHE").as_deref() == Ok("1") && !SYS_CACHE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// No guest RAM is mapped GPU cacheable in this process. A write-back L2 keeps lines that are
+/// not in memory yet: after a device that died they could reach pages that belong to somebody
+/// else by then (llm/research/l2-cache-sysmem-2026-10-13.md).
+pub fn refuse_sys_cache() {
+    SYS_CACHE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Device-wide, since the start: the RM map calls asked GPU cacheable that the host accepted,
 /// the leaves they mapped and their bytes ([`Leaf::cached`]; for the device log).
 static CACHEABLE_MAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// [`CACHEABLE_MAPS`]: `(calls, leaves, bytes)`.
+/// `CACHEABLE_MAPS`: `(calls, leaves, bytes)`.
 pub fn cacheable_maps() -> (u64, u64, u64) {
     let n = |i: usize| CACHEABLE_MAPS[i].load(std::sync::atomic::Ordering::Relaxed);
     (n(0), n(1), n(2))
@@ -1114,19 +1270,20 @@ pub struct ShadowFront {
     refused_total: u64,
     /// Units whose last plan wanted a leaf (for a sweep when the exclusions change).
     live_units: BTreeSet<u64>,
-    always: bool,
     /// The VA layout of the shadow VAS ([`Layout`]): guest leaves it cannot mirror are refused.
     pub layout: Layout,
     pub skipped: u64,
     /// Malformed entries of the root's tree at the last plan.
     malformed: usize,
+    /// The verdict of [`wrong_root`] at the last plan.
+    wrong_root: bool,
     /// Whether the walk was cut at one of its caps at the last plan.
     truncated: bool,
     /// The census of the tree's sparse entries when last noted, and (diagnostic, the D3D12
     /// fault at VA 0) the raw entries along VA 0 at the last plan (ptcache.rs `Sparse`,
     /// `describe_va`).
     sparse_noted: crate::ptcache::Sparse,
-    va0: String,
+    va0: Option<[u64; 7]>,
     /// The walk's sparse stamp at the last plan, the ranges the last plan that named them
     /// gave the shadow, and the bytes of the guest's ranges left out of them.
     sparse_gen: u64,
@@ -1138,7 +1295,9 @@ pub struct ShadowFront {
     census_peak: crate::ptcache::Census,
     /// Where the peak's system-memory leaves lay ([`sys_spans`]).
     census_peak_span: String,
-    /// `CARAXES_SYSMEM_GPU_CACHE=1`: a guest-RAM leaf whose guest PTE is not volatile is
+    /// When the spans were last looked up.
+    census_at: Option<Instant>,
+    /// `LVFIO_SYSMEM_GPU_CACHE=1`: a guest-RAM leaf whose guest PTE is not volatile is
     /// mapped GPU cacheable ([`Leaf::cached`]); the guest's cache maintenance then has to
     /// reach the host (mirror.rs `forward_guest_l2`).
     pub sys_cache: bool,
@@ -1154,6 +1313,11 @@ pub struct ShadowFront {
 }
 
 impl ShadowFront {
+    /// Whether the guest's leaf at `va` was refused at the last plan (`resolve_leaf`).
+    pub fn refuses(&self, va: u64) -> bool {
+        self.refused.contains_key(&va)
+    }
+
     /// The last changes of `va`'s 2 MiB unit, newest first, for the report of a fault: how
     /// long ago each was planned and with how many leaves.
     pub fn unit_history(&self, va: u64) -> String {
@@ -1174,19 +1338,20 @@ impl ShadowFront {
             refused: BTreeMap::new(),
             refused_total: 0,
             live_units: BTreeSet::new(),
-            always: std::env::var("CARAXES_SHADOW_ALWAYS_RESYNC").as_deref() == Ok("1"),
             layout: Layout::default(),
             skipped: 0,
             malformed: 0,
+            wrong_root: false,
             truncated: false,
             sparse_noted: crate::ptcache::Sparse::default(),
-            va0: String::new(),
+            va0: None,
             sparse_gen: 0,
             sparse_sent: Vec::new(),
             sparse_left_out: 0,
             census_noted: crate::ptcache::Census::default(),
             census_peak: crate::ptcache::Census::default(),
             census_peak_span: String::new(),
+            census_at: None,
             sys_cache: sys_cache_enabled(),
             comp: None,
             comp_gen: 0,
@@ -1196,10 +1361,9 @@ impl ShadowFront {
     }
 
     /// Whether the next sync has work: the guest wrote a table page of this root, or the
-    /// exclusions changed, or always-resync is on, or the compression policy changed.
+    /// exclusions changed, or the compression policy changed.
     pub fn needs_sync(&self, fb: &FakeFb, exclude: &[(u64, u64)]) -> bool {
-        self.always
-            || exclude != self.exclude.as_slice()
+        exclude != self.exclude.as_slice()
             || fb.tables_dirty(Target::Fb(self.root))
             || fb.pool_rediff_pending(self.root)
             || self.comp_stale()
@@ -1255,16 +1419,21 @@ impl ShadowFront {
             self.comp_gen = p.generation();
         }
         let root = Target::Fb(self.root);
-        let upd = fb.walk_update(Some(sys_mem), root, self.always, MAX_LEAVES);
+        let upd = fb.walk_update(Some(sys_mem), root, MAX_LEAVES);
         let mut units: BTreeSet<u64> = upd.changed.iter().copied().collect();
         // P21 design H: a page this root maps moved into or out of the BAR1 pool.
         let pool_moved = fb.take_pool_rediff(self.root);
         // A wrong root (ptcache.rs, malformed entries): none of its leaves is mapped, and a
         // change of that verdict re-plans every unit.
-        let malformed = fb.with_walk(root, |c| c.malformed()).unwrap_or(0);
-        let wrong_root = malformed >= WRONG_ROOT_MALFORMED;
-        let verdict_changed = wrong_root != (self.malformed >= WRONG_ROOT_MALFORMED);
-        let malformed_note = (malformed != self.malformed).then(|| match malformed {
+        let (malformed, leaves) = fb.with_walk(root, |c| (c.malformed(), c.leaf_count())).unwrap_or((0, 0));
+        let wrong_root = wrong_root(malformed, leaves);
+        let verdict_changed = wrong_root != self.wrong_root;
+        self.wrong_root = wrong_root;
+        if verdict_changed {
+            crate::guest_log!("shadow: root {:#x}: {}: {malformed} malformed table entries, {leaves} leaves", self.root,
+                if wrong_root { "looks wrong, none of its leaves is mapped" } else { "is a root again" });
+        }
+        let malformed_note = (malformed != self.malformed || verdict_changed).then(|| match malformed {
             0 => format!("shadow: root {:#x}: no malformed table entries left [P17]", self.root),
             n => format!(
                 "shadow: root {:#x}: {n} malformed table entries, neither followed nor mapped{} [P17]",
@@ -1289,8 +1458,8 @@ impl ShadowFront {
         }
         // Sparse entries read as zero on the card: their ranges go to the shadow when the
         // walk's stamp, set B or the verdict on the root changed (a wrong root mirrors none).
-        let (sparse, lowest, va0, sparse_gen) = fb
-            .with_walk(root, |c| (c.sparse(), c.sparse_lowest(), c.describe_va(0), c.sparse_generation()))
+        let (sparse, va0, sparse_gen) = fb
+            .with_walk(root, |c| (c.sparse(), c.va_words(0), c.sparse_generation()))
             .unwrap_or_default();
         let mut sparse_plan = None;
         if sparse_gen != self.sparse_gen || exclude_changed || verdict_changed {
@@ -1312,6 +1481,7 @@ impl ShadowFront {
         let sparse_note = ((now == 0) != (before == 0) || (now != 0 && (now >= 2 * before || 2 * now <= before)))
             .then(|| {
                 self.sparse_noted = sparse;
+                let lowest = fb.with_walk(root, |c| c.sparse_lowest()).flatten();
                 format!(
                     "shadow: root {:#x}: {} sparse table entries ({} directory, {} of 64 KiB, {} of 4 KiB), lowest VA {}; {} [diagnostic]",
                     self.root,
@@ -1335,23 +1505,29 @@ impl ShadowFront {
                     },
                 )
             });
-        let va0_note = (va0 != self.va0).then(|| {
-            self.va0 = va0.clone();
-            format!("shadow: root {:#x}: VA 0 is now {va0} [diagnostic]", self.root)
+        let va0_note = (Some(va0) != self.va0).then(|| {
+            self.va0 = Some(va0);
+            let now = fb.with_walk(root, |c| c.describe_va(0)).unwrap_or_default();
+            format!("shadow: root {:#x}: VA 0 is now {now} [diagnostic]", self.root)
         });
         // Diagnostic: the leaves by page size, aperture and the guest's volatile and
         // read-only bits, noted when a class of bytes appears, vanishes, doubles or halves.
         let census = fb.with_walk(root, |c| c.census()).unwrap_or_default();
-        let moved = census.moved(&self.census_noted);
         let peak = census.total_bytes() > self.census_peak.total_bytes();
-        let spans = if moved || peak {
-            fb.with_walk(root, |c| sys_spans(c)).unwrap_or_default()
+        // At most once a second: a guest that maps and unmaps at every call moves it each time.
+        let due = self.census_at.is_none_or(|t| t.elapsed().as_secs() >= 1);
+        let moved = due && census.moved(&self.census_noted);
+        let spans = if moved || (due && peak) {
+            self.census_at = Some(Instant::now());
+            fb.with_walk(root, sys_spans).unwrap_or_default()
         } else {
             String::new()
         };
         if peak {
             self.census_peak = census;
-            self.census_peak_span = spans.clone();
+            if due {
+                self.census_peak_span = spans.clone();
+            }
         }
         let census_note = moved.then(|| {
             self.census_noted = census;
@@ -1393,7 +1569,7 @@ impl ShadowFront {
                     .unwrap_or_default(),
             );
             plan.walked += leaves.len();
-            let mut want_u: Vec<ToMap> = Vec::new();
+            let mut want_u: Vec<ToMap> = Vec::with_capacity(leaves.len());
             let old: Vec<u64> = self.refused.range(u..u + REGION).map(|(v, _)| *v).collect();
             let mut refused_u: BTreeMap<u64, Leaf> = BTreeMap::new();
             let old_down: Vec<u64> = self.downgraded.range(u..u + REGION).map(|(v, _)| *v).collect();
@@ -1401,6 +1577,12 @@ impl ShadowFront {
             // The guest-RAM leaves the guest lets the card cache (ptcache.rs).
             let cached_sys = if self.sys_cache {
                 fb.with_walk(root, |c| c.unit_cached_sys(u).to_vec()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            // What the guest forbids on a page (read-only, no atomics): only tables of ours can say it.
+            let protected = if self.layout.rm_range.is_some() {
+                fb.with_walk(root, |c| c.unit_protected(u).to_vec()).unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -1414,6 +1596,7 @@ impl ShadowFront {
                     size: *size,
                     kind: *kind,
                     cached: matches!(t, Target::Sys(_)) && cached_sys.binary_search(va).is_ok(),
+                    prot: protected.binary_search_by_key(va, |p| p.0).map_or(0, |i| protected[i].1),
                 };
                 let resolved = match self.layout.unmirrorable(*va, va + size) {
                     _ if wrong_root => Resolved::Refused("the root holds malformed entries (wrong root?)"),
@@ -1423,6 +1606,10 @@ impl ShadowFront {
                     None if matches!(t, Target::Fb(pa) if fb.private_overlaps(*pa, *size)) => {
                         Resolved::Refused("the device's private pages")
                     }
+                    // A compute object's page for messages to the scheduler (compslice.rs
+                    // `SMSKED_MESSAGE`): the RM puts the channel's number where the address
+                    // goes and the card ignores it. Ours is the slice's first page.
+                    None if compslice::message(*kind) && matches!(t, Target::Fb(_)) => Resolved::Vidmem { offset: 0 },
                     None => host_target(sys_mem, t, *size).map_or(
                         Resolved::Refused("sysmem guest address outside registered RAM"),
                         |host| resolve_leaf(&host, *size, *kind, base, end, descs, comp.as_deref()),
@@ -1456,6 +1643,7 @@ impl ShadowFront {
                             off,
                             snoop,
                             map_kind,
+                            cached: leaf.cached && snoop,
                         });
                     }
                     Err(why) => {
@@ -1514,11 +1702,9 @@ pub struct ShadowVas {
     /// Fence changes: pieces carved out for regions, pieces put back, placeholders refused.
     pub fence_stats: (u64, u64, u64),
     /// Fence pieces freed by a batched carve of many per-leaf objects
-    /// ([`Self::fence_carve_many`]), and the regions carved that way.
+    /// (`fence_carve_many`), and the regions carved that way.
     pub fence_batched: u64,
     pub fence_batch_regions: u64,
-    /// Fence pieces split at 2 MiB boundaries ([`Self::fence_piece`]).
-    pub fence_split: u64,
     /// Fence lines for the next sync's notes.
     fence_notes: Vec<String>,
     /// Set by the teardown: freed regions are not fenced again.
@@ -1555,6 +1741,12 @@ pub struct ShadowVas {
     bulk_on: bool,
     /// A deferred map or unmap was made since the last invalidate of the VAS.
     tlb_owed: bool,
+    /// The L2 was evicted in this [`Self::apply`]. One evict does for all its maps: the guest
+    /// writes a page for a new use only once the apply that took its old mapping away is done.
+    l2_evicted: bool,
+    /// Nobody reads the notes of [`Self::apply`]: its summary line is left out. The guest waits
+    /// for the plan, and the line took more than half of a small one (memory-free note).
+    pub quiet: bool,
     /// Empty region objects kept for reuse, by region VA (`pool_on`, on). Every one of them had all its runs unmapped by the RM without a failure.
     pool: BTreeMap<u64, Region>,
     pool_on: bool,
@@ -1592,6 +1784,12 @@ pub struct ShadowVas {
     gather_holds: Vec<u32>,
     /// Live run objects by start VA ([`RunObj`]).
     run_objs: BTreeMap<u64, RunObj>,
+    /// Consecutive regions share one object ([`Self::fill_blocks`]; on, the unit tests also run
+    /// it off).
+    blocks_on: bool,
+    /// Leaves of a block that went with a run the RM would not split, in regions the unmap was
+    /// not for: mapped again in the same sync ([`Self::unmap_piece`]).
+    lost: Vec<ToMap>,
     /// The 2 MiB regions that have held sparse VA since the VAS was made, at most
     /// [`SPARSE_UNITS_MAX`]: they never get a region object again, so a sparse entry that
     /// comes and goes (a Windows process writes one 64 KiB PTE three times in half a
@@ -1601,6 +1799,11 @@ pub struct ShadowVas {
     pub zcull: crate::zcull::Leases,
     /// Lines of the leases for the next sync's notes.
     zcull_notes: Vec<String>,
+    /// Page tables of ours instead of the RM's (owntables.rs), and their line once they are gone.
+    own: Option<owntables::Tables>,
+    own_line: Option<String>,
+    /// The faults of this VA space and its context buffers ([`Layout::faults`]).
+    uvm: Option<crate::uvmhost::Space>,
 }
 
 /// Whether the mirrored leaves `mapped` cover every byte of `[lo, hi)`: `Ok` describes them
@@ -1632,6 +1835,14 @@ fn covered_in(mapped: &BTreeMap<u64, MappedLeaf>, lo: u64, hi: u64) -> Result<St
 impl ShadowVas {
     /// A fresh normal (host-managed) `FERMI_VASPACE_A`.
     pub fn new(hm: &mut HostMemory, budget: MapBudget, layout: &Layout) -> Result<Self, u32> {
+        if layout.rm_range.is_some() {
+            let opened = if layout.faults { hm.open_uvm_vas() } else { hm.open_own_vas() };
+            let (vas, tables) = opened.map_err(|(st, e)| {
+                crate::guest_log!("ERROR shadow: no VA space on our own page tables: {e} [host]");
+                st
+            })?;
+            return Ok(Self::with_own_tables(vas, budget.on_own_tables(), tables));
+        }
         let device = hm.device();
         let mut vp = sys::NV_VASPACE_ALLOCATION_PARAMETERS::default();
         vp.flags = layout.alloc_flags();
@@ -1665,10 +1876,10 @@ impl ShadowVas {
         Ok(sv)
     }
 
-    /// Hold `[lo, hi)` with one placeholder virtual object (small pages, no mapping).
+    /// Hold `[lo, hi)` with one placeholder virtual object (no mapping, no page tables).
     pub fn fence_up<H: ShadowHost>(&mut self, h: &mut H, lo: u64, hi: u64) -> Result<(), u32> {
         self.fence_span = Some((lo, hi));
-        let hd = h.alloc_virtual_fixed(self.vas, lo, hi - lo, None, false)?;
+        let hd = h.alloc_placeholder(self.vas, lo, hi - lo)?;
         self.fence.insert(lo, (hi, hd));
         Ok(())
     }
@@ -1797,35 +2008,11 @@ impl ShadowVas {
         }
     }
 
+    /// Hold `[lo, hi)` again. A placeholder with page tables cost the host about 5 ms to make and
+    /// 10 ms to free for the fence's 512 MiB, at every carve: 130 ms in the first plan of a
+    /// Windows D3D device's VAS, which its first channel waits for (2026-12-22).
     fn fence_piece<H: ShadowHost>(&mut self, h: &mut H, lo: u64, hi: u64) {
-        // A long piece with an end off a 2 MiB boundary is split there: the unaligned ends
-        // hold 4 KiB pages, the aligned middle default pages. One 4 KiB-page object over
-        // hundreds of MiB (the fence's tail after a carve) cost 0.4-0.7 ms to free and about
-        // 0.16 ms to allocate on the host, at every carve (C82).
-        let (a, b) = ((lo + REGION - 1) & !(REGION - 1), hi & !(REGION - 1));
-        if a < b && (lo != a || hi != b) {
-            if lo < a {
-                self.fence_piece_one(h, lo, a);
-            }
-            self.fence_piece_one(h, a, b);
-            if b < hi {
-                self.fence_piece_one(h, b, hi);
-            }
-            self.fence_split += 1;
-            return;
-        }
-        self.fence_piece_one(h, lo, hi);
-    }
-
-    fn fence_piece_one<H: ShadowHost>(&mut self, h: &mut H, lo: u64, hi: u64) {
-        // A piece not on 2 MiB boundaries holds 4 KiB pages at a forced 4 KiB alignment
-        // (a default-page object there is refused, hostmem.rs `alloc_virtual_fixed`).
-        let (page, force) = if lo % REGION == 0 && hi % REGION == 0 {
-            (None, false)
-        } else {
-            (Some(0x1000), true)
-        };
-        match h.alloc_virtual_fixed(self.vas, lo, hi - lo, page, force) {
+        match h.alloc_placeholder(self.vas, lo, hi - lo) {
             Ok(hd) => {
                 self.fence.insert(lo, (hi, hd));
             }
@@ -1848,7 +2035,6 @@ impl ShadowVas {
             fence_stats: (0, 0, 0),
             fence_batched: 0,
             fence_batch_regions: 0,
-            fence_split: 0,
             fence_notes: Vec::new(),
             tearing_down: false,
             fence_b: Vec::new(),
@@ -1867,6 +2053,8 @@ impl ShadowVas {
             defer_tlb: false,
             bulk_on: true,
             tlb_owed: false,
+            l2_evicted: false,
+            quiet: false,
             pool: BTreeMap::new(),
             pool_on: true,
             calls: RmCalls::default(),
@@ -1884,10 +2072,113 @@ impl ShadowVas {
             sparse_stats: SparseStats::default(),
             gather_holds: Vec::new(),
             run_objs: BTreeMap::new(),
+            blocks_on: true,
+            lost: Vec::new(),
             sparse_units: BTreeSet::new(),
             zcull: crate::zcull::Leases::default(),
             zcull_notes: Vec::new(),
+            own: None,
+            own_line: None,
+            uvm: None,
         }
+    }
+
+    /// The shadow of VA space `vas` on page tables of ours: one TLB invalidate per plan, and no
+    /// gathers, because a scattered page costs one PTE like any other.
+    pub fn with_own_tables(vas: u32, budget: MapBudget, tables: owntables::Tables) -> Self {
+        ShadowVas {
+            own: Some(tables),
+            defer_tlb: true,
+            gather_on: false,
+            ..Self::with_vas(vas, budget)
+        }
+    }
+
+    /// Report the faults of this VA space to `session`, and have the channels' context buffers
+    /// mapped here ([`Layout::faults`]).
+    pub fn attach_uvm(&mut self, session: Arc<crate::uvmhost::Session>) {
+        self.uvm = Some(crate::uvmhost::Space::new(session));
+    }
+
+    pub fn has_uvm(&self) -> bool {
+        self.uvm.is_some()
+    }
+
+    /// Make host channel `channel` ready to run here (uvmhost.rs `Space::bind`).
+    pub fn uvm_bind(&mut self, hm: &mut HostMemory, channel: u32) -> Result<(crate::uvmhost::Bound, String), String> {
+        match (&mut self.uvm, &mut self.own) {
+            (Some(u), Some(own)) => u.bind(hm, own, channel),
+            _ => Err("this shadow VA space has no replayable faults".into()),
+        }
+    }
+
+    /// Stop channel `id` for good. While an access of the VA space waits for a page, nothing may
+    /// fault until the channel is off the card.
+    pub fn uvm_stop(&mut self, hm: &std::sync::Mutex<HostMemory>, id: u32) -> Vec<String> {
+        let (Some(u), Some(own)) = (&mut self.uvm, &mut self.own) else { return Vec::new() };
+        let mut notes = Vec::new();
+        let t0 = Instant::now();
+        let open = u.session.stats().open;
+        let flood = open > 0 && !own.is_flooded();
+        let lock = || hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if flood {
+            if let Err(e) = own.flood(&*lock(), true) {
+                notes.push(format!("ERROR uvm: channel {id}: {e}; it stops with {open} access(es) waiting [host]"));
+            }
+        }
+        if let Err(e) = u.session.stop(id) {
+            notes.push(format!("ERROR uvm: channel {id}: {e} [host]"));
+        }
+        if flood {
+            if let Err(e) = own.flood(&*lock(), false) {
+                notes.push(format!("ERROR uvm: {e} [host]"));
+            }
+            notes.push(format!(
+                "uvm: channel {id} stopped with {open} access(es) waiting for a page, in {} us [host]",
+                t0.elapsed().as_micros()
+            ));
+        }
+        notes
+    }
+
+    /// Unmap the context buffers of channel `id`, which the RM has freed.
+    pub fn uvm_forget(&mut self, hm: &std::sync::Mutex<HostMemory>, id: u32) -> Vec<String> {
+        let (Some(u), Some(own)) = (&mut self.uvm, &mut self.own) else { return Vec::new() };
+        let mut h = hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        u.unmap(&mut h, own, id);
+        own.commit(&*h).err().map(|e| format!("ERROR uvm: context buffers of channel {id}: {e} [host]")).into_iter().collect()
+    }
+
+    /// End the waiting accesses at `at`, `(VA, VEID)`, as errors.
+    pub fn uvm_cancel(&mut self, hm: &std::sync::Mutex<HostMemory>, at: &[(u64, u16)]) -> Vec<String> {
+        use crate::owntables::Host;
+        let Some(own) = &self.own else { return Vec::new() };
+        let h = hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cancel = |(va, veid): &(u64, u16)| h.cancel_fault(own.root(), *va, *veid).err();
+        at.iter().filter_map(cancel).map(|e| format!("ERROR uvm: {e} [host]")).collect()
+    }
+
+    /// Let every waiting access of the VA space end, without its page: its programs are dead.
+    pub fn uvm_flood(&mut self, hm: &std::sync::Mutex<HostMemory>) -> Vec<String> {
+        let Some(own) = &mut self.own else { return Vec::new() };
+        let h = hm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        own.flood(&*h, true).err().map(|e| format!("ERROR uvm: {e} [host]")).into_iter().collect()
+    }
+
+    /// The PTE the card has for `va`, 0 without one.
+    pub fn uvm_entry(&self, va: u64) -> u64 {
+        self.own.as_ref().map_or(0, |own| own.entry(va))
+    }
+
+    /// A virtual object at `[va, va + size)`.
+    fn new_object<H: ShadowHost>(&mut self, h: &mut H, va: u64, size: u64, page: Option<u64>, force: bool) -> Result<u32, u32> {
+        let t0 = Instant::now();
+        let r = match &mut self.own {
+            Some(own) => own.alloc_object(h, va, size, false),
+            None => h.alloc_virtual_fixed(self.vas, va, size, page, force),
+        };
+        self.calls.add(Call::ObjectAlloc, t0);
+        r
     }
 
     /// Whether deferred TLB invalidation is on (the switch, and no invalidate failed yet).
@@ -1908,6 +2199,20 @@ impl ShadowVas {
         }
         self.tlb_owed = false;
         let t0 = Instant::now();
+        if let Some(own) = &mut self.own {
+            let r = own.commit(h);
+            self.calls.add(Call::Invalidate, t0);
+            if let Err(e) = r {
+                // The card may still use what was unmapped; nothing of it is used again before
+                // an invalidate that works.
+                self.stats.invalidate_failed += 1;
+                self.tlb_owed = true;
+                let line = format!("ERROR shadow: VA space {:#x} on our own page tables: {e} [host]", self.vas);
+                crate::guest_log!("{line}");
+                self.settle_notes.push(line);
+            }
+            return;
+        }
         let st = h.invalidate_vas(self.vas);
         self.calls.add(Call::Invalidate, t0);
         if st != sys::NV_OK {
@@ -1922,8 +2227,40 @@ impl ShadowVas {
         }
     }
 
+    /// Whether a TLB invalidate failed and is still to be made.
+    pub fn owes_invalidate(&self) -> bool {
+        self.tlb_owed
+    }
+
+    /// Whether its mappings are entries in page tables of our own, not objects of the host RM.
+    pub fn has_own_tables(&self) -> bool {
+        self.own.is_some()
+    }
+
+    /// Try an invalidate that failed on page tables of ours again until it works or `within` is
+    /// over, with the host free for others between the tries: the guest's invalidate completes
+    /// with the plan, and what it unmapped may belong to another process from then on.
+    pub fn settle_again<H: ShadowHost>(&mut self, hm: &std::sync::Mutex<H>, within: Duration) {
+        let end = Instant::now() + within;
+        let mut pause = Duration::from_millis(1);
+        while self.tlb_owed && self.own.is_some() && Instant::now() < end {
+            std::thread::sleep(pause.min(end.saturating_duration_since(Instant::now())));
+            pause *= 2;
+            self.settle(&*hm.lock().unwrap());
+        }
+    }
+
     /// Free a virtual object: the owed invalidate first, then `RM_FREE`.
     fn free_virtual<H: ShadowHost>(&mut self, h: &mut H, handle: u32) {
+        if let Some(own) = &mut self.own {
+            let t0 = Instant::now();
+            if let Err(st) = own.free_object(h, handle) {
+                self.settle_notes.push(format!("ERROR shadow: object {handle:#x} of our own page tables not freed: {st:#x} [host]"));
+            }
+            self.tlb_owed |= own.owed();
+            self.calls.add(Call::ObjectFree, t0);
+            return;
+        }
         self.settle(&*h);
         let t0 = Instant::now();
         let _ = h.free_object(handle);
@@ -1941,7 +2278,7 @@ impl ShadowVas {
         let runs: Vec<u64> = self.runs.range(u..u + REGION).map(|(v, _)| *v).collect();
         for v in &runs {
             if let Some(r) = self.runs.remove(v) {
-                self.run_gone(r.h_mem);
+                self.run_gone(&r);
             }
         }
         self.budget.add(-(runs.len() as isize));
@@ -1963,11 +2300,10 @@ impl ShadowVas {
     /// Free the pooled region objects that overlap an excluded (set-B) range: the host RM
     /// builds its own buffers there.
     fn purge_pool<H: ShadowHost>(&mut self, h: &mut H, exclude: &[(u64, u64)]) {
-        let hit: Vec<u64> = self
-            .pool
-            .keys()
-            .copied()
-            .filter(|rv| exclude.iter().any(|(lo, hi)| *rv < *hi && rv + REGION > *lo))
+        let hit: Vec<u64> = exclude
+            .iter()
+            .filter(|(lo, hi)| lo < hi)
+            .flat_map(|(lo, hi)| self.pool.range((lo + 1).saturating_sub(REGION)..*hi).map(|(rv, _)| *rv))
             .collect();
         for rv in hit {
             if let Some(hd) = self.pool.remove(&rv).and_then(|r| r.handle) {
@@ -2018,6 +2354,7 @@ impl ShadowVas {
     /// The runs `runs` of `todo` ([`coalesce`]) cut where the sparse object or run object
     /// that holds the leaves changes, each with that object: a run is mapped into one
     /// virtual object.
+    #[allow(clippy::type_complexity)]
     fn by_container(
         &self,
         todo: &[ToMap],
@@ -2043,16 +2380,23 @@ impl ShadowVas {
         out
     }
 
-    /// The mirrored leaf at `va` as it was mapped: its backing from its run.
+    /// The mirrored leaf at `va` as it was mapped: its backing from its run. A GPU
+    /// cacheable leaf names its registered page: its home may be another one by the time it
+    /// is mapped again.
     fn stored(&self, va: u64, m: &MappedLeaf) -> Option<ToMap> {
         let run = self.runs.get(&m.run)?;
+        let (mut h_mem, mut off) = (run.h_mem, run.off + (va - m.run));
+        if run.cached {
+            (h_mem, off) = self.budget.homes.lock().page(h_mem, off);
+        }
         Some(ToMap {
             va,
             leaf: m.leaf,
-            h_mem: run.h_mem,
-            off: run.off + (va - m.run),
+            h_mem,
+            off,
             snoop: run.snoop,
             map_kind: m.map_kind,
+            cached: m.leaf.cached && run.snoop,
         })
     }
 
@@ -2072,7 +2416,7 @@ impl ShadowVas {
     /// Let go of the gathers [`Self::hold_gathers`] kept; one no run uses any more is freed.
     fn release_holds<H: ShadowHost>(&mut self, h: &mut H) {
         for g in std::mem::take(&mut self.gather_holds) {
-            self.run_gone(g);
+            self.gather_runs(g, -1);
         }
         self.free_idle_gathers(h);
     }
@@ -2155,7 +2499,7 @@ impl ShadowVas {
         }
         for (rv, r) in &runs {
             self.runs.remove(rv);
-            self.run_gone(r.h_mem);
+            self.run_gone(r);
         }
         self.budget.add(-(runs.len() as isize));
         self.free_virtual(h, o.handle);
@@ -2170,14 +2514,14 @@ impl ShadowVas {
     /// sync still has the unit before it (`pending`: its plan maps what it wants).
     fn map_again<'a>(
         leaves: Vec<ToMap>,
-        pending: &BTreeSet<u64>,
+        pending: &[(u64, Vec<ToMap>)],
         work: &mut std::collections::VecDeque<Work<'a>>,
     ) {
         let mut by: BTreeMap<u64, Vec<ToMap>> = BTreeMap::new();
         for m in leaves {
             by.entry(m.va & !(REGION - 1)).or_default().push(m);
         }
-        for (unit, want) in by.into_iter().filter(|(u, _)| !pending.contains(u)) {
+        for (unit, want) in by.into_iter().filter(|(u, _)| !holds_unit(pending, *u)) {
             work.push_back(Work {
                 unit,
                 want: std::borrow::Cow::Owned(want),
@@ -2211,8 +2555,8 @@ impl ShadowVas {
             self.free_virtual(h, hd);
             self.stats.regions_freed += 1;
         }
-        !self.runs.range(..b).next_back().is_some_and(|(v, r)| v + r.size > a)
-            && !self.run_objs.range(..b).next_back().is_some_and(|(_, o)| o.end > a)
+        self.runs.range(..b).next_back().is_none_or(|(v, r)| v + r.size <= a)
+            && self.run_objs.range(..b).next_back().is_none_or(|(_, o)| o.end <= a)
     }
 
     /// Make the sparse objects the guest's ranges still lack: every piece
@@ -2250,7 +2594,13 @@ impl ShadowVas {
             }
             self.fence_carve(h, a, b);
             let t0 = Instant::now();
-            let r = h.alloc_sparse_fixed(self.vas, a, b - a);
+            let r = match &mut self.own {
+                Some(own) => {
+                    self.tlb_owed = true;
+                    own.alloc_object(h, a, b - a, true)
+                }
+                None => h.alloc_sparse_fixed(self.vas, a, b - a),
+            };
             self.calls.add(Call::ObjectAlloc, t0);
             let st = match r {
                 Ok(handle) => {
@@ -2414,9 +2764,12 @@ impl ShadowVas {
 
     /// One `RM_UNMAP_MEMORY_DMA`, deferred when the switch is on (the VAS then owes an
     /// invalidate).
-    fn rm_unmap<H: ShadowHost>(&mut self, hm: &H, run: &Run, va: u64, len: u64) -> u32 {
+    fn rm_unmap<H: ShadowHost>(&mut self, hm: &mut H, run: &Run, va: u64, len: u64) -> u32 {
         let t0 = Instant::now();
-        let st = hm.unmap_dma(run.h_dma, run.h_mem, va, len, self.defer_tlb);
+        let st = match &mut self.own {
+            Some(own) => own.unmap(hm, va, len).err().unwrap_or(sys::NV_OK),
+            None => hm.unmap_dma(run.h_dma, run.h_mem, va, len, self.defer_tlb),
+        };
         self.calls.add(Call::Unmap, t0);
         self.tlb_owed |= self.defer_tlb;
         self.stats.unmaps += 1;
@@ -2430,7 +2783,7 @@ impl ShadowVas {
         let run_end = run_va + run.size;
         let whole = s == run_va && e == run_end;
         self.zcull_before_unmap(&*hm, s, e);
-        let st = self.rm_unmap(&*hm, &run, s, e - s);
+        let st = self.rm_unmap(hm, &run, s, e - s);
         if st == sys::NV_OK && whole {
             self.drop_run(hm, run_va, run);
         } else if st == sys::NV_OK {
@@ -2462,8 +2815,12 @@ impl ShadowVas {
                 }
             }
             self.budget.add(n);
-            if let Some(c) = self.gathers.get_mut(&run.h_mem) {
-                *c = c.saturating_add_signed(n);
+            if run.cached {
+                let mut homes = self.budget.homes.lock();
+                homes.unmapped(run.h_mem, run.off + (s - run_va), e - s);
+                homes.runs(run.h_mem, n);
+            } else {
+                self.gather_runs(run.h_mem, n);
             }
             if let Some(o) = self.run_obj_mut(run_va, run.h_dma) {
                 o.runs = o.runs.saturating_add_signed(n);
@@ -2476,9 +2833,18 @@ impl ShadowVas {
             self.stats.unmap_failed += 1;
             if !whole {
                 // The RM refused the split: take the whole run down; the caller maps its
-                // other leaves again.
+                // other leaves again. A block's run reaches into regions the caller does not
+                // work on: their leaves are kept in `lost` for it.
+                let (first, last) = (s & !(REGION - 1), (e - 1) & !(REGION - 1));
+                let others: Vec<ToMap> = self
+                    .mapped
+                    .range(run_va..run_end)
+                    .filter(|(va, _)| !(first..=last).contains(&(**va & !(REGION - 1))))
+                    .filter_map(|(va, m)| self.stored(*va, m))
+                    .collect();
+                self.lost.extend(others);
                 self.zcull_before_unmap(&*hm, run_va, run_end);
-                let st2 = self.rm_unmap(&*hm, &run, run_va, run.size);
+                let st2 = self.rm_unmap(hm, &run, run_va, run.size);
                 if st2 != sys::NV_OK {
                     self.stats.unmap_failed += 1;
                 }
@@ -2513,7 +2879,7 @@ impl ShadowVas {
                 self.fence_back_range(hm, lo, o.end);
             }
         }
-        self.run_gone(run.h_mem);
+        self.run_gone(&run);
         self.free_idle_gathers(hm);
     }
 
@@ -2526,10 +2892,22 @@ impl ShadowVas {
             .filter(|o| o.handle == handle && va < o.end)
     }
 
-    /// A run of `h_mem` is gone: a gather descriptor no run uses any more becomes idle.
-    fn run_gone(&mut self, h_mem: u32) {
+    /// `run` is gone: a gather descriptor no run uses any more becomes idle.
+    fn run_gone(&mut self, run: &Run) {
+        if !run.cached {
+            return self.gather_runs(run.h_mem, -1);
+        }
+        let mut homes = self.budget.homes.lock();
+        homes.unmapped(run.h_mem, run.off, run.size);
+        if homes.runs(run.h_mem, -1) {
+            self.gathers_idle.push(run.h_mem);
+        }
+    }
+
+    /// `n` uses of `h_mem` more or less, when it is a gather descriptor of this shadow.
+    fn gather_runs(&mut self, h_mem: u32, n: isize) {
         if let Some(c) = self.gathers.get_mut(&h_mem) {
-            *c = c.saturating_sub(1);
+            *c = c.saturating_add_signed(n);
             if *c == 0 {
                 self.gathers.remove(&h_mem);
                 self.gathers_idle.push(h_mem);
@@ -2552,18 +2930,25 @@ impl ShadowVas {
 
     /// Map scattered sysmem stretches through gather descriptors: every maximal
     /// VA-contiguous stretch of 4 KiB sysmem leaves in `todo` (sorted by VA; one unit) with
-    /// one kind and snoop setting, at least [`GATHER_MIN_LEAVES`] leaves and at least
+    /// one kind, snoop and cache setting, at least [`GATHER_MIN_LEAVES`] leaves and at least
     /// [`GATHER_MIN_RUNS`] coalesced runs, gets one gather descriptor of its pages in VA
     /// order, and its leaves are rewritten to that backing at offsets 0, 4 KiB, ...: they
     /// then coalesce into one run. The pages are the ones the filter resolved (each leaf's
     /// registered descriptor and offset); a stretch the host refuses keeps its leaves as
-    /// they were. A GPU cacheable leaf ([`Leaf::cached`]) is never gathered: a gather gives
-    /// its pages a second IOVA, and the card's L2 would hold one page under two addresses.
+    /// they were. A GPU cacheable leaf ends a stretch when its page already has a home or is
+    /// in the stretch: a gather would give the page a second IOVA, and the card's L2 would
+    /// hold it under two addresses (cachehome.rs). The gather becomes the home of its pages;
+    /// the caller places the leaves. `again`: the leaves are mapped again after their object
+    /// went, and the ones that are not cacheable name the backing they had.
     /// Returns the gathers made.
-    fn gather_stretches<H: ShadowHost>(&mut self, h: &mut H, todo: &mut [ToMap], notes: &mut Vec<String>) -> Vec<u32> {
+    fn gather_stretches<H: ShadowHost>(&mut self, h: &mut H, todo: &mut [ToMap], again: bool, notes: &mut Vec<String>) -> Vec<u32> {
         const PAGE: u64 = 0x1000;
+        let homes = self.budget.homes.clone();
         let eligible = |m: &ToMap| {
-            m.snoop && !m.leaf.cached && m.leaf.size == PAGE && matches!(m.leaf.target, Target::Sys(_))
+            m.snoop
+                && m.leaf.size == PAGE
+                && matches!(m.leaf.target, Target::Sys(_))
+                && if m.cached { homes.lock().unused((m.h_mem, m.off)) } else { !again }
         };
         let mut made = Vec::new();
         let mut i = 0;
@@ -2572,27 +2957,34 @@ impl ShadowVas {
                 i += 1;
                 continue;
             }
+            let mut inside = BTreeSet::from([(todo[i].h_mem, todo[i].off)]);
             let mut j = i + 1;
             while j < todo.len()
                 && eligible(&todo[j])
                 && todo[j].va == todo[j - 1].va + PAGE
                 && todo[j].leaf.kind == todo[i].leaf.kind
+                && todo[j].cached == todo[i].cached
+                && (!todo[j].cached || inside.insert((todo[j].h_mem, todo[j].off)))
             {
                 j += 1;
             }
             if j - i >= GATHER_MIN_LEAVES && coalesce(&todo[i..j]).len() >= GATHER_MIN_RUNS {
                 let pages: Vec<(u32, u64)> = todo[i..j].iter().map(|m| (m.h_mem, m.off)).collect();
                 let t0 = Instant::now();
-                let r = h.gather(&pages);
+                let r = h.gather(&pages, todo[i].cached);
                 self.calls.add(Call::Gather, t0);
                 match r {
                     Ok(g) => {
-                        self.gathers.insert(g, 0);
                         self.stats.gathers += 1;
                         self.stats.gathered_leaves += (j - i) as u64;
-                        for (k, m) in todo[i..j].iter_mut().enumerate() {
-                            m.h_mem = g;
-                            m.off = k as u64 * PAGE;
+                        if todo[i].cached {
+                            homes.lock().claim(g, pages);
+                        } else {
+                            self.gathers.insert(g, 0);
+                            for (k, m) in todo[i..j].iter_mut().enumerate() {
+                                m.h_mem = g;
+                                m.off = k as u64 * PAGE;
+                            }
                         }
                         made.push(g);
                     }
@@ -2613,13 +3005,158 @@ impl ShadowVas {
         made
     }
 
+    /// What the plan empties of the blocks, before the units one by one: a block whose last
+    /// leaves go is freed whole (one `RM_FREE`, as [`Self::free_region_whole`]), else each
+    /// contiguous piece that goes is one unmap. A block the plan's set B reaches into is taken
+    /// apart first: the host RM builds its own buffers there, and an object in the way would
+    /// refuse them. Returns the leaves unmapped, and the ones to map again.
+    fn empty_blocks<H: ShadowHost>(&mut self, h: &mut H, plan: &Plan) -> (usize, Vec<ToMap>) {
+        let (mut n, mut again) = (0, Vec::new());
+        let units = |lo: u64, end: u64| {
+            let at = |va| plan.units.partition_point(|(u, _)| *u < va);
+            &plan.units[at(lo)..at(end)]
+        };
+        let blocks: Vec<(u64, u64)> =
+            self.run_objs.iter().filter(|(lo, o)| o.is_block(**lo)).map(|(lo, o)| (*lo, o.end)).collect();
+        for (lo, end) in blocks {
+            if plan.exclude.iter().any(|(a, b)| *a < end && *b > lo) {
+                let lost = self.free_run_obj_whole(h, lo, true);
+                n += lost.len();
+                self.stats.blocks_broken += 1;
+                again.extend(lost);
+                continue;
+            }
+            let planned = units(lo, end);
+            if !planned.iter().any(|(_, w)| w.is_empty()) {
+                continue;
+            }
+            let goes = |va: &u64| {
+                let i = planned.binary_search_by_key(&(va & !(REGION - 1)), |u| u.0);
+                i.is_ok_and(|i| planned[i].1.is_empty())
+            };
+            let (gone, kept): (Vec<u64>, Vec<u64>) = self.mapped.range(lo..end).map(|(va, _)| *va).partition(goes);
+            n += gone.len();
+            if kept.is_empty() {
+                self.free_run_obj_whole(h, lo, false);
+                self.stats.blocks_emptied += 1;
+            } else {
+                self.unmap_leaves(h, &gone);
+                again.append(&mut self.lost);
+            }
+        }
+        (n, again)
+    }
+
+    /// Whether the plan fills the free region `u` wholly with uncached video memory in pages
+    /// of one size, and nothing else has a say in it: `Some(page size)`.
+    fn block_unit(&self, u: u64, want: &[ToMap], exclude: &[(u64, u64)]) -> Option<u64> {
+        let size = want.first()?.leaf.size;
+        let mut at = u;
+        for m in want {
+            if m.va != at || m.leaf.size != size || m.cached || m.snoop || !matches!(m.leaf.target, Target::Fb(_)) {
+                return None;
+            }
+            at += size;
+        }
+        let end = u + REGION;
+        (at == end
+            && !self.regions.contains_key(&u)
+            && self.mapped.range(u..end).next().is_none()
+            && self.failed.range(u..end).next().is_none()
+            && self.run_objs.range(..end).next_back().is_none_or(|(_, o)| o.end <= u)
+            && !self.touches_sparse(u)
+            && !exclude.iter().any(|(lo, hi)| u < *hi && end > *lo))
+        .then_some(size)
+    }
+
+    /// Consecutive regions the plan fills, two or more of them with pages of one size
+    /// ([`Self::block_unit`]): one virtual object over all of them (a [`RunObj`]) and one map
+    /// per piece that is contiguous in the backing. What the host refuses is left to the units
+    /// one by one. A leaf the guest later maps into a hole of a block goes into the block's
+    /// object ([`Self::by_container`]). Returns the maps made and their leaves; the blocks
+    /// mapped whole go to `filled`.
+    fn fill_blocks<H: ShadowHost>(
+        &mut self,
+        h: &mut H,
+        plan: &Plan,
+        audit_left: &mut usize,
+        notes: &mut Vec<String>,
+        descs: &[(u32, u64, u64)],
+        filled: &mut Vec<(u64, u64)>,
+    ) -> (usize, usize) {
+        let (mut n_map, mut n_leaves) = (0, 0);
+        let mut i = 0;
+        while i < plan.units.len() {
+            let (u, want) = &plan.units[i];
+            let Some(size) = self.block_unit(*u, want, &plan.exclude) else {
+                i += 1;
+                continue;
+            };
+            let mut j = i + 1;
+            while j < plan.units.len()
+                && j - i < BLOCK_UNITS_MAX
+                && plan.units[j].0 == u + (j - i) as u64 * REGION
+                && self.block_unit(plan.units[j].0, &plan.units[j].1, &plan.exclude) == Some(size)
+            {
+                j += 1;
+            }
+            let units = &plan.units[i..j];
+            i = j;
+            let (lo, hi) = (*u, u + units.len() as u64 * REGION);
+            let items: Vec<ToMap> = units.iter().flat_map(|(_, w)| w.iter().copied()).collect();
+            let runs = coalesce_in(&items, 1 << 63);
+            if units.len() < 2 || self.budget.live() + runs.len() > self.budget.limit {
+                continue;
+            }
+            // Emptied region objects kept for reuse hold this VA.
+            let pooled: Vec<u64> = self.pool.range(lo..hi).map(|(rv, _)| *rv).collect();
+            for rv in pooled {
+                if let Some(hd) = self.pool.remove(&rv).and_then(|r| r.handle) {
+                    self.free_virtual(h, hd);
+                    self.stats.regions_freed += 1;
+                }
+            }
+            self.fence_carve(h, lo, hi);
+            let Ok(hd) = self.new_object(h, lo, hi - lo, Some(size), false) else {
+                self.fence_back_range(h, lo, hi);
+                continue;
+            };
+            let (mut made, pieces) = (0, runs.len());
+            for r in runs {
+                let piece = &items[r];
+                let (p0, len) = (piece[0], piece.len() as u64 * size);
+                if self.rm_map(h, hd, &p0, len) != sys::NV_OK {
+                    break;
+                }
+                self.record_run(p0.va, len, hd, p0.h_mem, false, piece, descs);
+                self.audit(&*h, &p0, audit_left, notes);
+                made += 1;
+                n_leaves += piece.len();
+            }
+            n_map += made;
+            if made == 0 {
+                self.free_virtual(h, hd);
+                self.fence_back_range(h, lo, hi);
+                continue;
+            }
+            if made == pieces {
+                filled.push((lo, hi));
+            }
+            self.run_objs.insert(lo, RunObj { end: hi, handle: hd, runs: made });
+            self.stats.blocks += 1;
+            self.stats.block_units += units.len() as u64;
+        }
+        (n_map, n_leaves)
+    }
+
     /// Apply a [`Plan`]: per unit, unmap what the guest removed or changed, drop a region
     /// object of the wrong class, and map what is new, coalesced into runs. The host RM lock
     /// is taken per unit, so a long plan never holds it for more than one unit's RM calls.
     /// Sparse ranges (the module docs): the sparse objects that hold more than they may go
     /// before the units, the ones still missing are made after them, when the leaves the
     /// guest turned sparse are unmapped.
-    /// Returns `(changed, notes)`, the first note the one-line summary of the sync.
+    /// Returns `(changed, notes)`, the first note the one-line summary of the sync unless
+    /// [`Self::quiet`].
     pub fn apply<H: ShadowHost>(
         &mut self,
         hm: &std::sync::Mutex<H>,
@@ -2628,6 +3165,7 @@ impl ShadowVas {
     ) -> (bool, Vec<String>) {
         let t0 = Instant::now();
         let calls0 = self.calls;
+        self.l2_evicted = false;
         let exclude = &plan.exclude;
         let mut notes = Vec::new();
         let mut logged = 0usize;
@@ -2665,16 +3203,18 @@ impl ShadowVas {
                 full: true,
             })
             .collect();
-        let mut pending: BTreeSet<u64> = plan.units.iter().map(|(u, _)| *u).collect();
+        // The plan's units not taken up yet: they come first and in order.
+        let mut pending = plan.units.as_slice();
         if !self.sparse.is_empty() || self.sparse_todo {
             let planned: BTreeMap<u64, &[ToMap]> = plan.units.iter().map(|(u, w)| (*u, w.as_slice())).collect();
             // The objects this sync can change: all of them when the guest's sparse ranges
             // changed, else the ones in the plan's units.
             let check: BTreeSet<u64> = match plan.sparse {
                 Some(_) => self.sparse.keys().copied().collect(),
-                None => pending
+                None => plan
+                    .units
                     .iter()
-                    .flat_map(|u| {
+                    .flat_map(|(u, _)| {
                         let before = self.sparse.range(..*u).next_back().filter(|(_, o)| o.end > *u);
                         before.into_iter().chain(self.sparse.range(*u..*u + REGION)).map(|(lo, _)| *lo)
                     })
@@ -2696,14 +3236,14 @@ impl ShadowVas {
                     n_unmap += lost.len();
                     sp.freed += 1;
                     let again: Vec<ToMap> =
-                        lost.into_iter().filter(|m| !pending.contains(&(m.va & !(REGION - 1)))).collect();
+                        lost.into_iter().filter(|m| !holds_unit(pending, m.va & !(REGION - 1))).collect();
                     if !again.is_empty() || overlaps(&self.sparse_want, lo, end) {
                         sp.cut += 1;
                         sp.cut_leaves += again.len() as u64;
                         self.sparse_stats.cut += 1;
                         self.sparse_stats.cut_leaves += again.len() as u64;
                     }
-                    Self::map_again(again, &pending, &mut work);
+                    Self::map_again(again, pending, &mut work);
                     self.sparse_todo = true;
                 }
                 // A region object in the way of a missing piece, in a unit the plan leaves
@@ -2715,8 +3255,9 @@ impl ShadowVas {
                     // A run object the same way (part of its run turned sparse).
                     let before = self.run_objs.range(..a).next_back().filter(|(_, o)| o.end > a);
                     let objs = before.into_iter().chain(self.run_objs.range(a..b));
-                    let units: BTreeSet<u64> = regions.chain(objs.map(|(lo, _)| *lo & !(REGION - 1))).collect();
-                    for unit in units.into_iter().filter(|u| !pending.contains(u)) {
+                    let units: BTreeSet<u64> =
+                        regions.chain(objs.map(|(lo, _)| a.max(*lo) & !(REGION - 1))).collect();
+                    for unit in units.into_iter().filter(|u| !holds_unit(pending, *u)) {
                         work.push_back(Work {
                             unit,
                             want: std::borrow::Cow::Owned(Vec::new()),
@@ -2726,31 +3267,66 @@ impl ShadowVas {
                 }
             }
         }
-        while let Some(Work { unit: u, want: want_v, full }) = work.pop_front() {
+        if self.run_objs.iter().any(|(lo, o)| o.is_block(*lo)) {
+            let mut h = hm.lock().unwrap();
+            let (n, again) = self.empty_blocks(&mut *h, plan);
+            n_unmap += n;
+            Self::map_again(again, pending, &mut work);
+        }
+        let mut filled = Vec::new();
+        if self.blocks_on && self.coalesce && plan.units.len() > 1 {
+            let mut h = hm.lock().unwrap();
+            let (m, l) = self.fill_blocks(&mut *h, plan, &mut audit_left, &mut notes, descs, &mut filled);
+            n_map += m;
+            n_leaves += l;
+        }
+        while let Some(Work { unit: u, mut want, full }) = work.pop_front() {
             if full {
-                pending.remove(&u);
+                pending = &pending[1..];
+                // Mapped whole with its block, and still there.
+                let done = filled.iter().any(|(lo, hi)| (*lo..*hi).contains(&u));
+                if done && self.mapped.contains_key(&u) {
+                    continue;
+                }
             }
-            let mut want: BTreeMap<u64, ToMap> = want_v.iter().map(|m| (m.va, *m)).collect();
+            if !want.is_sorted_by(|a, b| a.va < b.va) {
+                let by: BTreeMap<u64, ToMap> = want.iter().map(|m| (m.va, *m)).collect();
+                want = by.into_values().collect();
+            }
             // A failed leaf is retried once the guest changes it.
-            let failed_u: Vec<u64> = match full {
+            let failed_u: Vec<u64> = match full && !self.failed.is_empty() {
                 true => self.failed.range(u..u + REGION).map(|(v, _)| *v).collect(),
                 false => Vec::new(),
             };
             for v in failed_u {
-                if want.get(&v).map(|m| m.leaf) != self.failed.get(&v).copied() {
+                let now = want.binary_search_by_key(&v, |m| m.va).ok().map(|i| want[i].leaf);
+                if now != self.failed.get(&v).copied() {
                     self.failed.remove(&v);
                 }
             }
-            // A leaf whose kind override changed (a D16b policy change) is mapped again.
-            let unmap: Vec<u64> = self
-                .mapped
-                .range(u..u + REGION)
-                .filter(|(va, m)| {
-                    full && want.get(va).map(|w| (w.leaf, w.map_kind)) != Some((m.leaf, m.map_kind))
-                })
-                .map(|(va, _)| *va)
-                .collect();
-            let need = want.values().next().map(|m| class_of(m.leaf.size));
+            // What the mirror holds beside what is wanted. A leaf whose kind override changed
+            // (a D16b policy change) is mapped again.
+            let mut unmap: Vec<u64> = Vec::new();
+            // What is wanted and not there, as the mirror stands now.
+            let mut todo: Vec<ToMap> = Vec::new();
+            let mut wanted = want.iter().peekable();
+            for (va, m) in self.mapped.range(u..u + REGION) {
+                while let Some(w) = wanted.next_if(|w| w.va < *va) {
+                    todo.push(*w);
+                }
+                match wanted.next_if(|w| w.va == *va) {
+                    Some(w) if !full || (w.leaf, w.map_kind) == (m.leaf, m.map_kind) => {}
+                    w => {
+                        todo.extend(w);
+                        if full {
+                            unmap.push(*va);
+                        }
+                    }
+                }
+            }
+            todo.extend(wanted);
+            let todo_any = !todo.is_empty();
+            let need = want.first().map(|m| class_of(m.leaf.size));
             let stale = full && self.regions.get(&u).is_some_and(|reg| Some(reg.class) != need);
             // The region holds sparse VA, is about to or did: no region object in it.
             let sparse_here = (!self.sparse.is_empty() || !self.sparse_want.is_empty() || !self.sparse_units.is_empty())
@@ -2764,9 +3340,6 @@ impl ShadowVas {
                 true => self.run_objs_over_sparse(u),
                 false => Vec::new(),
             };
-            let todo_any = want
-                .values()
-                .any(|m| !self.mapped.contains_key(&m.va) || unmap.contains(&m.va));
             if unmap.is_empty() && !stale && !convert && over_sparse.is_empty() && !todo_any {
                 continue;
             }
@@ -2782,8 +3355,11 @@ impl ShadowVas {
                 }
             }
             let unmap_failed0 = self.stats.unmap_failed;
+            let left = self.mapped.len() - unmap.len();
+            let replaced = stale || convert || !over_sparse.is_empty();
             n_unmap += unmap.len();
             self.unmap_leaves(&mut *h, &unmap);
+            Self::map_again(std::mem::take(&mut self.lost), pending, &mut work);
             // A sparse range arrived in a region that has a region object: the object is
             // freed with the leaves still mapped in it, and they are mapped again below in
             // per-leaf objects. They are unmapped from here until then; the time is counted.
@@ -2801,17 +3377,23 @@ impl ShadowVas {
                 }
                 self.free_region_whole(&mut *h, u, hd);
                 for m in kept {
-                    want.entry(m.va).or_insert(m);
+                    also_want(&mut want, m);
                 }
             }
             // A run object over VA the guest turned sparse: the object goes with what is
             // still mapped in it, and those leaves are mapped again below, around the VA.
             for lo in over_sparse {
                 let t = converting.map_or_else(Instant::now, |(t, _)| t);
-                let kept = self.free_run_obj_whole(&mut *h, lo, !full);
+                let block = self.run_objs.get(&lo).is_some_and(|o| o.is_block(lo));
+                let kept = self.free_run_obj_whole(&mut *h, lo, !full || block);
                 converting = Some((t, converting.map_or(0, |(_, n)| n) + kept.len() as u64));
-                for m in kept {
-                    want.entry(m.va).or_insert(m);
+                self.stats.blocks_broken += u64::from(block);
+                // A block's leaves in other units are mapped again there.
+                let (mine, others): (Vec<ToMap>, Vec<ToMap>) =
+                    kept.into_iter().partition(|m| m.va & !(REGION - 1) == u);
+                Self::map_again(others, pending, &mut work);
+                for m in mine {
+                    also_want(&mut want, m);
                 }
             }
             if stale {
@@ -2840,17 +3422,29 @@ impl ShadowVas {
                     }
                 }
             }
-            // Map what is wanted and not mirrored (a refused split may have taken more down).
-            let mut todo: Vec<ToMap> = want
-                .values()
-                .filter(|m| !self.mapped.contains_key(&m.va) && self.failed.get(&m.va) != Some(&m.leaf))
-                .copied()
-                .collect();
-            let made = if self.gather_on && exhausted.is_none() && full {
-                self.gather_stretches(&mut *h, &mut todo, &mut notes)
+            // Map what is wanted and not mirrored: not what it was above when an object went, or
+            // when an unmap was refused or took more down.
+            if replaced || self.stats.unmap_failed != unmap_failed0 || self.mapped.len() != left {
+                let mut held = self.mapped.range(u..u + REGION).map(|(va, _)| *va).peekable();
+                todo.clear();
+                todo.extend(want.iter().filter(|m| {
+                    while held.next_if(|va| *va < m.va).is_some() {}
+                    held.peek() != Some(&m.va)
+                }));
+            }
+            debug_assert!(todo.iter().map(|m| m.va).eq(want.iter().map(|m| m.va).filter(|va| !self.mapped.contains_key(va))));
+            if !self.failed.is_empty() {
+                todo.retain(|m| self.failed.get(&m.va) != Some(&m.leaf));
+            }
+            let made = if self.gather_on && exhausted.is_none() {
+                self.gather_stretches(&mut *h, &mut todo, !full, &mut notes)
             } else {
                 Vec::new()
             };
+            // Every GPU cacheable leaf through its page's home.
+            for m in todo.iter_mut().filter(|m| m.cached) {
+                (m.h_mem, m.off, m.cached) = self.budget.homes.lock().place(m.h_mem, m.off, m.leaf.size);
+            }
             let mut leaf_object_failures = 0usize;
             // Regions whose per-leaf objects had the fence carved for all of them at once.
             let mut carved: BTreeSet<u64> = BTreeSet::new();
@@ -2874,15 +3468,21 @@ impl ShadowVas {
                     for piece in pieces {
                         let p0 = piece[0];
                         let len: u64 = piece.iter().map(|m| m.leaf.size).sum();
+                        let mut unfit = false;
                         let refused = if exhausted.is_some() {
                             Some("the host is out of memory".to_string())
                         } else if self.budget.live() >= self.budget.limit {
                             Some(format!("the mapping budget of {} is reached", self.budget.limit))
                         } else {
-                            let st = self.rm_map(&*h, ohd, &p0, len);
+                            let st = self.rm_map(&mut *h, ohd, &p0, len);
                             if crate::hostfloor::is_exhaustion(st) {
                                 exhausted = Some(st);
                             }
+                            // A block does not take the leaf (another page size): it is taken
+                            // apart, and the leaf gets an object of its own.
+                            unfit = st != sys::NV_OK
+                                && exhausted.is_none()
+                                && self.run_objs.get(&olo).is_some_and(|o| o.is_block(olo));
                             (st != sys::NV_OK).then(|| format!("the host refused the map {st:#x}"))
                         };
                         let Some(why) = refused else {
@@ -2899,7 +3499,7 @@ impl ShadowVas {
                             }
                             continue;
                         };
-                        if !in_sparse {
+                        if !in_sparse && !unfit {
                             // A plain object: the leaves fail as anywhere else.
                             self.stats.map_failed += piece.len() as u64;
                             n_fail += piece.len();
@@ -2919,25 +3519,33 @@ impl ShadowVas {
                         // Unmapped, the leaf's VA would read zero in its object: the object
                         // goes (its sparse VA is made again after the units), and its leaves
                         // and this one are mapped outside it.
-                        let lost = self.free_sparse_whole(&mut *h, olo, true);
+                        let lost = match in_sparse {
+                            true => self.free_sparse_whole(&mut *h, olo, true),
+                            false => self.free_run_obj_whole(&mut *h, olo, true),
+                        };
                         n_unmap += lost.len();
-                        sp.freed += 1;
-                        sp.cut += 1;
-                        sp.cut_leaves += lost.len() as u64;
-                        self.sparse_stats.cut += 1;
-                        self.sparse_stats.cut_leaves += lost.len() as u64;
-                        self.sparse_todo = true;
+                        if in_sparse {
+                            sp.freed += 1;
+                            sp.cut += 1;
+                            sp.cut_leaves += lost.len() as u64;
+                            self.sparse_stats.cut += 1;
+                            self.sparse_stats.cut_leaves += lost.len() as u64;
+                            self.sparse_todo = true;
+                        } else {
+                            self.stats.blocks_broken += 1;
+                        }
                         if logged < LOG_PER_SYNC {
                             logged += 1;
                             notes.push(format!(
-                                "shadow: sparse: leaf va {:#x} size {len:#x} not mapped into the sparse object at {olo:#x}: {why}; the object is freed and made again around it, {} leaf/leaves of it mapped again [host]",
+                                "shadow: leaf va {:#x} size {len:#x} not mapped into the {} at {olo:#x}: {why}; the object is freed, {} leaf/leaves of it mapped again [host]",
                                 p0.va,
+                                if in_sparse { "sparse object" } else { "block" },
                                 lost.len()
                             ));
                         }
                         let (mine, others): (Vec<ToMap>, Vec<ToMap>) =
                             lost.into_iter().partition(|m| m.va & !(REGION - 1) == u);
-                        Self::map_again(others, &pending, &mut work);
+                        Self::map_again(others, pending, &mut work);
                         again = Some(mine);
                         break 'runs;
                     }
@@ -2980,10 +3588,7 @@ impl ShadowVas {
                             Class::Small => None,
                         };
                         self.fence_carve(&mut *h, rv, rv + REGION);
-                        let ta = Instant::now();
-                        let r = h.alloc_virtual_fixed(self.vas, rv, REGION, page, false);
-                        self.calls.add(Call::ObjectAlloc, ta);
-                        match r {
+                        match self.new_object(&mut *h, rv, REGION, page, false) {
                             Ok(hd) => {
                                 self.stats.region_objects += 1;
                                 Some(hd)
@@ -3031,11 +3636,8 @@ impl ShadowVas {
                 {
                     let len: u64 = items.iter().map(|m| m.leaf.size).sum();
                     self.fence_carve(&mut *h, first.va, first.va + len);
-                    let ta = Instant::now();
-                    let r = h.alloc_virtual_fixed(self.vas, first.va, len, Some(first.leaf.size), true);
-                    self.calls.add(Call::ObjectAlloc, ta);
-                    let st = match r {
-                        Ok(hd) => match self.rm_map(&*h, hd, &first, len) {
+                    let st = match self.new_object(&mut *h, first.va, len, Some(first.leaf.size), true) {
+                        Ok(hd) => match self.rm_map(&mut *h, hd, &first, len) {
                             sys::NV_OK => {
                                 self.record_run(first.va, len, hd, first.h_mem, false, items, descs);
                                 self.run_objs.insert(first.va, RunObj { end: first.va + len, handle: hd, runs: 1 });
@@ -3107,7 +3709,7 @@ impl ShadowVas {
                         if !self.budget_logged {
                             self.budget_logged = true;
                             let line = format!(
-                                "ERROR shadow: the device's mapping budget of {} live RM mappings is reached; set-A leaves from va {:#x} on are refused and never mapped (the guest's access faults on its own channel) [host protection]",
+                                "ERROR shadow: the device's mapping budget of {} live mappings is reached; set-A leaves from va {:#x} on are refused and never mapped (the guest's access faults on its own channel) [host protection]",
                                 self.budget.limit, piece[0].va
                             );
                             crate::guest_log!("{line}");
@@ -3121,10 +3723,7 @@ impl ShadowVas {
                         Some(hd) => (hd, false),
                         None => {
                             self.fence_carve(&mut *h, p0.va, p0.va + len);
-                            let ta = Instant::now();
-                            let r = h.alloc_virtual_fixed(self.vas, p0.va, len, Some(p0.leaf.size), true);
-                            self.calls.add(Call::ObjectAlloc, ta);
-                            match r {
+                            match self.new_object(&mut *h, p0.va, len, Some(p0.leaf.size), true) {
                                 Ok(hd) => {
                                     self.stats.leaf_objects += 1;
                                     (hd, true)
@@ -3149,7 +3748,7 @@ impl ShadowVas {
                             }
                         }
                     };
-                    let mut st = self.rm_map(&*h, h_dma, &p0, len);
+                    let mut st = self.rm_map(&mut *h, h_dma, &p0, len);
                     if st == sys::NV_OK {
                         self.record_run(p0.va, len, h_dma, p0.h_mem, own, piece, descs);
                         self.audit(&*h, &p0, &mut audit_left, &mut notes);
@@ -3194,7 +3793,7 @@ impl ShadowVas {
                     }
                     // A coalesced map the host refused: leaf by leaf, as before coalescing.
                     for m in piece {
-                        st = self.rm_map(&*h, h_dma, m, m.leaf.size);
+                        st = self.rm_map(&mut *h, h_dma, m, m.leaf.size);
                         if st == sys::NV_OK {
                             self.record_run(m.va, m.leaf.size, h_dma, m.h_mem, false, std::slice::from_ref(m), descs);
                             self.audit(&*h, m, &mut audit_left, &mut notes);
@@ -3222,8 +3821,8 @@ impl ShadowVas {
             }
             // A gather no map took (the host refused them all) is freed again.
             for g in made {
-                if self.gathers.get(&g) == Some(&0) {
-                    self.gathers.remove(&g);
+                self.gather_runs(g, 0);
+                if self.budget.homes.lock().runs(g, 0) {
                     self.gathers_idle.push(g);
                 }
             }
@@ -3239,11 +3838,11 @@ impl ShadowVas {
             }
             if let Some(mine) = again {
                 for m in mine {
-                    want.entry(m.va).or_insert(m);
+                    also_want(&mut want, m);
                 }
                 work.push_back(Work {
                     unit: u,
-                    want: std::borrow::Cow::Owned(want.into_values().collect()),
+                    want,
                     full: false,
                 });
             }
@@ -3333,39 +3932,42 @@ impl ShadowVas {
             || sparse_note.is_some()
             || !plan.notes.is_empty()
             || !settle_notes.is_empty();
-        let mut out = vec![format!(
-            "shadow: sync {} leaves walked{} in {} unit(s), {} table read(s){} ({} set-A, {} set-B excluded, {} refused now) -> {n_unmap} unmapped, {n_leaves} mapped in {n_map} call(s), {n_fail} failed, {n_budget} over budget; mirrored {} leaves in {} RM mapping(s) ({} before), {} region object(s) + {} leaf object(s) + {} pooled; device live maps {}/{}; totals: {} maps ({} leaves), {} unmaps ({} partial, {} failed), {} map-failed, {} over budget, {} refused, {} region(s) refused; walk {} us, apply {us_apply} us{}, sync {us} us; {}{}; {}",
-            plan.walked,
-            if plan.full { " [full walk]" } else { "" },
-            plan.units.len(),
-            plan.reads,
-            if plan.truncated { " [TRUNCATED at a walk cap]" } else { "" },
-            plan.want,
-            plan.excluded,
-            plan.refused_now,
-            self.mapped.len(),
-            self.runs.len(),
-            live0,
-            self.regions.values().filter(|r| r.handle.is_some()).count(),
-            self.runs.values().filter(|r| r.own_object).count(),
-            self.pool.len(),
-            self.budget.live(),
-            self.budget.limit,
-            self.stats.maps,
-            self.stats.leaves_mapped,
-            self.stats.unmaps,
-            self.stats.partial_unmaps,
-            self.stats.unmap_failed,
-            self.stats.map_failed,
-            self.stats.over_budget,
-            self.stats.refused,
-            self.stats.regions_refused,
-            plan.walk_us,
-            if plan.queued_us > 0 { format!(" after {} us in the worker's queue", plan.queued_us) } else { String::new() },
-            self.calls.since(&calls0).line(),
-            if self.defer_tlb { " [TLB deferred]" } else { "" },
-            self.stats.extents(),
-        )];
+        let line = (!self.quiet).then(|| {
+            format!(
+                "shadow: sync {} leaves walked{} in {} unit(s), {} table read(s){} ({} set-A, {} set-B excluded, {} refused now) -> {n_unmap} unmapped, {n_leaves} mapped in {n_map} call(s), {n_fail} failed, {n_budget} over budget; mirrored {} leaves in {} RM mapping(s) ({} before), {} region object(s) + {} leaf object(s) + {} pooled; device live maps {}/{}; totals: {} maps ({} leaves), {} unmaps ({} partial, {} failed), {} map-failed, {} over budget, {} refused, {} region(s) refused; walk {} us, apply {us_apply} us{}, sync {us} us; {}{}; {}",
+                plan.walked,
+                if plan.full { " [full walk]" } else { "" },
+                plan.units.len(),
+                plan.reads,
+                if plan.truncated { " [TRUNCATED at a walk cap]" } else { "" },
+                plan.want,
+                plan.excluded,
+                plan.refused_now,
+                self.mapped.len(),
+                self.runs.len(),
+                live0,
+                self.regions.values().filter(|r| r.handle.is_some()).count(),
+                self.runs.values().filter(|r| r.own_object).count(),
+                self.pool.len(),
+                self.budget.live(),
+                self.budget.limit,
+                self.stats.maps,
+                self.stats.leaves_mapped,
+                self.stats.unmaps,
+                self.stats.partial_unmaps,
+                self.stats.unmap_failed,
+                self.stats.map_failed,
+                self.stats.over_budget,
+                self.stats.refused,
+                self.stats.regions_refused,
+                plan.walk_us,
+                if plan.queued_us > 0 { format!(" after {} us in the worker's queue", plan.queued_us) } else { String::new() },
+                self.calls.since(&calls0).line(),
+                if self.defer_tlb { " [TLB deferred]" } else { "" },
+                self.stats.extents(),
+            )
+        });
+        let mut out: Vec<String> = line.into_iter().collect();
         out.extend(plan.notes.iter().cloned());
         out.extend(settle_notes);
         out.extend(notes);
@@ -3375,21 +3977,39 @@ impl ShadowVas {
 
     /// One `RM_MAP_MEMORY_DMA` of `len` bytes from `m`'s backing at `m.va`, deferred when
     /// the switch is on (the VAS then owes an invalidate).
-    fn rm_map<H: ShadowHost>(&mut self, h: &H, h_dma: u32, m: &ToMap, len: u64) -> u32 {
+    fn rm_map<H: ShadowHost>(&mut self, h: &mut H, h_dma: u32, m: &ToMap, len: u64) -> u32 {
         let t0 = Instant::now();
-        let st = h.map_dma_fixed(
-            h_dma,
-            m.h_mem,
-            m.off,
-            len,
-            m.va,
-            page_size_flag(m.leaf.size),
-            m.snoop,
-            m.map_kind,
-            self.defer_tlb,
-            m.leaf.cached && m.snoop,
-        );
-        if m.leaf.cached && m.snoop && st == sys::NV_OK {
+        let mut cached = m.cached;
+        if cached && self.own.is_some() && !self.l2_evicted {
+            let st = h.before_own_cacheable_map();
+            self.l2_evicted = st == sys::NV_OK;
+            if !self.l2_evicted {
+                crate::guest_log!("ERROR: the L2 evict before a cacheable map failed twice (status {st:#x}): va {:#x} is mapped uncached", m.va);
+                cached = false;
+            }
+        }
+        let st = match &mut self.own {
+            Some(own) => match h.backing(m.h_mem, m.off, len, m.snoop) {
+                Some(b) => {
+                    let kind = m.map_kind.unwrap_or(KIND_GENERIC);
+                    own.map(h, m.va, len, m.leaf.size, b, owntables::Attr { kind, cached, prot: m.leaf.prot }).err().unwrap_or(sys::NV_OK)
+                }
+                None => sys::NV_ERR_INVALID_ADDRESS as u32,
+            },
+            None => h.map_dma_fixed(
+                h_dma,
+                m.h_mem,
+                m.off,
+                len,
+                m.va,
+                page_size_flag(m.leaf.size),
+                m.snoop,
+                m.map_kind,
+                self.defer_tlb,
+                m.cached,
+            ),
+        };
+        if cached && st == sys::NV_OK {
             self.stats.cached_maps += 1;
             self.stats.cached_bytes += len;
             for (total, n) in CACHEABLE_MAPS.iter().zip([1, len / m.leaf.size, len]) {
@@ -3408,7 +4028,8 @@ impl ShadowVas {
     /// (it is test-only on the host RM). A violation stops compressible maps device-wide
     /// and is an ERROR.
     fn audit<H: ShadowHost>(&mut self, h: &H, m: &ToMap, left: &mut usize, notes: &mut Vec<String>) {
-        let Some(p) = self.comp.clone() else {
+        // Our own PTE carries the line of its page by construction (owntables.rs `pte`).
+        let Some(p) = self.comp.clone().filter(|_| self.own.is_none()) else {
             return;
         };
         let (Target::Fb(_), false, Some(kind)) = (m.leaf.target, m.snoop, m.map_kind) else {
@@ -3473,11 +4094,14 @@ impl ShadowVas {
                 own_object: own,
                 off: piece[0].off,
                 snoop: piece[0].snoop,
+                cached: piece[0].cached,
             },
         );
         self.budget.add(1);
-        if let Some(c) = self.gathers.get_mut(&h_mem) {
-            *c += 1;
+        if piece[0].cached {
+            self.budget.homes.lock().mapped(h_mem, piece[0].off, len);
+        } else {
+            self.gather_runs(h_mem, 1);
         }
         for m in piece {
             self.mapped.insert(
@@ -3498,7 +4122,7 @@ impl ShadowVas {
     pub fn summary(&self) -> String {
         let s = &self.stats;
         format!(
-            "{} syncs ({} skipped clean, {} full walks, {} with tables in guest sysmem re-read ({} node(s)), {} table reads, {} units diffed; max {} us, total {} ms), {} maps ({} leaves), {} unmaps ({} partial, {} failed), {} map-failed, {} over budget, {} left unmapped on an exhausted host in {} sync(s), {} refused by the filter, {} region objects ({} freed, {} of them whole with {} mappings, {} refused, {} pooled), {} per-leaf objects, {} gather descriptor(s) for {} leaves ({} refused, {} live); {} leaves in {} RM mappings at the end; {}; TLB invalidation {}{}; {}",
+            "{} syncs ({} skipped clean, {} full walks, {} with tables in guest sysmem re-read ({} node(s)), {} table reads, {} units diffed; max {} us, total {} ms), {} maps ({} leaves), {} unmaps ({} partial, {} failed), {} map-failed, {} over budget, {} left unmapped on an exhausted host in {} sync(s), {} refused by the filter, {} region objects ({} freed, {} of them whole with {} mappings, {} refused, {} pooled), {} per-leaf objects, {} block(s) over {} regions ({} emptied whole, {} taken apart), {} gather descriptor(s) for {} leaves ({} refused, {} live); {} leaves in {} RM mappings at the end; {}; TLB invalidation {}{}; {}",
             s.syncs,
             s.skipped,
             s.full_walks,
@@ -3525,6 +4149,10 @@ impl ShadowVas {
             s.regions_refused,
             self.pool.len(),
             s.leaf_objects,
+            s.blocks,
+            s.block_units,
+            s.blocks_emptied,
+            s.blocks_broken,
             s.gathers,
             s.gathered_leaves,
             s.gathers_refused,
@@ -3541,22 +4169,26 @@ impl ShadowVas {
             s.extents()
         ) + &self.comp.as_ref().map(|p| format!("; {}", p.summary())).unwrap_or_default()
             + &self.fence_span.map(|_| self.fence_line()).unwrap_or_default()
-            + &(self.sparse_stats != SparseStats::default())
-                .then(|| self.sparse_line())
+            + &if self.sparse_stats != SparseStats::default() { self.sparse_line() } else { Default::default() }
+            + &self
+                .own
+                .as_ref()
+                .map(owntables::Tables::line)
+                .or_else(|| self.own_line.clone())
+                .map(|l| format!("; {l}"))
                 .unwrap_or_default()
     }
 
     /// The fence's work for the summary: pieces freed for regions (of them in batched carves),
-    /// ranges put back, placeholders refused, pieces split at 2 MiB, pieces live.
+    /// ranges put back, placeholders refused, pieces live.
     fn fence_line(&self) -> String {
         format!(
-            "; fence: {} piece(s) freed ({} in batched carves of {} region(s)), {} put back, {} refused, {} split at 2 MiB, {} live",
+            "; fence: {} piece(s) freed ({} in batched carves of {} region(s)), {} put back, {} refused, {} live",
             self.fence_stats.0,
             self.fence_batched,
             self.fence_batch_regions,
             self.fence_stats.1,
             self.fence_stats.2,
-            self.fence_split,
             self.fence.len()
         )
     }
@@ -3633,14 +4265,14 @@ impl ShadowVas {
         if !self.runs.is_empty() {
             let batch: Vec<(u64, Run)> = self.runs.iter().take(TEARDOWN_BATCH).map(|(v, r)| (*v, *r)).collect();
             for (va, run) in batch {
-                if self.rm_unmap(&*h, &run, va, run.size) != sys::NV_OK {
+                if self.rm_unmap(&mut *h, &run, va, run.size) != sys::NV_OK {
                     self.stats.unmap_failed += 1;
                 }
                 if run.own_object {
                     self.teardown_objects.push(run.h_dma);
                 }
                 self.runs.remove(&va);
-                self.run_gone(run.h_mem);
+                self.run_gone(&run);
                 self.budget.add(-1);
                 self.teardown_unmapped += 1;
             }
@@ -3684,9 +4316,21 @@ impl ShadowVas {
         self.free_idle_gathers(&mut *h);
         if self.vas != 0 {
             self.settle(&*h);
+            // The session holds on to the VA space.
+            self.uvm = None;
+            if let Some(own) = &self.own {
+                own.restore_root();
+            }
             let t0 = Instant::now();
-            let _ = h.free_object(self.vas);
+            let freed = h.free_object(self.vas);
             self.calls.add(Call::ObjectFree, t0);
+            if let Some(own) = self.own.take() {
+                self.own_line = Some(own.line());
+                // A VA space the RM kept still walks them.
+                if freed.is_ok() {
+                    h.return_chunks(own.into_chunks());
+                }
+            }
             self.vas = 0;
         }
         true
@@ -3774,11 +4418,13 @@ mod tests {
                 size,
                 kind,
                 cached: false,
+                prot: 0,
             },
             h_mem: h,
             off: pa - BASE,
             snoop: false,
             map_kind: kind_override(kind),
+            cached: false,
         }
     }
 
@@ -3876,7 +4522,7 @@ mod tests {
         assert_eq!(p.ghosts, vec![(x, x + 0x1000)]);
     }
 
-    /// The Xid 31 of 2026-09-24 (docs/caraxes/memory-model.md §2, "The alias in the
+    /// The Xid 31 of 2026-09-24 (llm/design/vfio/memory-model.md §2, "The alias in the
     /// device"): a pinned host buffer whose pages the guest placed in the 2 MiB rounding of
     /// its swiotlb alias carries PTEs at alias IOVAs (0xf0_xxxx_x000). Without the guest's
     /// aliases the filter refuses those leaves, the shadow has no PTE there and the copy
@@ -3958,7 +4604,7 @@ mod tests {
         assert_eq!(st.sys_chunks.get(&0x7fff_0000_0000), Some(&1));
     }
 
-    /// `CARAXES_SYSMEM_GPU_CACHE`: a guest-RAM leaf is mapped GPU cacheable exactly when
+    /// `LVFIO_SYSMEM_GPU_CACHE`: a guest-RAM leaf is mapped GPU cacheable exactly when
     /// the switch is on and the guest PTE is not volatile; a volatile neighbour is its own
     /// RM mapping; a change of the bit alone maps the leaf again; video memory is never
     /// asked cacheable.
@@ -4027,6 +4673,16 @@ mod tests {
         b.add(-2);
         assert_eq!(b.live(), 1);
         assert_eq!(b.line(), "RM mappings: 1 live now, at most 3 at once, budget 3");
+        // Our own tables have a count and a limit of their own, one for the whole device.
+        let (o, o2) = (b.on_own_tables(), b.clone().on_own_tables());
+        o.add(5);
+        o2.add(2);
+        o.add(-1);
+        assert_eq!((o.live(), o2.live(), b.live(), o.limit), (6, 6, 1, OWN_MAP_BUDGET));
+        assert_eq!(
+            b.line(),
+            "RM mappings: 1 live now, at most 3 at once, budget 3; on our own tables: 6 live now, at most 7 at once, budget 1048576"
+        );
     }
 
     /// Cacheable guest RAM is never gathered, so its device has the larger budget.
@@ -4122,6 +4778,8 @@ mod tests {
         }
     }
 
+    impl owntables::Host for FakeHost {}
+
     impl ShadowHost for FakeHost {
         fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, _p: Option<u64>, _f: bool) -> Result<u32, u32> {
             self.next += 1;
@@ -4188,7 +4846,7 @@ mod tests {
                 sys::NV_OK
             }
         }
-        fn gather(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
+        fn gather(&mut self, pages: &[(u32, u64)], _cached: bool) -> Result<u32, String> {
             self.seen.borrow_mut().push(Seen { call: Call::Gather, va: 0, len: pages.len() as u64, defer: false });
             if self.fail_gather {
                 return Err("refused".into());
@@ -4206,6 +4864,9 @@ mod tests {
             let mut b = [PteBlock::default(); 5];
             b[1] = f(off + (va - mva), *kind);
             Ok(b)
+        }
+        fn before_own_cacheable_map(&self) -> u32 {
+            unreachable!("the host RM maps")
         }
         fn free_gather(&mut self, handle: u32) -> u32 {
             self.seen.borrow_mut().push(Seen { call: Call::GatherFree, va: handle as u64, len: 0, defer: false });
@@ -4273,11 +4934,12 @@ mod tests {
         let k = 0x06;
         let sys = |va: u64, iova: u64, snoop: bool| ToMap {
             va,
-            leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: k, cached: false },
+            leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: k, cached: false, prot: 0 },
             h_mem: 7,
             off: iova,
             snoop,
             map_kind: Some(k),
+            cached: false,
         };
         let items = vec![
             tm(0x1000, BASE + 0x1000, 0x1000, k, 1),
@@ -4300,11 +4962,6 @@ mod tests {
         }
     }
 
-    /// D16: a compressible leaf inside an otherwise contiguous stretch is refused by the
-    /// filter, never reaches a map call, and splits the run around it.
-    /// Every uncompressed guest kind reaches the host PTE as an override: pitch (the 2D
-    /// KIND Violation of SotTR, 2026-09-28), depth/stencil (display-e.md) and generic.
-    /// INVALID and the compressible kinds (refused by D16 before any map) get none.
     #[test]
     fn every_uncompressed_kind_is_carried_into_the_shadow_mapping() {
         for k in 0x00..=0x06u8 {
@@ -4364,6 +5021,32 @@ mod tests {
         front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
         let h = front.unit_history(0x1000);
         assert!(h.starts_with("unit planned with 0 leaves ") && h.contains("before that 1 leaves "), "{h}");
+    }
+
+    /// A page the guest maps read-only or without atomics stays so on tables of ours; the RM's
+    /// own tables are asked for nothing.
+    #[test]
+    fn a_page_keeps_what_the_guest_forbids_on_it() {
+        let mut fb = FakeFb::new(END + (64 << 20));
+        let vid = |a: u64| ((a >> 12) << 8) | 0b010;
+        let pte = |a: u64| ((a >> 12) << 8) | 1 | (0x06 << 56);
+        let (root, pd2, pd1, pd0, pt) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000, BASE + 0x4000);
+        fb.write_u64(root, vid(pd2));
+        fb.write_u64(pd2, vid(pd1));
+        fb.write_u64(pd1, vid(pd0));
+        fb.write_u64(pd0 + 8, vid(pt));
+        let x = BASE + 0x10_0000;
+        fb.write_u64(pt + 8, pte(x));
+        fb.write_u64(pt + 16, pte(x + 0x1000) | 1 << 6);
+        fb.write_u64(pt + 24, pte(x + 0x2000) | 1 << 7);
+        let mem = GuestMemory::new();
+        for (layout, want) in [(Layout::own_tables(), [0, 1, 2]), (Layout::uvm(), [0, 1, 2]), (Layout::fenced(), [0; 3])] {
+            let mut front = ShadowFront::new(root);
+            front.layout = layout;
+            let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+            let got: Vec<u8> = plan.units.iter().flat_map(|(_, w)| w).map(|m| m.leaf.prot).collect();
+            assert_eq!(got, want, "{layout:?}");
+        }
     }
 
     /// Diagnostic: the plan notes the leaf census when a class of bytes appears or doubles,
@@ -4441,6 +5124,33 @@ mod tests {
         assert!(plan.notes.iter().any(|l| l.contains("no malformed table entries left")));
     }
 
+    /// A running tree keeps its leaves when the guest links a table page full of old words.
+    #[test]
+    fn a_running_tree_keeps_its_leaves_beside_a_table_page_of_old_words() {
+        let mut fb = FakeFb::new(END + (64 << 20));
+        let vid = |a: u64| ((a >> 12) << 8) | 0b010;
+        let pte = |a: u64, kind: u64| ((a >> 12) << 8) | 1 | (kind << 56);
+        let (root, pd2, pd1, pd0, pt) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000, BASE + 0x4000);
+        fb.write_u64(root, vid(pd2));
+        fb.write_u64(pd2, vid(pd1));
+        fb.write_u64(pd1, vid(pd0));
+        fb.write_u64(pd0 + 8, vid(pt));
+        for i in 0..200u64 {
+            fb.write_u64(pt + 8 * i, pte(BASE + 0x10_0000 + i * 0x1000, 0x06));
+        }
+        let mem = GuestMemory::new();
+        let mut front = ShadowFront::new(root);
+        assert_eq!(front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap().want, 200);
+        let old = BASE + 0x5000;
+        for i in 0..100u64 {
+            fb.write_u64(old + 8 * i, pte(BASE + 0x20_0000, 0xff));
+        }
+        fb.write_u64(pd0 + 16 + 8, vid(old));
+        let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &[]).unwrap();
+        assert_eq!((plan.refused_now, front.live_units.len()), (0, 1), "{:?}", plan.notes);
+        assert!(plan.notes.iter().any(|l| l.contains("100 malformed") && !l.contains("looks wrong")), "{:?}", plan.notes);
+    }
+
     #[test]
     fn deferred_calls_owe_one_invalidate_paid_at_the_end_of_the_plan() {
         let host = Mutex::new(FakeHost::default());
@@ -4489,11 +5199,13 @@ mod tests {
     /// re-plans every unit of the root, but the host sees calls only in the region of the
     /// moved page. A region whose leaves did not change keeps its object, its mapping and
     /// so its PDE, and a re-diff in which nothing changed makes no call at all
-    /// (docs/caraxes/bar1-pool.md §9).
+    /// (llm/design/vfio/bar1-pool.md §9).
     #[test]
     fn a_pool_rediff_touches_only_the_region_of_the_moved_page() {
         let host = Mutex::new(FakeHost::default());
         let mut s = sv(false, true);
+        // A region of its own each (a block of both: see the tests of the blocks).
+        s.blocks_on = false;
         let (a, b) = (0x20_0000u64, 0x40_0000u64);
         let (pa, pb) = (BASE + 0x20_0000, BASE + 0x40_0000);
         s.apply(&host, &plan_of(&[(a, pa, REGION, 6), (b, pb, REGION, 6)], &[]), &[]);
@@ -4671,8 +5383,7 @@ mod tests {
         // The set-B carve and one batched carve: 2 frees; 40 leaf objects, the pieces
         // around set B (2) and 41 gaps.
         assert_eq!(frees, 2, "one free per fence piece, not per leaf");
-        // Splits at 2 MiB boundaries add at most two pieces per long piece.
-        assert!(allocs <= 40 + 2 + 41 + 4, "{allocs} allocations");
+        assert_eq!(allocs, 40 + 2 + 41);
         assert_eq!(s.fence_batch_regions, 1);
         assert_eq!(s.fence_batched, 1);
         let fence = fence_cover(&s);
@@ -5209,11 +5920,12 @@ mod tests {
         for &(va, iova) in leaves {
             by.entry(va & !(REGION - 1)).or_default().push(ToMap {
                 va,
-                leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: 6, cached: false },
+                leaf: Leaf { target: Target::Sys(iova), size: 0x1000, kind: 6, cached: false, prot: 0 },
                 h_mem: 7,
                 off: iova - SYS,
                 snoop: true,
                 map_kind: Some(6),
+                cached: false,
             });
         }
         Plan {
@@ -5296,6 +6008,104 @@ mod tests {
         assert!(h.live.borrow().values().all(|(_, m)| *m == 7));
         assert_eq!(s.stats.gathers_refused, 1);
         assert!(lines.iter().any(|l| l.contains("gather of 20 leaves") && l.contains("refused")));
+    }
+
+    /// [`splan_of`] with GPU cacheable leaves.
+    fn hot_plan(leaves: &[(u64, u64)], units: &[u64]) -> Plan {
+        let mut p = splan_of(leaves, units);
+        for m in p.units.iter_mut().flat_map(|(_, w)| w.iter_mut()) {
+            m.leaf.cached = true;
+            m.cached = true;
+        }
+        p
+    }
+
+    /// The backing `(handle, offset)` of every live mapped page of the fake host, by VA.
+    fn backing(h: &FakeHost) -> BTreeMap<u64, (u32, u64)> {
+        let maps = h.maps.borrow();
+        let live = h.live.borrow();
+        live.iter()
+            .flat_map(|((_, va), (len, mem))| {
+                let off = maps[va].0;
+                (0..len / 0x1000).map(move |i| (va + i * 0x1000, (*mem, off + i * 0x1000)))
+            })
+            .collect()
+    }
+
+    /// A GPU cacheable stretch is gathered too, and the gather is then the one address of its
+    /// pages: a second VA space maps such a page from it, and it lives until that map goes.
+    #[test]
+    fn a_cacheable_page_is_mapped_from_one_address_in_every_va_space() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = gsv();
+        let mut t = ShadowVas::with_vas(0x78, s.budget.clone());
+        t.bulk_on = false;
+        let leaves = scattered(0x10000, 32);
+        s.apply(&host, &hot_plan(&leaves, &[]), &[]);
+        let g = *host.lock().unwrap().gathered.keys().next().unwrap();
+        assert_eq!(host.lock().unwrap().calls(Call::Map).len(), 1);
+        assert_eq!(host.lock().unwrap().cached.borrow().as_slice(), &[(0x10000, 0x20000)]);
+        // Two of the pages and a new one, in the other VA space.
+        let shared = [(0x40_0000, leaves[3].1), (0x40_1000, leaves[9].1), (0x40_2000, SYS + 0x70_0000)];
+        t.apply(&host, &hot_plan(&shared, &[]), &[]);
+        {
+            let b = backing(&host.lock().unwrap());
+            assert_eq!(b[&0x40_0000], (g, 0x3000));
+            assert_eq!(b[&0x40_1000], (g, 0x9000));
+            assert_eq!(b[&0x40_2000], (7, 0x70_0000));
+        }
+        // The first VA space empties: the gather stays for the other one (the fake host
+        // refuses a free of a mapped gather), and goes with its last map.
+        s.apply(&host, &hot_plan(&[], &[0]), &[]);
+        assert!(host.lock().unwrap().calls(Call::GatherFree).is_empty());
+        t.apply(&host, &hot_plan(&[], &[0x40_0000]), &[]);
+        assert_eq!(host.lock().unwrap().calls(Call::GatherFree).len(), 1);
+        // The pages are free for a gather again.
+        s.apply(&host, &hot_plan(&leaves, &[]), &[]);
+        assert_eq!(host.lock().unwrap().calls(Call::Gather).len(), 2);
+    }
+
+    /// A page mapped cacheable from its descriptor stays there: the stretch around it is
+    /// gathered in two parts. A page named twice in a stretch is one page of the gather.
+    #[test]
+    fn a_page_with_an_address_keeps_it_when_the_stretch_around_it_is_gathered() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = gsv();
+        let mut t = ShadowVas::with_vas(0x78, s.budget.clone());
+        let mut leaves = scattered(0x10000, 64);
+        t.apply(&host, &hot_plan(&[(0x40_0000, leaves[20].1)], &[]), &[]);
+        leaves[50].1 = leaves[45].1;
+        s.apply(&host, &hot_plan(&leaves, &[]), &[]);
+        let h = host.lock().unwrap();
+        let b = backing(&h);
+        assert_eq!(b[&leaves[20].0], (7, leaves[20].1 - SYS));
+        assert_eq!(b[&leaves[50].0], b[&leaves[45].0]);
+        // One address per page over everything mapped.
+        let page = |(m, o): (u32, u64)| h.gathered.get(&m).map_or((m, o), |p| p[(o / 0x1000) as usize]);
+        let mut home: BTreeMap<(u32, u64), (u32, u64)> = BTreeMap::new();
+        for (va, at) in &b {
+            assert_eq!(*home.entry(page(*at)).or_insert(*at), *at, "va {va:#x}");
+        }
+        assert_eq!(h.gathered.values().map(Vec::len).collect::<Vec<_>>(), vec![20, 29]);
+    }
+
+    /// The guest moves one page out of a cacheable gather and back: the page then comes from
+    /// its descriptor, because a gather's lines are only known to be clean when it is made.
+    #[test]
+    fn a_page_that_left_a_cacheable_gather_does_not_come_back_to_it() {
+        let host = Mutex::new(FakeHost::default());
+        let mut s = gsv();
+        let leaves = scattered(0x10000, 32);
+        s.apply(&host, &hot_plan(&leaves, &[]), &[]);
+        let mut moved = leaves.clone();
+        moved[5].1 = SYS + 0x40_0000;
+        s.apply(&host, &hot_plan(&moved, &[]), &[]);
+        s.apply(&host, &hot_plan(&leaves, &[]), &[]);
+        let h = host.lock().unwrap();
+        assert_eq!(backing(&h)[&leaves[5].0], (7, leaves[5].1 - SYS));
+        assert_eq!(h.gathered.len(), 1);
+        drop(h);
+        assert_eq!(s.live_maps(), 3);
     }
 
     #[test]
@@ -5544,9 +6354,9 @@ mod tests {
         fb.write_u64(bt + 8, gpte(BASE + 0x20_0000, 0x0C, false, 0)); // VA 0x10000, 64 KiB
         fb.write_u64(bt + 16, gpte(BASE + 0x21_0000, 0x08, false, 0)); // VA 0x20000
         fb.write_u64(pt + 8, gpte(x, 0x0C, false, 0)); // VA 0x1000, 4 KiB
-        // VA 0x2000: SMSKED_MESSAGE, the one kind off the allowlist the walk passes (it
-        // drops 0x07 and above 0x0F as malformed, ptcache.rs).
-        fb.write_u64(pt + 16, gpte(x + 0x1000, 0x0F, false, 0));
+        // VA 0x2000: SMSKED_MESSAGE with a channel's number for an address, below the slice.
+        // The walk drops 0x07 and above 0x0F as malformed (ptcache.rs).
+        fb.write_u64(pt + 16, gpte(0x1_0000, 0x0F, false, 0));
         fb.write_u64(pt + 24, gpte(0x7fff_0000_1000, 0x08, true, 0)); // VA 0x3000: sysmem
         fb.write_u64(pt + 32, gpte(x + 0x3000, 0x03, false, 0)); // VA 0x4000: S8Z24
         let mem = GuestMemory::new();
@@ -5555,6 +6365,7 @@ mod tests {
         let plan = front.plan(&fb, &mem, BASE, END, 1, &[], &DESCS).unwrap();
         let want: BTreeMap<u64, (Option<u8>, u32, u64)> = [
             (0x1000, (Some(0x03), 1, 0x10_0000)),
+            (0x2000, (Some(0x0F), 1, 0)),
             (0x3000, (Some(0x06), 7, 0x1000)),
             (0x4000, (Some(0x03), 1, 0x10_3000)),
             (0x10000, (Some(0x0C), 1, 0x20_0000)),
@@ -5563,8 +6374,7 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(by_va(&plan), want);
-        assert_eq!((plan.refused_now, plan.downgraded), (1, 2));
-        assert!(plan.notes.iter().any(|l| l.contains("REFUSED leaf va 0x2000") && l.contains("allowlist")));
+        assert_eq!((plan.refused_now, plan.downgraded), (0, 2));
         assert!(plan.notes.iter().any(|l| l.contains("DOWNGRADED leaf va 0x1000") && l.contains("4 KiB")));
         assert!(plan.notes.iter().any(|l| l.contains("DOWNGRADED leaf va 0x3000") && l.contains("guest RAM")));
         // The map calls carry exactly those kinds.
@@ -5581,7 +6391,7 @@ mod tests {
         let plan = ShadowFront::new(root).plan(&fb, &mem, BASE, END, 1, &[], &DESCS).unwrap();
         let off: BTreeMap<u64, (Option<u8>, u32, u64)> = [
             (0x1000, (Some(0x03), 1, 0x10_0000)),
-            (0x2000, (None, 1, 0x10_1000)),
+            (0x2000, (Some(0x0F), 1, 0)),
             (0x3000, (Some(0x06), 7, 0x1000)),
             (0x4000, (Some(0x03), 1, 0x10_3000)),
             (0x10000, (Some(0x03), 1, 0x20_0000)),
@@ -6079,12 +6889,13 @@ mod tests {
         assert_eq!(sparse_cover(&h), vec![(u2, u4 - 0x1000)]);
     }
 
-    /// [`splan_of`] with the leaves the guest lets the card cache (`CARAXES_SYSMEM_GPU_CACHE`).
+    /// [`splan_of`] with the leaves the guest lets the card cache (`LVFIO_SYSMEM_GPU_CACHE`).
     fn cplan_of(leaves: &[(u64, u64, bool)], units: &[u64], sparse: Option<Vec<(u64, u64)>>) -> Plan {
         let all: Vec<(u64, u64)> = leaves.iter().map(|(va, iova, _)| (*va, *iova)).collect();
         let mut p = splan_of(&all, units);
         for m in p.units.iter_mut().flat_map(|(_, w)| w.iter_mut()) {
             m.leaf.cached = leaves.iter().any(|(va, _, c)| *va == m.va && *c);
+            m.cached = m.leaf.cached;
         }
         Plan { sparse, ..p }
     }
@@ -6127,11 +6938,11 @@ mod tests {
         assert_eq!(s.stats.cached_maps, 3);
     }
 
-    /// A region that moves its leaves out of the region object for a sparse range: the
-    /// cacheable leaves come back as cacheable run objects and never through a gather (a
-    /// second IOVA of a page the L2 may hold); scattered volatile ones keep their gather.
+    /// A region that moves its leaves out of the region object for a sparse range: scattered
+    /// volatile ones keep their gather, the cacheable ones lose theirs with their last map and
+    /// are gathered anew, so that the L2 is invalidated before they have an address again.
     #[test]
-    fn a_converted_region_keeps_cacheable_leaves_out_of_the_gathers() {
+    fn a_converted_region_gathers_its_cacheable_leaves_anew() {
         let host = Mutex::new(FakeHost::default());
         let mut s = gsv();
         // 32 scattered cacheable pages from 0x10000, 32 scattered volatile ones behind them.
@@ -6139,21 +6950,20 @@ mod tests {
         let cold = scattered(0x3_0000, 32).into_iter().map(|(va, iova)| (va, iova + 0x100_0000, false));
         let leaves: Vec<(u64, u64, bool)> = hot.chain(cold).collect();
         s.apply(&host, &cplan_of(&leaves, &[], None), &[]);
-        let cacheable = |h: &FakeHost| -> u64 { h.cached.borrow().iter().map(|(_, len)| len).sum() };
-        let pages = |h: &FakeHost| -> Vec<(u32, u64)> { h.gathered.values().flatten().copied().collect() };
-        let first = {
+        let gather_of = |h: &FakeHost, va: u64| backing(h)[&va].0;
+        let (hot0, cold0) = {
             let h = host.lock().unwrap();
-            assert_eq!((h.gathered.len(), cacheable(&h)), (1, 32 * 0x1000));
-            assert_eq!(pages(&h).len(), 32, "the volatile pages only");
-            assert!(pages(&h).iter().all(|(_, off)| *off >= 0x100_0000));
-            h.gathered.clone()
+            assert_eq!(h.gathered.len(), 2, "one per cache setting");
+            assert_eq!(*h.cached.borrow(), vec![(0x1_0000, 0x2_0000)]);
+            (gather_of(&h, 0x1_0000), gather_of(&h, 0x3_0000))
         };
         s.apply(&host, &Plan { sparse: Some(vec![(0x1f_0000, REGION)]), ..Default::default() }, &[]);
         let h = host.lock().unwrap();
         assert_eq!(s.sparse_stats.converted, 1);
-        assert_eq!(h.gathered, first, "the gather outlives the conversion, no page joins it");
-        assert_eq!(cacheable(&h), 2 * 32 * 0x1000, "every cacheable page mapped cacheable again");
-        assert!(h.cached.borrow().iter().all(|(va, len)| *va >= 0x1_0000 && va + len <= 0x3_0000));
+        assert_eq!(gather_of(&h, 0x3_0000), cold0, "the volatile gather outlives the conversion");
+        assert!(gather_of(&h, 0x1_0000) != hot0 && !h.gathered.contains_key(&hot0));
+        assert_eq!(h.gathered.len(), 2);
+        assert_eq!(*h.cached.borrow(), vec![(0x1_0000, 0x2_0000); 2]);
         assert_eq!(s.mapped_leaves(), 64);
     }
 
@@ -6180,7 +6990,8 @@ mod tests {
 
     /// A host that keeps page tables: every 4 KiB page mapped, by VA, and the bound ZCULL
     /// buffer. It refuses what the RM must never see: a map outside its object or over a
-    /// live one, a cacheable page behind a gather, and any unmap under a bound buffer.
+    /// live one, a guest page cacheable under two addresses at once or under one that may
+    /// hold an old L2 line of it, and any unmap under a bound buffer.
     #[derive(Default)]
     struct PageHost {
         next: std::cell::Cell<u32>,
@@ -6188,9 +6999,19 @@ mod tests {
         objects: BTreeMap<u32, (u64, u64, bool)>,
         gathers: BTreeMap<u32, Vec<u64>>,
         /// VA -> object, memory handle, offset in descriptor 7, cacheable, the map's number.
+        #[allow(clippy::type_complexity)]
         pages: RefCell<BTreeMap<u64, (u32, u32, u64, bool, u32)>>,
+        /// The L2: guest page -> the addresses (handle, offset) it may be cached under, and
+        /// whether the page had another one since (a write there would not reach the line).
+        #[allow(clippy::type_complexity)]
+        lines: RefCell<BTreeMap<u64, BTreeMap<(u32, u64), bool>>>,
+        /// The gathers made for cacheable maps.
+        hot: BTreeSet<u32>,
         bound: std::cell::Cell<Option<(u64, u64)>>,
         refuse_splits: bool,
+        /// A map in pages of another size than the object was made for is refused.
+        one_size: bool,
+        sizes: BTreeMap<u32, u32>,
     }
 
     impl PageHost {
@@ -6203,6 +7024,20 @@ mod tests {
             let h = self.handle();
             self.objects.insert(h, (lo, hi, sparse));
             Ok(h)
+        }
+        fn cache(&self, phys: u64, at: (u32, u64)) {
+            let mut lines = self.lines.borrow_mut();
+            let lines = lines.entry(phys).or_default();
+            assert_ne!(lines.get(&at), Some(&true), "page {phys:#x} cacheable at {at:x?} again with an old line");
+            lines.values_mut().for_each(|stale| *stale = true);
+            lines.insert(at, false);
+        }
+        fn invalidate_l2(&self) {
+            // What is mapped may be cached again at once.
+            self.lines.borrow_mut().retain(|phys, at| {
+                at.retain(|_, stale| !*stale);
+                self.pages.borrow().values().any(|m| m.2 == *phys && m.3)
+            });
         }
         fn unbound(&self, lo: u64, hi: u64) {
             assert!(self.bound.get().is_none_or(|(a, b)| hi <= a || lo >= b), "[{lo:#x}, {hi:#x}) goes under a bound ZCULL buffer");
@@ -6223,16 +7058,25 @@ mod tests {
         }
     }
 
+    impl owntables::Host for PageHost {}
+
     impl ShadowHost for PageHost {
-        fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, _p: Option<u64>, _f: bool) -> Result<u32, u32> {
-            self.object(va, va + size, false)
+        fn alloc_virtual_fixed(&mut self, _vas: u32, va: u64, size: u64, p: Option<u64>, _f: bool) -> Result<u32, u32> {
+            let h = self.object(va, va + size, false)?;
+            if let Some(p) = p {
+                self.sizes.insert(h, page_size_flag(p));
+            }
+            Ok(h)
         }
         fn alloc_sparse_fixed(&mut self, _vas: u32, va: u64, size: u64) -> Result<u32, u32> {
             self.object(va, va + size, true)
         }
         #[allow(clippy::too_many_arguments)]
-        fn map_dma_fixed(&self, h_dma: u32, h_mem: u32, off: u64, len: u64, va: u64, _ps: u32, _s: bool, _k: Option<u8>, _d: bool, cache: bool) -> u32 {
+        fn map_dma_fixed(&self, h_dma: u32, h_mem: u32, off: u64, len: u64, va: u64, ps: u32, _s: bool, _k: Option<u8>, _d: bool, cache: bool) -> u32 {
             let (lo, hi, _) = self.objects[&h_dma];
+            if self.one_size && self.sizes.get(&h_dma).is_some_and(|p| *p != ps) {
+                return 0x1f;
+            }
             assert!(va >= lo && va + len <= hi, "map [{va:#x}, {:#x}) outside its object", va + len);
             let map = self.handle();
             for at in (0..len).step_by(0x1000) {
@@ -6240,7 +7084,12 @@ mod tests {
                     Some(g) => g[((off + at) >> 12) as usize],
                     None => off + at,
                 };
-                assert!(h_mem == 7 || !cache, "cacheable page {:#x} behind a gather", va + at);
+                if cache {
+                    assert!(h_mem == 7 || self.hot.contains(&h_mem), "cacheable through a gather made for volatile maps");
+                    let other = self.pages.borrow().values().any(|m| m.2 == phys && m.3) && self.lines.borrow()[&phys].get(&(h_mem, off + at)) != Some(&false);
+                    assert!(!other, "page {phys:#x} cacheable under two addresses");
+                    self.cache(phys, (h_mem, off + at));
+                }
                 assert!(self.pages.borrow_mut().insert(va + at, (h_dma, h_mem, phys, cache, map)).is_none(), "mapped twice");
             }
             sys::NV_OK
@@ -6260,7 +7109,7 @@ mod tests {
         }
         fn free_object(&mut self, handle: u32) -> Result<(), u32> {
             let Some((lo, hi, _)) = self.objects.remove(&handle) else {
-                assert!(self.objects.is_empty(), "{handle:#x} is no live object, nor the VA space at the end");
+                assert!((0x77..0x7a).contains(&handle), "{handle:#x} is no live object, nor a VA space");
                 return Ok(());
             };
             let mut pages = self.pages.borrow_mut();
@@ -6273,13 +7122,20 @@ mod tests {
         fn invalidate_vas(&self, _vas: u32) -> u32 {
             sys::NV_OK
         }
-        fn gather(&mut self, pages: &[(u32, u64)]) -> Result<u32, String> {
+        fn gather(&mut self, pages: &[(u32, u64)], cached: bool) -> Result<u32, String> {
             let g = self.handle();
+            if cached {
+                self.invalidate_l2();
+                self.hot.insert(g);
+            }
             self.gathers.insert(g, pages.iter().map(|(_, off)| *off).collect());
             Ok(g)
         }
         fn pte_info(&self, _vas: u32, _va: u64) -> Result<[PteBlock; 5], u32> {
             Err(compslice::NV_ERR_TEST_ONLY_CODE_NOT_ENABLED)
+        }
+        fn before_own_cacheable_map(&self) -> u32 {
+            unreachable!("the host RM maps")
         }
         fn free_gather(&mut self, handle: u32) -> u32 {
             assert!(self.pages.borrow().values().all(|m| m.1 != handle), "gather freed while mapped");
@@ -6349,6 +7205,7 @@ mod tests {
                 let mut plan = splan_of(&leaves, &units.into_iter().collect::<Vec<_>>());
                 for m in plan.units.iter_mut().flat_map(|(_, w)| w.iter_mut()) {
                     m.leaf.cached = matches!(guest[&m.va], G::Leaf(_, true));
+                    m.cached = m.leaf.cached;
                 }
                 plan.sparse = (sparse != sent).then(|| sparse.clone());
                 sent = sparse;
@@ -6388,6 +7245,597 @@ mod tests {
             assert!(h.objects.is_empty() && h.gathers.is_empty() && h.pages.borrow().is_empty() && h.bound.get().is_none());
         }
         assert!(binds > 0 && taken > 0, "{binds} binds, {taken} taken back before an unmap");
+    }
+
+    /// A host whose GPU walks page tables of ours; the RM must see no map, no object and no
+    /// unmap of the shadow's.
+    #[derive(Default)]
+    struct TableHost {
+        card: owntables::tests::Card,
+        freed: Vec<u32>,
+        returned: usize,
+        /// L2 evicts before cacheable maps, and what they return.
+        evicts: std::cell::Cell<u32>,
+        evict_status: u32,
+    }
+
+    impl crate::zcull::Host for TableHost {
+        fn zcull_bind(&self, _channel: u32, _va: u64, _mode: u32) -> u32 {
+            sys::NV_OK
+        }
+        fn zcull_mode(&self, _channel: u32) -> (u32, u32) {
+            (sys::NV_OK, MODE_NO_CTXSW)
+        }
+    }
+
+    /// Where the card finds guest RAM (descriptor 7) and the reservation (any other handle).
+    const RAM_PA: u64 = 0x7FE0_0000_0000;
+    const SLICE_PA: u64 = 0x1_0000_0000;
+
+    impl owntables::Host for TableHost {
+        fn table_chunk(&mut self, len: u64) -> Result<owntables::Chunk, u32> {
+            self.card.table_chunk(len)
+        }
+        fn return_chunks(&mut self, chunks: Vec<owntables::Chunk>) {
+            assert_eq!(self.freed, [0x77], "the VA space goes before its tables");
+            self.returned += chunks.len();
+        }
+        fn invalidate_root(&self, root: u64) -> Result<(), String> {
+            self.card.invalidate_root(root)
+        }
+        fn backing(&self, h_mem: u32, off: u64, _len: u64, snoop: bool) -> Option<owntables::Backing> {
+            use owntables::{Aperture, Backing};
+            assert_eq!(snoop, h_mem == 7);
+            Some(match snoop {
+                true => Backing { aperture: Aperture::SysCoherent, pa: RAM_PA + off },
+                false => Backing { aperture: Aperture::Video, pa: SLICE_PA + off },
+            })
+        }
+    }
+
+    impl ShadowHost for TableHost {
+        fn alloc_virtual_fixed(&mut self, _: u32, _: u64, _: u64, _: Option<u64>, _: bool) -> Result<u32, u32> {
+            unreachable!()
+        }
+        fn alloc_sparse_fixed(&mut self, _: u32, _: u64, _: u64) -> Result<u32, u32> {
+            unreachable!()
+        }
+        fn map_dma_fixed(&self, _: u32, _: u32, _: u64, _: u64, _: u64, _: u32, _: bool, _: Option<u8>, _: bool, _: bool) -> u32 {
+            unreachable!()
+        }
+        fn unmap_dma(&self, _: u32, _: u32, _: u64, _: u64, _: bool) -> u32 {
+            unreachable!()
+        }
+        fn free_object(&mut self, handle: u32) -> Result<(), u32> {
+            self.freed.push(handle);
+            Ok(())
+        }
+        fn invalidate_vas(&self, _: u32) -> u32 {
+            unreachable!()
+        }
+        fn gather(&mut self, _: &[(u32, u64)], _: bool) -> Result<u32, String> {
+            unreachable!()
+        }
+        fn free_gather(&mut self, _: u32) -> u32 {
+            unreachable!()
+        }
+        fn before_own_cacheable_map(&self) -> u32 {
+            self.evicts.set(self.evicts.get() + 1);
+            self.evict_status
+        }
+        fn pte_info(&self, _: u32, _: u64) -> Result<[PteBlock; 5], u32> {
+            unreachable!()
+        }
+    }
+
+    fn own_shadow(h: &mut TableHost) -> (ShadowVas, u64) {
+        let t = owntables::tests::tables(&mut h.card);
+        let root = t.root();
+        (ShadowVas::with_own_tables(0x77, MapBudget::new(1 << 20), t), root)
+    }
+
+    /// The host RM evicts the L2 when it maps guest RAM cacheable. Our own tables do it too:
+    /// once for a sync that has such a page, never for others, and a page is mapped uncached
+    /// when the card refuses.
+    #[test]
+    fn own_page_tables_evict_the_l2_before_cacheable_maps() {
+        const VA: u64 = 0x5FC0_0000;
+        let plan = |pages: &[(u64, bool)]| {
+            let want = pages.iter().map(|&(i, cached)| ToMap {
+                va: VA + (i << 12),
+                leaf: Leaf { target: Target::Sys(RAM_PA + (i << 16)), size: 0x1000, kind: 6, cached, prot: 0 },
+                h_mem: 7,
+                off: i << 16,
+                snoop: true,
+                map_kind: Some(6),
+                cached,
+            });
+            let mut p = Plan::default();
+            p.units.push((VA, want.collect()));
+            p
+        };
+        for refuses in [false, true] {
+            let mut h = TableHost { evict_status: if refuses { sys::NV_ERR_GENERIC as u32 } else { sys::NV_OK }, ..Default::default() };
+            let (mut s, root) = own_shadow(&mut h);
+            let host = Mutex::new(h);
+            let evicts = || host.lock().unwrap().evicts.get();
+            let volatile = |i: u64| match host.lock().unwrap().card.vram.walk(root, VA + (i << 12)) {
+                owntables::tests::Hit::Page(pte, 0x1000) => pte & (1 << 3) != 0,
+                _ => panic!("page {i} is not mapped"),
+            };
+            s.apply(&host, &plan(&[(0, false)]), &[]);
+            assert_eq!(evicts(), 0);
+            s.apply(&host, &plan(&[(0, false), (1, true), (3, true)]), &[]);
+            assert_eq!(evicts(), if refuses { 2 } else { 1 });
+            assert_eq!([0, 1, 3].map(volatile), [true, refuses, refuses]);
+            s.apply(&host, &plan(&[(0, false), (1, true), (3, true), (5, true)]), &[]);
+            assert_eq!(evicts(), if refuses { 3 } else { 2 });
+        }
+    }
+
+    /// Random guest changes on page tables of ours: after every sync the GPU's walk finds each
+    /// page as the guest has it, whatever its size, and one invalidate paid for all of it.
+    #[test]
+    fn own_page_tables_follow_random_guest_changes() {
+        use owntables::tests::Hit;
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum G {
+            None,
+            Sparse,
+            /// Physical address (host), page size, volatile.
+            Page(u64, u64, bool),
+        }
+        const UNITS: u64 = 5;
+        for seed in 1..=8u64 {
+            // The units lie on both sides of a 512 MiB boundary, for some seeds under the RM's PD1.
+            let base = if seed % 4 < 2 { 0x5FC0_0000u64 } else { 0xC2_1FC0_0000 };
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            let mut h = TableHost::default();
+            let (mut s, root) = own_shadow(&mut h);
+            s.blocks_on = seed % 2 == 0;
+            let host = Mutex::new(h);
+            // Per 4 KiB page; a unit is all 2 MiB pages, or 64 KiB groups of one page size.
+            let mut guest = vec![G::None; (UNITS * 512) as usize];
+            let mut sent: Vec<(u64, u64)> = Vec::new();
+            for step in 0..80 {
+                let before = guest.clone();
+                for _ in 0..=rnd(3) {
+                    let (what, u) = (rnd(6), rnd(UNITS));
+                    if what == 0 {
+                        // Whole units in 2 MiB pages, or emptied.
+                        for v in u..(u + 1 + rnd(3)).min(UNITS) {
+                            let pa = SLICE_PA + ((rnd(8) + v) << 21);
+                            for i in 0..512 {
+                                guest[(v * 512 + i) as usize] =
+                                    if step % 3 == 0 { G::None } else { G::Page(pa + (i << 12), REGION, false) };
+                            }
+                        }
+                        continue;
+                    }
+                    let huge = matches!(guest[(u * 512) as usize], G::Page(_, REGION, _));
+                    if huge {
+                        guest[(u * 512) as usize..((u + 1) * 512) as usize].fill(G::None);
+                    }
+                    let g = rnd(32);
+                    for g in g..(g + 1 + rnd(4)).min(32) {
+                        let at = (u * 512 + g * 16) as usize;
+                        let pa = rnd(1 << 10) << 16;
+                        match what {
+                            1 => guest[at..at + 16].fill(G::Sparse),
+                            2 => guest[at..at + 16].fill(G::None),
+                            3 => (0..16).for_each(|i| guest[at + i] = G::Page(SLICE_PA + pa + ((i as u64) << 12), 0x1_0000, false)),
+                            _ => {
+                                // Scattered guest RAM, some of it cacheable.
+                                if matches!(guest[at], G::Page(_, 0x1_0000, _)) {
+                                    guest[at..at + 16].fill(G::None);
+                                }
+                                for i in 0..16 {
+                                    if rnd(3) > 0 {
+                                        guest[at + i] = G::Page(RAM_PA + (rnd(1 << 16) << 12), 0x1000, rnd(2) == 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let va = |i: usize| base + ((i as u64) << 12);
+                let leaf = |g: G| if g == G::Sparse { G::None } else { g };
+                let units: BTreeSet<u64> = (0..guest.len())
+                    .filter(|i| leaf(before[*i]) != leaf(guest[*i]))
+                    .map(|i| va(i) & !(REGION - 1))
+                    .collect();
+                let mut plan = Plan::default();
+                for u in units {
+                    let first = ((u - base) >> 12) as usize;
+                    let mut want = Vec::new();
+                    #[allow(clippy::needless_range_loop)]
+                    for i in first..first + 512 {
+                        let G::Page(pa, size, volatile) = guest[i] else { continue };
+                        if va(i) % size != 0 {
+                            continue;
+                        }
+                        let ram = pa >= RAM_PA;
+                        let cached = ram && !volatile;
+                        want.push(ToMap {
+                            va: va(i),
+                            leaf: Leaf { target: if ram { Target::Sys(pa) } else { Target::Fb(pa) }, size, kind: 6, cached, prot: 0 },
+                            h_mem: if ram { 7 } else { 9 },
+                            off: pa - if ram { RAM_PA } else { SLICE_PA },
+                            snoop: ram,
+                            map_kind: Some(6),
+                            cached,
+                        });
+                    }
+                    plan.units.push((u, want));
+                }
+                let sparse = crate::ptcache::merge_ranges(
+                    (0..guest.len()).filter(|i| guest[*i] == G::Sparse).map(|i| (va(i), va(i) + 0x1000)).collect(),
+                );
+                plan.sparse = (sparse != sent).then(|| sparse.clone());
+                sent = sparse;
+                let paid = host.lock().unwrap().card.invalidates.get();
+                let (_, notes) = s.apply(&host, &plan, &[]);
+                assert!(host.lock().unwrap().card.invalidates.get() <= paid + 1);
+                if s.sparse_todo {
+                    s.apply(&host, &Plan::default(), &[]);
+                }
+                let h = host.lock().unwrap();
+                for (i, g) in guest.iter().enumerate() {
+                    let got = match h.card.vram.walk(root, va(i)) {
+                        Hit::Fault => G::None,
+                        Hit::Sparse => G::Sparse,
+                        Hit::Page(e, size) => {
+                            let ram = e >> 1 & 3 == 2;
+                            let mask = if ram { (1 << 46) - 1 } else { (1 << 25) - 1 };
+                            G::Page(((e >> 8 & mask) << 12) + (va(i) & (size - 1)), size, ram && e & 8 != 0)
+                        }
+                        Hit::Rm => unreachable!(),
+                    };
+                    assert_eq!(got, *g, "seed {seed} step {step} va {:#x}, mirrored as {:x?}\n{notes:#?}", va(i), s.lookup(va(i)));
+                }
+            }
+            assert!(s.summary().contains("own tables: "));
+            while !s.teardown_step(&host) {}
+            let h = host.lock().unwrap();
+            assert_eq!((h.freed.as_slice(), h.returned), ([0x77].as_slice(), h.card.chunks));
+            assert!(s.summary().contains(" 0 valid PTE(s) replaced"), "{}", s.summary());
+        }
+    }
+
+    /// A failed invalidate on page tables of ours is tried again, and given up in time.
+    #[test]
+    fn own_page_tables_try_a_failed_invalidate_again() {
+        let mut h = TableHost::default();
+        let (mut s, _) = own_shadow(&mut h);
+        h.card.broken = true;
+        let host = Mutex::new(h);
+        s.apply(&host, &plan_of(&filled(0x40_0000_0000, 1, BASE, REGION), &[]), &[]);
+        assert!(s.tlb_owed);
+        let failed = s.stats.invalidate_failed;
+        s.settle_again(&host, Duration::from_millis(5));
+        assert!(s.tlb_owed && s.stats.invalidate_failed > failed);
+        host.lock().unwrap().card.broken = false;
+        s.settle_again(&host, Duration::from_secs(60));
+        assert!(!s.tlb_owed);
+        let done = host.lock().unwrap().card.invalidates.get();
+        s.settle_again(&host, Duration::from_secs(60));
+        assert_eq!(host.lock().unwrap().card.invalidates.get(), done, "nothing is owed");
+    }
+
+    #[test]
+    fn the_layout_on_own_page_tables_keeps_the_rm_apart() {
+        let l = Layout::own_tables();
+        assert!(l.has_host_area() && Layout::video().has_host_area());
+        assert!(!Layout::default().has_host_area() && !Layout::fenced().has_host_area());
+        assert!(l.unmirrorable(0xC0_0000_0000, 0xC0_0000_1000).is_some());
+        assert!(l.unmirrorable(0xC1_FFFF_F000, 0xC2_0000_0000).is_some());
+        // The guest's server-RM range and 32-bit VAs are the guest's again.
+        for va in [0x1000, GUEST_RM_VA_BASE, SERVER_RM_VA_START, 0xDF_FDFE_0000, 0x100_0000_0000, 0x7F00_0000_0000] {
+            assert_eq!(l.unmirrorable(va, va + 0x1000), None, "{va:#x}");
+        }
+        assert!(l.in_host_area(owntables::RM_VA) && l.fence.is_none());
+        assert!(l.sparse_blocked(&[]).contains(&owntables::RM_RANGE));
+    }
+
+    /// `n` units from `u` on, each filled with video memory from `pa` on in pages of `size`.
+    fn filled(u: u64, n: u64, pa: u64, size: u64) -> Vec<(u64, u64, u64, u8)> {
+        (0..n * REGION / size).map(|i| (u + i * size, pa + i * size, size, 6)).collect()
+    }
+
+    /// A 64 MiB allocation is one virtual object and one map, its free one call; with the
+    /// switch off 32 objects, 32 maps and 32 unmaps, as before.
+    #[test]
+    fn consecutive_regions_share_one_object_and_one_map() {
+        let (u, n) = (0x40_0000_0000u64, 32u64);
+        let units: Vec<u64> = (0..n).map(|i| u + i * REGION).collect();
+        for size in [REGION, 0x1_0000, 0x1000] {
+            for on in [true, false] {
+                let host = Mutex::new(FakeHost::default());
+                let mut s = sv(false, true);
+                s.blocks_on = on;
+                s.apply(&host, &plan_of(&filled(u, n, BASE, size), &[]), &[]);
+                let want = if on { 1 } else { n };
+                assert_eq!((s.calls.count(Call::ObjectAlloc), s.calls.count(Call::Map)), (want, want), "{size:#x} {on}");
+                assert!(s.covered(u, u + n * REGION).is_ok());
+                // The same plan again changes nothing.
+                assert!(!s.apply(&host, &plan_of(&filled(u, n, BASE, size), &[]), &[]).0);
+                s.apply(&host, &plan_of(&[], &units), &[]);
+                let (unmaps, frees) = (s.calls.count(Call::Unmap), s.calls.count(Call::ObjectFree));
+                assert_eq!((unmaps, frees), if on { (0, 1) } else { (n, 0) }, "{size:#x} {on}");
+                assert_eq!((s.mapped_leaves(), s.live_maps(), s.run_objs.len()), (0, 0, 0));
+                assert_eq!(s.stats.blocks_emptied, u64::from(on));
+            }
+        }
+    }
+
+    /// Backing in pieces: one object, a map per piece. Units of other page sizes, with a gap,
+    /// with guest RAM in them or under set B are no part of a block, a single one is none.
+    #[test]
+    fn a_block_needs_whole_units_of_one_kind_beside_each_other() {
+        let u = 0x40_0000_0000u64;
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        let mut l = filled(u, 3, BASE, REGION);
+        l.extend(filled(u + 3 * REGION, 5, BASE + (64 << 20), REGION));
+        s.apply(&host, &plan_of(&l, &[]), &[]);
+        assert_eq!((s.calls.count(Call::ObjectAlloc), s.calls.count(Call::Map)), (1, 2));
+        assert_eq!((s.stats.blocks, s.stats.block_units), (1, 8));
+
+        let blocks = |l: &[(u64, u64, u64, u8)], exclude: &[(u64, u64)], sys: Option<usize>| {
+            let mut s = sv(false, true);
+            let mut p = plan_of(l, &[]);
+            p.exclude = exclude.to_vec();
+            if let Some(i) = sys {
+                p.units[i].1[0].leaf.target = Target::Sys(0x20_0000);
+                p.units[i].1[0].snoop = true;
+            }
+            s.apply(&Mutex::new(FakeHost::default()), &p, &[]);
+            assert_eq!(s.mapped_leaves(), l.len());
+            (s.stats.blocks, s.stats.block_units)
+        };
+        assert_eq!(blocks(&filled(u, 1, BASE, REGION), &[], None), (0, 0));
+        let mut mixed = filled(u, 2, BASE, REGION);
+        mixed.extend(filled(u + 2 * REGION, 2, BASE + 2 * REGION, 0x1_0000));
+        assert_eq!(blocks(&mixed, &[], None), (2, 4));
+        let mut gap = filled(u, 4, BASE, 0x1_0000);
+        gap.remove(40);
+        assert_eq!(blocks(&gap, &[], None), (1, 2));
+        assert_eq!(blocks(&filled(u, 5, BASE, REGION), &[], Some(2)), (2, 4));
+        // Set B beside the leaves of a unit: they are the plan's, the unit gets no object.
+        let mut b = filled(u, 4, BASE, 0x1_0000);
+        b.remove(0);
+        assert_eq!(blocks(&b, &[(u, u + 0x1000)], None), (1, 3));
+        let long = BLOCK_UNITS_MAX as u64;
+        assert_eq!(blocks(&filled(u, 2 * long + 1, BASE, REGION), &[], None), (2, 2 * long));
+    }
+
+    /// Part of a block goes: one unmap, and the rest is never unmapped. New leaves in the hole
+    /// go into the block's object, in pages of any size the host takes there.
+    #[test]
+    fn a_hole_in_a_block_is_filled_without_touching_the_rest() {
+        let u = 0x40_0000_0000u64;
+        let host = Mutex::new(FakeHost::default());
+        let mut s = sv(false, true);
+        s.apply(&host, &plan_of(&filled(u, 8, BASE, REGION), &[]), &[]);
+        s.apply(&host, &plan_of(&[], &[u + 2 * REGION, u + 3 * REGION, u + 4 * REGION]), &[]);
+        assert_eq!(host.lock().unwrap().calls(Call::Unmap), vec![Seen { call: Call::Unmap, va: u + 2 * REGION, len: 3 * REGION, defer: false }]);
+        assert_eq!(s.live_maps(), 2);
+        s.apply(&host, &plan_of(&filled(u + 3 * REGION, 1, BASE + (64 << 20), 0x1_0000), &[]), &[]);
+        s.apply(&host, &plan_of(&filled(u + 4 * REGION, 1, BASE + (80 << 20), REGION), &[]), &[]);
+        assert_eq!((s.calls.count(Call::ObjectAlloc), s.calls.count(Call::Unmap), s.calls.count(Call::ObjectFree)), (1, 1, 0));
+        assert_eq!(s.run_objs[&u].runs, 4);
+        assert_eq!(s.covered(u + 2 * REGION, u + 3 * REGION), Err(u + 2 * REGION));
+        assert!(s.covered(u + 3 * REGION, u + 8 * REGION).is_ok());
+        while !s.teardown_step(&host) {}
+        let h = host.lock().unwrap();
+        assert!(h.objects.is_empty() && h.live.borrow().is_empty());
+    }
+
+    /// A leaf the block's object does not take, and a set-B range that reaches into a block,
+    /// take the block apart: its other leaves are mapped again in the same sync.
+    #[test]
+    fn a_block_in_the_way_is_taken_apart() {
+        let u = 0x40_0000_0000u64;
+        let hole = u + 2 * REGION;
+        for set_b in [false, true] {
+            let host = Mutex::new(PageHost { one_size: true, ..Default::default() });
+            let mut s = sv(false, true);
+            s.apply(&host, &plan_of(&filled(u, 5, BASE, REGION), &[]), &[]);
+            let mut p = plan_of(&filled(hole, 1, BASE + (64 << 20), 0x1000), &[]);
+            if set_b {
+                p.units[0].1.remove(7);
+                p.exclude = vec![(hole + 0x7000, hole + 0x8000)];
+            }
+            s.apply(&host, &p, &[]);
+            assert_eq!((s.stats.blocks_broken, s.run_objs.len()), (1, 0));
+            assert_eq!(s.mapped_leaves(), 4 + 512 - usize::from(set_b));
+            let h = host.lock().unwrap();
+            assert_eq!(h.pages.borrow().len(), 5 * 512 - usize::from(set_b));
+            if set_b {
+                assert!(h.objects.values().all(|(lo, hi, _)| *hi <= hole + 0x7000 || *lo >= hole + 0x8000));
+            }
+        }
+    }
+
+    /// Filled, emptied and replaced units, holes in small pages, sparse VA and set-B ranges at
+    /// random: after every sync the host maps each page as the guest has it, whether it takes
+    /// any page size in a block or only one, and whether it splits a map or not.
+    #[test]
+    fn random_changes_keep_blocks_consistent() {
+        const N: u64 = 12;
+        let (mut blocks, mut broken, mut emptied) = (0, 0, 0);
+        for seed in 1..=16u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            let one_size = seed % 2 == 0;
+            let host = Mutex::new(PageHost { refuse_splits: seed % 3 == 0, one_size, ..Default::default() });
+            let mut s = sv(seed % 5 == 0, seed % 4 != 0);
+            s.bulk_on = seed % 3 != 1;
+            // Leaves by VA: (offset, size). Sparse units. Set-B ranges.
+            let mut guest: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+            let (mut sparse, mut sent): (BTreeSet<u64>, Vec<(u64, u64)>) = Default::default();
+            let mut set_b: Vec<(u64, u64)> = Vec::new();
+            for step in 0..80 {
+                let before = guest.clone();
+                let mut units: BTreeSet<u64> = BTreeSet::new();
+                for _ in 0..=rnd(2) {
+                    let first = rnd(N);
+                    let n = (1 + rnd(8)).min(N - first);
+                    let pa = rnd(1 << 10) * REGION;
+                    let size = [REGION, REGION, 0x1_0000, 0x1000][rnd(4) as usize];
+                    let what = rnd(8);
+                    for i in 0..n {
+                        let u = (first + i) * REGION;
+                        guest.retain(|va, _| va & !(REGION - 1) != u);
+                        sparse.remove(&u);
+                        match what {
+                            0..=1 => {}
+                            2 if !one_size => drop(sparse.insert(u)),
+                            _ => {
+                                // Half of the time the backing breaks in the middle.
+                                let at = pa + i * REGION + if what > 5 && i > n / 2 { 64 << 20 } else { 0 };
+                                for k in (0..REGION / size).filter(|k| what != 4 || k % 9 != 5) {
+                                    guest.insert(u + k * size, (at + k * size, size));
+                                }
+                            }
+                        }
+                    }
+                }
+                if rnd(6) == 0 {
+                    // The leaves under the old and the new range change hands.
+                    units.extend(set_b.iter().map(|(a, _)| a & !(REGION - 1)));
+                    let a = rnd(N * 32) * 0x1_0000;
+                    set_b = if rnd(2) == 0 { vec![(a, a + 0x1_0000)] } else { Vec::new() };
+                    units.extend(set_b.iter().map(|(a, _)| a & !(REGION - 1)));
+                }
+                let free = |va: u64, size: u64| !set_b.iter().any(|(a, b)| va < *b && va + size > *a);
+                units.extend((0..N).map(|i| i * REGION).filter(|u| {
+                    let of = |g: &BTreeMap<u64, (u64, u64)>| g.range(*u..*u + REGION).map(|(v, l)| (*v, *l)).collect::<Vec<_>>();
+                    of(&before) != of(&guest)
+                }));
+                let leaves: Vec<(u64, u64, u64, u8)> = guest
+                    .iter()
+                    .filter(|(va, (_, size))| units.contains(&(**va & !(REGION - 1))) && free(**va, *size))
+                    .map(|(va, (off, size))| (*va, BASE + off, *size, 6))
+                    .collect();
+                let mut plan = plan_of(&leaves, &units.into_iter().collect::<Vec<_>>());
+                plan.exclude = set_b.clone();
+                let now = subtract(
+                    &crate::ptcache::merge_ranges(sparse.iter().map(|u| (*u, u + REGION)).collect()),
+                    &set_b,
+                );
+                plan.sparse = (now != sent).then(|| now.clone());
+                sent = now;
+                s.apply(&host, &plan, &[]);
+                if s.sparse_todo {
+                    s.apply(&host, &Plan { exclude: set_b.clone(), ..Default::default() }, &[]);
+                }
+                let h = host.lock().unwrap();
+                let pages = h.pages.borrow();
+                let mut want: BTreeMap<u64, u64> = BTreeMap::new();
+                for (va, (off, size)) in guest.iter().filter(|(va, (_, size))| free(**va, *size)) {
+                    want.extend((0..*size).step_by(0x1000).map(|k| (va + k, off + k)));
+                }
+                let have: BTreeMap<u64, u64> = pages.iter().map(|(va, m)| (*va, m.2)).collect();
+                if let Some(va) = (0..N * 512).map(|p| p << 12).find(|va| want.get(va) != have.get(va)) {
+                    panic!("seed {seed} step {step} va {va:#x}: guest {:x?}, host {:x?}", want.get(&va), have.get(&va));
+                }
+                assert_eq!(s.budget.live(), s.live_maps(), "seed {seed} step {step}");
+            }
+            blocks += s.stats.blocks;
+            broken += s.stats.blocks_broken;
+            emptied += s.stats.blocks_emptied;
+            while !s.teardown_step(&host) {}
+            let h = host.lock().unwrap();
+            assert!(h.objects.is_empty() && h.pages.borrow().is_empty());
+        }
+        assert!(blocks > 100 && broken > 10 && emptied > 10, "{blocks} blocks, {broken} taken apart, {emptied} emptied");
+    }
+
+    /// Three VA spaces over the same 1024 guest pages, all cacheable, in 4 KiB leaves and
+    /// 64 KiB ones: no page is ever cacheable under two addresses or under one with an old
+    /// line ([`PageHost`]), each VA holds the guest's page, a 4 KiB leaf is always cacheable,
+    /// and in the end nothing has a home.
+    #[test]
+    fn random_changes_in_several_va_spaces_keep_one_address_per_page() {
+        let (mut gathers, mut shared) = (0, 0);
+        for seed in 1..=8u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            let host = Mutex::new(PageHost { refuse_splits: seed % 3 == 0, ..Default::default() });
+            let budget = MapBudget::new(1 << 20);
+            // The host here has one VA range for all of them: each has its own two regions.
+            let mut spaces: Vec<ShadowVas> = (0..3u32).map(|i| ShadowVas::with_vas(0x77 + i, budget.clone())).collect();
+            spaces.iter_mut().for_each(|s| s.bulk_on = seed % 2 == 0);
+            // VA of a leaf -> its page and size.
+            let mut guest: Vec<BTreeMap<u64, (u64, u64)>> = vec![BTreeMap::new(); 3];
+            for step in 0..80 {
+                let i = rnd(3) as usize;
+                let lo = i as u64 * 2 * REGION;
+                for _ in 0..=rnd(2) {
+                    let n = [1, 16, 64, 256][rnd(4) as usize];
+                    let first = rnd(2 * 512 - n) & !15;
+                    let (what, base) = (rnd(5), rnd(1024 - n) & !15);
+                    let vas = lo + first * 0x1000..lo + (first + n) * 0x1000;
+                    // A leaf that begins before the change and reaches into it goes too.
+                    let gone: Vec<u64> = guest[i].range(vas.start & !0xffff..vas.end).map(|(v, _)| *v).collect();
+                    gone.iter().for_each(|v| _ = guest[i].remove(v));
+                    for k in 0..n {
+                        let va = vas.start + k * 0x1000;
+                        match what {
+                            0 => {}
+                            1 if n >= 16 => if k % 16 == 0 { guest[i].insert(va, ((base + k) << 12, 0x1_0000)); },
+                            // Scattered, now and then the same page twice; else ascending.
+                            2 | 3 => drop(guest[i].insert(va, ((base + (n - 1 - k) / if k % 9 == 8 { 2 } else { 1 }) << 12, 0x1000))),
+                            _ => drop(guest[i].insert(va, ((base + k) << 12, 0x1000))),
+                        }
+                    }
+                }
+                let all: Vec<(u64, u64)> = guest[i].iter().map(|(va, (off, _))| (*va, SYS + off)).collect();
+                let mut plan = hot_plan(&all, &[lo, lo + REGION]);
+                for m in plan.units.iter_mut().flat_map(|(_, w)| w.iter_mut()) {
+                    m.leaf.size = guest[i][&m.va].1;
+                }
+                spaces[i].apply(&host, &plan, &[]);
+                let h = host.lock().unwrap();
+                let pages = h.pages.borrow();
+                let want: BTreeMap<u64, (u64, u64)> = guest
+                    .iter()
+                    .flatten()
+                    .flat_map(|(va, (off, size))| (0..size / 0x1000).map(move |k| (va + k * 0x1000, (off + k * 0x1000, *size))))
+                    .collect();
+                assert_eq!(pages.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "seed {seed} step {step}");
+                for (va, m) in pages.iter() {
+                    assert_eq!(m.2, want[va].0, "seed {seed} step {step} va {va:#x}");
+                    assert!(m.3 || want[va].1 > 0x1000, "seed {seed} step {step} va {va:#x}: uncached");
+                    shared += u64::from(m.1 != 7 && spaces.iter().filter(|s| s.runs.values().any(|r| r.h_mem == m.1)).count() > 1);
+                }
+            }
+            gathers += spaces.iter().map(|s| s.stats.gathers).sum::<u64>();
+            for mut s in spaces {
+                while !s.teardown_step(&host) {}
+            }
+            let h = host.lock().unwrap();
+            assert!(h.gathers.is_empty() && h.pages.borrow().is_empty(), "seed {seed}");
+            assert!(budget.homes_line().starts_with("cacheable guest pages: 0 mapped now") && budget.live() == 0);
+        }
+        assert!(gathers > 50 && shared > 0, "{gathers} gathers, {shared} pages in one shared between spaces");
     }
 
     /// A root that looks wrong mirrors no sparse range, as it maps no leaf; and a layout

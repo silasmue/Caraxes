@@ -95,7 +95,7 @@ mod tests {
         // Primary ctrl2080fb.h: LTC_COUNT is active LTCs; LTS_COUNT is the total
         // across active LTCs. Internal ctrl2080internal.h instead exposes LTS per LTC.
         let capture = include_str!(
-            "../../../../caraxes/reference/rtx2070/kmd-controls-2026-09-26.tsv"
+            "../../../../vfio/reference/rtx2070/kmd-controls-2026-09-26.tsv"
         );
         let read32 = |b: &[u8], at: usize| {
             u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
@@ -131,7 +131,7 @@ mod tests {
             INTERNAL_CLIENT,
             INTERNAL_SUBDEVICE,
             v::CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG,
-            &vec![0; v::MEMSYS_SIZE],
+            &[0; v::MEMSYS_SIZE],
         );
         assert_eq!(answer.status, NV_OK);
         assert_eq!(answer.params.len(), v::MEMSYS_SIZE);
@@ -226,14 +226,14 @@ mod tests {
                 (18, 198, 6),
                 (19, 199, 7),
                 // The video engines NVDEC0 (MC 65) and NVENC0 (MC 38),
-                // docs/caraxes/video-engines.md.
+                // llm/design/vfio/video-engines.md.
                 (65, 200, 8),
                 (38, 201, 9),
                 // NVDEC1 and NVDEC2 (MC 66, 67): device-info entries without a class, one
-                // vector per runlist's first engine (docs/research/open-render-2026-09-29.md).
+                // vector per runlist's first engine (llm/research/open-render-2026-09-29.md).
                 (66, 202, 10),
                 (67, 203, 11),
-                // The display vector in leaf 4 (docs/caraxes/display-ab.md).
+                // The display vector in leaf 4 (llm/design/vfio/display-ab.md).
                 (2, 156, 0)
             ]
         );
@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn runlists_are_the_captured_ptop_tables() {
         let capture = crate::bar0::CapturedRegisters::parse(include_str!(
-            "../../../../caraxes/reference/rtx2070/bar0-registers-2026-09-25.txt"
+            "../../../../vfio/reference/rtx2070/bar0-registers-2026-09-25.txt"
         ))
         .unwrap();
         // (engine name, runlist, MMU fault id) of every device of the card's table.

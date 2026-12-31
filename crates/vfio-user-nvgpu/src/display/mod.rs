@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The display engine in the GSP role: phases A and B of docs/caraxes/display-connector.md
-//! with the DisplayPort decision D15 (docs/caraxes/display-ab.md, display-adapter.md).
+//! The display engine in the GSP role: phases A and B of llm/design/vfio/display-connector.md
+//! with the DisplayPort decision D15 (llm/design/vfio/display-ab.md, display-adapter.md).
 //!
 //! What is here:
 //! - the display's presence (the fuse `NV_FUSE_STATUS_OPT_DISPLAY`, the VGA workspace
@@ -16,7 +16,7 @@
 //!
 //! Nothing here is forwarded to the host: every answer is `synthesized` (chip data),
 //! `board` (the connector table) or `guest` (derived from what the guest wrote), D9.
-//! Phase C (docs/caraxes/display-cd.md): the channels' methods go to [`engine`], which
+//! Phase C (llm/design/vfio/display-cd.md): the channels' methods go to [`engine`], which
 //! applies core `UPDATE`s (heads, window owners, notifier), queues window presentations
 //! and latches them on a per-head clock that also raises vblank.
 
@@ -25,7 +25,6 @@ pub mod core_path;
 pub mod edid;
 pub mod dump;
 pub mod engine;
-pub mod chan_page;
 pub mod fe_page;
 pub mod ro_chan_page;
 
@@ -108,7 +107,7 @@ pub fn set_intr_shared(shared: std::sync::Arc<crate::intr::IntrShared>) {
 
 static FE_PAGE: Mutex<Option<std::sync::Arc<fe_page::FePage>>> = Mutex::new(None);
 
-/// The display page (`CARAXES_DISPLAY_PAGE=1`, fe_page.rs): every display engine created
+/// The display page (fe_page.rs): every display engine created
 /// from now on (a device reset makes a new one) keeps its interrupt status there.
 pub fn set_fe_page(page: std::sync::Arc<fe_page::FePage>) {
     *FE_PAGE.lock().unwrap() = Some(page);
@@ -350,8 +349,6 @@ pub struct Display {
     /// Optional exact read-only view of one or all window USERD pages. Its memfd belongs
     /// to this VM. Production callers serialize publication with the device lock.
     ro_chan_page: Option<std::sync::Arc<ro_chan_page::RoChanPage>>,
-    /// Legacy writable USERD image owned by this device, reattached after reset.
-    chan_page: Option<std::sync::Arc<chan_page::ChanPage>>,
     /// The AUX transcript in dp-sink's format (`aux::record_line`).
     pub aux_transcript: Vec<String>,
     /// Link configuration the last DP_CTRL trained (rate code, lanes).
@@ -361,11 +358,11 @@ pub struct Display {
     pub fec: bool,
     pub notes: Vec<String>,
     /// NV2080_NOTIFIERS_HOTPLUG events the guest allocated (hClient, hEvent), for
-    /// POST_EVENT (docs/caraxes/display-cd.md, phase D).
+    /// POST_EVENT (llm/design/vfio/display-cd.md, phase D).
     pub hotplug_events: Vec<(u32, u32)>,
     /// Phase C: methods, heads, the clock and the interrupt registers (engine.rs), behind
     /// the display lock: the display clock and the routed status accesses reach it without
-    /// the device mutex (docs/caraxes/display-own-clock.md §2.1). Lock order: device mutex,
+    /// the device mutex (llm/design/vfio/display-own-clock.md §2.1). Lock order: device mutex,
     /// then this; code holding it never takes the device mutex.
     pub engine: std::sync::Arc<std::sync::Mutex<engine::Engine>>,
     /// `dump auto` (display-ctl): window 0's scanout dumped after new latches, at most one
@@ -517,7 +514,6 @@ impl Display {
             chan_state: BTreeMap::new(),
             latched: BTreeMap::new(),
             ro_chan_page: None,
-            chan_page: None,
             aux_transcript: Vec::new(),
             link: None,
             fec: false,
@@ -552,10 +548,7 @@ impl Display {
             }
             let mut sink = DpSink::new(profile.clone(), edid::monitor_edid())
                 .map_err(|e| format!("sink: {e:?}"))?;
-            // CARAXES_DISPLAY_UNPLUGGED=1 (diagnostic): the connectors start with no monitor.
-            if !std::env::var("CARAXES_DISPLAY_UNPLUGGED").is_ok_and(|v| v == "1") {
-                sink.plug();
-            }
+            sink.plug();
             sink.take_events();
             disp.connectors.push(Connector {
                 display_id: c.display_id,
@@ -587,10 +580,6 @@ impl Display {
 
     fn chip(&self) -> &ChipDisplay {
         self.chip.as_ref().expect("enabled display has chip data")
-    }
-
-    pub(crate) fn attach_chan_page(&mut self, page: std::sync::Arc<chan_page::ChanPage>) {
-        self.chan_page = Some(page);
     }
 
     /// Initial publication, or reattachment after a fresh display was built by
@@ -668,7 +657,7 @@ impl Display {
     /// display is switched off: then the controls stay unanswered, as before phase A).
     pub fn control(&mut self, cmd: u32, params: &[u8]) -> Option<Answer> {
         fn win_display_queries() -> bool {
-            std::env::var("CARAXES_WIN_DISPLAY_QUERIES").is_ok_and(|v| v == "1")
+            std::env::var("LVFIO_WIN_DISPLAY_QUERIES").is_ok_and(|v| v == "1")
         }
         const SYSTEM_GET_HOTPLUG_CONFIG: u32 = 0x0073_0109;
         const WIN_MUX: u32 = 0x0073_013D;
@@ -796,9 +785,6 @@ impl Display {
                     get32(params, d::PUSHBUFFER_CHANNEL_PB_SIZE)
                 );
                 if let Some(base) = userd_base(ch.hclass, ch.instance) {
-                    if let Some(p) = &self.chan_page {
-                        p.set_channel(base, ch.put, ch.get);
-                    }
                     self.channels.insert(base, ch);
                     self.publish_ro_word(base);
                     self.publish_ro_word(base + 4);
@@ -1188,16 +1174,11 @@ impl Display {
             // ---- NV5070 / NVC370 / NVC372 on the NVC570 and NVC372 objects
             d::CMD_5070_SYSTEM_GET_CAPS_V2 => {
                 let mut b = params.to_vec();
-                // CARAXES_WIN_DISP_CAPS=<hex byte> (diagnostic): capsTbl[0] (ctrl5070system.h:40-46,
-                // e.g. 0x20 DEEP_COLOR_SUPPORT, 0x40 BUG_644815_DNISO_VIDMEM_ONLY).
-                let caps = std::env::var("CARAXES_WIN_DISP_CAPS")
-                    .ok()
-                    .and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-                    .unwrap_or(0);
+                // capsTbl[0] (ctrl5070system.h:40-46): none.
                 if b.len() > d::CAPS_5070_TBL {
-                    b[d::CAPS_5070_TBL] = caps;
+                    b[d::CAPS_5070_TBL] = 0;
                 }
-                ok(b, SYNTH, format!("5070 system caps: {caps:#x}"))
+                ok(b, SYNTH, "5070 system caps: 0x0")
             }
             d::CMD_5070_SET_SOR_FLUSH_MODE | d::CMD_5070_SET_RMFREE_FLAGS => {
                 ok(b, ACK, format!("5070 control {cmd:#x}"))
@@ -1250,7 +1231,7 @@ impl Display {
                 BOARD,
                 format!("backlight brightness of {did:#x}: not supported (external DP monitor, no panel)"),
             ),
-            // CARAXES_WIN_DISPLAY_QUERIES=1: three plain queries of the Windows KMD's display
+            // LVFIO_WIN_DISPLAY_QUERIES=1: three plain queries of the Windows KMD's display
             // start answered NV_OK (WINDOWS-LOOP.md Y21): QUERY_DISPLAY_IDS_WITH_MUX
             // {subDeviceInstance, muxDisplayMask out} mask 0 (no mux), CHECK_SIDEBAND_I2C_SUPPORT
             // {subDeviceInstance, bIsSidebandI2cSupported out} false, and
@@ -1289,7 +1270,7 @@ impl Display {
                 SYNTH,
                 "DIFR (display idle frame refresh): not supported",
             ),
-            // The category D rows of the display (docs/caraxes/gsp-plan/d-device-model.md 6.5
+            // The category D rows of the display (llm/design/vfio/gsp-plan/d-device-model.md 6.5
             // rule 1), the NV2080 and NV9072 ones included: the board has no HDMI, FRL, MST,
             // HDCP, panel, mux, pinsets or DP 2.x, so the rule table's REFUSE and ACK rows are
             // this board's answers. The rows the plan moves to A or E are the chip tables'
@@ -1327,7 +1308,7 @@ impl Display {
         Some(a)
     }
 
-    /// The category D display controls with a model (docs/caraxes/gsp-plan/d-device-model.md
+    /// The category D display controls with a model (llm/design/vfio/gsp-plan/d-device-model.md
     /// 6.5 rule 3, roadmap R1). Fields are resolved through the version's generated layout
     /// table (`ctrl_layouts.rs`), enum values through the generated D table.
     fn d_model(&mut self, cmd: u32, params: &[u8]) -> Answer {
@@ -1719,9 +1700,6 @@ impl Display {
             };
             ch.put = initial_offset;
             ch.get = initial_offset;
-            if let Some(p) = &self.chan_page {
-                p.set_channel(base, initial_offset, initial_offset);
-            }
             note.push_str(&format!(
                 " instance {inst}: USERD at BAR0 {base:#x}, pushbuffer {:#x} (valid {}), initial PUT/GET {initial_offset:#x}",
                 ch.pb, ch.valid
@@ -1836,7 +1814,7 @@ impl Display {
     }
 
     /// Whether a read of `off` shows the guest a scan line that may lie past a tick the
-    /// exact display page (fe_page.rs) does not show yet: the guest reads the status there
+    /// display page (fe_page.rs) does not show yet: the guest reads the status there
     /// without a trap, so nothing but the display clock, which may run late, would bring
     /// it up to the line. The caller lets the engine catch up first; a line in the blank is
     /// then never seen before the tick's completions, timestamps and status.
@@ -1846,7 +1824,7 @@ impl Display {
         }
         let e = self.eng();
         let head = core_pio_head(off - CORE_USERD, CORE_GET_RG_SCAN_LINE, e.heads.len());
-        e.exact_page() && head.is_some()
+        e.paged() && head.is_some()
     }
 
     /// The display clock's tick with the display page (engine.rs `Ticker::set_driver`):
@@ -1997,21 +1975,6 @@ impl Display {
         n
     }
 
-    /// A kick the kick page's reactor found (chan_page.rs): `PUT` of the channel at USERD
-    /// `base` is `put` now. The same kick as the trapped `PUT` write; returns the
-    /// channel's `GET` after it and the notes, `None` when the page has no channel.
-    pub fn page_kick(
-        &mut self,
-        base: u64,
-        put: u32,
-        mem: &GuestMemory,
-        fb: &mut FakeFb,
-    ) -> Option<(u32, Vec<String>)> {
-        self.channels.get(&base)?;
-        let notes = self.write32(base, put, mem, fb).unwrap_or_default();
-        Some((self.channels.get(&base).map_or(put, |c| c.get), notes))
-    }
-
     /// A write to a display register; `None` when it is not the display's.
     pub fn write32(
         &mut self,
@@ -2110,8 +2073,6 @@ impl Display {
             _ => 0,
         };
         let mut unreadable = false;
-        // Assembly and ARMED words this kick changed, for the kick page (chan_page.rs).
-        let mut published: Vec<(u64, u32)> = Vec::new();
         if ch.valid && ch.pb_aspace == 1 && end <= ch.pb_limit + 1 {
             let mut pos = start;
             let mut budget = 4096u32;
@@ -2157,10 +2118,9 @@ impl Display {
                                 let changed = self.chan_state.entry(base).or_default().method(m, data);
                                 // Publish the decoder's canonical value before
                                 // window_update can raise a completion interrupt.
-                                for &(rel, _) in &changed {
+                                for (rel, _) in changed {
                                     self.publish_ro_word(base + rel);
                                 }
-                                published.extend(changed);
                                 if let Some(w) = window {
                                     if m == 0x200 {
                                         updates += 1;
@@ -2180,11 +2140,6 @@ impl Display {
         }
         ch.methods += methods;
         ch.get = ch.put;
-        if let Some(p) = &self.chan_page {
-            for (rel, v) in published {
-                p.publish(base, rel, v);
-            }
-        }
         // HEAD_SET_RASTER_SIZE/SYNC_END/BLANK_END/BLANK_START(h) = 0x2064-0x2070 + 0x400h
         // (clc57d.h): an UPDATE carrying them is a modeset (display-adapter.md §5).
         let raster = seen

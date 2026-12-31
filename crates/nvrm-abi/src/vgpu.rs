@@ -36,7 +36,7 @@
 //! Names follow `<board>-<gigabytes><class>`, with `Q` for graphics and CUDA;
 //! the letter implies no NVIDIA licence. The guest card uses the `Leandro`
 //! brand. Only catalogue types require whole segments: this backend does not
-//! assign VMMU placements. See docs/OPEN-QUESTIONS.md, questions 68 and 69.
+//! assign VMMU placements. See llm/design/virtio/open-questions.md, questions 68 and 69.
 
 /// Valid values of `NV2080_CTRL_GPU_VMMU_SEGMENT_SIZE_*` (ctrl2080gpu.h:3143-3148).
 /// `nvrm-client --bin vgpuprofile` validates the card's answer against these.
@@ -135,11 +135,7 @@ fn align_up(v: u64, a: u64) -> u64 {
     }
 }
 fn align_down(v: u64, a: u64) -> u64 {
-    if a == 0 {
-        v
-    } else {
-        (v / a) * a
-    }
+    v.checked_div(a).map_or(v, |n| n * a)
 }
 
 impl Catalogue {
@@ -168,7 +164,7 @@ impl Catalogue {
         let carve_out = total.saturating_sub(usable);
         for count in [1u64, 2, 4, 8, 16] {
             let share = available / count;
-            if share % GIB != 0 || share == 0 {
+            if !share.is_multiple_of(GIB) || share == 0 {
                 continue;
             }
             let reserved = (carve_out as u128 * share as u128).div_ceil(available as u128) as u64;

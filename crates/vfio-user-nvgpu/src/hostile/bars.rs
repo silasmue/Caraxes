@@ -16,8 +16,7 @@ use crate::bar0::Bar0;
 use crate::bar2area::Settle;
 use crate::boot::BootModel;
 use crate::device::Device;
-use crate::display::chan_page::ChanPage;
-use crate::display::fe_page::{FePage, Mode};
+use crate::display::fe_page::FePage;
 use crate::intr_page::IntrPage;
 use crate::inv_page::{self, InvPage};
 use crate::trace::Trace;
@@ -54,7 +53,7 @@ impl Pages {
         )
         .unwrap();
         Pages {
-            fe: FePage::create_with_mode(&intr, Mode::LegacyTagged, Box::new(|| {})).unwrap(),
+            fe: FePage::create_with(&intr, Box::new(|| {})).unwrap(),
             inv: InvPage::create(&intr, inv_page::Layout::of(&d.registers, d.gmmu.fault_buffer_entries).unwrap())
                 .unwrap(),
             um: UmPage::create(&intr, um_page::Layout::of(&d.registers).unwrap(), Instant::now()).unwrap(),
@@ -67,14 +66,10 @@ impl Pages {
     fn react(&self, d: &std::cell::RefCell<Device>) {
         self.intr.scan();
         self.intr.rearm();
-        self.fe.scan();
         inv_page::poll(&self.inv, &|t| d.borrow_mut().invalidate_from_page(t), false);
-        um_page::poll(&self.um, &|hint| d.borrow_mut().doorbell_from_page(hint));
-        d.borrow_mut().poll_display_kicks();
+        um_page::poll(&self.um, &|ask| d.borrow_mut().doorbell_from_page(ask.token()));
         d.borrow_mut().display_tick();
-        let now = Instant::now();
-        self.intr.tick(now);
-        self.fe.tick(now);
+        self.intr.tick(Instant::now());
     }
 }
 
@@ -95,9 +90,7 @@ fn machine(tag: &str, pages: Option<&Pages>, rng: &mut Rng) -> Device {
             .with_intr_page(p.intr.clone())
             .with_fe_page(p.fe.clone())
             .with_inv_page(p.inv.clone())
-            .with_um_page(p.um.clone())
-            .with_chan_page(ChanPage::create(&p.intr).unwrap())
-            .unwrap();
+            .with_um_page(p.um.clone());
     }
     let mut d = Device::new(f.config(), bar0.with_boot_model(boot), Trace::new(None).unwrap());
     let ram = ram_file(tag, RAM.1);
@@ -193,8 +186,8 @@ fn accesses_beside_the_mapped_pages_are_served() {
     accesses("bars-paged", 0xba21, Some(&Pages::new()));
 }
 
-/// The interrupt, display, invalidate and usermode pages with any contents, then the
-/// reactors, with trapped accesses between.
+/// The interrupt, invalidate and usermode pages with any contents, then the reactors, with
+/// trapped accesses between, those of the display pages too.
 #[test]
 fn mapped_pages_with_any_contents_are_taken() {
     let mut rng = Rng::new(0xba22);
@@ -202,7 +195,9 @@ fn mapped_pages_with_any_contents_are_taken() {
     let named = named_registers();
     let d = std::cell::RefCell::new(machine("pages", Some(&p), &mut rng));
     let mut areas = p.intr.areas().to_vec();
-    areas.extend([p.fe.area(), p.inv.area(), p.um.area(), (crate::display::WIN_USERD, 64 * 0x1000)]);
+    areas.extend([p.inv.area(), p.um.area()]);
+    let mut trapped = areas.clone();
+    trapped.extend([p.fe.area(), (crate::display::WIN_USERD, 64 * 0x1000)]);
     for _ in 0..rounds(2_000) {
         for _ in 0..rng.below(6) {
             let (base, len) = rng.pick(&areas);
@@ -215,7 +210,7 @@ fn mapped_pages_with_any_contents_are_taken() {
         }
         for _ in 0..rng.below(4) {
             let at = if rng.one_in(2) {
-                let (base, len) = rng.pick(&areas);
+                let (base, len) = rng.pick(&trapped);
                 base + rng.below(len)
             } else {
                 bar0_offset(&mut rng, &named)
@@ -231,7 +226,7 @@ fn mapped_pages_with_any_contents_are_taken() {
 fn mapped_pages_that_change_during_the_scan_are_taken() {
     let p = Pages::new();
     let d = std::cell::RefCell::new(machine("pages-race", Some(&p), &mut Rng::new(0xba23)));
-    let areas = [p.intr.areas()[1], p.fe.area(), p.inv.area(), p.um.area()];
+    let areas = [p.intr.areas()[1], p.inv.area(), p.um.area()];
     let vcpu = p.guest.try_clone().unwrap();
     let mut rng = Rng::new(0xba24);
     let write = || {

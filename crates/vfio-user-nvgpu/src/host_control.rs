@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use crate::ctrl::HostRm;
 
-pub const ENV: &str = "CARAXES_HOST_CONTROL_OFFLOCK";
+pub const ENV: &str = "LVFIO_HOST_CONTROL_OFFLOCK";
 pub const TARGETS: [(u32, usize); 2] = [(0x2080_a612, 54352), (0x2080_a613, 79936)];
 
 pub fn eligible(cmd: u32, size: usize) -> bool {
@@ -19,28 +19,23 @@ pub fn eligible(cmd: u32, size: usize) -> bool {
 pub fn validate_options(
     ack_unanswered: bool,
     excepted: impl Fn(u32) -> bool,
-    ack_extra: impl Fn(u32) -> bool,
     overrides: impl Fn(u32) -> bool,
-    cacheable: bool,
     rpc_ioeventfd: bool,
 ) -> Result<(), String> {
     if rpc_ioeventfd {
         return Err(format!(
-            "{ENV}=1 requires trapped RPC head writes; disable CARAXES_RPC_IOEVENTFD"
+            "{ENV}=1 requires trapped RPC head writes; disable LVFIO_RPC_IOEVENTFD"
         ));
-    }
-    if cacheable {
-        return Err(format!("{ENV}=1 requires CARAXES_LEGACY_CACHEABLE=0"));
     }
     for (cmd, _) in TARGETS {
         if ack_unanswered && !excepted(cmd) {
             return Err(format!(
-                "{ENV}=1 with CARAXES_ACK_UNANSWERED=1 requires {cmd:08x} in CARAXES_WIN_EXCEPT"
+                "{ENV}=1 with LVFIO_ACK_UNANSWERED=1 requires {cmd:08x} in LVFIO_WIN_EXCEPT"
             ));
         }
-        if ack_extra(cmd) || overrides(cmd) {
+        if overrides(cmd) {
             return Err(format!(
-                "{ENV}=1 rejects a recorded/diagnostic override of {cmd:#x}"
+                "{ENV}=1 rejects a recorded override of {cmd:#x}"
             ));
         }
     }

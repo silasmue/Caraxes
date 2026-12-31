@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Trapped status reads without the device lock (docs/caraxes/execution.md §9.10).
+//! Trapped status reads without the device lock (llm/design/vfio/execution.md §9.10).
 //!
 //! Two trapped reads are polled by the guest RM after it started an operation, and on the
 //! card they are plain status reads:
 //! - `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` (TRIGGER, bit 31): the RM polls it until the
-//!   invalidate it wrote is done (`kgmmuCheckPendingInvalidates_TU102`). SotTR run E: 507 reads
-//!   a second at 152 us each, mostly waiting for the device lock.
+//!   invalidate it wrote is done (`kgmmuCheckPendingInvalidates_TU102`).
 //! - the BAR2 flush page (`pReadToFlush`, kern_bus_gv100.c:85-94, read by `kbusFlushSingle_GV100`
 //!   with the value ignored): a dedicated RM page whose read only orders the RM's BAR2 writes.
-//!   SotTR run E: 587 reads a second at 95 us each.
 //!
 //! The work those reads wait for runs elsewhere: the trigger write hands its held invalidate
 //! off the lock (invgate.rs `Hold`), the BAR1 pool's slices run under the lock, and a flush
@@ -29,7 +27,7 @@
 //!   here, shared by both paths. Nothing else a guest can see is ordered by a time read on
 //!   this line (the display's scan position is computed from the time at its own read).
 //!
-//! A register the trace writes a line for (`CARAXES_TRACE_ACCESSES`) keeps the locked path, so
+//! A register the trace writes a line for (`LVFIO_TRACE_ACCESSES`) keeps the locked path, so
 //! the trace stays complete for it.
 //!
 //! Lock order (execution.md §9): the mutexes here are leaves; nothing here takes the device

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
-# Costume ladder rung 5 (docs/caraxes/costume-ladder.md): the whole GB206 identity (the
+# Costume ladder rung 5 (llm/design/vfio/costume-ladder.md): the whole GB206 identity (the
 # RTX 5060 Ti of boards/rtx5060ti.toml: config capture, ROM, FSP boot, GMMU v3, Blackwell
 # classes) with the TU106 of the house executing (host_chip). Unlike the costume of
 # costume-5060.md (5060 Ti ids on the TU106 chip) the chip itself is the lie here.
 name = "RTX 5060 Ti"
 chip = "gb206"
 host_chip = "tu106"
-config = "caraxes/reference/gb206/gpu-0000_01_00.0/config-space.txt"
-rom = "caraxes/reference/gb206/gpu-0000_01_00.0/rom.bin"
+config = "vfio/reference/gb206/gpu-0000_01_00.0/config-space.txt"
+rom = "vfio/reference/gb206/gpu-0000_01_00.0/rom.bin"
 vbios_version = "98.06.1F.40.4A"
 msix = false
 

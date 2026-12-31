@@ -4,9 +4,9 @@
 # ([lo, hi) byte ranges, first match wins; an offset in no range is listed in the
 # trace summary as unnamed). Offsets are those chips/gb206/chip.toml and boot.toml
 # cite from the 610.57.04 headers (src/common/inc/swref/published/); the rest of the
-# Blackwell map is added as the N gate trace names it (docs/caraxes/blackwell-gate.md).
+# Blackwell map is added as the N gate trace names it (llm/design/vfio/blackwell-gate.md).
 # MSI-X: the card's MSI-X table and PBA live in BAR0 at 0xB90000 and 0xBA0000
-# (caraxes/reference/gb206/gpu-0000_01_00.0/lspci-vvv.txt:49-51); the capability is not
+# (lspci -vvv); the capability is not
 # presented (boards/rtx5060ti.toml msix = false).
 
 register = [

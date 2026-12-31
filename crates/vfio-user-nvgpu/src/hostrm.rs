@@ -92,7 +92,7 @@ impl HostRmClient {
 
 /// GF100_ZBC_CLEAR (class/cl9096.h): the host's ZBC clear table, reached only through
 /// [`HostRm::control`] with this class and one of [`ZBC_CONTROLS`] (zbc.rs, with
-/// `CARAXES_COMPRESSION=slice`). It is no guest object's host object: [`host_object`] and
+/// `LVFIO_COMPRESSION=slice`). It is no guest object's host object: [`host_object`] and
 /// [`class_of_control`] never name it, so no generic forward reaches it.
 pub const GF100_ZBC_CLEAR: u32 = 0x9096;
 

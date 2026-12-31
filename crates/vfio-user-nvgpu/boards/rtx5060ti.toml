@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 #
-# The board axis (decision D14, docs/caraxes/versatility.md): the RTX 5060 Ti (GB206)
-# as captured in the lab (caraxes/reference/gb206/, docs/caraxes/blackwell-gb206.md).
+# The board axis (decision D14, llm/design/vfio/versatility.md): the RTX 5060 Ti (GB206)
+# as captured in the lab (vfio/reference/gb206/, llm/design/vfio/blackwell-gb206.md).
 # PCI ids, subsystem ids, class, revision and the standard capability chain come from
 # the config-space capture named here; the extended space (SR-IOV, ARI, the Device
 # Serial Number, the resizable-BAR capabilities) is not presented (config.rs zeroes it),
@@ -18,21 +18,21 @@ chip = "gb206"
 # Captures of the physical card (relative to LEA_ROOT). The subsystem id stays the
 # captured board's (ASUS 1043:8a08), as the RTX 2070 keeps its Gigabyte id: the identity
 # profile does not replace board identity yet (identity-profile.md, "PCI identity").
-config = "caraxes/reference/gb206/gpu-0000_01_00.0/config-space.txt"
+config = "vfio/reference/gb206/gpu-0000_01_00.0/config-space.txt"
 # The two captured ROM images (x86 and EFI, 162304 bytes), served unchanged through the
 # expansion ROM BAR and the PROM window; a GB20x guest does not parse them
 # (blackwell-gb206.md 1.4). Read at run time; the device refuses to start without it.
-rom = "caraxes/reference/gb206/gpu-0000_01_00.0/rom.bin"
-# BIT BIOSDATA 98.06.1f.40.4a (caraxes/reference/gb206/gpu-0000_01_00.0/rom-walk.txt:8).
+rom = "vfio/reference/gb206/gpu-0000_01_00.0/rom.bin"
+# BIT BIOSDATA 98.06.1f.40.4a (vfio/reference/gb206/gpu-0000_01_00.0/rom-walk.txt:8).
 vbios_version = "98.06.1F.40.4A"
-# MSI-X capability (config 0xB0, 9 vectors on the card, lspci-vvv.txt:49-51): off, the
+# MSI-X capability (config 0xB0, 9 vectors on the card, lspci -vvv): off, the
 # operator's first default (blackwell-gb206.md 6); the guest then uses MSI as on TU106.
 # `true` is refused until the device implements MSI-X over vfio-user.
 msix = false
 
 # BAR0 64 MiB registers; BAR1 256 MiB framebuffer window (the operator's first default;
 # the card's firmware default is 16 GiB, resizable 64 MiB to 16 GiB, bars.txt:4,12);
-# BAR3 32 MiB; 128 B I/O (caraxes/reference/gb206/gpu-0000_01_00.0/bars.txt:3-6).
+# BAR3 32 MiB; 128 B I/O (vfio/reference/gb206/gpu-0000_01_00.0/bars.txt:3-6).
 bars = [
     { kind = "mem32", size = 0x400_0000, prefetch = false },
     { kind = "mem64", size = 0x1000_0000, prefetch = true },

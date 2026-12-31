@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
 # The AD106 overlay on chips/tu106/boot.toml (src/chip/derived.rs). Empty until a run shows
-# what the AD102-family boot HAL reads differently (docs/caraxes/other-architectures.md
+# what the AD102-family boot HAL reads differently (llm/design/vfio/other-architectures.md
 # section 1: as GA10x, plus kgspExecuteScrubberIfNeeded_AD102).
 
 # NV_USABLE_FB_SIZE_IN_MB 0x1183A4, as chips/ga106/boot.toml (the AD10x memsys HAL reads the

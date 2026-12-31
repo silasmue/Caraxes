@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! An exact read-only BAR0 view of the emulated window-channel USERD pages: all of them
-//! with `CARAXES_DISPLAY_PAGE=ro`, one with `CARAXES_DISPLAY_WINDOW_RO`.
+//! An exact read-only BAR0 view of the emulated window-channel USERD pages, with
+//! `--display` with host execution.
 //!
 //! A caller must offer `area()` as a read-only
 //! sparse mapping and leave *every* store trapped. `Display` publishes changed
@@ -34,18 +34,6 @@ pub struct RoChanPage {
 }
 
 impl RoChanPage {
-    /// `base` identifies exactly one NVC57E window instance, never a core,
-    /// window-immediate, cursor or host register page.
-    pub fn create(intr: &Arc<IntrPage>, base: u64) -> Result<Self, String> {
-        if base < WIN_USERD
-            || base >= WIN_USERD + WINDOW_PAGES * PAGE
-            || (base - WIN_USERD) % PAGE != 0
-        {
-            return Err(format!("BAR0 {base:#x}: not a window-channel USERD page"));
-        }
-        Self::map(intr, base, 1)
-    }
-
     /// The pages of all window instances.
     pub fn create_all(intr: &Arc<IntrPage>) -> Result<Self, String> {
         Self::map(intr, WIN_USERD, WINDOW_PAGES)
@@ -186,7 +174,7 @@ mod tests {
 
     fn memfd(len: u64) -> std::fs::File {
         use std::os::fd::FromRawFd;
-        let name = std::ffi::CString::new("caraxes-ro-chan-test").unwrap();
+        let name = std::ffi::CString::new("lvfio-ro-chan-test").unwrap();
         // SAFETY: a successful memfd_create returns a new owned descriptor.
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0);
@@ -214,7 +202,7 @@ mod tests {
         for instance in 0..WINDOW_PAGES {
             let base = WIN_USERD + instance * PAGE;
             let page = page(base);
-            page.refresh(&mut display).unwrap();
+            page.refresh(&display).unwrap();
             equal_full_page(&page, &mut display);
         }
     }
@@ -323,7 +311,7 @@ mod tests {
         if std::env::var_os("RO_CHAN_BENCH").is_some() {
             let start = std::time::Instant::now();
             for _ in 0..1000 {
-                page.refresh(&mut display).unwrap();
+                page.refresh(&display).unwrap();
             }
             eprintln!(
                 "ro channel full-page refresh: {} ns/call (1000 calls, debug/release as built)",
@@ -331,7 +319,7 @@ mod tests {
             );
             let start = std::time::Instant::now();
             for _ in 0..1000 {
-                page.publish_word(&mut display, base + CHN_ARMED + 0x22c)
+                page.publish_word(&display, base + CHN_ARMED + 0x22c)
                     .unwrap();
             }
             eprintln!(
@@ -348,7 +336,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(armed), 0);
     }
 
-    /// `CARAXES_DISPLAY_PAGE=ro`: one image of all windows. Kicks and trapped stores of
+    /// One image of all windows. Kicks and trapped stores of
     /// several windows change their own page only, and every dword stays the model's.
     #[test]
     fn pages_of_all_windows_follow_the_model() {

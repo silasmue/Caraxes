@@ -4,10 +4,7 @@
 //! No offset extrapolation or maximum-deviation guarantee is made here.
 use anyhow::{bail, Context, Result};
 use nvrm_abi::{sys, NvDevice};
-use nvrm_client::{
-    mem::{ReadOnlyTimer, TimerFile},
-    RmClient,
-};
+use nvrm_client::{mem::ReadOnlyTimer, RmClient};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,27 +31,8 @@ fn coherent_read(mut read: impl FnMut(usize) -> u32) -> Option<u64> {
 /// its usermode/subdevice/device. No HostMemory shutdown can free this lease.
 struct PhysicalClock {
     map: ReadOnlyTimer,
-    rm: RmClient,
-    gpu: NvDevice,
-    subdevice: u32,
-    usermode: u32,
-}
-
-/// The physical timer page as a file for the VMM to map ([`GpuClock::page`]). Fields drop
-/// in declaration order: the RM mapping goes before the client that owns the object.
-pub struct ClockPage {
-    file: TimerFile,
-    _clock: Arc<PhysicalClock>,
-}
-
-impl ClockPage {
-    pub const SIZE: u64 = TimerFile::SIZE;
-}
-
-impl std::os::fd::AsRawFd for ClockPage {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.file.as_raw_fd()
-    }
+    _rm: RmClient,
+    _gpu: NvDevice,
 }
 
 impl PhysicalClock {
@@ -92,10 +70,8 @@ impl PhysicalClock {
             .context("GPU timer read-only mapping")?;
         let clock = Self {
             map,
-            rm,
-            gpu,
-            subdevice,
-            usermode,
+            _rm: rm,
+            _gpu: gpu,
         };
         let first = clock
             .try_now()
@@ -113,7 +89,8 @@ impl PhysicalClock {
             if next != first {
                 return Ok(clock);
             }
-            std::thread::yield_now();
+            // Inside a Leandro guest this clock is a page written up to 1 ms apart.
+            std::thread::sleep(std::time::Duration::from_micros(200));
         }
         bail!("GPU timer did not advance during bounded startup reads")
     }
@@ -135,26 +112,10 @@ impl GpuClock {
     pub fn emulated(epoch: Instant) -> Self {
         Self(Source::Emulated(epoch))
     }
-    pub fn physical(gpu_path: &str) -> Result<Self> {
+    pub(crate) fn physical(gpu_path: &str) -> Result<Self> {
         Ok(Self(Source::Physical(Arc::new(PhysicalClock::open(
             gpu_path,
         )?))))
-    }
-    /// The page behind the physical clock. The emulated clock has none: it must not show a
-    /// guest another time than its other paths do.
-    pub fn page(&self) -> Result<ClockPage> {
-        let Source::Physical(clock) = &self.0 else {
-            bail!("the emulated clock has no page");
-        };
-        // SAFETY: the clock owns the client and both objects, and `ClockPage` keeps it.
-        let file = unsafe {
-            nvrm_client::mem::timer_file(&clock.rm, &clock.gpu, clock.subdevice, clock.usermode)
-        }
-        .context("GPU timer page")?;
-        Ok(ClockPage {
-            file,
-            _clock: clock.clone(),
-        })
     }
     pub fn is_physical(&self) -> bool {
         !matches!(self.0, Source::Emulated(_))
@@ -212,30 +173,21 @@ mod tests {
     #[test]
     fn full_timer_wrap_is_returned_in_its_native_domain() {
         assert_eq!(
-            coherent_read(|offset| if offset == TIME_HIGH {
-                u32::MAX
-            } else {
-                u32::MAX
-            }),
+            coherent_read(|_| u32::MAX),
             Some(0x1fff_ffff_ffff_ffe0)
         );
         assert_eq!(coherent_read(|_| 0), Some(0));
     }
     #[test]
-    fn only_the_physical_clock_has_a_page() {
-        assert!(GpuClock::emulated(Instant::now()).page().is_err());
-        assert!(GpuClock::for_test(1).0.page().is_err());
-    }
-    #[test]
     fn logical_cpu_clock_stays_separate_from_selected_gpu_clock() {
         let mut reg = crate::channel::Registry::new(crate::fixture::rtx2070().chip.data().channel);
         let before = reg.now_ns();
-        let (clock, value) = GpuClock::for_test(0x1234_5678_90);
+        let (clock, value) = GpuClock::for_test(0x12_3456_7890);
         reg.set_gpu_clock(clock.clone());
-        assert_eq!(reg.gpu_now_ns(), 0x1234_5678_90);
-        assert!(reg.now_ns() >= before && reg.now_ns() < 0x1234_5678_90);
-        value.store(0x1234_5678_a0, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(reg.gpu_clock().now_ns(), 0x1234_5678_a0);
+        assert_eq!(reg.gpu_now_ns(), 0x12_3456_7890);
+        assert!(reg.now_ns() >= before && reg.now_ns() < 0x12_3456_7890);
+        value.store(0x12_3456_78a0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reg.gpu_clock().now_ns(), 0x12_3456_78a0);
     }
     #[test]
     fn gpu_timer_routes_through_locked_fast_vf_and_function_reset() {

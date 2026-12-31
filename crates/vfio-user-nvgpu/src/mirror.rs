@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Execution on the physical GPU (E5b part 2, docs/caraxes/execution.md): for each guest
+//! Execution on the physical GPU (E5b part 2, llm/design/vfio/execution.md): for each guest
 //! channel that can run on the host, a **mirror** of the guest's RM objects on the
-//! device's own host RM client, wired as docs/caraxes/host-exec.md §2 specifies.
+//! device's own host RM client, wired as llm/design/vfio/host-exec.md §2 specifies.
 //!
 //! - per guest VA space a host `FERMI_VASPACE_A`, externally owned, whose page directory
 //!   is the guest's root (a real VRAM address by identity, memory-model.md §1) through
@@ -41,6 +41,9 @@
 //! address handed to the host is the guest's, unchanged (`guest`), after the check that
 //! it lies inside the reservation.
 
+#[path = "mirror/faults.rs"]
+pub mod faults;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,7 +61,7 @@ use crate::guestmem::GuestMemory;
 use crate::hostmem::{HostMemory, HostUserd, OsEvent};
 use crate::intr::IntrShared;
 use crate::invalidate::Invalidator;
-use crate::profile::submission_timeline::{Ids, Source, Span, Stage};
+use crate::latework::{found, Late};
 use crate::ver::common as v;
 
 /// `NV2080_NOTIFIERS_*` (class/cl2080_notification.h): the engine notifiers the mirrored
@@ -80,7 +83,7 @@ pub const ENGINES: &[(&str, u32)] = &[
     ("CE2", NOTIFIER_CE2),
     ("CE3", NOTIFIER_CE3),
     ("CE4", NOTIFIER_CE4),
-    // The video engines (docs/caraxes/video-engines.md): the kernel RM services their
+    // The video engines (llm/design/vfio/video-engines.md): the kernel RM services their
     // non-stall interrupts itself (gkflcnRegisterIntrService, kernel_falcon.c:362-400) and
     // notifies these subdevice notifiers, on the host as in the guest.
     ("NVDEC0", NOTIFIER_NVDEC0),
@@ -169,7 +172,7 @@ pub fn video_bind(chip: &ChipData, ch: &Channel) -> Option<u32> {
 /// object exists, as a video channel does; without a bind its build was abandoned ("no
 /// engine object; not scheduling"), its first push never ran, and `nvEncInitializeEncoder`
 /// gave up after 10 s with NV_ENC_ERR_OUT_OF_MEMORY (vm4-615 with
-/// `CARAXES_MIRROR_BARE_CE=1`, 2026-09-25).
+/// `LVFIO_MIRROR_BARE_CE=1`, 2026-09-25).
 pub fn copy_bind(ch: &Channel) -> Option<u32> {
     let t = ch.engine_type;
     ((0x09..=0x12).contains(&t) || (0x34..=0x3D).contains(&t)).then_some(t)
@@ -179,7 +182,7 @@ pub fn copy_bind(ch: &Channel) -> Option<u32> {
 /// runlist, `None` when they do not say. The host driver goes by the object and not by the
 /// engine the group was allocated for (kernel_fifo_gm107.c `kfifoRunlistSetIdByEngine`), and
 /// its software classes fit every runlist. COPY0 and COPY1 are on the graphics engine's
-/// (docs/vfio/fifo-device-info.md §5.1).
+/// (llm/design/vfio/fifo-device-info.md §5.1).
 fn on_graphics(chip: &ChipData, objects: &[(u32, u32, Vec<u8>)]) -> Option<bool> {
     let word = |p: &[u8], at: usize| p.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     objects
@@ -229,12 +232,19 @@ fn graphics_group(
 /// host memory. Not for the device's own invalidator, which needs ADMIN (invalidate.rs).
 const HOST_MIRROR_CHANNEL_FLAGS: u32 = 1 << 7;
 
-/// A channel which must not inherit the unprivileged host mirror client's execution
-/// context: a privileged non-GR channel (`NVOS04_FLAGS_PRIVILEGED_CHANNEL`, bit 5) may
-/// rely on physical-mode work, which its host mirror would refuse, so it remains in the
-/// bounded software executor. A bare COPY channel without bit 7 is mirrored: its host
-/// channel denies physical-mode CE itself ([`HOST_MIRROR_CHANNEL_FLAGS`]); the Vulkan
-/// driver's X11 present channel is one (SotTR, vkcube on XWayland, 2026-09-28).
+/// The guest's flags a host channel of a graphics TSG takes over: which of the graphics
+/// engine's two runqueues it is on (`NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE`, bit 4) and, for a
+/// channel without a context share, which of the TSG's own subcontexts it uses
+/// (`GROUP_CHANNEL_THREAD`, bits 29:28). Compute beside graphics (D3D12, Vulkan) asks for the
+/// second runqueue; on one, its work waits behind the graphics channel's.
+const GUEST_GR_CHANNEL_FLAGS: u32 = 1 << 4 | 3 << 28;
+
+/// The host channel's allocation flags for a guest channel's `alloc_flags`.
+fn host_channel_flags(alloc_flags: u32, graphics: bool) -> u32 {
+    let guest = if graphics { alloc_flags & GUEST_GR_CHANNEL_FLAGS } else { 0 };
+    HOST_MIRROR_CHANNEL_FLAGS | guest
+}
+
 fn needs_software_physical_ce(alloc_flags: u32, is_gr: bool) -> bool {
     let privileged = alloc_flags & (1 << 5) != 0;
     privileged && !is_gr
@@ -271,7 +281,7 @@ const PRIVILEGE_ADMIN: u32 = 1;
 /// kernel-level client's (KERNEL) and keep their rules ([`application_copy_channel`], run
 /// P29). libcuda, libGL and the Vulkan driver address only by VA; the physical-mode
 /// page-table writes and scrubs are the guest RM's own (KERNEL) channels. Run census root of
-/// 2026-09-29 (docs/research/ctxcreate-2026-09-29.md): a root CUDA process's twelve copy
+/// 2026-09-29 (llm/research/ctxcreate-2026-09-29.md): a root CUDA process's twelve copy
 /// channels ran in software at about 1.1 ms per push and 0.3 GB/s (d2h 16 MiB 55.6 ms
 /// against 1.35 ms as a user). A physical-mode method on such a channel's mirror faults that
 /// channel only ([`HOST_MIRROR_CHANNEL_FLAGS`]), as for Windows' application channels.
@@ -289,24 +299,19 @@ const SKIP_CTXBUFFER_ALLOC: u32 = 1 << 31;
 /// CUDA context's address space, the KMD's own paging and scrub channels (the physical-mode
 /// page-table writers) run in the system address space with only the KMD's management GR
 /// channel. Such a channel is mirrored like any other, unprivileged: its host channel
-/// denies physical-mode CE ([`HOST_MIRROR_CHANNEL_FLAGS`]), so a physical-mode method there
+/// denies physical-mode CE (`HOST_MIRROR_CHANNEL_FLAGS`), so a physical-mode method there
 /// faults that channel only (run P29: CUDA's copies in software ran at 10-200 MB/s and a
 /// 64 MiB read-back held the device 6.7 s). Linux never sets bit 31: unchanged there.
 pub fn application_copy_channel(reg: &Registry, ch: &Channel, gr0: u32) -> bool {
-    let Some(root) = reg.vas_key_of(ch).and_then(|k| reg.vas_root(k)) else {
-        return false;
-    };
-    reg.channels().any(|c| {
-        c.chid != ch.chid
-            && c.engine_type == gr0
-            && c.alloc_flags & SKIP_CTXBUFFER_ALLOC != 0
-            && reg.vas_key_of(c).and_then(|k| reg.vas_root(k)) == Some(root)
-    })
+    reg.shares_root_with(ch, |c| c.engine_type == gr0 && c.alloc_flags & SKIP_CTXBUFFER_ALLOC != 0)
 }
 
 /// `NVA06F_CTRL_CMD_BIND` {engineType} (ctrla06f.h): a host channel needs an engine before
-/// `GPFIFO_SCHEDULE` (docs/caraxes/host-exec.md §1: NV_ERR_INVALID_STATE otherwise).
+/// `GPFIFO_SCHEDULE` (llm/design/vfio/host-exec.md §1: NV_ERR_INVALID_STATE otherwise).
 const CMD_CHANNEL_BIND: u32 = 0xA06F_0104;
+/// How long a software channel's TLB invalidate waits for the shadow worker under the device
+/// lock. Most plans are done by then; the channel waits for the others without the lock.
+const MEMOP_WAIT: std::time::Duration = std::time::Duration::from_micros(500);
 
 /// The promoted context ranges `[va, va + size)` of a channel (GR set B, a falcon
 /// engine's context), which the shadow keeps out of the guest's set A. A global GR
@@ -616,6 +621,17 @@ pub struct TsgFault {
     pub record: Vec<u8>,
 }
 
+impl TsgFault {
+    /// The access, for the guest's RC event. `None` for an empty record.
+    pub fn access(&self) -> Option<crate::events::RcFault> {
+        if fault_record_empty(self.status, &self.record) {
+            return None;
+        }
+        let (addr, kind, _) = decode_fault_info(&self.record);
+        Some(crate::events::RcFault { addr, kind })
+    }
+}
+
 /// The first of `own` (the answer for `chid`) and the `peers`' answers that holds a fault;
 /// `own` when none does. The peers are read only while needed.
 fn first_fault(
@@ -649,9 +665,6 @@ const CMD_GET_WORK_SUBMIT_TOKEN: u32 = 0xC36F_0108;
 /// (ctrla06c.h).
 const CMD_TSG_SET_INTERLEAVE_LEVEL: u32 = 0xA06C_0107;
 const INTERLEAVE_LEVEL_LOW: u32 = 0;
-/// `NV906F_CTRL_CMD_RESET_CHANNEL` {engineID @0, subdeviceInstance @4, resetReason @8 (0: the
-/// default), bIsRcPending @12} (ctrl906f.h:105-148; export flags 0x10008: NON_PRIVILEGED).
-const CMD_RESET_CHANNEL: u32 = 0x906F_0102;
 /// `NV0080_CTRL_CMD_DMA_INVALIDATE_TLB` (ctrl0080dma.h:484), NON_PRIVILEGED (0x10008):
 /// `{hVASpace, flags}`.
 const CMD_DMA_INVALIDATE_TLB: u32 = 0x0080_180C;
@@ -693,7 +706,7 @@ pub const CMD_GR_GET_CURRENT_RESIDENT_CHANNEL: u32 = 0x2080_121C;
 pub const CMD_GET_MMU_FAULT_INFO: u32 = 0x906F_0106;
 pub const MMU_FAULT_INFO_SIZE: usize = 104;
 /// `NVC361_NOTIFY_CHANNEL_PENDING` inside the usermode page (clc361.h:33).
-const DOORBELL_OFFSET: usize = 0x90;
+pub const DOORBELL_OFFSET: usize = 0x90;
 const NV_ERR_INVALID_ADDRESS: u32 = 0x1E;
 const PAGE: u64 = 4096;
 /// USERD offsets of GPGet and GPPut (`clc46f.h:61-62`).
@@ -776,10 +789,7 @@ struct GfxpCleanup<'a> {
 
 impl GfxpCleanupHost for GfxpCleanup<'_> {
     fn idle(&mut self, channel: u32) -> u32 {
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER
-            | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8)
-            | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let mut p = vec![0u8; IDLE_PARAMS_SIZE];
         p[..4].copy_from_slice(&1u32.to_le_bytes());
         p[4..8].copy_from_slice(&channel.to_le_bytes());
@@ -955,9 +965,8 @@ fn bind_gfxp(host: &HostMemory, tsg: u32, mode: u32, addresses: &[u64; 5]) -> u3
     host.control(host.subdevice(), CMD_BIND_CTXSW_PREEMPTION_MODE, &mut p)
 }
 
-/// `NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CTA`/`_CILP` (ctrl2080gr.h:856-857).
+/// `NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CTA` (ctrl2080gr.h:856).
 pub const COMPUTE_CTA: u32 = crate::preempt::COMPUTE_CTA;
-pub const COMPUTE_CILP: u32 = crate::preempt::COMPUTE_CILP;
 
 /// `NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS` for compute mode `mode` alone: flags
 /// CILP_SET (0:0), no buffer pointers, graphics ignored (ctrl2080gr.h:842-857, 917).
@@ -1038,6 +1047,8 @@ struct ShadowSpace {
     /// The inputs `exclude` was last computed from ([`GlobalExtents::refresh`]); `None`:
     /// compute it again at the next refresh.
     set_b_stamp: Option<SetBStamp>,
+    /// What the last computation asked of the guest's walk ([`guest_first_mapped`]).
+    set_b_looked: Vec<Looked>,
     /// Set-B ranges of guest channels already freed, held by the host TSG that still
     /// stands for their GR context ([`held_at_free`]); released at that TSG's host free.
     /// Changed only through [`ShadowSpace::hold`] and [`ShadowSpace::release`].
@@ -1054,6 +1065,7 @@ impl ShadowSpace {
             exclude: Vec::new(),
             exclude_gen: crate::ptcache::fresh_generation(),
             set_b_stamp: None,
+            set_b_looked: Vec::new(),
             held: BTreeMap::new(),
             chids: Default::default(),
             tsgs: Default::default(),
@@ -1092,9 +1104,15 @@ struct HostTsg {
     generation: u64,
     /// Only a successful physical SET advances this record.
     timeslice_applied: Option<crate::channel::TimesliceRequest>,
+    /// One of its channels has a 3D object.
+    three_d: bool,
+    /// It has a slice from [`crate::limits::graphics_slice_min`], the guest asked for none.
+    own_slice: bool,
     gfxp: Option<OwnedGfxp>,
     /// Steps 0 and 1 of the GR preemption fix (preempt.rs) on a GR TSG.
     preempt: TsgPreempt,
+    /// Its context shares, one per subcontext in use (mbuild.rs).
+    shares: Arc<Mutex<crate::mbuild::Shares>>,
     /// The ZCULL lease the shadow worker holds for this TSG's GR context (zcull.rs); it
     /// names a live host channel of the TSG, so it goes or moves before that channel does.
     zcull: Option<crate::zcull::Sent>,
@@ -1111,6 +1129,24 @@ fn held_the_engine(n: &[u8; crate::events::NOTIFIER_SIZE]) -> bool {
     let mut fresh = crate::events::ChannelWatch::default();
     crate::events::notifier_error(&mut fresh, n)
         .is_some_and(|(xid, _)| xid == crate::gspmem::XID_CTXSW_TIMEOUT)
+}
+
+fn has_3d(objects: &[(u32, u32)]) -> bool {
+    objects.iter().any(|(class, _)| crate::board::host_class_of(*class) == HOST_3D_CLASS)
+}
+
+/// The longer slice for a group with a 3D object whose guest asked for none. A group that only
+/// computes keeps the host driver's: a longer one made PPO in two VMs no faster (llm/design/vfio/launch-path.md §8).
+fn slice_of_ours(tsg: &mut HostTsg, mut control: impl FnMut(u32, u32, &mut [u8]) -> u32) {
+    let least = crate::limits::graphics_slice_min();
+    if !(tsg.graphics && tsg.three_d) || tsg.own_slice || tsg.timeslice_applied.is_some() {
+        return;
+    }
+    let mut p = crate::limits::host_timeslice(true, least).to_le_bytes();
+    let st = control(tsg.handle, v::CMD_TSG_SET_TIMESLICE, &mut p);
+    // The host's own slice does as well.
+    crate::guest_log!("host TSG {:#x}: time slice {} us of ours: {}", tsg.handle, u64::from_le_bytes(p), status_name(st));
+    tsg.own_slice = true;
 }
 
 /// Apply the latest accepted request and schedule under the caller's HostMemory lock.
@@ -1133,6 +1169,7 @@ fn first_schedule(
         }
         tsg.timeslice_applied = Some(request);
     }
+    slice_of_ours(tsg, &mut control);
     let mut sched = [1u8, 0, 0];
     let st = control(channel, CMD_GPFIFO_SCHEDULE, &mut sched);
     if st != sys::NV_OK {
@@ -1209,7 +1246,7 @@ struct TsgPreempt {
     teardown_read: bool,
 }
 
-/// The key of the host TSG map (docs/caraxes/gsp-plan/classes.md §8, TSG): the kernel's
+/// The key of the host TSG map (llm/design/vfio/gsp-plan/classes.md §8, TSG): the kernel's
 /// TSG id where the kernel assigns one and GSP-RM takes it over, the guest handle
 /// otherwise.
 ///
@@ -1363,7 +1400,7 @@ struct NextRing {
     since: Instant,
 }
 
-/// A migration the host completed ([`ShadowUserd::settle`]): the old ring and USERD, the
+/// A migration the host completed (`ShadowUserd::settle`): the old ring and USERD, the
 /// new ones, and where the old ring stopped.
 pub struct Migrated {
     pub api: u32,
@@ -1380,7 +1417,7 @@ pub struct Migrated {
 }
 
 /// A host channel's private USERD, shared with the USERD poller that runs without the
-/// device lock (docs/caraxes/execution.md §9.11). The cell's mutex is a leaf: the device
+/// device lock (llm/design/vfio/execution.md §9.11). The cell's mutex is a leaf: the device
 /// lock's holders (publish, harvest, the takeovers, the free) and the poller take it
 /// briefly; nothing under it takes another lock. `userd` is `None` once the channel is freed
 /// (its host USERD goes after the cell is emptied, so the poller never reads an unmapped
@@ -1392,12 +1429,62 @@ pub struct UserdSlot {
 struct UserdCell {
     userd: Option<ShadowUserd>,
     ready: bool,
+    fetch: FetchWait,
+    /// Polls since the host fetched all there was ([`ShadowUserd::drained`]).
+    quiet: u32,
+}
+
+/// A channel polled this often with nothing left to fetch is read only at every so many polls:
+/// its words can move no more, except Get behind a semaphore.
+const QUIET_POLLS: u32 = 8;
+const QUIET_READ: u32 = 64;
+
+/// How long a channel's published entries waited until the host fetched them all, as the
+/// 1 ms poll sees it: the time its group waits for the engine while others run on it, and
+/// the time in front of a semaphore that is not released yet.
+#[derive(Default)]
+struct FetchWait {
+    since: Option<Instant>,
+    waits: u64,
+    total: std::time::Duration,
+    max: std::time::Duration,
+    /// Waits of 10, 50 and 100 ms or more.
+    long: [u64; 3],
+}
+
+impl FetchWait {
+    fn note(&mut self, pending: bool, now: Instant) {
+        if pending {
+            self.since.get_or_insert(now);
+        } else if let Some(t) = self.since.take() {
+            let d = now - t;
+            self.waits += 1;
+            self.total += d;
+            self.max = self.max.max(d);
+            for (n, ms) in self.long.iter_mut().zip([10, 50, 100]) {
+                *n += u64::from(d.as_millis() >= ms);
+            }
+        }
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "unfetched entries {} time(s), mean {} us, max {} us, {}/{}/{} of 10/50/100 ms or more{}",
+            self.waits,
+            self.total.as_micros() / u128::from(self.waits.max(1)),
+            self.max.as_micros(),
+            self.long[0],
+            self.long[1],
+            self.long[2],
+            self.since.map_or(String::new(), |t| format!(", now for {} us", t.elapsed().as_micros()))
+        )
+    }
 }
 
 impl UserdSlot {
     fn new(u: ShadowUserd, ready: bool) -> Arc<Self> {
         Arc::new(UserdSlot {
-            cell: Mutex::new(UserdCell { userd: Some(u), ready }),
+            cell: Mutex::new(UserdCell { userd: Some(u), ready, fetch: FetchWait::default(), quiet: 0 }),
         })
     }
 
@@ -1427,16 +1514,67 @@ impl UserdSlot {
         if !c.ready {
             return false;
         }
+        let before = c.quiet;
         let Some(u) = c.userd.as_mut() else {
             return false;
         };
-        u.harvest_sys(mem);
-        u.pending(mem)
+        let quiet = if u.drained() { before.saturating_add(1) } else { 0 };
+        if quiet <= QUIET_POLLS || quiet % QUIET_READ == 0 {
+            u.harvest_sys(mem);
+        }
+        let pending = u.pending(mem);
+        let unfetched = u.published_put.is_some_and(|p| u.harvested.is_none_or(|(_, get)| get != p));
+        c.quiet = quiet;
+        c.fetch.note(unfetched, Instant::now());
+        pending
+    }
+
+    fn fetch_line(&self) -> String {
+        self.cell().fetch.line()
+    }
+
+    /// The guest published entries the device has not forwarded.
+    pub fn pending(&self, mem: &GuestMemory) -> bool {
+        self.cell().userd.as_ref().is_some_and(|u| u.pending(mem))
+    }
+
+    /// The guest's submission to the host's USERD and the doorbell behind it, without the device
+    /// lock (early.rs, which knows that nothing else stands before it). With nothing new the
+    /// doorbell is not needed: the ring that forwarded the last entries wrote it. False when
+    /// this is a ring for the device lock.
+    pub fn submit(&self, mem: &GuestMemory, doorbell: impl FnOnce() -> bool) -> bool {
+        let mut c = self.cell();
+        let ready = c.ready;
+        let Some(u) = c.userd.as_mut().filter(|u| ready && u.next.is_none()) else { return false };
+        let guest = u.guest;
+        let Some(cpu) = crate::userd::CpuState::read(u.entries, |off| mem.read_u32(guest.checked_add(off)?)) else {
+            return false;
+        };
+        if u.published_put == Some(cpu.gp_put()) {
+            return true;
+        }
+        u.storage.submit(&cpu);
+        u.published_put = Some(cpu.gp_put());
+        doorbell()
+    }
+
+    /// `ShadowUserd::harvest_after_ring`.
+    pub fn harvest_after_ring(&self, mem: &GuestMemory) {
+        self.with(|u| u.harvest_after_ring(mem));
     }
 }
 
 #[cfg(test)]
 impl UserdSlot {
+    /// The page is the test's: it is not unmapped.
+    pub(crate) fn forget_for_test(&self) {
+        std::mem::forget(self.take());
+    }
+
+    pub(crate) fn empty_for_test() -> Arc<Self> {
+        Arc::new(UserdSlot { cell: Mutex::new(UserdCell { userd: None, ready: false, fetch: FetchWait::default(), quiet: 0 }) })
+    }
+
     pub(crate) fn for_test(storage: HostUserd, guest: u64, entries: u32) -> Arc<Self> {
         Self::new(
             ShadowUserd {
@@ -1470,21 +1608,13 @@ impl UserdSlot {
     }
 
     pub(crate) fn publish_for_test(&self, gm: &mut GpuMem) -> Result<u32, String> {
-        self.with(|u| u.publish(gm)).unwrap()
+        self.publish_scoped_for_test(gm, None)
     }
 
-    pub(crate) fn capture_for_test(
-        &self,
-        gm: &mut GpuMem,
-        mut capture: impl FnMut(u64, u32, u32, u32),
-    ) -> Result<(u32, bool), String> {
-        self.with(|u| {
-            u.publish_after_capture(gm, 0x10000, |_, va, entries, start, put| {
-                capture(va, entries, start, put)
-            })
-        })
-        .unwrap()
+    pub(crate) fn publish_scoped_for_test(&self, gm: &mut GpuMem, scope: Option<(Vec<u64>, Vec<u64>)>) -> Result<u32, String> {
+        self.with(|u| u.publish(gm, scope)).unwrap()
     }
+
 }
 
 /// The private USERDs the poller watches, by mirror (one per device model; a model rebuilt
@@ -1528,38 +1658,40 @@ fn ring_pending(guest: u64, entries: u32, published_put: Option<u32>, mem: &Gues
 fn publish_ring(storage: &HostUserd, guest: u64, entries: u32, gm: &GpuMem) -> Result<u32, String> {
     let cpu = crate::userd::CpuState::read(entries, |off| gm.read_u32(Target::Sys(guest.checked_add(off)?)))
         .ok_or("unreadable or invalid guest USERD submission")?;
-    cpu.publish(|off, value| storage.write_u32(off, value));
-    storage.flush();
+    storage.submit(&cpu);
     Ok(cpu.gp_put())
 }
 
 /// The data fence after sampling a private submission, before publishing either ring.
 /// This scans only at an actual publication. PTE changes still require the guest's
 /// invalidate/plan barriers; this does not follow new BAR2 mappings or validate them.
-fn sync_private_userd_data(gm: &mut GpuMem) {
+/// `scope`: the pages the channel could observe ([`crate::fb::RingScope`]); `None` compares all.
+fn sync_private_userd_data(gm: &mut GpuMem, scope: Option<(Vec<u64>, Vec<u64>)>) {
     if gm.fb.bar2_area().is_none() {
         return;
     }
-    let owed = gm.fb.bar2_flush_pending().then(Instant::now);
-    {
-        let _sync = Span::new(Stage::Bar2Sync, Source::Mirror, Ids::NONE);
-        gm.fb.bar2_sync(None, Some(gm.sys));
+    if let Some((pages, replicas)) = scope {
+        if !pages.is_empty() {
+            gm.fb.bar2_sync_pages(Some(gm.sys), &pages);
+        }
+        if !replicas.is_empty() {
+            crate::bar1pool::merge_to_home(gm.fb, &replicas);
+            gm.fb.flush();
+        }
+        return;
     }
+    let owed = gm.fb.bar2_flush_pending().then(Instant::now);
+    gm.fb.bar2_flush_begins();
+    gm.fb.bar2_sync(None, Some(gm.sys));
     if let (Some(t0), Some(a)) = (owed, gm.fb.bar2_area_mut()) {
         a.count_point(
             crate::bar2area::Point::Doorbell,
             t0.elapsed().as_nanos() as u64,
         );
     }
-    {
-        let _sync = Span::new(Stage::Bar1ReplicaSync, Source::Mirror, Ids::NONE);
-        crate::bar1pool::sync_untracked(gm.fb);
-    }
+    crate::bar1pool::sync_untracked(gm.fb);
     gm.fb.bar2_flush_settled(crate::bar2area::Settle::Doorbell);
-    {
-        let _flush = Span::new(Stage::FbFlush, Source::Mirror, Ids::NONE);
-        gm.fb.flush();
-    }
+    gm.fb.flush();
 }
 
 /// Cancel a precise host registration. The slot cell is never held over `remove`;
@@ -1610,13 +1742,8 @@ fn find_registered_next<'a>(
 
 impl ShadowUserd {
     /// Sample both rings before either commit word reaches the host. The guest may
-    /// advance again during capture or the data sync; publish only these samples.
-    fn publish_after_capture(
-        &mut self,
-        gm: &mut GpuMem,
-        gpfifo_va: u64,
-        mut capture: impl FnMut(&GpuMem, u64, u32, u32, u32),
-    ) -> Result<(u32, bool), String> {
+    /// advance again during the data sync; publish only these samples.
+    fn publish_sampled(&mut self, gm: &mut GpuMem, scope: Option<(Vec<u64>, Vec<u64>)>) -> Result<u32, String> {
         let sample = |guest: u64, entries: u32| {
             crate::userd::CpuState::read(entries, |off| {
                 gm.read_u32(Target::Sys(guest.checked_add(off)?))
@@ -1629,26 +1756,18 @@ impl ShadowUserd {
             None if old.is_none() => return Err("unreadable or invalid guest USERD submission".into()),
             None => None,
         };
-        if let Some(cpu) = old {
-            capture(gm, gpfifo_va, self.entries, self.published_put.unwrap_or(0), cpu.gp_put());
-        }
-        if let (Some(n), Some(cpu)) = (self.next.as_ref(), next) {
-            capture(gm, n.gpfifo_va, n.entries, n.published_put.unwrap_or(n.initial_get), cpu.gp_put());
-        }
         // A private USERD can start fetching without another guest doorbell. Its
         // sampled GPPut must precede the memfd data hand-over, not follow it.
-        sync_private_userd_data(gm);
+        sync_private_userd_data(gm, scope);
         if let Some(cpu) = old {
-            cpu.publish(|off, value| self.storage.write_u32(off, value));
-            self.storage.flush();
+            self.storage.submit(&cpu);
             self.published_put = Some(cpu.gp_put());
         }
         if let (Some(n), Some(cpu)) = (self.next.as_mut(), next) {
-            cpu.publish(|off, value| n.storage.write_u32(off, value));
-            n.storage.flush();
+            n.storage.submit(&cpu);
             n.published_put = Some(cpu.gp_put());
         }
-        Ok((self.published_put.unwrap_or_else(|| next.unwrap().gp_put()), old.is_none()))
+        Ok(self.published_put.unwrap_or_else(|| next.unwrap().gp_put()))
     }
 
     /// [`Self::harvest`] with guest RAM only (the words go to the guest's sysmem USERD);
@@ -1672,10 +1791,9 @@ impl ShadowUserd {
     /// Publish the guest's submission. While a migration is in flight the new ring is
     /// published too, and the old one only as long as the guest still reads well there
     /// (the guest may free the old ring once it moved on).
-    fn publish(&mut self, gm: &mut GpuMem) -> Result<u32, String> {
+    fn publish(&mut self, gm: &mut GpuMem, scope: Option<(Vec<u64>, Vec<u64>)>) -> Result<u32, String> {
         if gm.fb.bar2_area().is_some() {
-            return self.publish_after_capture(gm, 0, |_, _, _, _, _| {})
-                .map(|(put, _)| put);
+            return self.publish_sampled(gm, scope);
         }
         let old = publish_ring(&self.storage, self.guest, self.entries, gm);
         let Some(n) = self.next.as_mut() else {
@@ -1726,9 +1844,30 @@ impl ShadowUserd {
     fn harvest(&mut self, gm: &mut GpuMem) {
         self.harvest_sys(gm.sys);
     }
+
+    /// The harvest behind a ring. The poller brings the card's words back every millisecond
+    /// ([`UserdSlot::poll`]), so a ring reads them only when its guest may soon wait for room:
+    /// the ring is half full by the last harvest, or moves to a new one.
+    fn harvest_after_ring(&mut self, mem: &GuestMemory) {
+        let room = self.next.is_none()
+            && match (self.harvested, self.published_put) {
+                (Some((_, get)), Some(put)) if get < self.entries && put < self.entries => {
+                    (put + self.entries - get) % self.entries < self.entries / 2
+                }
+                _ => false,
+            };
+        if !room {
+            self.harvest_sys(mem);
+        }
+    }
+
+    /// The host fetched every published entry, by the last harvest.
+    fn drained(&self) -> bool {
+        self.next.is_none() && self.published_put.is_some() && self.harvested.map(|(_, get)| get) == self.published_put
+    }
 }
 
-/// A mirror build in flight on the shadow worker (docs/caraxes/execution.md §9.2): what the
+/// A mirror build in flight on the shadow worker (llm/design/vfio/execution.md §9.2): what the
 /// commit needs from the first doorbell, the doorbells that joined it, and the slot the job
 /// fills ([`build_on_host`]).
 struct PendingBuild {
@@ -1773,10 +1912,8 @@ struct PendingBuild {
 enum UserdPlan {
     /// A vidmem page of the reservation: `(reservation handle, offset)`.
     Fb(u32, u64),
-    /// Guest sysmem shadowed by a private host USERD (`CARAXES_SHADOW_USERD=1`).
+    /// Guest sysmem shadowed by a private host USERD.
     Private { iova: u64, entries: u32 },
-    /// A guest sysmem page: the device's host pointer to it, the USERD's offset in it.
-    GuestPage { ptr: usize, offset: u64, iova: u64 },
 }
 
 /// What the worker needs for a build ([`build_on_host`]): no guest memory, no device state.
@@ -1794,6 +1931,8 @@ struct BuildInput {
     gpfifo_entries: u32,
     channel_engine: u32,
     alloc_flags: u32,
+    /// On a graphics TSG: the subcontext of the guest channel's context share.
+    subctx: Option<crate::channel::Subcontext>,
     /// `(guest handle, class, params)` of the guest's engine objects.
     objects: Vec<(u32, u32, Vec<u8>)>,
     /// The engine a channel without an object is bound to (a video or copy channel).
@@ -1807,14 +1946,10 @@ struct BuildInput {
     /// preempt.rs).
     preempt: Option<Option<u32>>,
     sw_classes: [u32; 2],
-    diag: Option<GpfifoDiag>,
 }
 
 /// A reserved GFXP slot and its five buffers `(pa, va, len)`, or why there is none.
 type GfxpSlot = Result<(usize, [(u64, u64, u64); 5]), String>;
-/// `CARAXES_SHADOW_CHANNEL_DIAG=1`: the GPFIFO span's bytes and end, its guest and host
-/// coverage, and the set-B ranges it meets.
-type GpfifoDiag = (u64, Option<u64>, String, String, Vec<(u64, u64)>);
 /// The host channel, its engine objects and their map; or why not, with the RM status.
 type HostSteps = Result<(u32, Vec<(u32, u32)>, BTreeMap<u32, u32>), (String, Option<u32>)>;
 
@@ -1822,10 +1957,14 @@ type HostSteps = Result<(u32, Vec<(u32, u32)>, BTreeMap<u32, u32>), (String, Opt
 struct BuildOut {
     /// The host TSG (made by this build, or joined), also when a later step failed.
     tsg: Option<(u32, bool)>,
+    /// That TSG's context shares.
+    shares: Arc<Mutex<crate::mbuild::Shares>>,
     result: Result<HostBuilt, (String, Option<u32>)>,
     gfxp: Option<Result<OwnedGfxp, (Option<OwnedGfxp>, String)>>,
     preempt: Option<crate::preempt::Applied>,
     notes: Vec<String>,
+    /// When the worker started the build and how long the host took.
+    started: Instant,
     host: std::time::Duration,
 }
 
@@ -1840,6 +1979,63 @@ struct HostBuilt {
     owned: Vec<u32>,
     shadow_userd: Option<ShadowUserd>,
     rc_page: Option<crate::hostmem::DevicePage>,
+    /// The fault module's name for the channel (uvmhost.rs).
+    uvm: Option<u32>,
+}
+
+/// The host context share of a build's channel in subcontext `sub` of host TSG `tsg` (made, or
+/// an earlier build's); 0: the TSG's channels go without ([`crate::mbuild::Shares`]). The
+/// graphics subcontext is asked for as such: for id 0 by number the host RM makes the channel
+/// and refuses its engine objects (examples/ctxshare-probe.rs).
+fn host_share<'a>(
+    b: &BuildInput,
+    shares: &Mutex<crate::mbuild::Shares>,
+    sub: crate::channel::Subcontext,
+    tsg: u32,
+    lock: &impl Fn() -> std::sync::MutexGuard<'a, HostMemory>,
+    notes: &mut Vec<String>,
+) -> Result<u32, (String, Option<u32>)> {
+    let id = sub.id;
+    let mut status = sys::NV_OK;
+    let share = crate::mbuild::share_for_build(shares, id, || {
+        let mut p = crate::hostabi::CtxShareParams {
+            // The shadow VAS by name: without it the share would take the device's default.
+            hVASpace: b.vas_handle,
+            flags: if sub.sync {
+                sys::NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SYNC
+            } else {
+                sys::NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SPECIFIED
+            },
+            subctxId: id,
+            ..Default::default()
+        };
+        lock()
+            .alloc_object(tsg, sys::FERMI_CONTEXT_SHARE_A, as_bytes(&mut p), "shadow-ctxshare")
+            .inspect_err(|st| status = *st)
+    });
+    let chid = b.chid;
+    match share {
+        Ok(Some((h, made))) => {
+            notes.push(format!(
+                "shadow: chid {chid} in subcontext {id} of host TSG {tsg:#x}: share {h:#x}{} [host]",
+                if made { "" } else { " of an earlier build" }
+            ));
+            Ok(h)
+        }
+        Ok(None) => {
+            if status != sys::NV_OK {
+                notes.push(format!(
+                    "shadow: chid {chid}: subcontext {id} refused: {}; host TSG {tsg:#x} goes without context shares [host]",
+                    status_name(status)
+                ));
+            }
+            Ok(0)
+        }
+        Err(st) => Err((
+            format!("shadow: chid {chid}: subcontext {id} refused: {}", status_name(st)),
+            Some(st),
+        )),
+    }
 }
 
 /// The host side of a mirror build (execution.md §9.2), on the shadow worker after the
@@ -1849,7 +2045,7 @@ struct HostBuilt {
 /// before the commit. The host lock is taken per RM call, so the device's own host calls
 /// interleave. On a refusal what the build made is freed again, except a TSG, which stands
 /// for the guest TSG as at the synchronous build.
-fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
+fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>, sv: Option<&mut crate::shadow::ShadowVas>) -> BuildOut {
     let t0 = Instant::now();
     let lock = || hm.lock().unwrap_or_else(PoisonError::into_inner);
     let chid = b.chid;
@@ -1857,6 +2053,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
     // (limits.rs).
     let gr = b.preempt.is_some();
     let mut notes = Vec::new();
+    let shares = b.cell.lock().unwrap_or_else(PoisonError::into_inner).shares.clone();
     let tsg = crate::mbuild::tsg_for_build(&b.cell, || {
         // The host driver's layout (hostabi.rs).
         let mut tp = crate::hostabi::current().tsg_params(b.vas_handle, b.engine_type);
@@ -1887,10 +2084,12 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
         Err(st) => {
             return BuildOut {
                 tsg: None,
+                shares,
                 result: Err((format!("shadow: TSG refused: {}", status_name(st)), Some(st))),
                 gfxp: None,
                 preempt: None,
                 notes,
+                started: t0,
                 host: t0.elapsed(),
             }
         }
@@ -1900,11 +2099,12 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
     let mut rc_page: Option<crate::hostmem::DevicePage> = None;
     let mut gfxp = None;
     let mut preempt = None;
+    let mut uvm = None;
     let built = (|| -> HostSteps {
         let userd = match b.userd {
             UserdPlan::Fb(handle, offset) => (handle, offset),
             UserdPlan::Private { iova, entries } => {
-                let page = lock().alloc_host_userd().map_err(|st| {
+                let page = lock().alloc_host_userd(b.gpfifo_class).map_err(|st| {
                     (format!("shadow USERD allocation: {}", status_name(st)), Some(st))
                 })?;
                 let handle = page.handle();
@@ -1919,28 +2119,13 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                 });
                 (handle, 0)
             }
-            UserdPlan::GuestPage { ptr, offset, iova } => {
-                match lock().guest_page_object(ptr as *mut u8, PAGE, "shadow-userd-page") {
-                    Ok(d) => {
-                        owned.push(d);
-                        (d, offset)
-                    }
-                    Err(e) => {
-                        return Err((
-                            format!("shadow: chid {chid} USERD IOVA {iova:#x}: no host object over the guest page ({e:#})"),
-                            None,
-                        ))
-                    }
-                }
-            }
         };
         // The error notifier: the guest's page, else a page of the device's own. On the
-        // graphics engine always the device's own while hangs count (limits.rs `Strikes`): the
+        // graphics engine always the device's own (limits.rs `Strikes`): the
         // guest writes its page as it likes. The guest's page gets a copy.
-        let own = gr && lock().limits().strikes.borrow().on();
         let guest_error = b
             .error_page
-            .filter(|_| !own)
+            .filter(|_| !gr)
             .and_then(|ptr| lock().guest_page_object(ptr as *mut u8, PAGE, "shadow-error-notifier").ok());
         let h_error = match guest_error {
             Some(d) => {
@@ -1953,7 +2138,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                     rc_page = Some(page);
                     d
                 }
-                Err(e) if own => {
+                Err(e) if gr => {
                     return Err((
                         format!("shadow: chid {chid}: no host error notifier ({e:#})"),
                         Some(crate::hostfloor::NO_MEMORY),
@@ -1968,20 +2153,18 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
             },
         };
         let mut cp = crate::hostabi::ChannelAllocParams::default();
-        cp.flags = HOST_MIRROR_CHANNEL_FLAGS;
+        cp.hContextShare = match b.subctx {
+            Some(sub) => host_share(&b, &shares, sub, tsg, &lock, &mut notes)?,
+            None => 0,
+        };
+        // Without the share it asked for, the channel is in subcontext 0, on the first runqueue.
+        cp.flags = host_channel_flags(b.alloc_flags, gr && (b.subctx.is_none() || cp.hContextShare != 0));
         cp.hObjectError = h_error;
         cp.gpFifoOffset = b.gpfifo_va;
         cp.gpFifoEntries = b.gpfifo_entries;
         cp.hUserdMemory[0] = userd.0;
         cp.userdOffset[0] = userd.1;
         cp.engineType = b.channel_engine;
-        if let Some((bytes, end, guest, host, hits)) = &b.diag {
-            notes.push(format!(
-                "shadow diagnostic: chid {chid} GPFIFO start {:#x} end {end:#x?} {} entries/{bytes:#x} bytes: guest {guest}; host {host}; set-B intersections {hits:x?}; USERD object {:#x}+{:#x}; engineType {:#x}; guest alloc_flags {:#x}; host flags {:#x}/internalFlags {:#x}; host ABI {} [host]",
-                b.gpfifo_va, b.gpfifo_entries, userd.0, userd.1, b.channel_engine,
-                b.alloc_flags, cp.flags, cp.internalFlags, crate::hostabi::current().driver(),
-            ));
-        }
         let channel = lock()
             .alloc_object(tsg, b.gpfifo_class, as_bytes(&mut cp), if gr { "shadow-gr-channel" } else { "shadow-channel" })
             .map_err(|st| {
@@ -2053,10 +2236,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
         // gets a slot of the VM's slice bound before its first schedule, for every guest
         // (NVIDIA's vGPU binds GFXP for every 3D object of a Unix guest, rpc.c:3951-3956 of
         // 615). The switch is off: no slot is reserved, every context stays in graphics WFI.
-        let three_d = objects
-            .iter()
-            .any(|(class, _)| crate::board::host_class_of(*class) == HOST_3D_CLASS);
-        if made_tsg && three_d {
+        if made_tsg && has_3d(&objects) {
             gfxp = match &b.gfxp_slot {
                 Some(Ok((slot, buffers))) => Some(attach_gfxp_slot(
                     &mut lock(),
@@ -2081,6 +2261,20 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
                 preempt = Some(crate::preempt::apply_compute(&*lock(), tsg, channel, requested));
             }
         }
+        // On a VA space with replayable faults the context buffers are ours to map. nvidia-uvm
+        // knows no video engines, and their channels have none.
+        let video = b.bind_engine.and_then(video_engine).is_some();
+        if let Some(sv) = sv.filter(|sv| sv.has_uvm() && !video) {
+            let (bound, line) = sv
+                .uvm_bind(&mut lock(), channel)
+                .map_err(|e| {
+                    // The guest gets an error on the channel: it would wait for its work for ever.
+                    let why = format!("shadow: chid {chid}: no context buffers: {e}; not scheduling");
+                    (why, Some(crate::hostfloor::NO_MEMORY))
+                })?;
+            notes.push(format!("uvm: chid {chid}: {line} [host]"));
+            uvm = Some(bound.id);
+        }
         Ok((channel, objects, engine_map))
     })();
     let result = match built {
@@ -2092,6 +2286,7 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
             owned,
             shadow_userd,
             rc_page,
+            uvm,
         }),
         Err(e) => {
             // Newest first: the channel (with its engine objects), then the guest pages.
@@ -2112,10 +2307,12 @@ fn build_on_host(b: BuildInput, hm: &Mutex<HostMemory>) -> BuildOut {
     };
     BuildOut {
         tsg: Some((tsg, made_tsg)),
+        shares,
         result,
         gfxp,
         preempt,
         notes,
+        started: t0,
         host: t0.elapsed(),
     }
 }
@@ -2133,7 +2330,7 @@ pub struct HostChannel {
     /// The host memory objects over the guest's own RAM pages this channel uses (its USERD
     /// and error notifier in sysmem, `guest_page_object`): children of the device, not of
     /// the channel, so they are freed with the channel explicitly (before, they lived until
-    /// the device exited and kept the guest pages pinned; docs/caraxes/host-resources.md).
+    /// the device exited and kept the guest pages pinned; llm/design/vfio/host-resources.md).
     pub pages: Vec<u32>,
     pub created: Instant,
     pub doorbells: u64,
@@ -2150,16 +2347,20 @@ pub struct HostChannel {
     context_ready: bool,
     /// Its scheduling is off on the host for the guest or by a limit (`schedule_hosts`): the
     /// BAR1 pool's barrier neither stops nor starts it ([`Mirror::stoppable`]).
-    sched_off: std::sync::atomic::AtomicBool,
+    /// Shared with the worker's jobs, which must not start a channel switched off meanwhile.
+    sched_off: Arc<std::sync::atomic::AtomicBool>,
     /// A failed build is teardown-only, even after its GFXP backing is detached.
     cleanup_quarantined: bool,
     /// The host error notifier when the guest's could not be mirrored (a guest notifier in
     /// VRAM): the device's own page, read by the RC scan (`Mirror::rc_notifier`).
     rc_page: Option<crate::hostmem::DevicePage>,
-    /// Opt-in exact C597/MME state captured before forwarding each doorbell. Off by
-    /// default: parsing the guest's submitted pushbuffers is investigation overhead.
-    gr_capture: Option<crate::grcapture::Capture>,
-    gr_capture_incomplete: Option<String>,
+    /// The fault module's name for the channel (uvmhost.rs): it lets go of it before the RM frees
+    /// it.
+    uvm: Option<u32>,
+    /// The guest had it stopped through that module.
+    uvm_stopped: bool,
+    /// `doorbells` when the host last found it idle ([`Mirror::group_is_idle`]).
+    idle_at: Option<u64>,
 }
 
 impl HostChannel {
@@ -2189,12 +2390,26 @@ impl HostChannel {
     }
 }
 
+/// `NV0080 FIFO_IDLE_CHANNELS` (nvos.h): the pushbuffer, the FIFO's cache and all engines of a
+/// channel.
+const IDLE_FLAGS: u32 = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER
+    | sys::NVOS30_FLAGS_IDLE_CACHE1
+    | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES)
+    << 8)
+    | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+/// How long all channels of a VA space may take to be found idle ([`Mirror::group_is_idle`]).
+const IDLE_ASK: Duration = Duration::from_millis(2);
+/// After such a question the host is asked for single channels.
+const IDLE_AGAIN: Duration = Duration::from_millis(100);
+
 /// Counters for the exit summary.
 #[derive(Default, Debug, Clone)]
 pub struct MirrorStats {
     pub channels_created: u64,
     pub channels_freed: u64,
     pub doorbells: u64,
+    /// Of them, written before the device lock was taken (early.rs).
+    pub early_doorbells: u64,
     pub invalidates: u64,
     pub refusals: u64,
     pub max_create_us: u128,
@@ -2274,6 +2489,9 @@ impl GlobalCtxSizeCache {
     }
 }
 
+/// A range `(lo, hi)`, and the lowest VA in it the guest mapped when set B was computed.
+type Looked = (u64, u64, Option<u64>);
+
 /// The inputs of a shadow root's set B by generation ([`GlobalExtents::refresh`]), besides
 /// the root's held and private ranges (whose change clears [`ShadowSpace::set_b_stamp`]):
 /// while they stand, so does set B, and a doorbell reuses it instead of computing it again.
@@ -2308,6 +2526,8 @@ struct GlobalExtents {
     clip_seen: RefCell<std::collections::BTreeSet<(u64, u64, u64)>>,
     /// WARN lines not yet in the trace ([`Self::refresh`] hands them out).
     clip_notes: RefCell<Vec<String>>,
+    /// The looks at the guest's walk since they were last taken.
+    looked: RefCell<Vec<Looked>>,
     /// Refreshes that reused set B (no input changed), and those that computed it.
     reused: std::cell::Cell<u64>,
     computed: std::cell::Cell<u64>,
@@ -2341,7 +2561,11 @@ impl GlobalExtents {
             let end = self.clips.borrow().get(&(root, va)).copied();
             return Some(end.unwrap_or_else(|| global_exclusion(va, raw, |_, _| None).0) - va);
         };
-        let (end, clip) = global_exclusion(va, raw, |lo, hi| guest_first_mapped(fb, root, lo, hi));
+        let (end, clip) = global_exclusion(va, raw, |lo, hi| {
+            let first = guest_first_mapped(fb, root, lo, hi);
+            self.looked.borrow_mut().push((lo, hi, first));
+            first
+        });
         self.clips.borrow_mut().insert((root, va), end);
         if clip != GlobalClip::Full && self.clip_seen.borrow_mut().insert((root, va, end)) {
             let line = match clip {
@@ -2418,15 +2642,25 @@ impl GlobalExtents {
         sp: &mut ShadowSpace,
         query: CtxSizeQuery,
     ) -> (Vec<String>, bool) {
-        if sp.set_b_stamp.is_some_and(|s| s == self.stamp(reg, root, fb)) {
+        let stamp = self.stamp(reg, root, fb);
+        // Most changes of the walk are nowhere near a global buffer.
+        let same = sp.set_b_stamp.is_some_and(|s| {
+            s == stamp
+                || SetBStamp { walk: stamp.walk, ..s } == stamp
+                    && sp.set_b_looked.iter().all(|&(lo, hi, first)| guest_first_mapped(fb, root, lo, hi) == first)
+        });
+        if same {
+            sp.set_b_stamp = Some(stamp);
             self.reused.set(self.reused.get() + 1);
             return (self.take_notes(), false);
         }
         self.computed.set(self.computed.get() + 1);
+        self.looked.borrow_mut().clear();
         let retries = self.sizes.borrow().retries;
         let now = self.set_b(reg, root, Some(fb), Some(sp), sp.front.layout.fence, query);
         // A size the host did not answer for good is asked again at the next refresh.
         sp.set_b_stamp = (self.sizes.borrow().retries == retries).then(|| self.stamp(reg, root, fb));
+        sp.set_b_looked = self.looked.take();
         let mut notes = self.take_notes();
         if sp.exclude == now {
             return (notes, false);
@@ -2462,6 +2696,8 @@ struct Events {
     thread: Option<std::thread::JoinHandle<()>>,
     /// Each event object and the notifier it armed (disarmed at the teardown).
     handles: Vec<(u32, u32)>,
+    /// The id of the file that hears the events on compute objects.
+    objects: Option<u32>,
 }
 
 /// The host events' arm results over the process, across every mirror (a function-level
@@ -2523,10 +2759,11 @@ pub struct Mirror {
     /// By guest ChID.
     channels: BTreeMap<u32, HostChannel>,
     userd_cursor: u32,
+    /// When [`Self::group_is_idle`] last asked the host.
+    idle_asked: Option<Instant>,
     /// This mirror's id among the USERD poller's watch list (`publish_userd_watch`).
     watch_id: u64,
-    capture_deferred: bool,
-    doorbell: Option<(u32, CpuMap)>,
+    doorbell: Option<(u32, Arc<CpuMap>)>,
     events: Option<Events>,
     /// The device's own privileged channel for `MEM_OP MMU_TLB_INVALIDATE` of the guest's
     /// page directories (invalidate.rs). This is the invalidation path that reaches the
@@ -2538,21 +2775,25 @@ pub struct Mirror {
     /// The device-owned host copy engine of the software CE's large transfers (devce.rs),
     /// shared with the FB store; built once at the first doorbell.
     device_ce: Option<Arc<Mutex<crate::devce::DeviceCe>>>,
+    /// The device CE has the guest's RAM ([`Self::descs`]) in its VA space.
+    device_ce_ram: bool,
     device_ce_tried: bool,
+    /// The reader of whole VRAM pages (pageread.rs); the FB store holds the same one.
+    page_reader: Option<Arc<Mutex<crate::pageread::CopyReader>>>,
     /// One shadow VAS per guest root (per CUDA context: two processes use the same VAs
     /// for different pages, measured in the gpu gate's robustness stage), built at the
     /// first GR channel of that root and freed when its last channel and TSG are gone.
     shadows: BTreeMap<u64, ShadowSpace>,
-    /// `CARAXES_SYSMEM_GPU_CACHE=1` ([`Self::forward_guest_l2`]).
+    /// `LVFIO_SYSMEM_GPU_CACHE=1` ([`Self::forward_guest_l2`]).
     sys_cache: bool,
     /// The guest's MEM_OP_D L2_FLUSH_DIRTY and L2_SYSMEM_INVALIDATE counts already
     /// forwarded, and what the forwarding cost.
     l2_forwarded: (u64, u64),
     l2_stats: L2Forward,
     /// The device's budget of live RM mappings over all shadow VA spaces
-    /// (docs/caraxes/mapping.md §2).
+    /// (llm/design/vfio/mapping.md §2).
     map_budget: crate::shadow::MapBudget,
-    /// The shadow worker (docs/caraxes/mapping.md §4): applies the plans (the RM map and
+    /// The shadow worker (llm/design/vfio/mapping.md §4): applies the plans (the RM map and
     /// unmap calls) and the teardowns off the server thread, in order.
     worker: ShadowWorker,
     /// Held rings (ringgate.rs, execution.md §9.1): shared with the worker and the completer.
@@ -2573,31 +2814,40 @@ pub struct Mirror {
     build_stats: crate::mbuild::BuildStats,
     next_build: u64,
     committed: Vec<(u32, u32)>,
-    /// `CARAXES_ALLOC_LAZY=1` (lazy.rs, docs/caraxes/alloc-path.md): a guest MMU invalidate
-    /// defers its plan to the next shadow doorbell or channel creation.
-    lazy: crate::lazy::LazyPlans,
+    /// What followed the page-table changes a doorbell found unnamed (latework.rs), and how
+    /// many there were (the first few are logged).
+    unnamed: crate::latework::Unnamed,
+    unnamed_logged: u64,
+    /// Trapped GPPut stores that waited for plans ([`Self::plans_barrier`]).
+    gp_put_held: u64,
     /// The counters of the rule for a mirrored channel whose GPPut store does not trap
     /// (untrapped.rs).
     pub hold: crate::untrapped::HoldStats,
     /// A held invalidate returns at once and its trigger reads busy until the worker
     /// applied the plan (invgate.rs).
     inv_gate: crate::invgate::InvalidateGate,
+    /// The caller of the running [`Mirror::shadow_invalidated`] compared the BAR2 table pages.
+    tables_synced: bool,
     /// Held invalidates by scope: one root, `ALL_PDB` (its untrapped roots), and the roots
     /// the `ALL_PDB` ones held in total.
     held_scope: (u64, u64, u64),
     /// Invalidates whose plans were submitted without a wait before the guest continued
-    /// (eager or at the lazy deadline, not held): a host channel that runs ahead of its
+    /// (not held): a host channel that runs ahead of its
     /// doorbell after one of them may run on a mirror the worker is still applying.
     unwaited: u64,
     /// The registered guest RAM descriptors `(handle, iova, size)`, read once.
     descs: Option<Vec<(u32, u64, u64)>>,
     /// Video objects the guest allocated on a mirrored shadow channel, not yet placed on
     /// the host: `(guest handle, class, params)` by ChID ([`Mirror::place_video_object`];
-    /// docs/caraxes/video-engines.md §3).
+    /// llm/design/vfio/video-engines.md §3).
     video_pending: BTreeMap<u32, (u32, u32, Vec<u8>)>,
-    /// `CARAXES_SHADOW_FENCE=1` (shadow.rs [`crate::shadow::Layout::fenced`]): GR and CE shadow
-    /// VA spaces fence the guest RM's kernel range, and set B moves above it.
-    shadow_fence: bool,
+    /// `LEA_OWN_TABLES=1`: shadow VA spaces on page tables of ours (owntables.rs); off again
+    /// when the host refuses the first one.
+    own_tables: bool,
+    /// Replayable faults of the guest's CUDA channels (mirror/faults.rs).
+    uvm: Option<Arc<crate::uvmhost::Machine>>,
+    uvm_roots: BTreeMap<u64, faults::Root>,
+    uvm_stats: faults::Stats,
     next_event_id: u32,
     pub stats: MirrorStats,
     /// The owned-GFXP slots in the VM's slice (gfxpslot.rs); `None`: every host GR context
@@ -2610,7 +2860,13 @@ pub struct Mirror {
     pub gfxp_no_slot: u64,
     /// Steps 0 and 1 of the GR preemption fix (preempt.rs): the counters of the exit summary.
     preempt: crate::preempt::Stats,
-    /// `CARAXES_ZCULL_BIND=1` (zcull.rs [`crate::zcull::ENV`]): the guest's ZCULL binding is
+    /// The host's shader debugger session per ChID, on its compute object (smdebug.rs), with the
+    /// generation of the host channel it belongs to.
+    sm_debug: BTreeMap<u32, (u64, u32)>,
+    /// The guest's events on its compute objects, and what fired on the host (objevents.rs).
+    object_events: crate::objevents::Listeners,
+    object_fired: Arc<crate::objevents::Fired>,
+    /// `LVFIO_ZCULL_BIND=1` (zcull.rs [`crate::zcull::ENV`]): the guest's ZCULL binding is
     /// applied to its host GR context. Off: recorded only, every host context stays in
     /// NO_CTXSW (a Windows guest's Fire Strike ran into TDRs with it on, 2026-10-13).
     zcull_on: bool,
@@ -2636,9 +2892,6 @@ pub struct Mirror {
     /// sees an error instead of a channel that never runs.
     exhausted: std::collections::BTreeSet<u32>,
     exhausted_raised: std::collections::BTreeSet<u32>,
-    /// The guest's group that did not leave the graphics engine, and since when
-    /// ([`Self::probe_graphics`]).
-    gr_held: Option<(TsgKey, Instant)>,
     /// A pause of the graphics work may last (true at first: the host connection outlives a
     /// guest reboot, limits.rs `Strikes`).
     may_be_paused: bool,
@@ -2660,6 +2913,9 @@ fn as_bytes<T>(p: &mut T) -> &mut [u8] {
     // raw escapes; the view lives as long as the borrow.
     unsafe { std::slice::from_raw_parts_mut(p as *mut T as *mut u8, std::mem::size_of::<T>()) }
 }
+
+/// The graphics engine's `NV2080_ENGINE_TYPE`.
+static GR0: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1));
 
 impl Mirror {
     pub fn new(
@@ -2729,13 +2985,15 @@ impl Mirror {
             tsgs: BTreeMap::new(),
             channels: BTreeMap::new(),
             userd_cursor: 0,
+            idle_asked: None,
             watch_id: crate::ptcache::fresh_generation(),
-            capture_deferred: std::env::var("CARAXES_DEFERRED_API_CAPTURE").as_deref() == Ok("1"),
             doorbell: None,
             events: None,
             invalidator: None,
             device_ce: None,
             device_ce_tried: false,
+            device_ce_ram: false,
+            page_reader: None,
             shadows: BTreeMap::new(),
             sys_cache: crate::shadow::sys_cache_enabled(),
             l2_forwarded: (0, 0),
@@ -2752,29 +3010,20 @@ impl Mirror {
             build_stats: Default::default(),
             next_build: 0,
             committed: Vec::new(),
-            lazy: match crate::lazy::LazyPlans::from_env() {
-                Ok(l) => {
-                    if l.enabled() {
-                        eprintln!(
-                            "vfio-user-nvgpu: alloc lazy: on, shadow plans at the next shadow doorbell or channel creation, deadline {} [{}]",
-                            l.deadline().map_or("none".into(), |d| format!("{} ms", d.as_millis())),
-                            crate::lazy::ENV
-                        );
-                    }
-                    l
-                }
-                Err(e) => {
-                    eprintln!("vfio-user-nvgpu: ERROR alloc lazy: {e}; shadow plans stay at every invalidate");
-                    crate::lazy::LazyPlans::new(false, None)
-                }
-            },
+            unnamed: Default::default(),
+            unnamed_logged: 0,
+            gp_put_held: 0,
             hold: crate::untrapped::HoldStats::default(),
             held_scope: (0, 0, 0),
             inv_gate: Default::default(),
+            tables_synced: false,
             unwaited: 0,
             descs: None,
             video_pending: BTreeMap::new(),
-            shadow_fence: std::env::var(crate::shadow::FENCE_ENV).as_deref() == Ok("1"),
+            own_tables: std::env::var(crate::owntables::ENV).as_deref() == Ok("1"),
+            uvm: None,
+            uvm_roots: BTreeMap::new(),
+            uvm_stats: faults::Stats::default(),
             next_event_id: 0x1000,
             stats: MirrorStats::default(),
             slots,
@@ -2782,6 +3031,9 @@ impl Mirror {
             gfxp_bound: 0,
             gfxp_no_slot: 0,
             preempt: crate::preempt::Stats::default(),
+            sm_debug: BTreeMap::new(),
+            object_events: Default::default(),
+            object_fired: Default::default(),
             zcull_on: {
                 let on = std::env::var(crate::zcull::ENV).as_deref() == Ok("1");
                 eprintln!(
@@ -2803,7 +3055,6 @@ impl Mirror {
             released_roots: Vec::new(),
             exhausted: Default::default(),
             exhausted_raised: Default::default(),
-            gr_held: None,
             may_be_paused: true,
         })
     }
@@ -2915,7 +3166,7 @@ impl Mirror {
 
     /// Whether `chid` runs on the shadow VAS of its root: every GR channel, and every other
     /// channel the mirror takes (CUDA's copy engines) too, so that no host channel walks the
-    /// guest's unfiltered tables (parallel.md §8.2, D17 stage 2; docs/caraxes/mapping.md §5).
+    /// guest's unfiltered tables (parallel.md §8.2, D17 stage 2; llm/design/vfio/mapping.md §5).
     pub fn is_shadow(&self, reg: &Registry, chid: u32) -> bool {
         if self.is_gr_shadow(reg, chid) {
             return true;
@@ -2984,7 +3235,7 @@ impl Mirror {
                 })
                 .unwrap_or_else(|| "guest USERD".into());
             format!(
-                "host chid {chid}: channel {:#x} tsg {:?} token {:#x}{}{}; {} doorbell(s), forwarded put {:?} ({} unwaited), age {} ms; {userd}",
+                "host chid {chid}: channel {:#x} tsg {:?} token {:#x}{}{}; {} doorbell(s), forwarded put {:?} ({} unwaited), age {} ms; {}; {userd}",
                 hc.handle,
                 hc.tsg,
                 hc.token,
@@ -2993,7 +3244,8 @@ impl Mirror {
                 hc.doorbells,
                 hc.fwd_put,
                 hc.fwd_unwaited,
-                hc.created.elapsed().as_millis()
+                hc.created.elapsed().as_millis(),
+                hc.userd.as_ref().map_or(String::new(), |u| u.fetch_line())
             )
         }));
         out
@@ -3014,6 +3266,11 @@ impl Mirror {
             u.harvest_sys(sys);
             u.pending(sys)
         }) == Some(true)
+    }
+
+    /// Whether channel `chid` runs on a private USERD the device publishes to.
+    pub fn has_private_userd(&self, chid: u32) -> bool {
+        self.channels.get(&chid).is_some_and(|hc| hc.with_userd(|_| ()).is_some())
     }
 
     pub fn poll_userds(&mut self, reg: &Registry, gm: &mut GpuMem) -> Vec<u32> {
@@ -3061,9 +3318,28 @@ impl Mirror {
         gm: &mut GpuMem,
         root: Option<u64>,
     ) -> Vec<String> {
+        self.resync(reg, gm, root).notes
+    }
+
+    /// [`Self::shadow_resync`] of each of `roots`, with one compare of the table pages for all.
+    fn resync_roots(&mut self, reg: &Registry, gm: &mut GpuMem, roots: &[u64]) -> Vec<String> {
+        let synced = std::mem::replace(&mut self.tables_synced, true);
+        if !synced {
+            gm.fb.sync_tables_of(Some(roots), None, Some(gm.sys));
+        }
+        let mut notes = Vec::new();
+        for r in roots {
+            notes.extend(self.shadow_resync(reg, gm, Some(*r)));
+        }
+        self.tables_synced = synced;
+        notes
+    }
+
+    /// [`Self::shadow_resync`], and what it submitted.
+    fn resync(&mut self, reg: &Registry, gm: &mut GpuMem, root: Option<u64>) -> Resync {
         let (base, end, reservation) = (self.base, self.leaf_end(), self.reservation);
         let descs = self.descs();
-        let mut out = Vec::new();
+        let mut out = Resync::default();
         // The guest's page-table writes through the BAR2 memfd reach the walks first
         // (bar2-memfd.md §3 rule 2): a guest that updates its tables through BAR2 and
         // invalidates in a pushbuffer (the Windows KMD's paging channel, or a MEM_OP a
@@ -3071,12 +3347,24 @@ impl Mirror {
         // would have synced them. The live table pages are compared and the changed ones
         // marked dirty in the walks, so the plan below re-reads them (C80: without this,
         // host Xid 31 at the KMD's GPFIFO and USERD VAs).
-        gm.fb.bar2_sync_tables(None, Some(gm.sys));
+        // Once per invalidate, however many roots it names (`resync_roots`), and for those only:
+        // the compare covers the pages watched before the plans. A page a plan links in is read from the memfd as
+        // it is now, and again after the next compare (fb.rs `uncompared`).
+        if !self.tables_synced {
+            let of = root.map(|r| [r]);
+            gm.fb.sync_tables_of(of.as_ref().map(|r| &r[..]), None, Some(gm.sys));
+        }
         // The exclusions follow the guest's live channels (`exclusions_of`).
         let roots: Vec<u64> = self.shadows.keys().copied().filter(|r| root.is_none_or(|x| x == *r)).collect();
+        let mut set_b: Vec<u64> = Vec::new();
         for r in &roots {
-            out.extend(self.refresh_exclusions(reg, *r, gm.fb).0);
+            let (notes, changed) = self.refresh_exclusions(reg, *r, gm.fb);
+            out.notes.extend(notes);
+            if changed {
+                set_b.push(*r);
+            }
         }
+        out.set_b = set_b.len() as u64;
         for (r, sp) in self.shadows.iter_mut() {
             if root.is_some_and(|x| x != *r) {
                 continue;
@@ -3086,6 +3374,7 @@ impl Mirror {
                     .plan(gm.fb, gm.sys, base, end, reservation, &sp.exclude, &descs)
             {
                 if !plan.is_empty() {
+                    out.plans += u64::from(plan.maps() && !set_b.contains(r));
                     self.worker.submit(Job::Apply(plan, Instant::now()));
                 }
             }
@@ -3095,10 +3384,11 @@ impl Mirror {
         // changes, and the root is planned again with it (run P19).
         for r in roots {
             let (notes, changed) = self.refresh_exclusions(reg, r, gm.fb);
-            out.extend(notes);
+            out.notes.extend(notes);
             let Some(sp) = self.shadows.get_mut(&r).filter(|_| changed) else {
                 continue;
             };
+            out.set_b += 1;
             if let Some(plan) =
                 sp.front
                     .plan(gm.fb, gm.sys, base, end, reservation, &sp.exclude, &descs)
@@ -3108,14 +3398,26 @@ impl Mirror {
                 }
             }
         }
-        out.append(&mut Vec::new());
         out
     }
 
-    /// A guest MMU invalidate of `pdb` (`None`: `ALL_PDB`): re-sync the shadows now, or,
-    /// with `CARAXES_ALLOC_LAZY=1`, record the root for the next shadow doorbell or channel
-    /// creation (lazy.rs); past the deadline, plan everything pending now.
+    /// A guest MMU invalidate of `pdb` (`None`: `ALL_PDB`): re-sync the shadows now. The caller has
+    /// just taken in the guest's table writes through the BAR2 memfd (boot.rs
+    /// `mmu_invalidate_write`), so the first re-sync here does not compare the pages again.
     pub fn shadow_invalidated(
+        &mut self,
+        reg: &Registry,
+        gm: &mut GpuMem,
+        pdb: Option<u64>,
+    ) -> Vec<String> {
+        self.tables_synced = true;
+        self.unnamed.invalidated(pdb);
+        let notes = self.shadow_invalidated_synced(reg, gm, pdb);
+        self.tables_synced = false;
+        notes
+    }
+
+    fn shadow_invalidated_synced(
         &mut self,
         reg: &Registry,
         gm: &mut GpuMem,
@@ -3123,18 +3425,19 @@ impl Mirror {
     ) -> Vec<String> {
         // A root whose channel's GPPut store does not trap (untrapped.rs): the invalidate is
         // the last point before the host channel may run the guest's next work, so the plan
-        // is made and applied before the guest continues, with everything deferred so far.
-        let untrapped = self.untrapped_roots(reg, gm.fb);
-        if crate::untrapped::must_hold(pdb, &untrapped) {
-            // The invalidate's scope (docs/caraxes/execution.md §8): the card completes it
+        // is made and applied before the guest continues.
+        // On page tables of ours that holds for every root with a host channel.
+        let waiting = self.roots_to_hold(reg, gm.fb);
+        if crate::untrapped::must_hold(pdb, &waiting) {
+            // The invalidate's scope (llm/design/vfio/execution.md §8): the card completes it
             // when the TLB holds no stale translation for its target. The target root, or
-            // for ALL_PDB every root whose host channel may fetch without a trapped
-            // doorbell, is planned now and TRIGGER reads busy until the worker applied
-            // those roots' jobs, which it takes before other roots' (invgate.rs). Other
-            // roots are not in the hold: their host channels run only after a doorbell,
-            // whose barrier plans and waits for them, so they follow the lazy rule below.
+            // for ALL_PDB every root in `waiting`, is planned now and TRIGGER reads busy
+            // until the worker applied those roots' jobs, which it takes before other roots'
+            // (invgate.rs). Other roots are not in the hold: they have no host channel, or
+            // it runs only after a doorbell whose barrier plans and waits for them, so they
+            // follow the rule below.
             let t0 = Instant::now();
-            let held = crate::untrapped::held_roots(pdb, &untrapped);
+            let held = crate::untrapped::held_roots(pdb, &waiting);
             match pdb {
                 Some(_) => self.held_scope.0 += 1,
                 None => {
@@ -3142,10 +3445,7 @@ impl Mirror {
                     self.held_scope.2 += held.len() as u64;
                 }
             }
-            let mut notes = Vec::new();
-            for r in &held {
-                notes.extend(self.shadow_resync(reg, gm, Some(*r)));
-            }
+            let mut notes = self.resync_roots(reg, gm, &held);
             let targets = self.worker.targets(&held);
             // The guest polls TRIGGER until it reads FALSE before its map call returns
             // (`kgmmuCommitTlbInvalidate_TU102`) ([`Mirror::invalidate_busy`]). The device
@@ -3159,59 +3459,17 @@ impl Mirror {
         self.invalidate_unheld(reg, gm, pdb)
     }
 
-    /// An invalidate outside the hold (`shadow_invalidated`): planned now without a wait,
-    /// or deferred (lazy.rs).
+    /// An invalidate outside the hold (`shadow_invalidated`): planned now without a wait.
     fn invalidate_unheld(
         &mut self,
         reg: &Registry,
         gm: &mut GpuMem,
         pdb: Option<u64>,
     ) -> Vec<String> {
-        use crate::lazy::OnInvalidate;
         // A plan submitted here is not waited for before the guest continues (the evidence
         // counter of `note_ran_ahead`).
-        match self.lazy.on_invalidate(pdb, Instant::now()) {
-            OnInvalidate::Plan(p) => {
-                self.unwaited += 1;
-                self.shadow_resync(reg, gm, p)
-            }
-            OnInvalidate::Defer => Vec::new(),
-            OnInvalidate::Flush(p) => {
-                self.unwaited += 1;
-                let mut notes = vec![format!(
-                    "alloc lazy: deadline passed, planning {} deferred invalidate(s) now",
-                    p.invalidates
-                )];
-                notes.extend(self.resync_pending(reg, gm, &p));
-                notes
-            }
-        }
-    }
-
-    /// Plan every root a lazy batch names (lazy.rs).
-    fn resync_pending(
-        &mut self,
-        reg: &Registry,
-        gm: &mut GpuMem,
-        p: &crate::lazy::Pending,
-    ) -> Vec<String> {
-        match p.roots() {
-            None => self.shadow_resync(reg, gm, None),
-            Some(roots) => roots
-                .into_iter()
-                .flat_map(|r| self.shadow_resync(reg, gm, Some(r)))
-                .collect(),
-        }
-    }
-
-    /// Before a shadow channel runs (its doorbell or creation): plan what lazy mode
-    /// deferred, for every root, so no host channel runs on a mirror older than the
-    /// guest's last invalidate (the ordering rule of `gr_shadow_doorbell`).
-    fn flush_lazy(&mut self, reg: &Registry, gm: &mut GpuMem) -> Vec<String> {
-        match self.lazy.take() {
-            Some(p) => self.resync_pending(reg, gm, &p),
-            None => Vec::new(),
-        }
+        self.unwaited += 1;
+        self.shadow_resync(reg, gm, pdb)
     }
 
     /// The shadow roots whose software `MEM_OP` TLB invalidate stops its push until the
@@ -3223,11 +3481,12 @@ impl Mirror {
 
     /// `MEM_OP` TLB invalidates the software executor ran (`inv`: the page directory each
     /// names; nvidia-uvm's page-table updates of a CUDA VA space end in one): plan every
-    /// shadow root they name now and wait until the worker applied it. The channel that ran
-    /// them is stopped right after the invalidate meanwhile (channel.rs `doorbell_holding`),
+    /// shadow root they name now and wait at most `MEMOP_WAIT` until the worker applied it.
+    /// The channel that ran them is stopped right after the invalidate until then, here or
+    /// with what is returned to wait for (channel.rs `doorbell_holding`),
     /// so UVM's semaphore release after the update reaches the guest only once the host
     /// mappings exist, and no host channel can run the guest's next work on an older shadow
-    /// (docs/research/shadow-fault-race-2026-09-28.md). Before, nothing planned a root at
+    /// (llm/research/shadow-fault-race-2026-09-28.md). Before, nothing planned a root at
     /// such an invalidate: its next doorbell did, while a host channel with an untrapped
     /// USERD could already run the new work.
     pub fn software_invalidated(
@@ -3235,41 +3494,44 @@ impl Mirror {
         reg: &Registry,
         gm: &mut GpuMem,
         inv: &[Option<Target>],
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Option<crate::channel::ShadowWait>) {
         let Some(held) = self.memop_hold_roots() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let roots = crate::untrapped::memop_roots(inv, &held);
         if roots.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let t0 = Instant::now();
-        let mut notes = Vec::new();
         for r in &roots {
-            notes.extend(self.shadow_resync(reg, gm, Some(*r)));
+            self.unnamed.invalidated(Some(*r));
         }
-        for r in &roots {
-            self.worker.wait_root(*r);
-        }
+        let roots: Vec<u64> = roots.into_iter().collect();
+        let mut notes = self.resync_roots(reg, gm, &roots);
+        let targets = self.worker.targets(&roots);
+        let wait = crate::invgate::Waiter::new(
+            self.worker.progress.clone(),
+            crate::invgate::Target::Roots(targets),
+        );
+        let applied = wait.wait_at_most(MEMOP_WAIT);
         let d = t0.elapsed();
-        self.hold.note_memop_held(d);
-        notes.push(format!(
-            "shadow: {} software TLB invalidate(s) of shadow root(s) {} planned and applied in {} us before the channel continues [host]",
+        self.hold.note_memop_held(d, applied);
+        notes.push(crate::note!(
+            "shadow: {} software TLB invalidate(s) of shadow root(s) {} planned{} in {} us before the channel continues [host]",
             inv.len(),
             roots.iter().map(|r| format!("{r:#x}")).collect::<Vec<_>>().join(", "),
+            if applied { " and applied" } else { ", not yet applied" },
             d.as_micros()
         ));
-        notes
+        (notes, (!applied).then_some(wait))
     }
 
     /// The untrapped-GPPut counters (untrapped.rs), for the pool's per-context line.
     pub fn hold_summary(&self) -> String {
         format!(
-            "{}; held invalidates complete through the trigger's busy bit (trigger read busy {} time(s), {} waited past {} ms), by scope: {} of one root, {} ALL_PDB holding {} untrapped root(s) in total; {}; {}",
+            "{}; {}, by scope: {} of one root, {} ALL_PDB holding {} root(s) in total; {}; {}",
             self.hold.summary(),
-            self.inv_gate.busy_reads,
-            self.inv_gate.fallbacks,
-            crate::invgate::FALLBACK.as_millis(),
+            self.worker.progress.held_line(),
             self.held_scope.0,
             self.held_scope.1,
             self.held_scope.2,
@@ -3292,7 +3554,7 @@ impl Mirror {
         match self.inv_gate.read(&self.worker.progress) {
             crate::invgate::Trigger::Busy => true,
             crate::invgate::Trigger::Done(Some(d)) => {
-                self.hold.note_held(d);
+                self.worker.progress.note_held(d);
                 crate::profile::record(
                     crate::profile::Key::Window("held invalidate: armed to TRIGGER read done"),
                     d,
@@ -3306,21 +3568,20 @@ impl Mirror {
         }
     }
 
-    /// Whether plans are pending: deferred by lazy mode, or submitted and not yet applied.
+    /// Whether plans are pending: submitted and not yet applied.
     pub fn plans_pending(&self) -> bool {
-        self.lazy.is_pending() || self.worker.pending()
+        self.worker.pending()
     }
 
-    /// The trapped GPPut store's barrier (boot.rs `gp_put_barrier`): plan what lazy mode
-    /// deferred and wait until the worker applied every plan of shadow root `root` (`None`:
-    /// every plan; a channel without a shadow root, or a store that hits several roots).
-    pub fn plans_barrier(&mut self, reg: &Registry, gm: &mut GpuMem, root: Option<u64>) -> Vec<String> {
-        let notes = self.flush_lazy(reg, gm);
+    /// The trapped GPPut store's barrier (boot.rs `gp_put_barrier`): wait until the worker
+    /// applied every plan of shadow root `root` (`None`: every plan; a channel without a
+    /// shadow root, or a store that hits several roots).
+    pub fn plans_barrier(&mut self, root: Option<u64>) {
+        self.gp_put_held += 1;
         match root {
             Some(r) => self.worker.wait_root(r),
             None => self.worker.wait_all(),
         }
-        notes
     }
 
     /// The one shadow root of the mirrored channels whose USERD GPPut a guest store of
@@ -3341,17 +3602,25 @@ impl Mirror {
     /// (untrapped.rs): a USERD page that lives in the BAR1 pool (the guest CPU reaches it
     /// through the pool area), or a USERD in guest RAM.
     pub fn untrapped_roots(&self, reg: &Registry, fb: &FakeFb) -> std::collections::BTreeSet<u64> {
-        self.channels
-            .iter()
-            .filter_map(|(chid, c)| {
-                let r = c.shadow_root?;
-                match reg.channel(*chid).and_then(|ch| ch.userd)? {
-                    Target::Fb(u) if fb.remap(u) != u => Some(r),
-                    Target::Sys(_) => Some(r),
-                    _ => None,
-                }
-            })
-            .collect()
+        crate::untrapped::roots_to_hold(false, self.channel_roots(reg, fb))
+    }
+
+    /// The shadow roots whose invalidate the guest waits for (untrapped.rs `roots_to_hold`).
+    fn roots_to_hold(&self, reg: &Registry, fb: &FakeFb) -> std::collections::BTreeSet<u64> {
+        crate::untrapped::roots_to_hold(self.own_tables, self.channel_roots(reg, fb))
+    }
+
+    /// Per host channel on a shadow: its root, and whether the guest writes its GPPut without
+    /// a trap.
+    fn channel_roots<'a>(&'a self, reg: &'a Registry, fb: &'a FakeFb) -> impl Iterator<Item = (u64, bool)> + 'a {
+        self.channels.iter().filter_map(|(chid, c)| {
+            let untrapped = match reg.channel(*chid).and_then(|ch| ch.userd) {
+                Some(Target::Fb(u)) => fb.remap(u) != u,
+                Some(Target::Sys(_)) => true,
+                _ => false,
+            };
+            Some((c.shadow_root?, untrapped))
+        })
     }
 
     /// `(GPGet, GPPut, GPFIFO entries)` of guest channel `chid`, read from its USERD where
@@ -3391,7 +3660,7 @@ impl Mirror {
     fn note_ran_ahead(&mut self, reg: &Registry, gm: &GpuMem, chid: u32) -> Option<String> {
         let hc = self.channels.get(&chid)?;
         let (fwd, since) = (hc.fwd_put?, self.unwaited - hc.fwd_unwaited);
-        // Plans deferred now, being applied now, or submitted without a wait since the last
+        // Plans being applied now, or submitted without a wait since the last
         // forward: the entries the host channel fetched may have met an older mirror.
         let pending = self.plans_pending() || since > 0;
         // The lean evidence (launch.rs `evidence_needed`): no uncached read when nothing is
@@ -3403,25 +3672,28 @@ impl Mirror {
         if !crate::untrapped::ran_ahead(fwd, get, put, n) {
             return None;
         }
-        let (lazy, worker) = (self.lazy.is_pending(), self.worker.pending());
+        let worker = self.worker.pending();
         let root = self.channels.get(&chid).and_then(|c| c.shadow_root);
         // Plans of the channel's own root: the only ones its entries translate through
         // (a channel of root r uses r's shadow VAS only).
-        let (own_lazy, own_worker) = root.map_or((lazy, worker), |r| {
-            (self.lazy.is_pending_for(r), self.worker.pending_root(r))
-        });
-        let own = own_lazy || own_worker;
+        let own = root.map_or(worker, |r| self.worker.pending_root(r));
         let untrapped = root.is_some_and(|r| self.untrapped_roots(reg, gm.fb).contains(&r));
         let line = self.hold.note_ahead(pending, own, || {
             format!(
-                "untrapped GPPut: at {} chid {chid}'s host channel ran ahead of its doorbell (GPGet {get}, forwarded up to {fwd}, GPPut {put}) with plans pending (lazy {lazy}, worker {worker}, {since} unwaited invalidate plan(s) since the forward; of its own root {:#x}: lazy {own_lazy}, worker {own_worker}); USERD untrapped {untrapped}",
+                "untrapped GPPut: at {} chid {chid}'s host channel ran ahead of its doorbell (GPGet {get}, forwarded up to {fwd}, GPPut {put}) with plans pending (worker {worker}, {since} unwaited invalidate plan(s) since the forward; of its own root {:#x}: worker {own}); USERD untrapped {untrapped}",
                 crate::untrapped::wall(),
                 root.unwrap_or(0)
             )
         })?;
         eprintln!(
             "vfio-user-nvgpu: {} {line}",
-            if own { "ERROR" } else { "WARN (other roots' plans only)" }
+            // Without a plan nobody waits for, the pending ones belong to an invalidate the
+            // guest still waits for: work it submitted before cannot depend on it.
+            match own {
+                true if since > 0 => "ERROR",
+                true => "WARN (the guest still waits for these plans)",
+                false => "WARN (other roots' plans only)",
+            }
         );
         Some(line)
     }
@@ -3522,6 +3794,7 @@ impl Mirror {
     /// whose scheduling is off, for the guest or by a limit, or that waits for its context, is
     /// left out: it does not run, and the barrier's end must not start it. `Err`: a channel
     /// there is still being built and starts by itself, or only its teardown is left.
+    #[allow(clippy::type_complexity)]
     pub fn stoppable(&self, roots: &BTreeSet<u64>) -> Result<Vec<(u64, Vec<(u32, u32)>)>, String> {
         if let Some((chid, _)) = self.builds.iter().find(|(_, b)| roots.contains(&b.root)) {
             return Err(format!("chid {chid} is being built"));
@@ -3553,20 +3826,28 @@ impl Mirror {
     ) -> ((u64, u64), Arc<Mutex<Option<u32>>>) {
         let slot = Arc::new(Mutex::new(None));
         let out = slot.clone();
-        let hosts: Vec<(u32, u32)> = hosts
+        let hosts: Vec<(u32, u32, Arc<std::sync::atomic::AtomicBool>)> = hosts
             .iter()
-            .filter(|(chid, handle)| {
-                self.channels.get(chid).is_some_and(|hc| {
-                    hc.handle == *handle && !hc.sched_off.load(std::sync::atomic::Ordering::Relaxed)
-                })
+            .filter_map(|(chid, handle)| {
+                let hc = self.channels.get(chid).filter(|hc| hc.handle == *handle)?;
+                Some((*chid, *handle, hc.sched_off.clone()))
             })
-            .copied()
+            .filter(|(_, _, off)| !off.load(std::sync::atomic::Ordering::Relaxed))
             .collect();
         let call: HostCall = Box::new(move |hm: &Mutex<HostMemory>| {
-            let (mut st, mut note) = Self::switch_scheduling(hm, &hosts, disable, true);
+            // Under the host connection's lock: `schedule_hosts` sets the mark before it takes
+            // that lock to switch a channel off, so either the mark is seen here or its call
+            // comes after this one.
+            let h = hm.lock().unwrap();
+            let hosts: Vec<(u32, u32)> = hosts
+                .iter()
+                .filter(|(_, _, off)| disable || !off.load(std::sync::atomic::Ordering::Relaxed))
+                .map(|(chid, handle, _)| (*chid, *handle))
+                .collect();
+            let (mut st, mut note) = Self::switch_scheduling(&h, &hosts, disable, true);
             if st != sys::NV_OK && !disable {
-                for h in &hosts {
-                    let (one, line) = Self::switch_scheduling(hm, std::slice::from_ref(h), false, true);
+                for one in &hosts {
+                    let (one, line) = Self::switch_scheduling(&h, std::slice::from_ref(one), false, true);
                     if one == sys::NV_OK {
                         continue;
                     }
@@ -3580,6 +3861,51 @@ impl Mirror {
         });
         self.submit_call(root, call, None);
         ((root, self.worker.seqs.last_of(root)), slot)
+    }
+
+    /// Start the host channels of `chids` the guest switched off and on again (rc.rs
+    /// `switch_group`), in order with their roots' plans: what the guest changed in its page
+    /// tables while they were off is planned first. Returns those channels; the caller rings
+    /// them (a channel stopped with work left does not look at its ring by itself).
+    pub fn start_again(
+        &mut self,
+        reg: &Registry,
+        gm: &mut GpuMem,
+        chids: &BTreeSet<u32>,
+    ) -> (Vec<u32>, Vec<String>) {
+        let mut by_root: BTreeMap<Option<u64>, Vec<(u32, u32)>> = BTreeMap::new();
+        for chid in chids {
+            if let Some(hc) = self.channels.get(chid).filter(|hc| {
+                hc.sched_off.load(std::sync::atomic::Ordering::Relaxed)
+                    && !hc.cleanup_quarantined
+                    && !self.gfxp_quarantined(hc.tsg)
+            }) {
+                by_root.entry(hc.shadow_root).or_default().push((*chid, hc.handle));
+            }
+        }
+        let mut notes = Vec::new();
+        if by_root.is_empty() {
+            return (Vec::new(), notes);
+        }
+        let mut started = Vec::new();
+        for (root, hosts) in by_root {
+            started.extend(hosts.iter().map(|(chid, _)| *chid));
+            let Some(root) = root else {
+                notes.push(self.schedule_hosts(&hosts, false, false).1);
+                continue;
+            };
+            notes.extend(self.shadow_resync(reg, gm, Some(root)));
+            for hc in hosts.iter().filter_map(|(chid, _)| self.channels.get(chid)) {
+                hc.sched_off.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.submit_scheduling(root, &hosts, false);
+            notes.push(format!(
+                "shadow: {} host channel(s) of root {root:#x} start again after its jobs: chids {:?} [host]",
+                hosts.len(),
+                hosts.iter().map(|(chid, _)| chid).collect::<Vec<_>>()
+            ));
+        }
+        (started, notes)
     }
 
     /// Ring host channels `hosts` once `root`'s jobs submitted so far are applied and no hold
@@ -3646,7 +3972,7 @@ impl Mirror {
         self.worker.wait_all();
     }
 
-    /// The BAR1 pool's question without a wait (docs/caraxes/bar1-pool.md §14): the newest
+    /// The BAR1 pool's question without a wait (llm/design/vfio/bar1-pool.md §14): the newest
     /// shadow job not yet applied that may still map a page of `pages` on the host beyond
     /// what the cached walks show (a leaf its plan took out of the walk, a teardown).
     /// `None`: the cached walks show every host mapping of these pages.
@@ -3675,7 +4001,7 @@ impl Mirror {
     /// The FB addresses of every mirrored channel's USERD. The host channel reads its
     /// GPPut there (the restore in `gr_shadow_doorbell`), so a guest GPPut store there must
     /// wait for the worker as the doorbell does: a loaded host channel can fetch the new
-    /// GPPut without a doorbell (docs/caraxes/display-e.md §9, the Xid 31 of f2 and B1).
+    /// GPPut without a doorbell (llm/design/vfio/display-e.md §9, the Xid 31 of f2 and B1).
     pub fn mirrored_userds(&self, reg: &Registry) -> Vec<u64> {
         self.channels
             .keys()
@@ -3695,6 +4021,8 @@ impl Mirror {
             .map(|(r, _)| *r)
             .collect();
         for r in empty {
+            self.unnamed.forget(r);
+            self.uvm_roots.remove(&r);
             if let Some(sp) = self.shadows.remove(&r) {
                 // Freed by the worker in bounded batches, after everything queued before.
                 // Until then the host maps every leaf of the root (bar1-pool.md §14).
@@ -3747,36 +4075,25 @@ impl Mirror {
         chid: u32,
         submit: bool,
     ) -> Vec<String> {
-        if self.capture_deferred && reg.channel(chid).is_some_and(|ch| {
-            ch.engine_objects.iter().any(|(class, _)| *class == 0x5080)
-        }) {
-            return vec![format!("deferred API capture: chid {chid} held before host submission (0x5080 object present)")];
-        }
-        let mut replacement_notes = Vec::new();
+        let mut notes = Vec::new();
         if self.channels.get(&chid).is_some_and(|hc| {
             reg.channel(chid).is_none_or(|ch| ch.generation != hc.generation)
                 || reg.channel(chid).and_then(|ch| reg.vas_key_of(ch))
                 .and_then(|k| reg.vas_root(k)) != hc.shadow_root.map(Target::Fb)
-        }) && !self.free_channel(chid, &mut replacement_notes)
+        }) && !self.free_channel(chid, &mut notes)
         {
-            return replacement_notes;
+            return notes;
         }
         if self.channels.get(&chid).is_some_and(|hc| !hc.context_ready) && submit {
+            found(Late::Held, 1);
             return vec![format!("shadow: chid {chid} held until deferred context promotion")];
         }
-        use crate::launch::{mark, Step};
-        mark(Step::Dispatch);
         // Evidence (untrapped.rs): did the host channel fetch entries this doorbell has not
         // forwarded yet, and were plans pending then?
         let ahead_line = self.note_ran_ahead(reg, gm, chid);
-        mark(Step::RanAhead);
-        // CARAXES_ALLOC_LAZY: the invalidates deferred since the last doorbell are planned
-        // here, before the barrier below or the creation's own wait.
-        let mut lazy_notes = replacement_notes;
-        lazy_notes.extend(self.flush_lazy(reg, gm));
         // Its mirror build in flight (execution.md §9.2): the doorbell joins the held ring.
         if self.builds.contains_key(&chid) {
-            let mut notes = lazy_notes;
+            found(Late::Build, 1);
             notes.extend(ahead_line);
             notes.extend(self.build_doorbell(reg, gm, chid));
             return notes;
@@ -3785,18 +4102,11 @@ impl Mirror {
         // more set-A between doorbells), then flush and ring.
         if self.channels.contains_key(&chid) {
             let root = self.channels.get(&chid).and_then(|c| c.shadow_root);
-            let mut notes = lazy_notes;
             notes.extend(ahead_line);
             // `shadow_resync` recomputes the set-B ranges of the root's live channels once:
             // a context promoted since the build leaves set A, and one whose channel the
             // guest freed comes back to it.
-            {
-                let _plan = Span::new_with_ids(Stage::ShadowPlan, Source::Mirror, || Ids {
-                    chid: Some(chid), generation: self.channels.get(&chid).map(|hc| hc.generation),
-                });
-                notes.extend(self.shadow_resync(reg, gm, root));
-            }
-            mark(Step::Plan);
+            notes.extend(self.resync_at_doorbell(reg, gm, chid, root));
             if !submit {
                 match root {
                     Some(r) => self.worker.wait_root(r),
@@ -3806,6 +4116,8 @@ impl Mirror {
                 notes.push(format!("shadow: chid {chid} context already prepared; no submission"));
                 return notes;
             }
+            // Copied by `ring_now`, here or once the ring is no longer held.
+            found(Late::Userd, u64::from(self.channels.get(&chid).is_some_and(|hc| hc.userd.is_some())));
             // Ordering: the doorbell is forwarded only after the worker applied every plan
             // submitted so far for this root (the mirror is consistent for it; a held
             // invalidate of this root still in flight is among them, invgate.rs) and no hold
@@ -3821,6 +4133,14 @@ impl Mirror {
                 doorbells: 1,
             };
             if !crate::ringgate::ready(&ring, &self.worker.progress, &self.ring_gate) {
+                // Its plans, or something else: a page move that holds the root, another job.
+                let plans = root.map_or_else(
+                    || ring.target.clone(),
+                    |r| crate::invgate::Target::Roots(vec![(r, self.worker.seqs.last_plan_of(r))]),
+                );
+                let planned = self.worker.progress.is_done(&plans);
+                found(Late::Unapplied, u64::from(!planned));
+                found(Late::Held, u64::from(planned || root.is_some_and(|r| self.ring_gate.held(r))));
                 self.ring_stats.held += 1;
                 match self.held_rings.get_mut(&chid) {
                     Some(h) => {
@@ -3841,7 +4161,7 @@ impl Mirror {
             }
             if let Some(h) = self.held_rings.remove(&chid) {
                 // A ring held before is covered by this one (its jobs are older).
-                self.note_ring_completed(chid, &h);
+                self.note_ring_completed(&h);
                 self.update_waiting();
             } else {
                 self.ring_stats.direct += 1;
@@ -3853,13 +4173,61 @@ impl Mirror {
             return vec![format!("shadow: chid {chid} not recorded")];
         };
         drop(ahead_line);
-        self.shadow_build(reg, gm, chid, ch, submit, lazy_notes)
+        found(Late::Build, 1);
+        self.shadow_build(reg, gm, chid, ch, submit, notes)
+    }
+
+    /// The look at the tables before a ring of the built channel `chid`: what it finds, no
+    /// invalidate had named (latework.rs).
+    fn resync_at_doorbell(&mut self, reg: &Registry, gm: &mut GpuMem, chid: u32, root: Option<u64>) -> Vec<String> {
+        if let Some(r) = root {
+            self.unnamed.rung(r, Instant::now());
+        }
+        let r = self.resync(reg, gm, root);
+        found(Late::SetB, r.set_b);
+        let mut notes = r.notes;
+        notes.extend(self.note_unnamed(chid, root, r.plans));
+        notes
+    }
+
+    /// `chid`'s doorbell planned `plans` changes of its root's tables that no invalidate named.
+    fn note_unnamed(&mut self, chid: u32, root: Option<u64>, plans: u64) -> Option<String> {
+        const LOG_FIRST: u64 = 8;
+        if plans == 0 {
+            return None;
+        }
+        found(Late::Unnamed, plans);
+        if let Some(root) = root {
+            self.unnamed.found(root, Instant::now());
+        }
+        self.unnamed_logged += 1;
+        (self.unnamed_logged <= LOG_FIRST).then(|| {
+            let line = format!(
+                "late work: at {} chid {chid}'s doorbell found page-table changes of root {:#x} that no invalidate had named",
+                crate::untrapped::wall(),
+                root.unwrap_or(0)
+            );
+            eprintln!("vfio-user-nvgpu: {line}");
+            line
+        })
+    }
+
+    /// Whether a doorbell of `chid` waits here already, for its build or its root's jobs.
+    pub fn ring_waits(&self, chid: u32) -> bool {
+        self.held_rings.contains_key(&chid) || self.builds.contains_key(&chid)
+    }
+
+    /// The parts of the "late work" line that are counted here.
+    pub fn late_work(&self) -> crate::latework::Beside<'_> {
+        crate::latework::Beside {
+            early: self.stats.early_doorbells,
+            gp_put_held: self.gp_put_held,
+            unnamed: &self.unnamed,
+        }
     }
 
     /// A held ring left the gate (`complete_held_rings`, or a later doorbell covered it).
-    fn note_ring_completed(&mut self, chid: u32, h: &crate::ringgate::HeldRing) {
-        crate::profile::submission_timeline::record(Stage::HeldRingWait, Source::Mirror,
-            Ids { chid: Some(chid), generation: None }, h.since);
+    fn note_ring_completed(&mut self, h: &crate::ringgate::HeldRing) {
         let ns = h.since.elapsed().as_nanos() as u64;
         self.ring_stats.completed += 1;
         self.ring_stats.held_ns += ns;
@@ -3883,7 +4251,7 @@ impl Mirror {
                 self.ring_stats.dropped += 1;
                 continue;
             }
-            self.note_ring_completed(chid, &h);
+            self.note_ring_completed(&h);
             notes.push(format!(
                 "shadow: chid {chid} held ring forwarded after {} us ({} doorbell(s)) [host]",
                 h.since.elapsed().as_micros(),
@@ -3900,7 +4268,7 @@ impl Mirror {
         self.ring_gate.clone()
     }
 
-    /// Hold the rings of `roots` until [`Self::release_rings`] or a [`Job::Call`] releases the
+    /// Hold the rings of `roots` until [`Self::release_rings`] or a `Job::Call` releases the
     /// token (the BAR1 pool, ringgate.rs).
     pub fn hold_rings(&self, roots: Vec<u64>) -> u64 {
         self.ring_gate.hold(roots)
@@ -3920,171 +4288,29 @@ impl Mirror {
         self.ring_stats.line(self.held_rings.len())
     }
 
-    /// Exact live C597/MME state retained by the opt-in graphics capture.
-    pub fn gr_capture_notes(&self, gm: &GpuMem, chid: u32) -> Vec<String> {
-        let Some(channel) = self.channels.get(&chid) else { return Vec::new() };
-        let ring = channel.with_userd(|userd| {
-            (
-                userd.storage.read_u32(USERD_GP_GET),
-                userd.published_put.unwrap_or_else(|| userd.storage.read_u32(USERD_GP_PUT)),
-                userd.entries,
-                userd.next.is_some(),
-            )
-        });
-        let Some(capture) = channel.gr_capture.as_ref() else { return Vec::new() };
-        let mut notes = capture.notes(chid);
-        let mut cutoff = u64::MAX;
-        if let Some(reason) = channel.gr_capture_incomplete.as_ref() {
-            notes.push(format!("gr live capture: chid {chid}: incomplete: {reason}; no exact consumed cutoff"));
-        } else if ring.is_none() {
-            notes.push(format!("gr live capture: chid {chid}: shared guest USERD can publish before capture; no exact consumed cutoff"));
-        } else if ring.is_some_and(|(_, _, _, migrating)| migrating) {
-            notes.push(format!("gr live capture: chid {chid}: ring migration is unsettled; both rings captured before publication, no exact consumed cutoff"));
-        } else if let Some((get, put, entries, _)) = ring.filter(|(get, put, entries, _)| {
-            *get < *entries && *put < *entries && *entries != 0
-        }) {
-            let gp = (get + entries - 1) % entries;
-            let pending = (put + entries - get) % entries;
-            cutoff = capture.entries().saturating_sub(pending as u64);
-            let calls = capture.call_notes_at(chid, gp, cutoff);
-            notes.push(format!(
-                "gr live capture: chid {chid}: host USERD GPGet {get} GPPut {put}/{entries}; capture cutoff {cutoff}, retained {} macro call(s) at fault-bound gp {gp}",
-                calls.len()
-            ));
-            notes.extend(calls);
-            let consumed = capture.consumed_call_notes(chid, cutoff);
-            notes.push(format!(
-                "gr live capture: chid {chid}: retained {} recent consumed macro call(s) at or before capture cutoff {cutoff}",
-                consumed.len()
-            ));
-            notes.extend(consumed);
-        }
-        let Some(root) = channel.shadow_root else { return notes };
-        notes.extend(capture.initialization_notes(chid, cutoff));
-        for va in capture.recent_page_aligned_params() {
-            let mut data = [0u8; 256];
-            if let Err(error) = gm.read_va(Target::Fb(root), va, &mut data) {
-                notes.push(format!(
-                    "gr live capture: chid {chid}: recent aligned macro parameter {va:#x}: guest VA snapshot unreadable: {error}"
-                ));
-                continue;
-            }
-            for (line, bytes) in data.chunks(16).enumerate() {
-                notes.push(format!(
-                    "gr live capture: chid {chid}: guest VA {va:#x}+{:#x}: {}",
-                    line * 16,
-                    bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
-                ));
-            }
-        }
-        let dmem_sources = capture.constant_buffer_dmem_sources(cutoff);
-        if dmem_sources.is_empty() {
-            notes.push(format!(
-                "gr live capture: chid {chid}: no direct MME DMA source for constant-buffer dmem 0x56/0x57 at or before capture cutoff {cutoff}"
-            ));
-        }
-        for (index, gp, va) in dmem_sources {
-            let mut data = [0u8; 16];
-            if let Err(error) = gm.read_va(Target::Fb(root), va, &mut data) {
-                notes.push(format!(
-                    "gr live capture: chid {chid}: MME dmem {index:#x} source from gp {gp} guest VA {va:#x} unreadable: {error}"
-                ));
-                continue;
-            }
-            notes.push(format!(
-                "gr live capture: chid {chid}: MME dmem {index:#x} source from gp {gp} guest VA {va:#x}: {}",
-                data.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
-            ));
-        }
-        notes
-    }
-
     /// Forward the doorbell of built channel `chid` now: flush the FB store, publish a
     /// shadowed USERD, record the forwarded GPPut, ring the host doorbell, harvest.
     fn ring_now(&mut self, reg: &Registry, gm: &mut GpuMem, chid: u32) -> Vec<String> {
-        let _handler = Span::new_with_ids(Stage::RingHandler, Source::Mirror, || Ids {
-            chid: Some(chid), generation: self.channels.get(&chid).map(|hc| hc.generation),
-        });
         if self.channels.get(&chid).is_some_and(|hc| hc.cleanup_quarantined || self.gfxp_quarantined(hc.tsg)) {
+            found(Late::Held, 1);
             return vec![format!("shadow: chid {chid} held: owned GFXP cleanup is quarantined")];
         }
-        use crate::launch::{mark, Step};
         let mut notes = Vec::new();
+        gm.fb.flush();
         {
-            let _flush = Span::new(Stage::FbFlush, Source::Mirror, _handler.ids());
-            gm.fb.flush();
-        }
-        mark(Step::Flush);
-        {
-            let publish = Span::new(Stage::UserdPublish, Source::Mirror, _handler.ids());
-            let enabled = self.channels.get(&chid).is_some_and(|hc| hc.gr_capture.is_some());
-            let put = if enabled {
-                let ch = reg.channel(chid);
-                let root = ch.and_then(|ch| reg.vas_key_of(ch)).and_then(|key| reg.vas_root(key));
-                let hc = self.channels.get_mut(&chid).unwrap();
-                let slot = hc.userd.clone();
-                let mut incomplete = None;
-                if root.is_none() || ch.is_none() {
-                    incomplete = Some("guest ring or VAS unavailable during capture".to_string());
+            let scope = gm.fb.ring_scope_of(chid);
+            let published = self.channels.get(&chid).and_then(|hc| hc.with_userd(|u| u.publish(gm, scope)));
+            let put = match published {
+                Some(Err(e)) => {
+                    notes.push(format!("shadow USERD chid {chid}: {e}; submission refused"));
+                    return notes;
                 }
-                let sampled = slot.as_ref().and_then(|slot| slot.with(|u| {
-                    u.publish_after_capture(gm, ch.map_or(0, |ch| ch.gpfifo_va), |gm, va, entries, start, put| {
-                        if let Some(root) = root {
-                            if let Some(note) = hc.gr_capture.as_mut().unwrap().ring(gm, root, va, entries, start, put) {
-                                incomplete = Some(note.clone());
-                                notes.push(format!("chid {chid}: {note}"));
-                            }
-                        }
-                    })
-                }));
-                let put = match sampled {
-                    Some(Ok((put, missing_old))) => {
-                        if missing_old {
-                            incomplete = Some("old guest USERD unreadable during ring migration".into());
-                        }
-                        Some(put)
-                    }
-                    Some(Err(e)) => {
-                        notes.push(format!("shadow USERD chid {chid}: {e}; submission refused"));
-                        return notes;
-                    }
-                    None => {
-                        incomplete = Some("shared guest USERD can publish before capture".into());
-                        // Retain useful best-effort evidence, with the missing publication
-                        // fence stated explicitly in both this trace and the fault report.
-                        let ring = Self::userd_ring(reg, gm, chid);
-                        if let (Some((_, put, entries)), Some(ch), Some(root)) = (ring, ch, root) {
-                            if let Some(note) = hc.gr_capture.as_mut().unwrap().ring(
-                                gm, root, ch.gpfifo_va, entries, hc.fwd_put.unwrap_or(0), put,
-                            ) {
-                                notes.push(format!("chid {chid}: {note}"));
-                            }
-                        }
-                        ring.map(|(_, put, _)| put)
-                    }
-                };
-                if let Some(reason) = incomplete {
-                    notes.push(format!("gr live capture: chid {chid}: incomplete: {reason}"));
-                    hc.gr_capture_incomplete.get_or_insert(reason);
-                }
-                put
-            } else {
-                // Preserve the production submission path when capture is disabled.
-                let published = self.channels.get(&chid).and_then(|hc| hc.with_userd(|u| u.publish(gm)));
-                match published {
-                    Some(Err(e)) => {
-                        notes.push(format!("shadow USERD chid {chid}: {e}; submission refused"));
-                        return notes;
-                    }
-                    // The guest may have advanced again during the memfd scan. Keep
-                    // the actual publication cutoff, not a later USERD re-read.
-                    Some(Ok(put)) if gm.fb.bar2_area().is_some() => Some(put),
-                    _ if crate::launch::fast() => Self::userd_put(reg, gm, chid),
-                    _ => Self::userd_ring(reg, gm, chid).map(|(_, put, _)| put),
-                }
+                // The guest may have advanced again during the memfd scan. Keep
+                // the actual publication cutoff, not a later USERD re-read.
+                Some(Ok(put)) if gm.fb.bar2_area().is_some() => Some(put),
+                _ if crate::launch::fast() => Self::userd_put(reg, gm, chid),
+                _ => Self::userd_ring(reg, gm, chid).map(|(_, put, _)| put),
             };
-            drop(publish);
-            mark(Step::Userd);
             let unwaited = self.unwaited;
             if let Some(hc) = self.channels.get_mut(&chid) {
                 hc.fwd_put = put;
@@ -4097,8 +4323,7 @@ impl Mirror {
             // The GPU-owned words back to the guest's USERD after the ring, off the
             // submission path (uncached reads of the host USERD; P37: 9.6 us before it).
             if let Some(hc) = self.channels.get(&chid) {
-                let _harvest = Span::new(Stage::UserdHarvest, Source::Mirror, _handler.ids());
-                hc.with_userd(|u| u.harvest(gm));
+                hc.with_userd(|u| u.harvest_after_ring(gm.sys));
             }
             // A ring migration the host completed in its stream (a channel of it only).
             if self.channels.get(&chid).is_some_and(|hc| hc.with_userd(|u| u.next.is_some()) == Some(true)) {
@@ -4125,7 +4350,7 @@ impl Mirror {
         chid: u32,
         ch: crate::channel::Channel,
         submit: bool,
-        lazy_notes: Vec<String>,
+        mut notes: Vec<String>,
     ) -> Vec<String> {
         let since = Instant::now();
         let Some(vas_key) = reg.vas_key_of(&ch) else {
@@ -4147,7 +4372,7 @@ impl Mirror {
         // context-buffer size for the same silicon (display-e.md: the guest's attribute CB at
         // 0x120400000 was mirrored as set A and the host's own collided with it, Xid 31
         // PRIV_VIOLATION).
-        // The snapshot's phases, for the long-hold tag (dlock.rs).
+        // The snapshot's phases, for the flight recorder (dlock.rs).
         let mut phases: Vec<(&str, u128)> = Vec::new();
         let mut phase_t = Instant::now();
         let mut phase = |name: &'static str, phases: &mut Vec<(&str, u128)>| {
@@ -4179,7 +4404,6 @@ impl Mirror {
         });
         self.ensure_events(&mut Vec::new());
         phase("host events", &mut phases);
-        let mut notes = lazy_notes;
         notes.push(format!(
             "shadow: GR chid {chid} on the host-managed shadow VAS of guest root {root:#x}"
         ));
@@ -4188,24 +4412,55 @@ impl Mirror {
         // The shadow VAS of this guest root, built once per root.
         // A root first built for a video channel gets the video layout (shadow.rs `Layout`):
         // a host-only area below the guest's RM base, where the host RM's own context lands.
-        // GR and CE roots keep the default layout, as before.
-        let layout = if video_bind(self.chip, &ch).is_some() {
+        // GR and CE roots fence the guest RM's kernel range, and set B moves above it.
+        if self.own_tables {
+            if let Err(e) = h.enable_own_tables(crate::board::host_class_of(self.chip.channel.gpfifo)) {
+                self.own_tables = false;
+                let line = format!("ERROR own page tables: {e}; the host RM's are used [{}]", crate::owntables::ENV);
+                crate::guest_log!("{line}");
+                notes.push(line);
+            }
+        }
+        let faults = self.uvm_wanted(reg, vas_key);
+        let layout = if faults && self.own_tables {
+            crate::shadow::Layout::uvm()
+        } else if self.own_tables {
+            crate::shadow::Layout::own_tables()
+        } else if video_bind(self.chip, &ch).is_some() {
             crate::shadow::Layout::video()
-        } else if self.shadow_fence {
-            crate::shadow::Layout::fenced()
         } else {
-            crate::shadow::Layout::default()
+            crate::shadow::Layout::fenced()
         }
         // The owned-GFXP slot VA window is never mirrored (gfxpslot.rs).
         .with_slot_window(self.slots.as_ref().map(|s| s.va_window()));
+        let mirrored = self.shadows.contains_key(&root);
         if let std::collections::btree_map::Entry::Vacant(slot) = self.shadows.entry(root) {
             let t0 = Instant::now();
             match crate::shadow::ShadowVas::new(&mut h, self.map_budget.clone(), &layout) {
                 Ok(mut sv) => {
+                    if layout.faults {
+                        let session = self.uvm.as_ref().ok_or_else(|| "no fault module".to_string());
+                        match session.and_then(|m| m.attach(&h, sv.vas)) {
+                            Ok(s) => {
+                                sv.attach_uvm(s.clone());
+                                self.uvm_roots.insert(root, faults::Root::new(s));
+                            }
+                            Err(e) => {
+                                let line = format!("ERROR uvm: guest root {root:#x}: {e}; its channels are refused [host]");
+                                crate::guest_log!("{line}");
+                                notes.push(line);
+                                self.exhausted.insert(chid);
+                                self.worker.submit(Job::Create(root, Box::new(sv)));
+                                self.worker.submit(Job::Free(root));
+                                return notes;
+                            }
+                        }
+                    }
                     sv.comp = self.comp.clone();
                     sv.zcull = crate::zcull::Leases::new(self.zcull_stats.clone());
                     notes.push(format!(
-                        "shadow: host-managed VAS {:#x} for guest root {root:#x}, VAS start {:#x}{}{}{} in {} us [host]",
+                        "shadow: {} VAS {:#x} for guest root {root:#x}, VAS start {:#x}{}{}{} in {} us [host]",
+                        if layout.faults { "fault-capable" } else { "host-managed" },
                         sv.vas,
                         sv.va_start,
                         if layout.va_base == 0 && sv.va_start != 0 {
@@ -4250,6 +4505,10 @@ impl Mirror {
         phase("VAS", &mut phases);
         let leaf_end = self.leaf_end();
         let sp = self.shadows.get_mut(&root).expect("built");
+        // A root another channel built already: what this ring finds changed is late work, as
+        // at a built channel's.
+        let set_b = mirrored && sp.exclude != new_b;
+        found(Late::SetB, u64::from(set_b));
         sp.exclude = new_b;
         sp.exclude_gen = crate::ptcache::fresh_generation();
         sp.set_b_stamp = None;
@@ -4274,33 +4533,13 @@ impl Mirror {
         );
         let vas_handle = sp.vas;
         drop(h);
-        let planned = t_plan.elapsed();
-        crate::dlock::work("mirror", "build walk (the root's set-A plan)".into(), planned);
-        if planned >= std::time::Duration::from_millis(1) {
-            crate::dlock::tag(|| format!("build chid {chid} walk {} ms", planned.as_millis()));
-        }
+        crate::dlock::work("mirror", "build walk (the root's set-A plan)".into(), t_plan.elapsed());
         if let Some(plan) = plan {
+            let unnamed = u64::from(mirrored && !set_b && plan.maps());
             self.worker.submit(Job::Apply(plan, Instant::now()));
+            notes.extend(self.note_unnamed(chid, Some(root), unnamed));
         }
-        // Diagnostics only (`CARAXES_SHADOW_CHANNEL_DIAG=1`): the coverage query waits for
-        // the worker.
-        let diag_gpfifo = (std::env::var("CARAXES_SHADOW_CHANNEL_DIAG").as_deref() == Ok("1")).then(|| {
-            let bytes = u64::from(ch.gpfifo_entries).saturating_mul(8);
-            let Some(end) = ch.gpfifo_va.checked_add(bytes) else {
-                return (bytes, None, "skipped: GPFIFO span overflows u64".into(),
-                    "skipped: GPFIFO span overflows u64".into(), Vec::new());
-            };
-            if bytes > 1 << 20 {
-                return (bytes, Some(end), format!("skipped: GPFIFO span {bytes:#x} exceeds 1 MiB"),
-                    format!("skipped: GPFIFO span {bytes:#x} exceeds 1 MiB"), Vec::new());
-            }
-            let guest = guest_span_coverage(gm.fb, root, ch.gpfifo_va, end);
-            let host = self.worker.coverage(root, ch.gpfifo_va, end);
-            let hits: Vec<_> = exclude.iter().copied()
-                .filter(|(lo, hi)| ch.gpfifo_va < *hi && end > *lo).collect();
-            (bytes, Some(end), guest, host, hits)
-        });
-        phase("walk and diagnostics", &mut phases);
+        phase("walk", &mut phases);
         if let Err(e) = self.check_tsg_reuse(reg, tsg_key, tsg_guest, &mut notes) {
             notes.push(format!("shadow: chid {chid}: {e}"));
             self.abandon_shadow_build(root, chid, tsg_key, &mut notes);
@@ -4402,30 +4641,26 @@ impl Mirror {
             gpfifo_entries: ch.gpfifo_entries,
             channel_engine: ch.engine_type,
             alloc_flags: ch.alloc_flags,
+            subctx: ch.subctx.filter(|_| graphics),
             objects,
             bind_engine,
             gpfifo_class: crate::board::host_class_of(self.chip.channel.gpfifo),
             gfxp_slot: gfxp_slot.clone(),
             reservation: self.reservation,
             base: self.base,
-            preempt: graphics.then_some(if crate::limits::gr_cilp() {
-                Some(COMPUTE_CILP)
-            } else {
-                preempt_request.and_then(|r| r.compute)
-            }),
+            preempt: graphics.then_some(preempt_request.and_then(|r| r.compute)),
             sw_classes: [self.chip.channel.uvm_sw, 0x5080],
-            diag: diag_gpfifo,
         };
         let slot2 = out.clone();
-        let job: HostCall = Box::new(move |hm| {
-            let o = build_on_host(input, hm);
+        let job: SpaceCall = Box::new(move |hm, sv| {
+            let o = build_on_host(input, hm, sv);
             *slot2.lock().unwrap_or_else(PoisonError::into_inner) = Some(o);
             Vec::new()
         });
         if self.worker.thread.is_some() {
-            self.worker.submit(Job::Call(root, job, None));
+            self.worker.submit(Job::Space(root, job));
         } else {
-            job(&self.hm);
+            job(&self.hm, None);
         }
         let seq = self.worker.seqs.last_of(root);
         self.next_build += 1;
@@ -4474,20 +4709,8 @@ impl Mirror {
             since.elapsed().as_micros()
         ));
         phase("inputs and hand-off", &mut phases);
-        crate::dlock::tag(|| {
-            format!(
-                "build chid {chid} snapshot {} us ({})",
-                since.elapsed().as_micros(),
-                phases
-                    .iter()
-                    .filter(|(_, us)| *us >= 100)
-                    .map(|(n, us)| format!("{n} {us} us"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
         for (n, us) in &phases {
-            crate::dlock::work("mirror build snapshot", n.to_string(), std::time::Duration::from_micros(*us as u64));
+            crate::dlock::work("mirror build snapshot", n.to_string().into(), std::time::Duration::from_micros(*us as u64));
         }
         crate::dlock::work("mirror", "build snapshot".into(), since.elapsed());
         notes
@@ -4508,9 +4731,8 @@ impl Mirror {
                 Ok(UserdPlan::Fb(self.reservation, pa - self.base))
             }
             // USERD in guest sysmem (the guest's RMInstLoc USERD=COH,
-            // docs/caraxes/mapping.md §6): the host memory object over the guest's own
-            // page, as for a CE channel.
-            Some(Target::Sys(iova)) if std::env::var("CARAXES_SHADOW_USERD").as_deref() == Ok("1") => {
+            // llm/design/vfio/mapping.md §6): a private host USERD, kept in step with it.
+            Some(Target::Sys(iova)) => {
                 let mut snapshot = [0; crate::userd::USERD_BYTES];
                 if iova % 512 != 0 || !gm.read(Target::Sys(iova), &mut snapshot) {
                     return Err("shadow USERD: guest extent is unaligned or unreadable".into());
@@ -4520,16 +4742,6 @@ impl Mirror {
                     entries: ch.gpfifo_entries,
                 })
             }
-            Some(Target::Sys(iova)) => gm
-                .sys
-                .translate(iova & !(PAGE - 1), PAGE)
-                .and_then(|gpa| gm.sys.host_ptr(gpa, PAGE))
-                .map(|ptr| UserdPlan::GuestPage {
-                    ptr: ptr as usize,
-                    offset: iova & (PAGE - 1),
-                    iova,
-                })
-                .ok_or_else(|| format!("shadow: chid {chid} USERD IOVA {iova:#x} not registered guest RAM")),
             other => Err(format!(
                 "shadow: chid {chid} USERD {other:?} not a vidmem reservation page"
             )),
@@ -4542,7 +4754,7 @@ impl Mirror {
         let committed = self
             .tsgs
             .get(&key)
-            .map(|t| crate::mbuild::TsgCell::committed(t.handle, t.preempt.checked));
+            .map(|t| crate::mbuild::TsgCell::committed(t.handle, t.preempt.checked, t.shares.clone()));
         self.tsg_cells
             .entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(committed.unwrap_or_default())))
@@ -4590,7 +4802,7 @@ impl Mirror {
         else {
             return Vec::new();
         };
-        let mut notes = self.shadow_resync(reg, gm, Some(root));
+        let mut notes = self.resync_at_doorbell(reg, gm, chid, Some(root));
         // A zero here is the host RM's clear, not a store: the guest cannot wrap its GPPut
         // back to 0 while nothing it submitted is fetched (GPGet stays 0).
         let put = put_at.and_then(|at| gm.read_u32(at)).filter(|p| *p != 0);
@@ -4697,9 +4909,6 @@ impl Mirror {
     /// and failed GFXP cleanup, so teardown still has the exact channel for idle/GET.
     fn retain_built_channel(&mut self, pb: &PendingBuild, chid: u32, built: HostBuilt) {
         let pages: Vec<u32> = built.owned.iter().copied().filter(|d| *d != built.channel).collect();
-        let gr_capture = (std::env::var(crate::grcapture::ENV).as_deref() == Ok("1")
-            && built.objects.iter().any(|(class, _)| *class == 0xC597))
-            .then(|| crate::grcapture::Capture::new(&built.objects));
         self.channels.insert(
             chid,
             HostChannel {
@@ -4719,9 +4928,10 @@ impl Mirror {
                 context_ready: false,
                 sched_off: Default::default(),
                 cleanup_quarantined: false,
+                uvm_stopped: false,
+                idle_at: None,
                 rc_page: built.rc_page,
-                gr_capture,
-                gr_capture_incomplete: None,
+                uvm: built.uvm,
             },
         );
         self.publish_userd_watch();
@@ -4765,6 +4975,7 @@ impl Mirror {
             return None;
         };
         self.build_stats.host(out.host);
+        self.build_stats.steps(pb.graphics, out.started.saturating_duration_since(pb.since), out.host);
         notes.extend(out.notes);
         if let Some((handle, made)) = out.tsg {
             let t = self.tsgs.entry(key).or_insert(HostTsg {
@@ -4774,9 +4985,10 @@ impl Mirror {
                 graphics: pb.graphics,
                 guest: pb.tsg_guest,
                 generation: pb.tsg_generation,
-                timeslice_applied: None,
+                timeslice_applied: None, three_d: false, own_slice: false,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
+                shares: out.shares,
                 zcull: None,
                 struck: false,
             });
@@ -4829,6 +5041,7 @@ impl Mirror {
                 Some(built)
             }
             Err((why, st)) => {
+                crate::guest_log!("WARN {why}");
                 notes.push(why);
                 self.build_stats.failed += 1;
                 if st.is_some_and(crate::hostfloor::is_exhaustion) {
@@ -4864,7 +5077,6 @@ impl Mirror {
         };
         let built = self.absorb_build(&pb, chid, &mut notes);
         let committed = self.schedule_build(reg, gm, &pb, chid, built, &mut notes);
-        crate::dlock::tag(|| format!("commit chid {chid} {} us", t0.elapsed().as_micros()));
         crate::dlock::work("mirror", "build commit".into(), t0.elapsed());
         self.update_waiting();
         self.build_stats.committed += 1;
@@ -4895,13 +5107,10 @@ impl Mirror {
         }
         // The ring: after the root's jobs up to its newest doorbell (plans submitted during
         // the build) and while no hold names the root, as for a built channel.
-        // With `CARAXES_ZCULL_BIND` also after the jobs this commit submitted for the root: a
-        // binding recorded before the build is on the host context before its first work
-        // (zcull.rs).
-        let ring_seq = match self.zcull_on {
-            true => pb.ring_seq.max(self.worker.seqs.last_of(pb.root)),
-            false => pb.ring_seq,
-        };
+        // Also after every job submitted for the root since that doorbell: another channel's
+        // plan, or what this commit submitted (a zcull binding recorded before the build is on
+        // the host context before its first work, zcull.rs).
+        let ring_seq = pb.ring_seq.max(self.worker.seqs.last_of(pb.root));
         let ring = crate::ringgate::HeldRing {
             root: Some(pb.root),
             target: crate::invgate::Target::Roots(vec![(pb.root, ring_seq)]),
@@ -4917,22 +5126,6 @@ impl Mirror {
             notes.push(format!(
                 "shadow: chid {chid} ring held until root {:#x}'s jobs are applied [host]",
                 pb.root
-            ));
-        }
-        // One-shot USERD read (no poll): GPGet advancing past GPPut's start means the GR
-        // PBDMA fetched the guest's first push; GPGet stuck at 0 means it never fetched
-        // (scheduling/token). Distinguishes a completion-delivery hang from a fetch hang.
-        // Diagnostic only (`CARAXES_MIRROR_DIAG=1`): its 5 ms sleep ran at every shadow
-        // channel's creation, about half a second per CUDA context (mapping.md §3).
-        if let Some((get_at, put_at, _, _)) = pb
-            .saved_userd
-            .filter(|_| std::env::var("CARAXES_MIRROR_DIAG").as_deref() == Ok("1"))
-        {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            notes.push(format!(
-                "shadow: chid {chid} USERD after doorbell: GPGet {:?} GPPut {:?} [host GPU]",
-                gm.read_u32(get_at),
-                gm.read_u32(put_at)
             ));
         }
         notes
@@ -4984,6 +5177,7 @@ impl Mirror {
             if t.guest != pb.tsg_guest || built.tsg != t.handle {
                 return Err("host TSG ownership changed during mirror build; not scheduling".into());
             }
+            t.three_d |= has_3d(&built.objects);
             first_schedule(t, pb.tsg_generation, reg.timeslice_desired(pb.tsg_guest),
                 built.channel, |handle, cmd, p| h.control(handle, cmd, p))?;
             let mut tok = [0u8; 4];
@@ -5019,6 +5213,12 @@ impl Mirror {
                     self.quarantine_gfxp_build(pb, chid, built);
                     return false;
                 }
+                if let Some(id) = built.uvm.take() {
+                    drop(h);
+                    self.uvm_end(pb.root, id, false);
+                    self.uvm_forget(pb.root, id);
+                    h = self.hm.lock().unwrap();
+                }
                 // Newest first: the channel (with its engine objects), then the guest pages.
                 let mut freed = true;
                 for d in built.owned.iter().rev() {
@@ -5037,9 +5237,6 @@ impl Mirror {
             }
         };
         let pages: Vec<u32> = built.owned.iter().copied().filter(|d| *d != built.channel).collect();
-        let gr_capture = (std::env::var(crate::grcapture::ENV).as_deref() == Ok("1")
-            && built.objects.iter().any(|(class, _)| *class == 0xC597))
-            .then(|| crate::grcapture::Capture::new(&built.objects));
         // The host wrote the token into the device's page: into the guest's, where it reads it.
         if let (Some(page), Some(Target::Sys(iova))) =
             (&built.rc_page, reg.channel(chid).and_then(|c| c.error_notifier))
@@ -5072,9 +5269,10 @@ impl Mirror {
                 context_ready: pb.submit,
                 sched_off: Default::default(),
                 cleanup_quarantined: false,
+                uvm_stopped: false,
+                idle_at: None,
                 rc_page: built.rc_page,
-                gr_capture,
-                gr_capture_incomplete: None,
+                uvm: built.uvm,
             },
         );
         self.publish_userd_watch();
@@ -5107,6 +5305,8 @@ impl Mirror {
         for (handle, class, params) in &pb.late_objects {
             notes.extend(self.add_engine_object(chid, *handle, *class, params));
         }
+        // Before the first ring: the work it starts may be what the guest wants to hear of.
+        self.attach_object_events(notes);
         // The GPPut the host RM's clear took (mbuild.rs `put_to_restore`).
         if let Some((get_at, put_at, Some(get), _)) = pb.saved_userd.filter(|_| !private_userd) {
             if let Some(put) = crate::mbuild::put_to_restore(pb.newest_put, gm.read_u32(put_at)) {
@@ -5159,7 +5359,7 @@ impl Mirror {
     /// a new private USERD for the new ring, and the guest's GPFIFO VA (the shadow VAS maps it
     /// as the guest does). The host RM moves the host channel in its stream at the software
     /// method; until the host has fetched on the new ring both rings are published
-    /// ([`ShadowUserd::publish`], [`Self::settle_migrations`]).
+    /// (`ShadowUserd::publish`, [`Self::settle_migrations`]).
     #[allow(clippy::too_many_arguments)]
     pub fn begin_migration(
         &mut self,
@@ -5188,7 +5388,7 @@ impl Mirror {
             .filter(|hc| reg.channel(chid).is_some_and(|c| c.generation == hc.generation))
             .ok_or("the channel has no host channel yet")?;
         let (host_channel, old_entries) = (hc.handle, hc.with_userd(|u| u.entries));
-        let old_entries = old_entries.ok_or("a ring migration needs a private USERD (CARAXES_SHADOW_USERD=1)")?;
+        let old_entries = old_entries.ok_or("a ring migration needs a private USERD")?;
         if hc.with_userd(|u| u.next.is_some()) == Some(true) {
             return Err("a ring migration of this channel is already in flight".into());
         }
@@ -5197,7 +5397,7 @@ impl Mirror {
         }
         let mut h = self.hm.lock().unwrap();
         let storage = h
-            .alloc_host_userd()
+            .alloc_host_userd(crate::board::host_class_of(self.chip.channel.gpfifo))
             .map_err(|st| format!("private USERD for the new ring: {}", status_name(st)))?;
         // An empty ring at the guest's start: the new GPPut is published before a doorbell.
         storage.write_u32(0x88, get);
@@ -5279,11 +5479,6 @@ impl Mirror {
             let Some(hc) = self.channels.get(&chid) else { continue };
             let generation = hc.generation;
             let Some((old, done)) = hc.with_userd(|u| u.settle()).flatten() else { continue };
-            if hc.gr_capture.is_some() && done.old_put != Some(done.old_get) {
-                self.channels.get_mut(&chid).unwrap().gr_capture_incomplete.get_or_insert(
-                    "migration left the old ring before all captured entries were fetched".into(),
-                );
-            }
             let freed = self.hm.lock().unwrap().free_host_userd(old);
             notes.push(format!(
                 "chid {chid}: ring migrated in the host's stream (API {:#x}) after {} ms: {} -> {} entries, left the old ring at GPGet {} ({}), GPFIFO va {:#x}, guest USERD {:#x} -> {:#x}; old private USERD {} [host]",
@@ -5337,8 +5532,7 @@ impl Mirror {
         if hc.with_userd(|u| u.next.is_some()) != Some(false) {
             return Err("needs a private USERD and no migration in flight".into());
         }
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let (st, idle_note) = self.idle_host_channels(&[(chid, host_channel)], flags, 100_000);
         if st != sys::NV_OK {
             return Err(idle_note);
@@ -5348,7 +5542,7 @@ impl Mirror {
         }
         let mut h = self.hm.lock().unwrap();
         let storage = h
-            .alloc_host_userd()
+            .alloc_host_userd(crate::board::host_class_of(self.chip.channel.gpfifo))
             .map_err(|st| format!("private USERD for the new ring: {}", status_name(st)))?;
         storage.write_u32(0x88, get);
         storage.write_u32(0x8c, get);
@@ -5429,8 +5623,7 @@ impl Mirror {
             return Err("management takeover of a shared TSG is not implemented".into());
         }
         // nvos.h: idle the pushbuffer, FIFO cache and all engines of this channel.
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let (status, idle_note) = self.idle_channels(reg, &[(ch.h_client, ch.h_object)], flags, 100_000)
             .ok_or("management idle has no host target")?;
         if status != sys::NV_OK { return Err(idle_note); }
@@ -5461,8 +5654,7 @@ impl Mirror {
     /// Prepare a host-owned GR context without publishing guest work to its USERD.
     pub fn prepare_deferred_context(&mut self, reg: &Registry, gm: &mut GpuMem, chid: u32) -> Result<Vec<String>, String> {
         let ch = reg.channel(chid).ok_or("deferred target channel is gone")?;
-        if !self.is_shadow(reg, chid) || !matches!(ch.userd, Some(Target::Sys(_)))
-            || std::env::var("CARAXES_SHADOW_USERD").as_deref() != Ok("1") {
+        if !self.is_shadow(reg, chid) || !matches!(ch.userd, Some(Target::Sys(_))) {
             return Err("deferred context requires a shadow GR channel and private sysmem USERD".into());
         }
         if !ch.engine_objects.iter().any(|(class, _)| *class == self.chip.channel.compute) {
@@ -5481,7 +5673,7 @@ impl Mirror {
     }
 
     /// [`Self::prepare_deferred_context`] without waiting under the device lock
-    /// (docs/caraxes/execution.md §9.12): the target's first mirror build goes to the
+    /// (llm/design/vfio/execution.md §9.12): the target's first mirror build goes to the
     /// worker, and each call answers whether the context is ready: its build finished and
     /// committed. `Ok((false, _))`: ask again later (the deferred method stays
     /// pending, its management channel held). A context built before is prepared as before.
@@ -5499,8 +5691,7 @@ impl Mirror {
             }
             notes.extend(self.commit_build(reg, gm, chid));
         } else if !self.channels.contains_key(&chid) {
-            if !self.is_shadow(reg, chid) || !matches!(ch.userd, Some(Target::Sys(_)))
-                || std::env::var("CARAXES_SHADOW_USERD").as_deref() != Ok("1") {
+            if !self.is_shadow(reg, chid) || !matches!(ch.userd, Some(Target::Sys(_))) {
                 return Err("deferred context requires a shadow GR channel and private sysmem USERD".into());
             }
             if !ch.engine_objects.iter().any(|(class, _)| *class == self.chip.channel.compute) {
@@ -5537,35 +5728,6 @@ impl Mirror {
         if root != hc.shadow_root.map(Target::Fb) { return Err("deferred target VAS changed".into()); }
         hc.set_context_ready(true);
         Ok(())
-    }
-
-    /// Read the actual mode of an existing private context. No guest buffer pointers
-    /// are passed to RM, and no context or scheduling state is changed.
-    pub fn deferred_context_modes(&self, reg: &Registry, client: u32, object: u32) -> Result<String, String> {
-        let key = reg.resolve((client, object));
-        if reg.tsg(key).is_none_or(|(_, engine)| engine != 1) {
-            return Err("preemption target is not a live GR TSG".into());
-        }
-        let mut members = reg.channels().filter(|ch| (ch.h_client, ch.h_parent) == key);
-        let ch = members.next().ok_or("preemption TSG has no channel")?;
-        if members.next().is_some() {
-            return Err("preemption query requires a single-channel TSG".into());
-        }
-        let hc = self.channels.get(&ch.chid)
-            .filter(|hc| hc.generation == ch.generation && hc.context_ready)
-            .ok_or("preemption target has no prepared and promoted host context")?;
-        if reg.vas_key_of(ch).and_then(|vas| reg.vas_root(vas)) != hc.shadow_root.map(Target::Fb) {
-            return Err("preemption target VAS changed".into());
-        }
-        let mut params = [0u8; 24];
-        params[..4].copy_from_slice(&hc.handle.to_le_bytes());
-        let host = self.hm.lock().unwrap();
-        let status = host.control(host.subdevice(), 0x2080_1235, &mut params);
-        let word = |offset| u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap());
-        Ok(format!(
-            "host context modes chid {} generation {}: status {status:#x}, gfxp {:#x}, cilp {:#x}, zcull {:#x}, pm {:#x}, smpc {:#x}",
-            ch.chid, ch.generation, word(20), word(16), word(4), word(8), word(12)
-        ))
     }
 
     /// Steps 0 and 1 at a host GR TSG's build (preempt.rs, `shadow_channel`): mark it
@@ -5672,11 +5834,7 @@ impl Mirror {
             ));
         };
         let requested = reg.preemption(guest).and_then(|r| r.compute);
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER
-            | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES)
-            << 8)
-            | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let mut idle_note = None;
         let a = {
             let host = LockedHost(&self.hm);
@@ -6003,8 +6161,7 @@ impl Mirror {
         // `FIFO_IDLE_CHANNELS` deschedules the target and waits for its pending engine work,
         // unlike GPGet (which proves only that PBDMA fetched the entries). Match management
         // takeover's bounded wait and require a successful completion before freeing RM state.
-        let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
-            | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+        let flags = IDLE_FLAGS;
         let (status, idle_note) = self.idle_channels(reg, &[(client, object)], flags, 100_000)
             .ok_or("deferred target idle has no host target")?;
         if status != sys::NV_OK {
@@ -6078,9 +6235,11 @@ impl Mirror {
 
     /// Whether the registry's channel `chid` is one the mirror takes: a child of a
     /// guest TSG whose VA space has a known root inside the reservation.
+    ///
+    /// Asked at every ring of a software channel, so its reason is a line for the trace.
     pub fn eligible(&self, reg: &Registry, chid: u32) -> Result<(u64, (u32, u32)), String> {
         let ch = reg.channel(chid).ok_or("no such channel")?;
-        let gr0 = v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1);
+        let gr0 = *GR0;
         let bare = reg.tsg((ch.h_client, ch.h_parent)).is_none();
         // A bare copy-engine channel (no guest TSG: the NVIDIA GL/EGL driver's CE channels,
         // display-e.md) and a bare video channel (libnvidia-encode's and libnvcuvid's, under
@@ -6109,7 +6268,7 @@ impl Mirror {
             .iter()
             .any(|(c, _)| *c == self.chip.channel.uvm_sw)
         {
-            return Err(format!(
+            return Err(crate::note!(
                 "carries GP100_UVM_SW {:#x} (kernel-privileged on the host): stays with the software executor",
                 self.chip.channel.uvm_sw
             ));
@@ -6123,7 +6282,7 @@ impl Mirror {
         // CUDA's copy engines (COPY2-4 TSGs) run on the host. `TURING_COMPUTE_A` on the
         // channel, or a GRAPHICS-engine TSG, marks a GR channel.
         let (_, engine) = reg.tsg((ch.h_client, ch.h_parent)).unwrap_or((0, 0));
-        let is_gr = engine == v::lookup(v::NV2080_ENGINE_TYPES, "GR0").unwrap_or(1)
+        let is_gr = engine == gr0
             || ch
                 .engine_objects
                 .iter()
@@ -6135,7 +6294,7 @@ impl Mirror {
         // bounded software executor. Every other CE and video channel, bare or in a TSG,
         // remains eligible; its host channel denies physical-mode CE methods.
         if privileged_stays_in_software(reg, ch, gr0, is_gr) {
-            return Err(format!(
+            return Err(crate::note!(
                 "channel may issue guest physical-mode work (engine {:#x}, allocation flags {:#x}, bare {bare}): host privilege is not inherited; stays with the bounded software executor",
                 ch.engine_type, ch.alloc_flags
             ));
@@ -6223,6 +6382,15 @@ impl Mirror {
                 }
             }
         }
+        let id = self.next_event_id;
+        self.next_event_id += 1;
+        let objects = match self.hm.lock().unwrap().event_file(id) {
+            Ok(ctl) => Some((ctl, self.object_fired.clone())),
+            Err(e) => {
+                lines.push(format!("ERROR events: the file for events on compute objects: {e:#} [host]"));
+                None
+            }
+        };
         for l in &lines {
             crate::guest_log!("mirror: {l}");
         }
@@ -6231,14 +6399,16 @@ impl Mirror {
         let intr = self.intr.clone();
         let generation = intr.producer_generation();
         let stop2 = stop.clone();
+        let objects_id = objects.is_some().then_some(id);
         let thread = std::thread::Builder::new()
             .name("host-events".into())
-            .spawn(move || event_loop(events, intr, generation, stop2))
+            .spawn(move || event_loop(events, objects, intr, generation, stop2))
             .ok();
         self.events = Some(Events {
             stop,
             thread,
             handles,
+            objects: objects_id,
         });
     }
 
@@ -6354,6 +6524,7 @@ impl Mirror {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_tsg(
         &mut self,
         key: TsgKey,
@@ -6399,9 +6570,10 @@ impl Mirror {
                 graphics: false,
                 guest,
                 generation,
-                timeslice_applied: None,
+                timeslice_applied: None, three_d: false, own_slice: false,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
+                shares: Default::default(),
                 zcull: None,
                 struck: false,
             },
@@ -6611,6 +6783,7 @@ impl Mirror {
                 return Err("no engine object could be created on the host channel; GPFIFO_SCHEDULE needs one".into());
             }
             let t = self.tsgs.get_mut(&tsg_key).ok_or("missing host TSG at schedule")?;
+            t.three_d |= has_3d(&objects);
             first_schedule(t, reg.tsg_generation(tsg_guest).ok_or("unknown TSG generation")?,
                 reg.timeslice_desired(tsg_guest), handle, |handle, cmd, p| h.control(handle, cmd, p))?;
             let mut tok = [0u8; 4];
@@ -6667,11 +6840,13 @@ impl Mirror {
                         context_ready: true,
                         sched_off: Default::default(),
                         cleanup_quarantined: false,
+                        uvm_stopped: false,
+                        idle_at: None,
                         rc_page,
-                        gr_capture: None,
-                        gr_capture_incomplete: None,
+                        uvm: None,
                     },
                 );
+                self.attach_object_events(&mut notes);
                 Ok((token, notes))
             }
             Err(e) => {
@@ -6688,7 +6863,7 @@ impl Mirror {
         }
     }
 
-    /// [`Self::root_exclusions`] for diagnostics (ctrl.rs `gr_exception_postmortem`).
+    /// `Self::root_exclusions` for diagnostics (ctrl.rs `gr_exception_postmortem`).
     pub fn set_b_of(&self, reg: &Registry, root: u64) -> Vec<(u64, u64)> {
         self.root_exclusions(reg, root, None)
     }
@@ -6705,11 +6880,11 @@ impl Mirror {
     }
 
     /// The host fence (F2b) of shadow root `root`: its shadow's, or for a shadow not built
-    /// yet the one its GR channel will get (`CARAXES_SHADOW_FENCE`).
+    /// yet the one its GR channel will get.
     fn fence_of(&self, root: u64) -> Option<(u64, u64)> {
         self.shadows.get(&root).map_or_else(
             || {
-                self.shadow_fence
+                (!self.own_tables)
                     .then(crate::shadow::Layout::fenced)
                     .and_then(|l| l.fence)
             },
@@ -6765,7 +6940,7 @@ impl Mirror {
             return None;
         }
         let root = self.channels.get(&chid)?.shadow_root?;
-        if self.shadows.get(&root).is_some_and(|sp| sp.front.layout.va_base != 0) {
+        if self.shadows.get(&root).is_some_and(|sp| sp.front.layout.has_host_area()) {
             return None;
         }
         let why = format!("the shadow VAS of guest root {root:#x} has the default layout (built for a GR or CE channel first): no host-only area for the host's context");
@@ -6818,15 +6993,15 @@ impl Mirror {
                 "chid {chid}: video object {class:#x} deferred until the guest's context page has left the shadow [host]"
             ));
         }
-        let r = self
-            .hm
-            .lock()
-            .unwrap()
-            .alloc_engine_object(hc.handle, class, params, "engine-object");
-        Some(match r {
+        let mut h = self.hm.lock().unwrap();
+        Some(match h.alloc_engine_object(hc.handle, class, params, "engine-object") {
             Ok(oh) => {
                 hc.objects.push((class, oh));
                 hc.engine_map.insert(guest_handle, oh);
+                if let Some(t) = self.tsgs.get_mut(&hc.tsg).filter(|_| has_3d(&[(class, oh)])) {
+                    t.three_d = true;
+                    slice_of_ours(t, |handle, cmd, p| h.control(handle, cmd, p));
+                }
                 format!("chid {chid}: host object class {class:#x} {oh:#x} added [host]")
             }
             Err(e) => format!(
@@ -6922,7 +7097,6 @@ impl Mirror {
             return Err("owned GFXP cleanup is quarantined; no host doorbell".into());
         }
         let token = channel.token;
-        let generation = channel.generation;
         if self.doorbell.is_none() {
             let (h, map) = self
                 .hm
@@ -6930,22 +7104,12 @@ impl Mirror {
                 .unwrap()
                 .map_doorbell()
                 .map_err(|e| format!("host doorbell: {e:#}"))?;
+            #[allow(clippy::arc_with_non_send_sync)]
+            let map = Arc::new(map);
             self.doorbell = Some((h, map));
         }
         let (_, map) = self.doorbell.as_ref().expect("mapped");
-        {
-            let _write = Span::new(Stage::PhysicalDoorbell, Source::Mirror,
-                Ids { chid: Some(chid), generation: Some(generation) });
-            map.write_u32(DOORBELL_OFFSET, token);
-        }
-        crate::profile::backend_markers::record(
-            crate::profile::backend_markers::Kind::PhysicalDoorbellWritten,
-            crate::profile::backend_markers::Ids {
-                chid: Some(chid), channel_generation: Some(generation),
-                ..crate::profile::backend_markers::Ids::default()
-            },
-        );
-        crate::launch::host_doorbell();
+        map.write_u32(DOORBELL_OFFSET, token);
         self.stats.doorbells += 1;
         let hc = self.channels.get_mut(&chid).expect("present");
         hc.doorbells += 1;
@@ -6953,6 +7117,54 @@ impl Mirror {
             "doorbell: guest chid {chid} -> host token {token:#x} written to the host doorbell page ({} on this channel) [host]",
             hc.doorbells
         ))
+    }
+
+    /// Whether nothing at all stands between a doorbell and the card (early.rs): no plan
+    /// deferred or being applied, no hold, no ring or build waiting.
+    pub fn early_quiet(&self) -> bool {
+        !self.plans_pending()
+            && self.builds.is_empty()
+            && self.held_rings.is_empty()
+            && !self.ring_gate.any_hold()
+    }
+
+    /// The host token channel `chid`'s next doorbell writes, when that write is all its ring
+    /// does (early.rs): built, not quarantined, and its USERD the guest's own page.
+    pub fn early_token(&self, chid: u32) -> Option<u32> {
+        let hc = self.early_channel(chid)?;
+        hc.userd.is_none().then_some(hc.token)
+    }
+
+    /// The same for a channel with a private USERD: its token and the USERD its ring publishes
+    /// to. None while its ring moves to a new one.
+    pub fn early_named(&self, chid: u32) -> Option<(u32, Arc<UserdSlot>)> {
+        let hc = self.early_channel(chid)?;
+        let slot = hc.userd.as_ref()?;
+        (slot.with(|u| u.next.is_none()) == Some(true)).then(|| (hc.token, slot.clone()))
+    }
+
+    fn early_channel(&self, chid: u32) -> Option<&HostChannel> {
+        self.channels.get(&chid).filter(|hc| {
+            hc.context_ready
+                && !hc.cleanup_quarantined
+                && !self.gfxp_quarantined(hc.tsg)
+        })
+    }
+
+    /// The host's doorbell page, once a doorbell mapped it.
+    pub fn doorbell_page(&self) -> Option<std::sync::Weak<CpuMap>> {
+        self.doorbell.as_ref().map(|(_, map)| Arc::downgrade(map))
+    }
+
+    /// `n` early rings of `chid` went to the card since its last ring here. What they
+    /// forwarded was not read, so the ran-ahead evidence starts again.
+    pub fn note_early(&mut self, chid: u32, n: u64) {
+        if let Some(hc) = self.channels.get_mut(&chid) {
+            hc.doorbells += n;
+            hc.fwd_put = None;
+        }
+        self.stats.doorbells += n;
+        self.stats.early_doorbells += n;
     }
 
     /// The end of the guest FB a guest leaf may map: the device's private pages at the top
@@ -6966,12 +7178,19 @@ impl Mirror {
     /// software CE on the CPU, with one line.
     pub fn ensure_device_ce(&mut self, fb: &mut FakeFb) {
         if self.device_ce_tried {
+            if let (false, Some(ce), Some(descs)) = (self.device_ce_ram, &self.device_ce, &self.descs) {
+                self.device_ce_ram = true;
+                let pieces: Vec<(u64, u64)> = descs.iter().map(|d| (d.1, d.2)).collect();
+                let line = ce.lock().unwrap_or_else(|e| e.into_inner()).map_ram(fb, &pieces);
+                crate::guest_log!("{line}");
+                self.intr.note(line);
+            }
             return;
         }
         self.device_ce_tried = true;
         self.set_l2_drop(fb);
         let mut h = self.hm.lock().unwrap();
-        let Some((host_base, host_end)) = h.reservation().map(|r| (r.base, r.end())) else {
+        let Some((host_base, host_end, compression)) = h.reservation().map(|r| (r.base, r.end(), r.compression.is_some())) else {
             return;
         };
         let built = crate::devce::DeviceCe::new(
@@ -6983,8 +7202,34 @@ impl Mirror {
             self.reservation,
             crate::board::host_class_of(self.chip.channel.gpfifo),
             crate::board::host_class_of(self.chip.channel.copy),
+            compression,
         );
+        // The BAR1 pool's replicas are read back in whole pages (bar1pool.rs).
+        let reader = fb.bar1_pool().map(|_| {
+            crate::pageread::CopyReader::new(
+                &mut h,
+                self.reservation,
+                (self.base, self.end - self.base),
+                crate::board::host_class_of(self.chip.channel.gpfifo),
+                crate::board::host_class_of(self.chip.channel.copy),
+            )
+        });
         drop(h);
+        match reader {
+            None => {}
+            Some(Ok((r, line))) => {
+                crate::guest_log!("{line}");
+                self.intr.note(line);
+                let r = Arc::new(Mutex::new(r));
+                fb.set_page_reader(Some(r.clone()));
+                self.page_reader = Some(r);
+            }
+            Some(Err(e)) => {
+                let line = format!("page reader: not built ({e}); the CPU reads the pages");
+                crate::guest_log!("{line}");
+                self.intr.note(line);
+            }
+        }
         match built {
             Ok((ce, notes)) => {
                 for n in notes {
@@ -7004,7 +7249,7 @@ impl Mirror {
         }
     }
 
-    /// With `CARAXES_SYSMEM_GPU_CACHE=1`: let the software CE invalidate the card's L2 after
+    /// With `LVFIO_SYSMEM_GPU_CACHE=1`: let the software CE invalidate the card's L2 after
     /// it wrote guest RAM. The kernel driver's copies (a resource moved out of video memory)
     /// run on the CPU here. On a card they go through the L2, so the guest owes no
     /// invalidate for them and sends none; a line cached before the copy would stay and be
@@ -7077,7 +7322,7 @@ impl Mirror {
         !self.vas.is_empty()
     }
 
-    /// With `CARAXES_SYSMEM_GPU_CACHE=1`: the guest's L2 maintenance on its software
+    /// With `LVFIO_SYSMEM_GPU_CACHE=1`: the guest's L2 maintenance on its software
     /// channels since the last call (MEM_OP_D L2_FLUSH_DIRTY and L2_SYSMEM_INVALIDATE,
     /// clc46f.h:183-187) performed on the card, once per kind, as `FB_FLUSH_GPU_CACHE` on the
     /// device's subdevice. Guest RAM is mapped GPU cacheable where the guest's PTE allows it,
@@ -7136,12 +7381,12 @@ impl Mirror {
             "{leaves} guest-RAM leaves ({bytes:#x} bytes) mapped GPU cacheable in {calls} RM call(s) since the start"
         );
         if !self.sys_cache {
-            return format!("CARAXES_SYSMEM_GPU_CACHE off, guest RAM mapped volatile: {mapped}; {}", self.map_budget.line());
+            return format!("LVFIO_SYSMEM_GPU_CACHE off, guest RAM mapped volatile: {mapped}; {}", self.map_budget.line());
         }
         let s = &self.l2_stats;
         let copies = COPY_L2.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
         format!(
-            "CARAXES_SYSMEM_GPU_CACHE on: {mapped}; {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map; {} L2 invalidate(s) after software copies into guest RAM, {} us in all, longest {} us, {} failed; {}",
+            "LVFIO_SYSMEM_GPU_CACHE on: {mapped}; {} guest L2 op(s) in {} host flush(es), {} us in all, longest {} us, {} failed, {} skipped without a cacheable map; {} L2 invalidate(s) after software copies into guest RAM, {} us in all, longest {} us, {} failed; {}; {}",
             s.guest_ops,
             s.host_flushes,
             s.us,
@@ -7152,7 +7397,8 @@ impl Mirror {
             copies[1],
             copies[2],
             copies[3],
-            self.map_budget.line()
+            self.map_budget.line(),
+            self.map_budget.homes_line()
         )
     }
 
@@ -7260,15 +7506,14 @@ impl Mirror {
         }
         // A wait for the group to leave its engine holds the host driver's lock: in steps
         // (limits.rs).
-        let step = crate::limits::preempt_step();
-        if cmd == v::CMD_TSG_PREEMPT && !step.is_zero() {
+        if cmd == v::CMD_TSG_PREEMPT {
             let Some(limit) = crate::limits::preempt_limit(params) else {
                 return Some((
                     crate::msgq::NV_ERR_INVALID_PARAM_STRUCT,
                     format!("TSG PREEMPT with {} bytes of parameters not forwarded", params.len()),
                 ));
             };
-            let w = self.preempt_host_tsg(handle, limit, step);
+            let w = self.preempt_host_tsg(handle, limit);
             return Some((
                 w.status,
                 format!(
@@ -7280,27 +7525,48 @@ impl Mirror {
             ));
         }
         let mut p = params.to_vec();
-        if cmd == v::CMD_CHANNEL_STOP && kind == "channel" && !step.is_zero() {
+        let uvm = self
+            .channels
+            .iter()
+            .find(|(_, hc)| cmd == v::CMD_CHANNEL_STOP && hc.handle == handle)
+            .and_then(|(chid, hc)| Some((*chid, hc.shadow_root?, hc.uvm?)));
+        if cmd == v::CMD_CHANNEL_STOP && kind == "channel"
+            && !uvm.is_some_and(|(_, root, _)| self.uvm_waits(root))
+        {
             // STOP_CHANNEL without bImmediate waits for idle up to the driver's own timeout,
             // and then takes the channel off: both waits happen here.
-            if params.first() == Some(&0) {
-                let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER | sys::NVOS30_FLAGS_IDLE_CACHE1
-                    | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES) << 8) | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
-                crate::limits::in_steps(
-                    crate::limits::PREEMPT_LIMIT,
-                    step,
-                    |t| {
-                        let t0 = Instant::now();
-                        let st = self.idle_host_channels(&[(0, handle)], flags, t.as_micros() as u32).0;
-                        (st, t0.elapsed())
-                    },
-                    std::thread::sleep,
-                );
+            let wait = params.first() == Some(&0);
+            if let Some(key) = self.channels.values().find(|hc| hc.handle == handle).map(|hc| hc.tsg) {
+                if !self.group_is_idle(key) {
+                    if wait {
+                        crate::limits::in_steps(
+                            crate::limits::PREEMPT_LIMIT,
+                            crate::limits::PREEMPT_STEP,
+                            |t| {
+                                let t0 = Instant::now();
+                                let st = self.idle_host_channels(&[(0, handle)], IDLE_FLAGS, t.as_micros() as u32).0;
+                                (st, t0.elapsed())
+                            },
+                            std::thread::sleep,
+                        );
+                    }
+                    if let Some(t) = self.tsgs.get(&key) {
+                        self.preempt_host_tsg(t.handle, crate::limits::PREEMPT_LIMIT);
+                    }
+                }
+            }
+            if wait {
                 p[0] = 1;
             }
-            if let Some(t) = self.channels.values().find(|hc| hc.handle == handle).and_then(|hc| self.tsgs.get(&hc.tsg)) {
-                self.preempt_host_tsg(t.handle, crate::limits::PREEMPT_LIMIT, step);
+        }
+        // The fault module stops it for good, and once: the channel's free need not again.
+        if let Some((chid, root, id)) = uvm {
+            self.uvm_stop(root, id);
+            if let Some(hc) = self.channels.get_mut(&chid) {
+                hc.uvm_stopped = true;
+                hc.quarantine_cleanup();
             }
+            return Some((sys::NV_OK, format!("chid {chid}: host channel {handle:#x} stopped for good [host]")));
         }
         let st = self.hm.lock().unwrap().control(handle, cmd, &mut p);
         Some((
@@ -7312,12 +7578,68 @@ impl Mirror {
         ))
     }
 
+    /// The guest resets a channel (public.rs `Guest::Reset`): its host copy is stopped at once,
+    /// for good. The channels of its group on the host, as (ChID, engine type), and a note.
+    /// `None` when the guest was told of an error of the group already: the host ended the
+    /// group then, and a second report would be of the guest's own clean-up.
+    pub fn stop_for_reset(&mut self, reg: &Registry, h_client: u32, h_channel: u32) -> Option<(Vec<(u32, u32)>, String)> {
+        let chid = reg.channels().find(|c| (c.h_client, c.h_object) == (h_client, h_channel))?.chid;
+        let key = self.channels.get(&chid)?.tsg;
+        if self.channels.iter().any(|(c, hc)| hc.tsg == key && reg.channel(*c).is_some_and(|ch| ch.ended)) {
+            return None;
+        }
+        // bImmediate: no wait for work that may never end.
+        let (_, note) = self.forward_control(reg, h_client, h_channel, v::CMD_CHANNEL_STOP, &[1])?;
+        let group = self
+            .channels
+            .iter()
+            .filter(|(_, hc)| hc.tsg == key)
+            .filter_map(|(c, _)| Some((*c, reg.channel(*c)?.engine_type)))
+            .collect();
+        Some((group, note))
+    }
+
+    /// Whether no channel of the group has work: seen since its last doorbell, or asked now. A
+    /// program that ends stops its channels one by one, so all of its VA space are asked at once.
+    fn group_is_idle(&mut self, key: TsgKey) -> bool {
+        let idle = |m: &Self| {
+            m.channels.iter().filter(|(_, hc)| hc.tsg == key && !hc.uvm_stopped).all(|(chid, hc)| {
+                hc.idle_at == Some(hc.doorbells) && !m.held_rings.contains_key(chid)
+            })
+        };
+        if idle(self) {
+            return true;
+        }
+        if self.idle_asked.is_some_and(|t| t.elapsed() < IDLE_AGAIN) {
+            return false;
+        }
+        let Some(root) = self.channels.values().find(|hc| hc.tsg == key).and_then(|hc| hc.shadow_root) else {
+            return false;
+        };
+        let all: Vec<(u32, u32)> = self
+            .channels
+            .iter()
+            .filter(|(_, hc)| hc.shadow_root == Some(root) && !hc.cleanup_quarantined)
+            .map(|(chid, hc)| (*chid, hc.handle))
+            .collect();
+        self.idle_asked = Some(Instant::now());
+        if self.idle_host_channels(&all, IDLE_FLAGS, IDLE_ASK.as_micros() as u32).0 != sys::NV_OK {
+            return false;
+        }
+        for (chid, _) in all {
+            if let Some(hc) = self.channels.get_mut(&chid) {
+                hc.idle_at = Some(hc.doorbells);
+            }
+        }
+        idle(self)
+    }
+
     /// Take host TSG `tsg` off its engine within `limit`, in host calls of at most `step`; the
     /// host's memory and driver are free for others in between (limits.rs `in_steps`).
-    fn preempt_host_tsg(&self, tsg: u32, limit: Duration, step: Duration) -> crate::limits::Waited {
+    fn preempt_host_tsg(&self, tsg: u32, limit: Duration) -> crate::limits::Waited {
         crate::limits::in_steps(
             limit,
-            step,
+            crate::limits::PREEMPT_STEP,
             |t| {
                 let mut p = crate::limits::preempt_params(t);
                 let h = self.hm.lock().unwrap();
@@ -7330,7 +7652,7 @@ impl Mirror {
     }
 
     /// The host TSG handle of guest TSG `(hClient, hTsg)`, `None` when it has no mirror
-    /// (read only; the KMD runlist diagnostic, boot.rs).
+    /// on the host.
     pub fn host_tsg_of(&self, reg: &Registry, guest: (u32, u32)) -> Option<u32> {
         tsg_key_of_guest(reg, guest).and_then(|k| self.tsgs.get(&k)).map(|t| t.handle)
     }
@@ -7431,17 +7753,34 @@ impl Mirror {
                 "owned GFXP cleanup is quarantined; scheduling enable refused".into()));
         }
         // Taking the channels off their engines waits as a PREEMPT does: in steps first
-        // (limits.rs).
-        let step = crate::limits::preempt_step();
-        if disable && !only_scheduling && !step.is_zero() {
-            self.schedule_hosts(&hosts, true, true);
-            let tsgs: std::collections::BTreeSet<u32> = hosts
+        // (limits.rs). The control without bOnlyDisableScheduling preempts once more: only for a
+        // group that did not leave.
+        if disable && !only_scheduling {
+            let t0 = Instant::now();
+            let (st, note) = self.schedule_hosts(&hosts, true, true);
+            let switched = t0.elapsed();
+            let tsgs: BTreeSet<u32> = hosts
                 .iter()
                 .filter_map(|(chid, _)| self.tsgs.get(&self.channels.get(chid)?.tsg).map(|t| t.handle))
                 .collect();
-            for t in tsgs {
-                self.preempt_host_tsg(t, crate::limits::PREEMPT_LIMIT, step);
+            let (mut left, mut calls) = (st == sys::NV_OK, 0);
+            for t in &tsgs {
+                let w = self.preempt_host_tsg(*t, crate::limits::PREEMPT_LIMIT);
+                left &= w.status == sys::NV_OK;
+                calls += w.calls;
             }
+            let note = format!(
+                "{note} in {} us; {} TSG(s) preempted in {calls} step(s), {} us",
+                switched.as_micros(),
+                tsgs.len(),
+                (t0.elapsed() - switched).as_micros()
+            );
+            if left {
+                return Some((st, note));
+            }
+            let t1 = Instant::now();
+            let (st, last) = self.schedule_hosts(&hosts, true, false);
+            return Some((st, format!("{note}; not all left: {last} in {} us", t1.elapsed().as_micros())));
         }
         Some(self.schedule_hosts(&hosts, disable, only_scheduling))
     }
@@ -7451,17 +7790,16 @@ impl Mirror {
         for hc in hosts.iter().filter_map(|(chid, _)| self.channels.get(chid)) {
             hc.sched_off.store(disable, std::sync::atomic::Ordering::Relaxed);
         }
-        Self::switch_scheduling(&self.hm, hosts, disable, only_scheduling)
+        Self::switch_scheduling(&self.hm.lock().unwrap(), hosts, disable, only_scheduling)
     }
 
     /// The host calls of [`Self::schedule_hosts`], also for a worker job.
     fn switch_scheduling(
-        hm: &Mutex<HostMemory>,
+        h: &HostMemory,
         hosts: &[(u32, u32)],
         disable: bool,
         only_scheduling: bool,
     ) -> (u32, String) {
-        let h = hm.lock().unwrap();
         let mut worst = sys::NV_OK;
         let mut parts = Vec::new();
         for batch in hosts.chunks(DISABLE_MAX_ENTRIES) {
@@ -7498,9 +7836,6 @@ impl Mirror {
         };
         let h = self.hm.lock().unwrap();
         let mut s = h.limits().strikes.borrow_mut();
-        if !s.on() {
-            return;
-        }
         t.struck = true;
         let pause = s.strike(Instant::now());
         self.may_be_paused |= pause.is_some();
@@ -7532,7 +7867,6 @@ impl Mirror {
         for key in hung {
             self.strike(key, TIMED_OUT, &mut notes);
         }
-        self.probe_graphics(&mut notes);
         // The host connection's lock only while a pause may last.
         self.may_be_paused = self.may_be_paused
             && self.hm.lock().unwrap().limits().strikes.borrow().paused(Instant::now());
@@ -7561,43 +7895,155 @@ impl Mirror {
         notes
     }
 
-    /// With a limit set (limits.rs `gr_hang`): whether the group on the graphics engine is the
-    /// guest's and leaves it when asked. One that has not left for the limit is ended by a
-    /// reset of its channel, before the host's own timeout.
-    fn probe_graphics(&mut self, notes: &mut Vec<String>) {
-        let limit = crate::limits::gr_hang();
-        if limit.is_zero() {
-            return;
-        }
-        let on_engine = self
-            .resident_guest_chid(&[0; 24])
-            .and_then(|(_, chid, _)| chid)
-            .and_then(|chid| self.channels.get(&chid))
-            .and_then(|hc| self.tsgs.get(&hc.tsg).map(|t| (hc.tsg, t.handle, hc.handle, t.struck)));
-        let Some((key, tsg, channel, false)) = on_engine else {
-            self.gr_held = None;
-            return;
+    /// The host's shader debugger session for a guest session (smdebug.rs): made on the host's
+    /// copy of the guest's engine object once that exists, with the guest's exception mask.
+    /// The ChID and the host session, or why there is none.
+    pub fn sm_attach(&mut self, reg: &Registry, s: crate::smdebug::Session) -> Result<(u32, u32), String> {
+        let (chid, generation, ..) = reg
+            .engine_object(s.object.0, s.object.1)
+            .ok_or("its object is on no channel")?;
+        let object = self
+            .channels
+            .get(&chid)
+            .filter(|hc| hc.generation == generation)
+            .and_then(|hc| hc.engine_map.get(&s.object.1).copied())
+            .ok_or_else(|| format!("chid {chid} is not on the host yet"))?;
+        let live = self.sm_debug.get(&chid).filter(|(g, _)| *g == generation).map(|(_, h)| *h);
+        let mut h = self.hm.lock().unwrap();
+        let session = match live {
+            Some(session) => session,
+            None => {
+                let device = h.device();
+                let session = h
+                    .alloc_object(device, crate::smdebug::CLASS, &mut crate::smdebug::host_params(object), "sm-debugger")
+                    .map_err(|st| format!("chid {chid}: the host refused the session: {}", status_name(st)))?;
+                self.sm_debug.insert(chid, (generation, session));
+                session
+            }
         };
-        let now = Instant::now();
-        if !self.preempt_host_tsg(tsg, Duration::ZERO, crate::limits::PREEMPT_STEP).busy {
-            self.gr_held = None;
+        if let Some(mask) = s.mask {
+            let st = h.control(session, crate::smdebug::SET_EXCEPTION_MASK, &mut mask.to_le_bytes());
+            if st != sys::NV_OK {
+                return Err(format!("chid {chid}: exception mask {mask:#x} on the host: {}", status_name(st)));
+            }
+        }
+        Ok((chid, session))
+    }
+
+    /// The guest listens on a compute object of its channel (objevents.rs): so does the device
+    /// on the host's copy, now or once there is one. A line for the note.
+    pub fn listen_on_object(&mut self, reg: &Registry, l: crate::objevents::Listener) -> String {
+        if !self.object_events.add(l) {
+            return ": no more host events on this object [host protection]".into();
+        }
+        let mut notes = Vec::new();
+        self.settle_object_events(reg, &mut notes);
+        match notes.is_empty() {
+            true => String::new(),
+            false => format!(": {}", notes.join("; ")),
+        }
+    }
+
+    /// Host events for the guest's that have none yet, as far as their channels are on the host.
+    pub fn settle_object_events(&mut self, reg: &Registry, notes: &mut Vec<String>) {
+        if self.object_events.waiting().next().is_none() {
             return;
         }
-        let since = self.gr_held.filter(|(k, _)| *k == key).map_or(now, |(_, t)| t);
-        self.gr_held = Some((key, since));
-        if since.elapsed() < limit {
+        self.object_events.drop_where(|l| {
+            l.host.is_none() && reg.engine_object(l.object.0, l.object.1).is_none_or(|(c, g, ..)| (c, g) != (l.chid, l.generation))
+        });
+        self.attach_object_events(notes);
+    }
+
+    fn attach_object_events(&mut self, notes: &mut Vec<String>) {
+        if self.object_events.waiting().next().is_none() {
             return;
         }
-        self.gr_held = None;
-        let mut p = [0u8; 16];
-        p[..4].copy_from_slice(&sys::NV2080_ENGINE_TYPE_GR0.to_le_bytes());
-        let st = self.hm.lock().unwrap().control(channel, CMD_RESET_CHANNEL, &mut p);
-        notes.push(format!(
-            "tsg {key}: on the graphics engine for {} ms: RESET_CHANNEL of host channel {channel:#x}: {} [host protection]",
-            since.elapsed().as_millis(),
-            status_name(st)
-        ));
-        self.strike(key, "longer than the limit", notes);
+        self.ensure_events(notes);
+        let Some(id) = self.events.as_ref().and_then(|e| e.objects) else { return };
+        let mut refused = Vec::new();
+        let mut h = self.hm.lock().unwrap();
+        for l in self.object_events.waiting() {
+            let Some(object) = self
+                .channels
+                .get(&l.chid)
+                .filter(|hc| hc.generation == l.generation)
+                .and_then(|hc| hc.engine_map.get(&l.object.1).copied())
+            else {
+                continue;
+            };
+            match h.object_event(object, l.index, id) {
+                Ok(event) => {
+                    l.host = Some(event);
+                    notes.push(format!("chid {}: host event {event:#x} on notifier {} of {object:#x} [host]", l.chid, l.index));
+                }
+                Err(st) => {
+                    refused.push(l.event);
+                    notes.push(format!("chid {}: the host refused an event on notifier {} of {object:#x}: {}", l.chid, l.index, status_name(st)));
+                }
+            }
+        }
+        drop(h);
+        self.object_events.drop_where(|l| refused.contains(&l.event));
+    }
+
+    /// What fired on the host for the guest's events since the last look.
+    pub fn object_events(&mut self) -> Vec<crate::objevents::Post> {
+        self.object_events.posts(&self.object_fired.take())
+    }
+
+    fn free_object_events(&mut self, hosts: Vec<u32>, notes: &mut Vec<String>) {
+        if hosts.is_empty() {
+            return;
+        }
+        let mut h = self.hm.lock().unwrap();
+        for event in hosts {
+            if let Err(st) = h.free_object(event) {
+                notes.push(format!("ERROR freeing the host event {event:#x}: {}", status_name(st)));
+            }
+        }
+    }
+
+    /// A control of the guest's session that names a channel or its group (smdebug.rs `target`),
+    /// on the host's session with the host's handle in its place.
+    pub fn sm_control(
+        &mut self,
+        reg: &Registry,
+        s: crate::smdebug::Session,
+        (cmd, h_target): (u32, u32),
+        params: &[u8],
+    ) -> Result<(u32, Vec<u8>, String), String> {
+        let client = s.object.0;
+        let target = match self.host_channel_of(reg, client, h_target) {
+            Some((_, h)) => h,
+            None => self
+                .host_tsg_of(reg, (client, h_target))
+                .ok_or_else(|| format!("{h_target:#x} has no host channel"))?,
+        };
+        let (chid, session) = self.sm_attach(reg, s)?;
+        let mut p = params.to_vec();
+        p[..4].copy_from_slice(&target.to_le_bytes());
+        let st = self.hm.lock().unwrap().control(session, cmd, &mut p);
+        p[..4].copy_from_slice(&h_target.to_le_bytes());
+        let note = format!("chid {chid}: on the host's session {session:#x}, target {target:#x}: {} [host]", status_name(st));
+        Ok((st, p, note))
+    }
+
+    /// The host session of `chid` goes: with the guest's, its object, or its channel.
+    fn sm_detach(&mut self, chid: u32, notes: &mut Vec<String>) {
+        let Some((_, session)) = self.sm_debug.remove(&chid) else { return };
+        if let Err(st) = self.hm.lock().unwrap().free_object(session) {
+            notes.push(format!("chid {chid}: ERROR freeing the shader debugger session {session:#x}: {}", status_name(st)));
+        }
+    }
+
+    /// The guest freed its last session on an engine object.
+    pub fn sm_freed(&mut self, reg: &Registry, s: crate::smdebug::Session) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some((chid, ..)) = reg.engine_object(s.object.0, s.object.1) {
+            self.sm_detach(chid, &mut notes);
+        }
+        notes
     }
 
     /// A subdevice control that names guest channel `(h_client, h_channel)` in its
@@ -7706,6 +8152,14 @@ impl Mirror {
         })))
     }
 
+    /// Whether the host runs both channels in one TSG: a fault of one takes both down.
+    pub fn same_host_tsg(&self, a: u32, b: u32) -> bool {
+        match (self.channels.get(&a), self.channels.get(&b)) {
+            (Some(a), Some(b)) => a.tsg == b.tsg,
+            _ => false,
+        }
+    }
+
     /// The fault of a shadow channel's MMU-fault RC against the guest's tables and the
     /// shadow (run P18): the page's guest leaf (cached walk) or gap, the shadow's mirrored
     /// leaf or gap, and the set-B and host-private ranges it hits. `p` is the
@@ -7747,11 +8201,7 @@ impl Mirror {
             .map(|(c, hc)| (*c, hc.handle))
             .collect();
         if !hosted.is_empty() {
-            let flags = ((sys::NVOS30_FLAGS_IDLE_PUSH_BUFFER
-                | sys::NVOS30_FLAGS_IDLE_CACHE1
-                | sys::NVOS30_FLAGS_IDLE_ALL_ENGINES)
-                << 8)
-                | sys::NVOS30_FLAGS_BEHAVIOR_SLEEP;
+            let flags = IDLE_FLAGS;
             let (status, note) = self.idle_host_channels(&hosted, flags, 100_000);
             notes.push(note);
             if status != sys::NV_OK {
@@ -7807,14 +8257,10 @@ impl Mirror {
         if self.rc_notifier(chid).is_some_and(|n| held_the_engine(&n)) {
             self.strike(key, TIMED_OUT, notes);
         }
-        let step = crate::limits::preempt_step();
-        if step.is_zero() {
-            return;
-        }
         // Its next work does not start in between.
         self.schedule_hosts(&[(chid, host)], true, true);
-        let w = self.preempt_host_tsg(tsg, crate::limits::PREEMPT_LIMIT, step);
-        if w.held(step) >= crate::limits::LEAVE_MAX {
+        let w = self.preempt_host_tsg(tsg, crate::limits::PREEMPT_LIMIT);
+        if w.held(crate::limits::PREEMPT_STEP) >= crate::limits::LEAVE_MAX {
             self.strike(key, "it was freed and did not leave", notes);
         }
         if w.calls > 1 || w.busy {
@@ -7835,6 +8281,10 @@ impl Mirror {
         // The TSG's ZCULL lease names a live host channel: taken back, or moved to another
         // member, before this one goes (zcull.rs).
         self.zcull_before_free(chid, notes);
+        // A debugger session looks at one of the channel's objects, and so do events.
+        self.sm_detach(chid, notes);
+        let hosts = self.object_events.off_host(chid);
+        self.free_object_events(hosts, notes);
         // The owned-GFXP set belongs to the TSG's context: it goes with the TSG's last host
         // channel (or its 3D object, `free_host_objects`).
         if let Some(key) = self.channels.get(&chid).map(|hc| hc.tsg) {
@@ -7853,6 +8303,10 @@ impl Mirror {
         if let Some(mut hc) = self.channels.remove(&chid) {
             // Out of the poller's list before the USERD goes (the cell is emptied below).
             self.publish_userd_watch();
+            let faults = hc.shadow_root.zip(hc.uvm.take());
+            if let Some((root, id)) = faults {
+                self.uvm_end(root, id, hc.uvm_stopped);
+            }
             let r = {
                 let mut h = self.hm.lock().unwrap();
                 let r = h.free_object(hc.handle);
@@ -7883,14 +8337,18 @@ impl Mirror {
                 r
             };
             if r.is_ok() {
+                if let Some((root, id)) = faults {
+                    self.uvm_forget(root, id);
+                }
                 self.stats.channels_freed += 1;
             }
             notes.push(match r {
                 Ok(()) => format!(
-                    "chid {chid}: host channel {:#x} freed after {} doorbell(s), {} ms of life [host]",
+                    "chid {chid}: host channel {:#x} freed after {} doorbell(s), {} ms of life{} [host]",
                     hc.handle,
                     hc.doorbells,
-                    hc.created.elapsed().as_millis()
+                    hc.created.elapsed().as_millis(),
+                    hc.userd.as_ref().map_or(String::new(), |u| format!("; {}", u.fetch_line()))
                 ),
                 Err(st) => format!("chid {chid}: ERROR freeing host channel {:#x}: {}", hc.handle, status_name(st)),
             });
@@ -8117,6 +8575,11 @@ impl Mirror {
     fn free_host_objects(&mut self, reg: &Registry, h_client: u32, h_object: u32) -> Vec<String> {
         let mut notes = Vec::new();
         self.rehome_vas_for_free(reg, h_client, h_object, &mut notes);
+        let handle = (h_client, h_object);
+        let hosts = self.object_events.drop_where(|l| {
+            l.event == handle || l.object == handle || h_client == h_object && [l.event.0, l.object.0].contains(&h_client)
+        });
+        self.free_object_events(hosts, &mut notes);
         if let Some((chid, generation, class, _)) = reg.engine_object(h_client, h_object) {
             if self.video_pending.get(&chid).is_some_and(|(handle, _, _)| *handle == h_object) {
                 self.video_pending.remove(&chid);
@@ -8135,6 +8598,9 @@ impl Mirror {
                     notes.push(format!("chid {chid}: engine {h_object:#x} retained because owned GFXP cleanup failed"));
                     return notes;
                 }
+            }
+            if class == self.chip.channel.compute {
+                self.sm_detach(chid, &mut notes);
             }
             if let Some(hc) = self.channels.get_mut(&chid).filter(|hc| hc.generation == generation) {
                 if let Some(host) = hc.engine_map.get(&h_object).copied() {
@@ -8254,9 +8720,14 @@ impl Mirror {
             let mut h = self.hm.lock().unwrap();
             notes.push(inv.free(&mut h));
         }
+        notes.extend(self.hm.lock().unwrap().close_own_tables());
         if let Some(ce) = self.device_ce.take() {
             let mut h = self.hm.lock().unwrap();
             notes.push(ce.lock().unwrap_or_else(|e| e.into_inner()).free(&mut h));
+        }
+        if let Some(r) = self.page_reader.take() {
+            let mut h = self.hm.lock().unwrap();
+            notes.push(r.lock().unwrap_or_else(|e| e.into_inner()).free(&mut h));
         }
         if let Some((h, map)) = self.doorbell.take() {
             drop(map);
@@ -8298,26 +8769,15 @@ impl Mirror {
         notes
     }
 
-    /// PREPARE/reset barrier for a VMM-owned interrupt tree. The old event
-    /// thread and host channel work must be gone before an epoch can advance.
-    pub fn quiesce_for_local_irq(&mut self) -> Result<Vec<String>, String> {
-        let notes = self.reset();
-        if !self.channels.is_empty() || !self.tsgs.is_empty() || !self.vas.is_empty()
-            || !self.shadows.is_empty() || self.events.is_some()
-        {
-            return Err("host mirror retained a producer after local IRQ quiesce".into());
-        }
-        Ok(notes)
-    }
-
     pub fn summary(&self) -> String {
         let s = &self.stats;
         format!(
-            "mirror: {} channel(s) created, {} freed, {} live; {} doorbell(s) forwarded, {} TLB invalidate(s) ({} MEM_OP push(es), {} slow), {} refusal(s), longest mirror build {} us; events raised {}, MSIs {} (coalesced {}), host RC events {}{}; {}; {}",
+            "mirror: {} channel(s) created, {} freed, {} live; {} doorbell(s) forwarded ({} early), {} TLB invalidate(s) ({} MEM_OP push(es), {} slow), {} refusal(s), longest mirror build {} us; events raised {}, MSIs {} (coalesced {}), host RC events {}; {}; {}",
             s.channels_created,
             s.channels_freed,
             self.channels.len(),
             s.doorbells,
+            s.early_doorbells,
             s.invalidates,
             self.invalidator.as_ref().map_or(0, |i| i.pushes),
             self.invalidator.as_ref().map_or(0, |i| i.slow),
@@ -8327,17 +8787,16 @@ impl Mirror {
             self.intr.msis.load(Ordering::Relaxed),
             self.intr.coalesced.load(Ordering::Relaxed),
             self.intr.rc_events.load(Ordering::Relaxed),
-            if self.lazy.enabled() {
-                format!("; {}", self.lazy.summary())
-            } else {
-                String::new()
-            },
             self.hold_summary(),
             self.extents.summary()
         ) + "; " + &self.hm.lock().unwrap_or_else(|e| e.into_inner()).gather_cache_line() + &self
             .device_ce
             .as_ref()
             .map_or(String::new(), |c| format!("; {}", c.lock().unwrap_or_else(|e| e.into_inner()).summary()))
+            + &self
+                .page_reader
+                .as_ref()
+                .map_or(String::new(), |r| format!("; {}", r.lock().unwrap_or_else(|e| e.into_inner()).summary()))
             + &self.slots.as_ref().map_or("; gfxp slots: none (every host GR context in graphics WFI)".to_string(), |sl| format!(
                 "; gfxp slots: {} of {} in use, {} TSG(s) bound GFXP at build, {} left in WFI",
                 sl.in_use(), sl.count(), self.gfxp_bound, self.gfxp_no_slot
@@ -8346,6 +8805,21 @@ impl Mirror {
             + &EVENT_ARMS.line()
     }
 }
+
+/// What a re-sync of the shadows did ([`Mirror::resync`]).
+#[derive(Default)]
+struct Resync {
+    notes: Vec<String>,
+    /// Plans submitted that change mappings because the guest's tables did: a root whose set B
+    /// changed is planned again whatever they did.
+    plans: u64,
+    /// Roots whose set B changed.
+    set_b: u64,
+}
+
+/// How long the worker tries a failed TLB invalidate again before it reports the plan applied
+/// ([`crate::shadow::ShadowVas::settle_again`]).
+const OWED_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Work for the shadow worker, applied in submission order.
 enum Job {
@@ -8360,20 +8834,25 @@ enum Job {
     /// A host RM call in order with root's plans, then the release of a ring hold
     /// (ringgate.rs `RingGate::hold`).
     Call(u64, HostCall, Option<u64>),
+    /// Work on root's shadow VA space itself, in order with its plans; `None` if it is gone.
+    Space(u64, SpaceCall),
     /// A ZCULL lease request for a host GR context on root's shadow VAS (zcull.rs), in
     /// order with root's plans: the worker knows what the shadow maps.
     Zcull(u64, crate::zcull::Op),
 }
 
-/// A host RM call the worker runs ([`Job::Call`]): its trace lines.
+/// A host RM call the worker runs (`Job::Call`): its trace lines.
 pub type HostCall = Box<dyn FnOnce(&Mutex<HostMemory>) -> Vec<String> + Send>;
+
+/// The same for [`Job::Space`].
+type SpaceCall = Box<dyn FnOnce(&Mutex<HostMemory>, Option<&mut crate::shadow::ShadowVas>) -> Vec<String> + Send>;
 
 impl Job {
     /// The shadow root the job belongs to.
     fn root(&self) -> u64 {
         match self {
             Job::Create(r, _) | Job::Free(r) | Job::Coverage(r, _, _, _) | Job::Call(r, _, _)
-            | Job::Zcull(r, _) => *r,
+            | Job::Zcull(r, _) | Job::Space(r, _) => *r,
             Job::Apply(plan, _) => plan.root,
         }
     }
@@ -8438,11 +8917,13 @@ struct WorkerStats {
     queued_us: std::sync::atomic::AtomicU64,
     queued_max_us: std::sync::atomic::AtomicU64,
     applies: std::sync::atomic::AtomicU64,
+    /// Those applied without the worker.
+    here: std::sync::atomic::AtomicU64,
     promoted: std::sync::atomic::AtomicU64,
 }
 
 /// What a shadow job in flight may still map on the host beyond the cached walks
-/// (docs/caraxes/bar1-pool.md §14): the host keeps it until the job is applied.
+/// (llm/design/vfio/bar1-pool.md §14): the host keeps it until the job is applied.
 enum Ghost {
     /// FB ranges `[start, end)`, sorted and merged: the leaves a plan's walk update took out
     /// of the walk, or every leaf of a root being torn down.
@@ -8463,7 +8944,7 @@ impl Ghost {
     }
 }
 
-/// The shadow worker (docs/caraxes/mapping.md §4): one thread that owns the host side of
+/// The shadow worker (llm/design/vfio/mapping.md §4): one thread that owns the host side of
 /// every shadow VA space and applies the server thread's plans, so a guest MMU invalidate
 /// returns after the walk (tens of microseconds) instead of after the RM calls, and a
 /// context's teardown runs in the background in bounded batches. Ordering: every job gets
@@ -8485,6 +8966,62 @@ struct ShadowWorker {
     /// the cached walks ([`Ghost`]); the ones below the oldest job in flight are dropped at
     /// the next submit (a root's jobs may finish before older jobs of other roots).
     ghosts: std::collections::VecDeque<(u64, u64, Ghost)>,
+    /// What the worker works on, for the plans applied without it ([`Self::apply_here`]).
+    spaces: Spaces,
+    hm: Arc<Mutex<HostMemory>>,
+    intr: Arc<IntrShared>,
+}
+
+/// The shadow VA spaces by guest root. Locked for one job at a time.
+type Spaces = Arc<Mutex<BTreeMap<u64, crate::shadow::ShadowVas>>>;
+
+/// Apply `plan`, submitted at `queued`: its trace lines.
+fn apply_plan(
+    sv: Option<&mut crate::shadow::ShadowVas>,
+    mut plan: crate::shadow::Plan,
+    queued: Instant,
+    hm: &Mutex<HostMemory>,
+    intr: &IntrShared,
+    stats: &WorkerStats,
+) -> Vec<String> {
+    plan.queued_us = queued.elapsed().as_micros();
+    let q = plan.queued_us as u64;
+    stats.queued_us.fetch_add(q, Ordering::Relaxed);
+    stats.queued_max_us.fetch_max(q, Ordering::Relaxed);
+    stats.applies.fetch_add(1, Ordering::Relaxed);
+    crate::profile::record(
+        crate::profile::Key::Window("shadow worker: plan queued before apply"),
+        std::time::Duration::from_micros(q),
+        1,
+        None,
+        "",
+    );
+    let busy0 = Instant::now();
+    let _busy = BusyTimer(stats, busy0);
+    let descs: Vec<(u32, u64, u64)> = hm
+        .lock()
+        .unwrap()
+        .descriptors()
+        .iter()
+        .map(|d| (d.handle, d.range.iova, d.range.size))
+        .collect();
+    let Some(sv) = sv else {
+        return vec![format!("shadow: plan for unknown root {:#x} dropped", plan.root)];
+    };
+    let calls = sv.calls;
+    sv.quiet = intr.notes_off.load(Ordering::Relaxed);
+    let (changed, n) = sv.apply(hm, &plan, &descs);
+    crate::flight::span("shadow apply", busy0, plan.root, q);
+    if busy0.elapsed() >= crate::shadow::SLOW_PLAN {
+        crate::guest_log!(
+            "shadow worker: a plan of root {:#x} took {} ms ({} before it): {}",
+            plan.root,
+            busy0.elapsed().as_millis(),
+            if calls.total() == 0 { "nothing" } else { "others" },
+            sv.calls.since(&calls).line()
+        );
+    }
+    if changed { n } else { Vec::new() }
 }
 
 impl ShadowWorker {
@@ -8498,10 +9035,14 @@ impl ShadowWorker {
         let gate2 = gate;
         let idle = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
         let idle2 = idle.clone();
+        let shared = Spaces::default();
+        let (spaces2, hm2, intr2) = (shared.clone(), hm.clone(), intr.clone());
         let thread = std::thread::Builder::new()
             .name("shadow-worker".into())
             .spawn(move || {
-                let mut spaces: BTreeMap<u64, crate::shadow::ShadowVas> = BTreeMap::new();
+                // Someone usually waits for it.
+                let _ = crate::poll::run_elsewhere();
+                let _ = crate::poll::wake_promptly(std::time::Duration::from_micros(100));
                 // Shadow VASes being torn down, a bounded step at a time whenever no job
                 // waits: a teardown never delays a plan (the doorbell barrier waits only
                 // for plans), and never holds the host RM lock for more than one step.
@@ -8511,7 +9052,18 @@ impl ShadowWorker {
                 // root's jobs stay in order, and a root someone waits for (a doorbell
                 // barrier, a held invalidate) goes before the others (`pick_job`).
                 let mut queues = JobQueues::default();
+                // Jobs come in runs (nvidia-uvm invalidates several times in a push).
+                let mut worked = Instant::now();
                 loop {
+                    if queues.is_empty() {
+                        while worked.elapsed() < crate::invgate::SPIN {
+                            if let Ok((seq, job)) = rx.try_recv() {
+                                queues.push(seq, job);
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
                     if queues.is_empty() {
                         let first = if graveyard.is_empty() {
                             match rx.recv() {
@@ -8564,40 +9116,19 @@ impl ShadowWorker {
                     };
                     // A VM that keeps the host driver busy waits here (limits.rs).
                     crate::limits::host_time().pause();
+                    let mut spaces = shared.lock().unwrap();
                     let lines: Vec<String> = match job {
                         Job::Create(root, sv) => {
                             spaces.insert(root, *sv);
                             Vec::new()
                         }
-                        Job::Apply(mut plan, queued) => {
-                            plan.queued_us = queued.elapsed().as_micros();
-                            let q = plan.queued_us as u64;
-                            worker_stats2.queued_us.fetch_add(q, Ordering::Relaxed);
-                            worker_stats2.queued_max_us.fetch_max(q, Ordering::Relaxed);
-                            worker_stats2.applies.fetch_add(1, Ordering::Relaxed);
-                            crate::profile::record(
-                                crate::profile::Key::Window("shadow worker: plan queued before apply"),
-                                std::time::Duration::from_micros(q),
-                                1,
-                                None,
-                                "",
-                            );
-                            let busy0 = Instant::now();
-                            let _busy = BusyTimer(&worker_stats2, busy0);
-                            let descs: Vec<(u32, u64, u64)> = hm
-                                .lock()
-                                .unwrap()
-                                .descriptors()
-                                .iter()
-                                .map(|d| (d.handle, d.range.iova, d.range.size))
-                                .collect();
-                            match spaces.get_mut(&plan.root) {
-                                Some(sv) => {
-                                    let (changed, n) = sv.apply(&hm, &plan, &descs);
-                                    if changed { n } else { Vec::new() }
-                                }
-                                None => vec![format!("shadow: plan for unknown root {:#x} dropped", plan.root)],
+                        Job::Apply(plan, queued) => {
+                            let root = plan.root;
+                            let n = apply_plan(spaces.get_mut(&root), plan, queued, &hm, &intr, &worker_stats2);
+                            if let Some(sv) = spaces.get_mut(&root) {
+                                sv.settle_again(&hm, OWED_WAIT);
                             }
+                            n
                         }
                         Job::Free(root) => {
                             if let Some(sv) = spaces.remove(&root) {
@@ -8619,6 +9150,7 @@ impl ShadowWorker {
                             }
                             lines
                         }
+                        Job::Space(root, call) => call(&hm, spaces.get_mut(&root)),
                         Job::Zcull(root, op) => match spaces.get_mut(&root) {
                             Some(sv) => sv.zcull_request(&hm, op),
                             None => vec![format!(
@@ -8634,10 +9166,13 @@ impl ShadowWorker {
                             Vec::new()
                         }
                     };
+                    drop(spaces);
                     for l in lines {
                         intr.note(l);
                     }
                     progress2.finish(seq);
+                    worked = Instant::now();
+                    crate::channel::shadow_job_done();
                     // A held ring of this root may be ready now (ringgate.rs).
                     gate2.poke();
                 }
@@ -8652,7 +9187,36 @@ impl ShadowWorker {
             notes,
             thread,
             ghosts: Default::default(),
+            spaces: spaces2,
+            hm: hm2,
+            intr: intr2,
         }
+    }
+
+    /// Apply `plan` on this thread if the worker has nothing to do and it takes no RM call: a
+    /// small change of page tables of our own takes less than handing it over, and the guest
+    /// waits for it. What it returns goes to the worker, in its place in the order.
+    fn apply_here(&self, plan: crate::shadow::Plan, queued: Instant) -> Option<Job> {
+        if !plan.is_small() || !self.progress.idle() || !*self.idle.0.lock().unwrap() {
+            return Some(Job::Apply(plan, queued));
+        }
+        let root = plan.root;
+        let mut spaces = self.spaces.lock().unwrap();
+        let Some(sv) = spaces.get_mut(&root).filter(|sv| sv.has_own_tables()) else {
+            return Some(Job::Apply(plan, queued));
+        };
+        self.stats.here.fetch_add(1, Ordering::Relaxed);
+        for l in apply_plan(Some(&mut *sv), plan, queued, &self.hm, &self.intr, &self.stats) {
+            self.intr.note(l);
+        }
+        sv.owes_invalidate().then(|| {
+            Job::Space(root, Box::new(|hm, sv| {
+                if let Some(sv) = sv {
+                    sv.settle_again(hm, OWED_WAIT);
+                }
+                Vec::new()
+            }))
+        })
     }
 
     fn submit(&mut self, job: Job) {
@@ -8672,8 +9236,8 @@ impl ShadowWorker {
             }
         }
         let seq = self.seqs.next(root);
-        if self.thread.is_some() {
-            self.progress.begin(seq, root);
+        if matches!(job, Job::Create(..) | Job::Apply(..)) {
+            self.seqs.note_plan(root, seq);
         }
         let ghost = match &mut job {
             Job::Apply(plan, _) if !plan.ghosts.is_empty() => {
@@ -8685,8 +9249,17 @@ impl ShadowWorker {
             }),
             _ => None,
         };
-        if let (Some(g), true) = (ghost, self.thread.is_some()) {
-            self.ghosts.push_back((seq, root, g));
+        if self.thread.is_some() {
+            if let Job::Apply(plan, queued) = job {
+                match self.apply_here(plan, queued) {
+                    Some(rest) => job = rest,
+                    None => return self.progress.applied(seq),
+                }
+            }
+            self.progress.begin(seq, root);
+            if let Some(g) = ghost {
+                self.ghosts.push_back((seq, root, g));
+            }
         }
         if let Some(tx) = &self.tx {
             let _ = tx.send((seq, job));
@@ -8756,9 +9329,10 @@ impl ShadowWorker {
         let s = &self.stats;
         let n = s.applies.load(Ordering::Relaxed);
         format!(
-            "shadow worker: {} plan(s) applied in {} ms, queued {} ms in total ({} us max), {} job(s) of a waited-for root applied before older ones",
+            "shadow worker: {} plan(s) applied in {} ms, {} of them where they were made, queued {} ms in total ({} us max), {} job(s) of a waited-for root applied before older ones",
             n,
             s.busy_us.load(Ordering::Relaxed) / 1000,
+            s.here.load(Ordering::Relaxed),
             s.queued_us.load(Ordering::Relaxed) / 1000,
             s.queued_max_us.load(Ordering::Relaxed),
             s.promoted.load(Ordering::Relaxed),
@@ -8835,26 +9409,33 @@ impl Drop for Mirror {
 
 /// The event thread: wait on the event ctl fds; drain each record; raise the guest
 /// vector of the engine (non-stall) or count the RC.
-fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, generation: u64, stop: Arc<AtomicBool>) {
-    use crate::profile::backend_markers::{self, Ids, Kind};
+/// `objects` hears the events on the guest's compute objects (objevents.rs).
+fn event_loop(
+    events: Vec<(OsEvent, Option<u32>)>,
+    objects: Option<(nvrm_abi::NvDevice, Arc<crate::objevents::Fired>)>,
+    intr: Arc<IntrShared>,
+    generation: u64,
+    stop: Arc<AtomicBool>,
+) {
     use std::os::fd::AsRawFd;
+    // The thread that rings builds the mirror and starts this one: off its CPU, or a completion
+    // waits there for its time slice, 80 to 130 us.
+    let _ = crate::poll::run_elsewhere();
+    let _ = crate::poll::wake_promptly(std::time::Duration::from_micros(100));
     let mut fds: Vec<libc::pollfd> = events
         .iter()
-        .map(|(e, _)| libc::pollfd {
-            fd: e.ctl.as_raw_fd(),
+        .map(|(e, _)| &e.ctl)
+        .chain(objects.iter().map(|(ctl, _)| ctl))
+        .map(|ctl| libc::pollfd {
+            fd: ctl.as_raw_fd(),
             events: libc::POLLIN | libc::POLLPRI,
             revents: 0,
         })
         .collect();
-    // The host interrupt gate (launch.rs `GATE_ENV`, backlog item 5): off unless set.
-    let mut gate = crate::launch::gate_hold().map(crate::launch::Gate::new);
-    // The rate limit of the raises (limits.rs): it only delays, as the gate does.
+    // The rate limit of the raises (limits.rs): it only delays.
     let mut pacer = crate::limits::RaisePacer::default();
     let raise_mask = |mask: u64| {
         for v in (0..64).filter(|v| mask & (1u64 << v) != 0) {
-            backend_markers::record(Kind::VectorRaiseRequested, Ids {
-                producer_generation: Some(generation), vector: Some(v), ..Ids::default()
-            });
             intr.raise_in_generation(generation, v);
         }
     };
@@ -8867,22 +9448,9 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
         for f in fds.iter_mut() {
             f.revents = 0;
         }
-        let longest = if pacer.wait().is_some() { 0 } else { 250 };
-        let wait_ms = gate.as_ref().map_or(longest, |g| {
-            (g.wait(std::time::Instant::now(), std::time::Duration::from_millis(250))
-                .as_millis()
-                .max(1) as i32)
-                .min(longest)
-        });
+        let wait_ms = if pacer.wait().is_some() { 0 } else { 250 };
         // SAFETY: a pollfd array over fds this thread owns.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
-        if let Some(g) = gate.as_mut() {
-            let due = g.due(std::time::Instant::now());
-            if due != 0 {
-                raise_mask(due);
-                intr.note(format!("event: intr gate released held vector(s) {due:#x} [host]"));
-            }
-        }
         if n <= 0 {
             continue;
         }
@@ -8890,36 +9458,22 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
             if f.revents & (libc::POLLIN | libc::POLLPRI) == 0 {
                 continue;
             }
-            let (ev, vector) = &events[i];
+            let Some((ev, vector)) = events.get(i) else {
+                if let Some((ctl, fired)) = &objects {
+                    fired.push(&crate::hostmem::drain_events(ctl));
+                }
+                continue;
+            };
             let recs = ev.drain();
-            backend_markers::record(Kind::HostNotifierObserved, Ids {
-                producer_generation: Some(generation), vector: *vector,
-                notifier: Some(ev.notifier), ..Ids::default()
-            });
             match vector {
                 Some(vec) => {
-                    crate::launch::host_event();
-                    // A host engine of the VM finished work: activity for the host boost.
-                    crate::hostboost::activity();
-                    if let Some(g) = gate.as_mut() {
-                        let now = std::time::Instant::now();
-                        match g.event(now, *vec, crate::launch::gate_last_doorbell()) {
-                            // Held: delivered with the next hot event or when the hold ends.
-                            None => continue,
-                            Some(held) => raise_mask(held),
-                        }
-                    }
                     if !pacer.event(std::time::Instant::now(), *vec) {
                         continue;
                     }
-                    backend_markers::record(Kind::VectorRaiseRequested, Ids {
-                        producer_generation: Some(generation), vector: Some(*vec),
-                        notifier: Some(ev.notifier), ..Ids::default()
-                    });
                     let msi = intr.raise_in_generation(generation, *vec);
-                    crate::launch::raised();
                     intr.note_with(|| format!(
-                        "event: host notifier {:#x} fired ({} record(s)) -> guest vector {vec}{} [host]",
+                        "event: at {} us: host notifier {:#x} fired ({} record(s)) -> guest vector {vec}{} [host]",
+                        crate::trace::micros(),
                         ev.notifier,
                         recs.len(),
                         if msi { ", MSI" } else { ", no MSI (disabled or no fd)" }
@@ -8947,9 +9501,6 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
             }
         }
     }
-    if let Some(g) = gate {
-        eprintln!("vfio-user-nvgpu: {}", g.summary());
-    }
     if pacer.delayed > 0 {
         eprintln!(
             "vfio-user-nvgpu: limit: {} host event(s) above {} raises per second and vector came with a later raise [host protection]",
@@ -8961,7 +9512,7 @@ fn event_loop(events: Vec<(OsEvent, Option<u32>)>, intr: Arc<IntrShared>, genera
 
 #[cfg(test)]
 mod tests {
-    /// The worker's pick (docs/caraxes/execution.md §8): a root someone waits for goes first,
+    /// The worker's pick (llm/design/vfio/execution.md §8): a root someone waits for goes first,
     /// a root's jobs never pass each other, and without a waiter the oldest job goes.
     #[test]
     fn the_worker_takes_a_waited_for_root_first_and_keeps_each_roots_order() {
@@ -9003,43 +9554,10 @@ mod tests {
     }
 
     #[test]
-    fn capture_publishes_the_sampled_userd_when_the_guest_advances_during_capture() {
-        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("capture-userd-race");
-        let page: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
-        let ptr = page.as_mut_ptr();
-        let guest = base + 0x2000;
-        let mut u = ShadowUserd {
-            storage: crate::hostmem::HostUserd::for_test(page), guest, entries: 16,
-            published_put: Some(2), harvested: None, next: None,
-        };
-        u.storage.write_u32(0x8c, 2);
-        for (off, value) in [(0x40, 0x1234u32), (0x4c, 1), (0x8c, 3)] {
-            assert!(mem.write(guest + off, &value.to_le_bytes()));
-        }
-        let mut fb = crate::fb::FakeFb::new(1 << 20);
-        let mut ranges = Vec::new();
-        let result = u.publish_after_capture(&mut GpuMem { fb: &mut fb, sys: &mem }, 0x10000, |_gm, va, entries, start, put| {
-            // SAFETY: this test alone owns the leaked page. GPPut must still be old.
-            assert_eq!(unsafe { std::ptr::read_volatile(ptr.add(0x8c) as *const u32) }, 2);
-            ranges.push((va, entries, start, put));
-            for (off, value) in [(0x40, 0x5678u32), (0x4c, 2), (0x8c, 4)] {
-                assert!(mem.write(guest + off, &value.to_le_bytes()));
-            }
-        });
-        assert_eq!(result, Ok((3, false)));
-        assert_eq!(ranges, [(0x10000, 16, 2, 3)]);
-        assert_eq!((u.storage.read_u32(0x40), u.storage.read_u32(0x4c), u.storage.read_u32(0x8c)), (0x1234, 1, 3));
-        assert!(u.pending(&mem), "the later guest submission must remain pending");
-        std::mem::forget(u);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn capture_keeps_both_migration_cursors_and_captures_before_either_publication() {
-        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("capture-userd-migration");
+    fn a_sampled_publication_keeps_both_migration_cursors() {
+        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("sampled-userd-migration");
         let old_page: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
         let new_page: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
-        let (old_ptr, new_ptr) = (old_page.as_mut_ptr(), new_page.as_mut_ptr());
         let (guest, next_guest) = (base + 0x2000, base + 0x3000);
         let mut u = ShadowUserd {
             storage: crate::hostmem::HostUserd::for_test(old_page), guest, entries: 8,
@@ -9054,32 +9572,103 @@ mod tests {
         assert!(mem.write(guest + 0x8c, &6u32.to_le_bytes()));
         assert!(mem.write(next_guest + 0x8c, &3u32.to_le_bytes()));
         let mut fb = crate::fb::FakeFb::new(1 << 20);
-        let mut ranges = Vec::new();
-        assert_eq!(u.publish_after_capture(&mut GpuMem { fb: &mut fb, sys: &mem }, 0x10000, |_gm, va, entries, start, put| {
-            // Both snapshots must precede even the old ring's publication, which
-            // could let the host execute the migration and start fetching the new one.
-            // SAFETY: only this test touches the leaked pages.
-            unsafe {
-                assert_eq!(std::ptr::read_volatile(old_ptr.add(0x8c) as *const u32), 5);
-                assert_eq!(std::ptr::read_volatile(new_ptr.add(0x8c) as *const u32), 0);
-            }
-            ranges.push((va, entries, start, put));
-            assert!(mem.write(next_guest + 0x8c, &4u32.to_le_bytes()));
-        }), Ok((6, false)));
-        assert_eq!(ranges, [(0x10000, 8, 5, 6), (0x20000, 64, 0, 3)]);
-        assert_eq!(u.next.as_ref().unwrap().storage.read_u32(0x8c), 3, "new USERD reuses its original sample");
+        assert_eq!(u.publish_sampled(&mut GpuMem { fb: &mut fb, sys: &mem }, None), Ok(6));
+        assert_eq!(u.next.as_ref().unwrap().storage.read_u32(0x8c), 3);
+        assert!(mem.write(next_guest + 0x8c, &4u32.to_le_bytes()));
         u.storage.write_u32(0x88, 6);
         u.next.as_ref().unwrap().storage.write_u32(0x88, 1);
-        let (old, _) = u.settle().expect("the host moved to the captured new ring");
-        ranges.clear();
-        assert_eq!(u.publish_after_capture(&mut GpuMem { fb: &mut fb, sys: &mem }, 0x20000, |_gm, va, entries, start, put| {
-            ranges.push((va, entries, start, put));
-        }), Ok((4, false)));
-        assert_eq!(ranges, [(0x20000, 64, 3, 4)], "settlement must not reuse old-ring put 6 or skip the new prefix");
+        let (old, _) = u.settle().expect("the host moved to the new ring");
+        assert_eq!(u.publish_sampled(&mut GpuMem { fb: &mut fb, sys: &mem }, None), Ok(4));
         assert!(!u.pending(&mem));
         std::mem::forget(old);
         std::mem::forget(u);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A wait runs from the first poll that finds unfetched entries to the first that finds
+    /// none, however often it is seen between.
+    #[test]
+    fn a_fetch_wait_is_counted_once_with_its_length() {
+        let (mut w, t0) = (FetchWait::default(), Instant::now());
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        for (pending, ms) in [(false, 0), (true, 1), (true, 5), (false, 61), (false, 70), (true, 80), (false, 82)] {
+            w.note(pending, at(ms));
+        }
+        assert_eq!((w.waits, w.max.as_millis(), w.total.as_millis(), w.long), (2, 60, 62, [1, 1, 0]));
+        assert!(w.line().starts_with("unfetched entries 2 time(s), mean 31000 us, max 60000 us, 1/1/0 of"));
+    }
+
+    /// The early ring's submission: the guest's GPPut reaches the host's page before the
+    /// doorbell, a second one with nothing new writes no doorbell, and a channel that is not
+    /// ready or a GPPut outside the ring is left to the device lock.
+    #[test]
+    fn an_early_submission_publishes_before_its_doorbell_and_only_what_is_new() {
+        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("userd-early");
+        let host: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
+        let ptr = host.as_mut_ptr();
+        // SAFETY: the page is leaked and only this test touches it.
+        let put = || unsafe { std::ptr::read_volatile(ptr.add(0x8c) as *const u32) };
+        let guest = base + 0x2000;
+        let write = |v: u32| assert!(mem.write(guest + 0x8c, &v.to_le_bytes()));
+        let slot = UserdSlot::for_test(crate::hostmem::HostUserd::for_test(host), guest, 16);
+        slot.set_ready(true);
+        let mut rung = Vec::new();
+        for v in [5, 5, 6] {
+            write(v);
+            assert!(slot.submit(&mem, || { rung.push(put()); true }));
+            assert!(!slot.pending(&mem));
+        }
+        assert_eq!(rung, [5, 6]);
+        write(16);
+        assert!(!slot.submit(&mem, || panic!("outside the ring")));
+        write(7);
+        assert!(slot.pending(&mem));
+        slot.set_ready(false);
+        assert!(!slot.submit(&mem, || panic!("not ready")));
+        slot.set_ready(true);
+        assert!(!slot.submit(&mem, || false), "the card's page is gone");
+        std::mem::forget(slot.take());
+        assert!(!slot.submit(&mem, || panic!("freed")));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A ring reads the card's words back only when its ring is half full, and a channel with
+    /// nothing left to fetch is read at every [`QUIET_READ`]th poll alone; new entries end that.
+    #[test]
+    fn the_cards_words_are_read_when_somebody_may_wait_for_them() {
+        let (mem, _, base, path) = crate::msgq::tests::queue_fixture("userd-quiet");
+        let host: &'static mut [u8; 4096] = Box::leak(Box::new([0u8; 4096]));
+        let ptr = host.as_mut_ptr();
+        // SAFETY: the page is leaked and only this test touches it.
+        let card = |get: u32| unsafe { std::ptr::write_volatile(ptr.add(0x88) as *mut u32, get) };
+        let guest = base + 0x2000;
+        assert!(mem.write(guest + 0x8c, &2u32.to_le_bytes()));
+        let slot = UserdSlot::for_test(crate::hostmem::HostUserd::for_test(host), guest, 16);
+        let seen = || mem.read_u32(guest + 0x88);
+        slot.with(|u| (u.published_put, u.harvested) = (Some(2), Some((0, 1))));
+        let ring = |put: u32| {
+            slot.with(|u| { u.published_put = Some(put); u.harvest_after_ring(&mem) });
+        };
+        card(2);
+        ring(3);
+        assert_ne!(seen(), Some(2), "two entries of sixteen: the poller's");
+        ring(9);
+        assert_eq!(seen(), Some(2), "half full: read at the ring");
+        // Drained: the card's words are taken a few times more, then seldom.
+        slot.with(|u| u.published_put = Some(2));
+        assert!(mem.write(guest + 0x8c, &2u32.to_le_bytes()));
+        for _ in 0..=QUIET_POLLS { slot.poll(&mem); }
+        card(1);
+        slot.poll(&mem);
+        assert_eq!(seen(), Some(2), "a quiet channel is left alone");
+        for _ in 0..QUIET_READ { slot.poll(&mem); }
+        assert_eq!(seen(), Some(1), "but not for ever");
+        card(4);
+        slot.with(|u| u.published_put = Some(5));
+        slot.poll(&mem);
+        assert_eq!(seen(), Some(4), "new entries: read at once");
+        std::mem::forget(slot.take());
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The USERD poller's view of one channel without the device lock (execution.md §9.11):
@@ -9218,14 +9807,14 @@ mod tests {
         assert!(mem.write(old_guest + 0x8c, &6u32.to_le_bytes()));
         assert!(mem.write(new_guest + 0x8c, &0u32.to_le_bytes()));
         assert!(u.pending(&mem));
-        assert_eq!(u.publish(&mut GpuMem { fb: &mut fb, sys: &mem }), Ok(6));
+        assert_eq!(u.publish(&mut GpuMem { fb: &mut fb, sys: &mem }, None), Ok(6));
         assert_eq!(u.storage.read_u32(0x8c), 6);
         assert_eq!(u.next.as_ref().unwrap().storage.read_u32(0x8c), 0);
         assert!(!u.pending(&mem));
         // The guest goes on on the new ring before the host reached the method.
         assert!(mem.write(new_guest + 0x8c, &3u32.to_le_bytes()));
         assert!(u.pending(&mem), "new-ring entries are pending");
-        u.publish(&mut GpuMem { fb: &mut fb, sys: &mem }).unwrap();
+        u.publish(&mut GpuMem { fb: &mut fb, sys: &mem }, None).unwrap();
         assert_eq!(u.next.as_ref().unwrap().storage.read_u32(0x8c), 3);
         assert_eq!(u.storage.read_u32(0x8c), 6, "the old ring stays where the method is");
         // The host consumed the old ring up to the method: not settled yet.
@@ -9308,11 +9897,16 @@ mod tests {
         const DENY_PHYSICAL_CE: u32 = 1 << 7;
         assert_eq!(HOST_MIRROR_CHANNEL_FLAGS, DENY_PHYSICAL_CE);
         assert_eq!(HOST_MIRROR_CHANNEL_FLAGS & PRIVILEGED, 0);
+        // A D3D12 compute channel: the second runqueue goes to the host, on a graphics TSG
+        // only, and nothing else of the guest's flags.
+        assert_eq!(host_channel_flags(0x8020_8030, true), DENY_PHYSICAL_CE | 1 << 4);
+        assert_eq!(host_channel_flags(0x9020_8030, true), DENY_PHYSICAL_CE | 1 << 4 | 1 << 28);
+        assert_eq!(host_channel_flags(0x9020_8030, false), DENY_PHYSICAL_CE);
+        assert_eq!(host_channel_flags(u32::MAX, true) & PRIVILEGED, 0);
         assert!(needs_software_physical_ce(PRIVILEGED, false));
         assert!(!needs_software_physical_ce(PRIVILEGED, true));
         assert!(!needs_software_physical_ce(0, false));
         assert!(!needs_software_physical_ce(DENY_PHYSICAL_CE, false));
-        // The guest's X11 present CE channel of SotTR (allocation flags 0x202000).
         assert!(!needs_software_physical_ce(0x20_2000, false));
     }
 
@@ -9632,8 +10226,8 @@ mod tests {
 
     fn timeslice_host(reg: &Registry, guest: (u32, u32)) -> HostTsg {
         HostTsg { handle: 0x700, vas: (1, 0x20), engine: 1, graphics: true, guest,
-            generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None,
-            gfxp: None, preempt: TsgPreempt::default(), zcull: None, struck: false }
+            generation: reg.tsg_generation(guest).unwrap(), timeslice_applied: None, three_d: false, own_slice: false,
+            gfxp: None, preempt: TsgPreempt::default(), shares: Default::default(), zcull: None, struck: false }
     }
 
     /// A group counts as one on the graphics engine by what its channels carry, not by the
@@ -9710,6 +10304,39 @@ mod tests {
         }
     }
 
+    /// Only a group with a 3D object gets the longer slice of ours, once, and never over a
+    /// slice the guest asked for.
+    #[test]
+    fn a_group_that_only_computes_keeps_the_hosts_slice() {
+        let mut reg = registry();
+        let guest = (1, 0x30);
+        reg.record_alloc(1, 0x10, guest.1, v::KEPLER_CHANNEL_GROUP_A, &tsg_params(Some(7)));
+        let set = |host: &mut HostTsg, objects: &[(u32, u32)]| {
+            let mut set = Vec::new();
+            host.three_d |= has_3d(objects);
+            first_schedule(host, host.generation, None, 0x41, |_, cmd, p| {
+                if cmd == v::CMD_TSG_SET_TIMESLICE {
+                    set.push(u64::from_le_bytes(p.try_into().unwrap()));
+                }
+                sys::NV_OK
+            })
+            .unwrap();
+            set
+        };
+        let mut host = timeslice_host(&reg, guest);
+        host.graphics = true;
+        assert_eq!(set(&mut host, &[(0xC5C0, 1), (0xC5B5, 2)]), [0u64; 0], "compute and copies");
+        assert_eq!(set(&mut host, &[(HOST_3D_CLASS, 3)]), [2000], "a 3D object came later");
+        assert_eq!(set(&mut host, &[(HOST_3D_CLASS, 3)]), [0u64; 0], "once");
+        let mut asked = timeslice_host(&reg, guest);
+        (asked.graphics, asked.three_d) = (true, true);
+        asked.timeslice_applied = reg.accept_timeslice(guest, 1000);
+        slice_of_ours(&mut asked, |_, _, _| panic!("the guest's own slice stays"));
+        let mut other = timeslice_host(&reg, guest);
+        (other.graphics, other.three_d) = (false, true);
+        slice_of_ours(&mut other, |_, _, _| panic!("not on the graphics engine"));
+    }
+
     /// Only the host's context-switch timeout counts as a hang; other errors of a channel, a
     /// work-submit token and an empty entry do not.
     #[test]
@@ -9745,7 +10372,7 @@ mod tests {
         }
         assert_eq!(calls.iter().map(|c| c.1).collect::<Vec<_>>(),
             [v::CMD_TSG_SET_TIMESLICE, CMD_GPFIFO_SCHEDULE, CMD_GPFIFO_SCHEDULE]);
-        assert_eq!(calls[0].2, 400u64.to_le_bytes(), "the shortest slice (limits.rs)");
+        assert_eq!(calls[0].2, 2000u64.to_le_bytes(), "the shortest slice (limits.rs)");
         assert_eq!(host.timeslice_applied, Some(latest));
         // Host eviction resets only the physical applied state, not guest policy.
         let mut rebuilt = timeslice_host(&reg, guest);
@@ -9789,7 +10416,7 @@ mod tests {
         assert_eq!(reg.timeslice_desired(guest), Some(old));
         // A live SET beyond the limits: the host group gets the nearest slice, the guest its
         // own value back, from the reply and from the GET.
-        for (us, there) in [(0u64, 400u64), (16_000, 4000), (4001, 4000), (u64::MAX, 4000)] {
+        for (us, there) in [(0u64, 2000u64), (1000, 2000), (2000, 2000), (3000, 3000), (16_000, 4000), (4001, 4000), (u64::MAX, 4000)] {
             let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
                 v::CMD_TSG_SET_TIMESLICE, &us.to_le_bytes(), |_, _, p| {
                     assert_eq!(p, there.to_le_bytes()); sys::NV_OK });
@@ -9801,11 +10428,11 @@ mod tests {
         }
         // A successful live SET accepts the new exact input at a fresh revision.
         let (st, _, _) = control_owned_timeslice(&mut host, &mut reg, guest,
-            v::CMD_TSG_SET_TIMESLICE, &1000u64.to_le_bytes(), |_, _, p| {
-                assert_eq!(p, 1000u64.to_le_bytes()); sys::NV_OK });
+            v::CMD_TSG_SET_TIMESLICE, &3000u64.to_le_bytes(), |_, _, p| {
+                assert_eq!(p, 3000u64.to_le_bytes()); sys::NV_OK });
         assert_eq!(st, sys::NV_OK);
         let accepted = reg.timeslice_desired(guest).unwrap();
-        assert_eq!(accepted.microseconds, 1000);
+        assert_eq!(accepted.microseconds, 3000);
         assert!(accepted.revision > old.revision);
         assert_eq!(host.timeslice_applied, Some(accepted));
         let (st, p, _) = control_owned_timeslice(&mut host, &mut reg, guest,
@@ -9896,7 +10523,7 @@ mod tests {
         assert_eq!(guest, (1, 0x30));
         assert_eq!(reg.preemption(guest), None);
         // CUDA names the TSG.
-        let (a, g) = crate::cuda::set_ctxsw_preemption_mode(1, &set(0x30, COMPUTE_CILP), &mut reg);
+        let (a, g) = crate::cuda::set_ctxsw_preemption_mode(1, &set(0x30, crate::preempt::COMPUTE_CILP), &mut reg);
         assert_eq!((a.status, a.params.len()), (sys::NV_OK, 32));
         assert_eq!(g, Some(guest));
         assert!(a.note.contains("compute CILP (2)"), "{}", a.note);
@@ -9905,7 +10532,7 @@ mod tests {
             "{}",
             a.note
         );
-        assert_eq!(reg.preemption(guest).unwrap().compute, Some(COMPUTE_CILP));
+        assert_eq!(reg.preemption(guest).unwrap().compute, Some(crate::preempt::COMPUTE_CILP));
         // A member channel names its TSG: the same record, the later mode.
         let (a, g) = crate::cuda::set_ctxsw_preemption_mode(1, &set(0x41, COMPUTE_CTA), &mut reg);
         assert_eq!(g, Some(guest));
@@ -10335,9 +10962,10 @@ mod tests {
                 graphics: true,
                 guest: (0xb4, 0x30),
                 generation: reg.tsg_generation((0xb4, 0x30)).unwrap(),
-                timeslice_applied: None,
+                timeslice_applied: None, three_d: false, own_slice: false,
                 gfxp: None,
                 preempt: TsgPreempt::default(),
+                shares: Default::default(),
                 zcull: None,
                 struck: false,
             })]);
@@ -10973,6 +11601,10 @@ mod tests {
         assert!(ext.take_notes().is_empty(), "handed out with the refresh");
         assert!(!resync_root(&ext, &mut sp, &reg, &tree.fb, &mem, &[], false));
         assert_eq!(ext.computed.get(), computed(4));
+        // A page far from every global buffer: planned, and set B stands.
+        tree.map(0x2_3000_0000, 0x1000, 1);
+        assert!(resync_root(&ext, &mut sp, &reg, &tree.fb, &mem, &[], false));
+        assert_eq!(ext.computed.get(), computed(4));
         let set_b = sp.exclude.clone();
         // A hold for a host TSG not yet freed, and its release at that free.
         let key = TsgKey::Handle(cuda, 0x5c00_0010);
@@ -11144,7 +11776,7 @@ mod tests {
         let stamp = ns_per_call(n, || {
             std::hint::black_box(ext.stamp(reg, root, fb));
         });
-        eprintln!("clean doorbell, plan step without the lazy flush (2 set-B refreshes + plan):");
+        eprintln!("clean doorbell, plan step (2 set-B refreshes + plan):");
         eprintln!("  cb4974fc:                          {old:>7.0} ns");
         eprintln!("  set B computed at both refreshes:  {forced:>7.0} ns (each (buffer, VA) sized and clipped once)");
         eprintln!("  with the stamp (clean root):       {clean:>7.0} ns (stamp {stamp:.0} ns, plan's clean check {plan_clean:.0} ns)");
@@ -11332,7 +11964,7 @@ mod tests {
     #[test]
     fn gfxp_channel_quarantine_survives_successful_buffer_cleanup_and_promotion() {
         let slot = Arc::new(UserdSlot {
-            cell: Mutex::new(UserdCell { userd: None, ready: true }),
+            cell: Mutex::new(UserdCell { userd: None, ready: true, fetch: FetchWait::default(), quiet: 0 }),
         });
         let mut channel = HostChannel {
             generation: 1,
@@ -11351,9 +11983,10 @@ mod tests {
             context_ready: true,
             sched_off: Default::default(),
             cleanup_quarantined: false,
+            uvm_stopped: false,
+            idle_at: None,
             rc_page: None,
-            gr_capture: None,
-            gr_capture_incomplete: None,
+            uvm: None,
         };
         // Ordinary successful cleanup preserves the existing publication state.
         let prior = channel.quarantine_cleanup();
@@ -11390,7 +12023,7 @@ mod tests {
         assert!(p[16..88].iter().all(|byte| *byte == 0), "all nine guest pointer positions stay zero");
         assert!(p[96..112].iter().all(|byte| *byte == 0), "route stays zero");
         // Run P22: CUDA's context asks for CILP (flags 1, cilpPreemptMode 2, no pointers).
-        let p = compute_bind_params(0x1234, 0x5678, COMPUTE_CILP);
+        let p = compute_bind_params(0x1234, 0x5678, crate::preempt::COMPUTE_CILP);
         assert_eq!((word_of(&p, 0), word_of(&p, 88), word_of(&p, 92)), (1, 0, 2));
     }
 

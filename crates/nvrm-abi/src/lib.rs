@@ -128,28 +128,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// `profile.rs`); unset, the cost per ioctl is one atomic load.
 pub type IoctlObserver = fn(nr: u32, key: u32, status: u32, dur: std::time::Duration);
 
-/// Exact monotonic boundaries around the ioctl and its errno snapshot. The callback
-/// runs after these boundaries; callback and argument decoding time are excluded.
-pub type IoctlSpanObserver =
-    fn(nr: u32, key: u32, status: u32, begin: std::time::Instant, end: std::time::Instant);
-
-enum Observer {
-    Duration(IoctlObserver),
-    Span(IoctlSpanObserver),
-}
-
-static IOCTL_OBSERVER: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
+static IOCTL_OBSERVER: std::sync::OnceLock<IoctlObserver> = std::sync::OnceLock::new();
 
 /// Install the process-wide ioctl observer. The first call wins; returns whether this one
-/// did.
+/// did. With none installed, no clock is read.
 pub fn set_ioctl_observer(f: IoctlObserver) -> bool {
-    IOCTL_OBSERVER.set(Observer::Duration(f)).is_ok()
-}
-
-/// Install timestamp observation instead of duration observation. Both installers
-/// share one slot: the first call wins. With neither installed, no clock is read.
-pub fn set_ioctl_span_observer(f: IoctlSpanObserver) -> bool {
-    IOCTL_OBSERVER.set(Observer::Span(f)).is_ok()
+    IOCTL_OBSERVER.set(f).is_ok()
 }
 
 // Device FD
@@ -164,10 +148,7 @@ pub struct NvDevice {
 
 impl NvDevice {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path.as_ref(), libc::O_RDWR)
-    }
-
-    fn open_with(path: &Path, access: libc::c_int) -> Result<Self> {
+        let path = path.as_ref();
         let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| {
             Error::Open {
                 path: path.display().to_string(),
@@ -175,7 +156,7 @@ impl NvDevice {
             }
         })?;
         // Do not inherit RM state across exec.
-        let raw = unsafe { libc::open(cpath.as_ptr(), access | libc::O_CLOEXEC) };
+        let raw = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if raw < 0 {
             return Err(Error::Open {
                 path: path.display().to_string(),
@@ -201,14 +182,6 @@ impl NvDevice {
     /// its own mmap context.
     pub fn open_for_mapping(&self, ctl: &NvDevice) -> Result<Self> {
         let fd = Self::open(&self.path)?;
-        fd.register_fd(ctl)?;
-        Ok(fd)
-    }
-
-    /// [`Self::open_for_mapping`] with `O_RDONLY`: whoever gets the FD, the kernel refuses
-    /// it a writable shared mapping.
-    pub fn open_for_reading(&self, ctl: &NvDevice) -> Result<Self> {
-        let fd = Self::open_with(Path::new(&self.path), libc::O_RDONLY)?;
         fd.register_fd(ctl)?;
         Ok(fd)
     }
@@ -253,8 +226,8 @@ impl NvDevice {
         );
         // Observer code may change errno. Preserve the syscall error before it runs.
         let error = (r < 0).then(std::io::Error::last_os_error);
-        let t1 = t0.map(|_| std::time::Instant::now());
-        if let (Some(f), Some(t0), Some(t1)) = (observer, t0, t1) {
+        let dur = t0.map(|t| t.elapsed());
+        if let (Some(f), Some(dur)) = (observer, dur) {
             // The key and the RM status from the caller's argument, which the safety
             // contract makes a valid `T` for `nr`: NVOS54 `cmd` and `status` for a
             // control, NVOS64 `hClass` and `status` for an allocation, NVOS00 `status`
@@ -280,10 +253,7 @@ impl NvDevice {
                 _ => (0, 0),
             };
             let status = if r < 0 { u32::MAX } else { status };
-            match f {
-                Observer::Duration(f) => f(nr, key, status, t1.duration_since(t0)),
-                Observer::Span(f) => f(nr, key, status, t0, t1),
-            }
+            f(nr, key, status, dur);
         }
         if let Some(source) = error {
             return Err(Error::Ioctl { nr, source });
@@ -430,56 +400,37 @@ mod ioc_tests {
         );
     }
 
-    /// Each installer is exercised in its own process, keeping the global observer
-    /// slot isolated from parallel tests. /dev/null requires no NVIDIA hardware.
+    /// Runs in its own process, keeping the global observer slot isolated from parallel tests. /dev/null requires no NVIDIA hardware.
     #[cfg(target_os = "linux")]
     #[test]
     fn observer_cannot_replace_the_ioctl_errno() {
         const MODE: &str = "NVRM_ABI_TEST_OBSERVER_ERRNO_MODE";
-        match std::env::var(MODE).as_deref() {
-            Ok("duration") => {
-                assert!(set_ioctl_observer(|_, _, status, _| {
-                    assert_eq!(status, u32::MAX);
-                    // SAFETY: errno is local to this thread.
-                    unsafe {
-                        *libc::__errno_location() = libc::EACCES;
-                    }
-                }));
-                assert!(!set_ioctl_span_observer(|_, _, _, _, _| {}));
-            }
-            Ok("span") => {
-                assert!(set_ioctl_span_observer(|_, _, status, begin, end| {
-                    assert_eq!(status, u32::MAX);
-                    assert!(end >= begin);
-                    // SAFETY: errno is local to this thread.
-                    unsafe {
-                        *libc::__errno_location() = libc::EACCES;
-                    }
-                }));
-                assert!(!set_ioctl_observer(|_, _, _, _| {}));
-            }
-            Err(_) => {
-                for mode in ["duration", "span"] {
-                    let output = std::process::Command::new(std::env::current_exe().unwrap())
-                        .args([
-                            "--exact",
-                            "ioc_tests::observer_cannot_replace_the_ioctl_errno",
-                        ])
-                        .env(MODE, mode)
-                        .output()
-                        .unwrap();
-                    assert!(
-                        output.status.success(),
-                        "stdout: {}\nstderr: {}",
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed;"));
-                }
-                return;
-            }
-            _ => panic!("unexpected observer test mode"),
+        if std::env::var_os(MODE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ioc_tests::observer_cannot_replace_the_ioctl_errno",
+                ])
+                .env(MODE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed;"));
+            return;
         }
+        assert!(set_ioctl_observer(|_, _, status, _| {
+            assert_eq!(status, u32::MAX);
+            // SAFETY: errno is local to this thread.
+            unsafe {
+                *libc::__errno_location() = libc::EACCES;
+            }
+        }));
+        assert!(!set_ioctl_observer(|_, _, _, _| {}));
         let device = NvDevice::open("/dev/null").unwrap();
         let mut argument = 0u32;
         // SAFETY: an initialized u32 for a deliberately unsupported, pointer-free

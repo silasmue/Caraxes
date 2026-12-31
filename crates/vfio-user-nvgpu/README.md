@@ -13,7 +13,7 @@ Leandro VFIO: the device.
   reads in `src/settings.rs`; chip and board data in `chips/` and `boards/`; guest-side
   helpers in `guest/`.
 - Build and test: `cargo build --release -p vfio-user-nvgpu`, `cargo test -p vfio-user-nvgpu`.
-  `tools/caraxes-vm.sh` starts a VM with it; `tools/emu-boot-check.sh` boots it without a GPU.
+  `tools/vfio-vm.sh` starts a VM with it; `tools/emu-boot-check.sh` boots it without a GPU.
 - Docs: [architecture and source map](../../docs/vfio/architecture.md),
-  [quickstart](../../docs/vfio/quickstart.md),
+  [quickstart](../../llm/design/vfio/lab-quickstart.md),
   [device configuration](../../docs/wiki/device-configuration.md).

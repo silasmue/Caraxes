@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! The RPC functions a GSP client sends only on some paths
-//! (docs/caraxes/gsp-plan/rpc-functions.md §4.2, §4.3): `IDLE_CHANNELS`,
+//! (llm/design/vfio/gsp-plan/rpc-functions.md §4.2, §4.3): `IDLE_CHANNELS`,
 //! `GPU_EXEC_REG_OPS`, `DUMP_PROTOBUF_COMPONENT`, `ECC_NOTIFIER_WRITE_ACK`,
 //! `MAP_MEMORY_DMA`, `UNMAP_MEMORY_DMA`, and `UNLOADING_GUEST_DRIVER` of older clients.
 //!

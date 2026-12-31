@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Chips of the costume ladder (docs/caraxes/costume-ladder.md): a presented chip whose
+//! Chips of the costume ladder (llm/design/vfio/costume-ladder.md): a presented chip whose
 //! tables are a **base chip's tables with an overlay**. `chips/<chip>/chip.toml` names
 //! the base (`base = "tu106"`) and holds only what the presented chip changes (identity,
 //! short name, class database, channel classes, feature families, ...); the tables the
@@ -47,14 +47,14 @@ pub const DERIVED: &[DerivedFiles] = &[
         chip: include_str!("../../chips/ad106/chip.toml"),
         boot: Some(include_str!("../../chips/ad106/boot.toml")),
     },
-    // The GA100 rung of the limits runs (docs/caraxes/limits-mig-ecc-vgpu.md): A100
+    // The GA100 rung of the limits runs (llm/design/vfio/limits-mig-ecc-vgpu.md): A100
     // identity, ECC and MIG without resetless MIG.
     DerivedFiles {
         name: "ga100",
         chip: include_str!("../../chips/ga100/chip.toml"),
         boot: None,
     },
-    // The vGPU-guest experiment (docs/caraxes/limits-mig-ecc-vgpu.md §4): BOOT_1 says VF.
+    // The vGPU-guest experiment (llm/design/vfio/limits-mig-ecc-vgpu.md §4): BOOT_1 says VF.
     DerivedFiles {
         name: "tu106vf",
         chip: include_str!("../../chips/tu106vf/chip.toml"),

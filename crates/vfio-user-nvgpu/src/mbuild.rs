@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Mirror builds off the device lock (docs/caraxes/execution.md §9.2).
+//! Mirror builds off the device lock (llm/design/vfio/execution.md §9.2).
 //!
 //! A shadow channel's first doorbell builds its host mirror: the host TSG, the channel, its
 //! USERD and error-notifier objects, the engine objects (the GR object makes the host RM build
@@ -15,7 +15,8 @@
 //! builds of one guest TSG in flight ([`TsgCell`]), the GPPut the commit writes back after the
 //! host RM cleared the guest's USERD ([`put_to_restore`]), and the counters.
 
-use std::sync::{Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// The host TSG of one guest TSG while builds of its channels are in flight: the first build
@@ -28,15 +29,58 @@ pub struct TsgCell {
     /// The GR preemption check (preempt.rs, steps 0 and 1) ran on the TSG: at an earlier
     /// build, or claimed by a build in flight ([`claim_preempt_check`]).
     pub preempt_checked: bool,
+    /// The host TSG's context shares: the committed TSG holds the same ones.
+    pub shares: Arc<Mutex<Shares>>,
 }
 
 impl TsgCell {
     /// The cell of a committed host TSG.
-    pub fn committed(handle: u32, preempt_checked: bool) -> Self {
+    pub fn committed(handle: u32, preempt_checked: bool, shares: Arc<Mutex<Shares>>) -> Self {
         TsgCell {
             handle: Some(handle),
             preempt_checked,
+            shares,
         }
+    }
+}
+
+/// The context shares (`FERMI_CONTEXT_SHARE_A`) of one host TSG by subcontext (VEID). The
+/// channels of a graphics TSG work at the same time only in different subcontexts: in one,
+/// they write over each other's compute and constant-buffer state. A share lives as long as
+/// its TSG, so a guest share made anew under the same id finds the host's.
+#[derive(Debug, Default)]
+pub struct Shares {
+    by_id: BTreeMap<u32, u32>,
+    /// The host refused the TSG's first share: the channels go without one, all in the
+    /// subcontexts the host RM keeps for such a TSG (a TSG cannot mix the two kinds).
+    without: bool,
+}
+
+/// The host share of a channel whose guest share has the subcontext `id`, and whether this
+/// build made it with `alloc`; `None`: the TSG's channels go without shares. A share refused
+/// beside others is an error, as the TSG's channels must then all have one.
+pub fn share_for_build(
+    shares: &Mutex<Shares>,
+    id: u32,
+    alloc: impl FnOnce() -> Result<u32, u32>,
+) -> Result<Option<(u32, bool)>, u32> {
+    let mut s = shares.lock().unwrap_or_else(PoisonError::into_inner);
+    if s.without {
+        return Ok(None);
+    }
+    if let Some(h) = s.by_id.get(&id) {
+        return Ok(Some((*h, false)));
+    }
+    match alloc() {
+        Ok(h) => {
+            s.by_id.insert(id, h);
+            Ok(Some((h, true)))
+        }
+        Err(_) if s.by_id.is_empty() => {
+            s.without = true;
+            Ok(None)
+        }
+        Err(st) => Err(st),
     }
 }
 
@@ -90,7 +134,7 @@ pub struct BuildStats {
     /// Doorbells of a channel whose build was in flight (held with its first one).
     pub joined: u64,
     /// Builds committed at once because the job had finished already (no worker thread,
-    /// `CARAXES_SHADOW_WORKER=0`, a preparation without submission).
+    /// `LVFIO_SHADOW_WORKER=0`, a preparation without submission).
     pub inline: u64,
     /// Builds the device waited for under the lock (a free of their objects, a preparation).
     pub waited: u64,
@@ -104,6 +148,20 @@ pub struct BuildStats {
     /// First doorbell to commit per committed build, in us: GR channels, other engines.
     pub gr_us: Vec<u64>,
     pub other_us: Vec<u64>,
+    /// The parts of a graphics channel's build, in us: the first doorbell to the worker's
+    /// start (the root's plans before it), the host's part.
+    pub gr_queue_us: Vec<u64>,
+    pub gr_host_us: Vec<u64>,
+}
+
+/// The median and the longest of `v` (us), in ms.
+fn p50_max(v: &[u64]) -> (f64, f64) {
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    (s[s.len() / 2] as f64 / 1000.0, s[s.len() - 1] as f64 / 1000.0)
 }
 
 fn ms(ns: u64) -> u64 {
@@ -124,6 +182,15 @@ impl BuildStats {
         self.first_ring_max_ns = self.first_ring_max_ns.max(since_first.as_nanos() as u64);
     }
 
+    /// A finished build's parts, for a graphics channel: until the worker started it, and
+    /// on the host.
+    pub fn steps(&mut self, gr: bool, queue: Duration, host: Duration) {
+        if gr {
+            self.gr_queue_us.push(queue.as_micros() as u64);
+            self.gr_host_us.push(host.as_micros() as u64);
+        }
+    }
+
     /// One committed build's time from its first doorbell to the commit.
     pub fn first_ring(&mut self, gr: bool, since_first: Duration) {
         let us = since_first.as_micros() as u64;
@@ -135,18 +202,12 @@ impl BuildStats {
     /// the channel's first doorbell (no spare channels are kept: the host RM calls of a GR
     /// build take about 10 ms, C82), so N is 0.
     pub fn gr_line(&self) -> String {
-        let pq = |v: &[u64]| -> (f64, f64) {
-            if v.is_empty() {
-                return (0.0, 0.0);
-            }
-            let mut s = v.to_vec();
-            s.sort_unstable();
-            (s[s.len() / 2] as f64 / 1000.0, s[s.len() - 1] as f64 / 1000.0)
-        };
-        let (g50, gmax) = pq(&self.gr_us);
-        let (o50, omax) = pq(&self.other_us);
+        let (g50, gmax) = p50_max(&self.gr_us);
+        let (o50, omax) = p50_max(&self.other_us);
+        let (q50, qmax) = p50_max(&self.gr_queue_us);
+        let (h50, hmax) = p50_max(&self.gr_host_us);
         format!(
-            "GR channel build: 0 from spare, {} built at doorbell, time p50 {g50:.1} ms / max {gmax:.1} ms (first doorbell to commit); other engines {}, p50 {o50:.1} ms / max {omax:.1} ms",
+            "GR channel build: 0 from spare, {} built at doorbell, time p50 {g50:.1} ms / max {gmax:.1} ms (first doorbell to commit); other engines {}, p50 {o50:.1} ms / max {omax:.1} ms; of a GR build: behind the root's plans p50 {q50:.1} ms / max {qmax:.1} ms, host p50 {h50:.1} ms / max {hmax:.1} ms",
             self.gr_us.len(),
             self.other_us.len(),
         )
@@ -192,7 +253,7 @@ mod tests {
         assert_eq!(tsg_for_build(&cell, &mut alloc), Ok((0xcafe, true)));
         assert_eq!(tsg_for_build(&cell, &mut alloc), Ok((0xcafe, false)));
         assert_eq!(made, 1);
-        let committed = Mutex::new(TsgCell::committed(0xbeef, false));
+        let committed = Mutex::new(TsgCell::committed(0xbeef, false, Default::default()));
         assert_eq!(tsg_for_build(&committed, || Ok(1)), Ok((0xbeef, false)));
     }
 
@@ -203,8 +264,25 @@ mod tests {
         let cell = Mutex::new(TsgCell::default());
         assert!(claim_preempt_check(&cell));
         assert!(!claim_preempt_check(&cell));
-        let checked = Mutex::new(TsgCell::committed(1, true));
+        let checked = Mutex::new(TsgCell::committed(1, true, Default::default()));
         assert!(!claim_preempt_check(&checked));
+    }
+
+    /// Each subcontext gets one host share, which later builds of the TSG find; a refused
+    /// first share leaves the whole TSG without, a refused later one is an error.
+    #[test]
+    fn a_tsg_has_one_host_share_per_subcontext() {
+        let cell = TsgCell::default();
+        assert_eq!(share_for_build(&cell.shares, 0, || Ok(0xa0)), Ok(Some((0xa0, true))));
+        assert_eq!(share_for_build(&cell.shares, 63, || Ok(0xa1)), Ok(Some((0xa1, true))));
+        let committed = TsgCell::committed(1, true, cell.shares.clone());
+        assert_eq!(share_for_build(&committed.shares, 63, || Ok(0xa2)), Ok(Some((0xa1, false))));
+        assert_eq!(share_for_build(&committed.shares, 62, || Err(0x51)), Err(0x51));
+        assert_eq!(share_for_build(&cell.shares, 0, || Err(0x51)), Ok(Some((0xa0, false))));
+
+        let refused = Mutex::new(Shares::default());
+        assert_eq!(share_for_build(&refused, 0, || Err(0x51)), Ok(None));
+        assert_eq!(share_for_build(&refused, 63, || Ok(0xa3)), Ok(None), "no mix");
     }
 
     /// The commit writes the newest rung GPPut back only over the host RM's clear; a store

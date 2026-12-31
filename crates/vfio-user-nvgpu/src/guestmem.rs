@@ -4,10 +4,10 @@
 //! (Cloud Hypervisor maps every memory zone of a `--memory shared=on` VM).
 //! The device reads the structures the driver places in sysmem: the bootloader
 //! descriptors, the FWSEC command, later the libos arguments and the message
-//! queues (docs/caraxes/gsp-boot-turing.md §3).
+//! queues (llm/design/vfio/gsp-boot-turing.md §3).
 //!
 //! Host execution takes guest physical addresses and translates shadow leaves to
-//! registered host IOVAs. The legacy `caraxes_dma_range` guest instead supplies IOVAs.
+//! registered host IOVAs. The legacy `leandro_dma_range` guest instead supplies IOVAs.
 //! [`GuestMemory::translate`] resolves the chosen namespace for every CPU access.
 //! Without a table it is the identity.
 
@@ -46,7 +46,7 @@ struct Region {
 }
 
 /// A read-mostly view of guest memory for threads that must not take the device mutex
-/// (the display clock, docs/caraxes/display-own-clock.md §2.2): the same mappings, the
+/// (the display clock, llm/design/vfio/display-own-clock.md §2.2): the same mappings, the
 /// same translation, replaced by the owner at every change of either.
 pub type MemView = Arc<RwLock<Arc<GuestMemory>>>;
 
@@ -128,6 +128,11 @@ impl GuestMemory {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        // The device pins the guest's RAM before the guest touches it, so whose faults these are
+        // decides the page size, for the vCPUs too. The kernel gives shared memory huge pages
+        // only on request (`shmem_enabled=advise`); refused, the RAM stays in small ones.
+        // SAFETY: the mapping made above; the advice changes no content.
+        unsafe { libc::madvise(ptr, size as usize, libc::MADV_HUGEPAGE) };
         self.regions.push(Region {
             address,
             size,
@@ -377,7 +382,7 @@ mod tests {
     #[test]
     fn gpa_guest_keeps_low_host_iovas_in_a_separate_namespace() {
         use std::os::fd::FromRawFd;
-        let name = std::ffi::CString::new("caraxes-gpa-namespace-test").unwrap();
+        let name = std::ffi::CString::new("lvfio-gpa-namespace-test").unwrap();
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0);
         let f = unsafe { File::from_raw_fd(fd) };

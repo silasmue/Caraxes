@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Message queue v2, the CPU-GSP transport from driver 615 on, from the GSP side
-//! (docs/caraxes/gsp-transport-615.md §2-3).
+//! (llm/design/vfio/gsp-transport-615.md §2-3).
 //!
 //! Paths are relative to the open-gpu-kernel-modules tree at tag 615.71.09. The
 //! structures are `NV_ABI_STABLE` from 615 on (sdk/nvtypes.h:520-533): `msgqTxHeader`
@@ -10,7 +10,7 @@
 //! and `MESSAGE_QUEUE_INIT_ARGUMENTS` (src/nvidia/inc/kernel/gpu/gsp/gsp_init_args.h:33-113).
 //! Their offsets are therefore constants of this transport, not of a version module; the
 //! test in `ver::v615` and the tests below check them against the compiler tables in
-//! appendix A of docs/caraxes/gsp-transport-615.md.
+//! appendix A of llm/design/vfio/gsp-transport-615.md.
 //!
 //! What changed against v0 (`super`, driver 610):
 //!
@@ -352,6 +352,22 @@ pub struct QueueStateV2 {
     sent: u32,
     held: VecDeque<Vec<u8>>,
     held_stalls: u32,
+    /// Where the guest reads `NV_PGSP_QUEUE_TAIL(0)` and `NV_PGSP_MSGQ_HEAD(0)` itself.
+    pub page: Option<QueuePage>,
+}
+
+/// The two pointers the device moves, in the page the guest reads (gsppage.rs).
+#[derive(Clone)]
+pub struct QueuePage {
+    pub page: std::sync::Arc<crate::gsppage::GspPage>,
+    pub cmd_tail: u64,
+    pub msg_head: u64,
+}
+
+impl std::fmt::Debug for QueuePage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "QueuePage({:#x}, {:#x})", self.cmd_tail, self.msg_head)
+    }
 }
 
 impl QueueStateV2 {
@@ -395,6 +411,7 @@ impl QueueStateV2 {
             sent: 0,
             held: VecDeque::new(),
             held_stalls: 0,
+            page: None,
         })
     }
 
@@ -597,6 +614,9 @@ impl QueueStateV2 {
         }
         self.read_ptr = self.read_ptr.wrapping_add(slots);
         fence(Ordering::Release);
+        if let Some(p) = &self.page {
+            p.page.set(p.cmd_tail, self.read_ptr);
+        }
         let (payload, slot_payload) = match (&rejected, gm) {
             (Some(_), _) => (Vec::new(), Vec::new()),
             (None, Some(g)) => {
@@ -645,7 +665,7 @@ impl QueueStateV2 {
 
     /// What one `NV_PGSP_QUEUE_HEAD(0)` write published when the device did not see its
     /// value: the write came through a KVM ioeventfd without datamatch
-    /// (`CARAXES_RPC_IOEVENTFD=1`, docs/caraxes/gsp-transport-615.md §11), which counts the
+    /// (`LVFIO_RPC_IOEVENTFD=1`, llm/design/vfio/gsp-transport-615.md §11), which counts the
     /// writes and drops the values.
     ///
     /// The count is exact: the CPU writes the register once per element
@@ -796,7 +816,7 @@ impl QueueStateV2 {
     /// kernel-side command is fire and forget, gmcapi_impl.c:212-215). The kernel's drain
     /// loop hands any GMCAPI element that is not the awaited response to `gmcapiCommand`
     /// (kernel_gsp.c:1989-2020); a response-flagged one would instead match a pending wait
-    /// with the same id and sequence (docs/caraxes/gsp-plan/events.md, GMCAPI section).
+    /// with the same id and sequence (llm/design/vfio/gsp-plan/events.md, GMCAPI section).
     pub fn send_gmcapi_request(&mut self, qm: &QueueMemory, id: u32, params: &[u8]) -> Result<u32, String> {
         if self.failed.is_some() {
             return Err(self.failed_error());
@@ -942,6 +962,9 @@ impl QueueStateV2 {
             // register read is served after this returns).
             fence(Ordering::Release);
             self.write_ptr = self.write_ptr.wrapping_add(slots);
+            if let Some(p) = &self.page {
+                p.page.set(p.msg_head, self.write_ptr);
+            }
             self.held.pop_front();
         }
         self.held_stalls = 0;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! A cache of forwarded answers that are static per card (docs/caraxes/coverage-map.md §4
+//! A cache of forwarded answers that are static per card (llm/design/vfio/coverage-map.md §4
 //! item 8).
 //!
 //! `nvidia-smi` and libnvidia-ml ask the same host-forwarded getters on every run (each
@@ -18,7 +18,7 @@
 //! configuration, the illumination value, the scheduler state), and the GSS-legacy and
 //! BINAPI commands, whose layouts and meaning no open header gives. The GSS-legacy perf
 //! 0x79 behind nvidia-smi -q's 21 ms (678 ms on the first call) is one of those: its
-//! answer moves between runs (docs/history/OPEN-QUESTIONS-2026-09-18.md:5917), so it
+//! answer moves between runs, so it
 //! stays live.
 //!
 //! Only answers NV_OK, NV_ERR_NOT_SUPPORTED and NV_ERR_OBJECT_NOT_FOUND are kept: they are
@@ -263,7 +263,7 @@ mod tests {
         assert!(!is_static(0x2080_A079), "GSS-legacy perf 0x79 moves between runs");
     }
 
-    /// `CARAXES_FORWARD_CACHE=0` (the switch, here as `enabled = false`): every call goes
+    /// `LVFIO_FORWARD_CACHE=0` (the switch, here as `enabled = false`): every call goes
     /// to the host.
     #[test]
     fn the_switch_turns_it_off() {

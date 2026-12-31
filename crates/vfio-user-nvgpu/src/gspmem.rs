@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! Memory the kernel RM registers with GSP-RM (`ALLOC_MEMORY`, RPC 4) and the GSP-side
-//! event buffers built on it (docs/caraxes/gsp-plan/rpc-functions.md §4.1,
-//! docs/caraxes/gsp-plan/classes.md §3, last item).
+//! event buffers built on it (llm/design/vfio/gsp-plan/rpc-functions.md §4.1,
+//! llm/design/vfio/gsp-plan/classes.md §3, last item).
 //!
 //! Paths are relative to the open-gpu-kernel-modules tree at tag 615.71.09.
 //!
@@ -54,7 +54,7 @@ pub const NV_ERR_OBJECT_NOT_FOUND: u32 = 0x57;
 pub const FN_ALLOC_MEMORY: u32 = 4;
 
 // rpc_alloc_memory_v13_01 (g_rpc-structures.h:71-83; 56 bytes, the same in 610 and 615,
-// docs/caraxes/gsp-plan/rpc-functions.md §3 row 4). 620 sends rpc_alloc_memory_v30_0A:
+// llm/design/vfio/gsp-plan/rpc-functions.md §3 row 4). 620 sends rpc_alloc_memory_v30_0A:
 // `pageArrayGranularity` and `numaNode` before `pteDesc` ([`AmLayout`]).
 pub const AM_H_CLIENT: usize = 0;
 pub const AM_H_DEVICE: usize = 4;
@@ -274,17 +274,11 @@ pub struct OpEvent {
 // Values of gpu_event_defs.h and cl90d0.h.
 pub const CATEGORY_ENGINE_ERROR: u16 = 0x0009;
 pub const CATEGORY_TRANSLATION_FAULT: u16 = 0x000B;
-pub const CATEGORY_DEBUG: u16 = 0xFFFF;
-pub const SEVERITY_INFORMATIONAL: u8 = 10;
 pub const SEVERITY_RECOVERABLE: u8 = 30;
 pub const ATTR_PRIMARY: u8 = 1 << 5;
-pub const GROUP_ATTR_SIMULATED: u8 = 1 << 2;
 pub const SCOPE_ENGINE: u8 = 4;
-pub const SCOPE_DEVICE_EVENT: u8 = 1;
 pub const ORIGINATOR_PF_GSP_FW: u8 = 2;
 pub const SOURCE_INTERRUPT: u8 = 1;
-pub const SOURCE_SW_CHECK: u8 = 0;
-pub const LOG_LEVEL_DIAGNOSTIC: u8 = 20;
 pub const LOG_LEVEL_ERROR: u8 = 50;
 /// `ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT` (nverror.h:49): Xid 31.
 pub const XID_MMU_FAULT: u32 = 31;
@@ -293,9 +287,11 @@ pub const XID_GR_EXCEPTION: u32 = 13;
 /// `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL` (nverror.h): Xid 45, also the notice the kernel
 /// writes into a channel's error notifier after its `STOP_CHANNEL` (kernel_channel.c:1903).
 pub const XID_PREEMPTIVE_REMOVAL: u32 = 45;
+/// `ROBUST_CHANNEL_RESETCHANNEL_VERIF_ERROR` (nverror.h): the channel's own driver reset it.
+pub const XID_RESET_CHANNEL: u32 = 43;
 /// Xid 109, CTX SWITCH TIMEOUT: a group that did not leave its engine within the host's
 /// context-switch timeout. nverror.h does not name it; the host's RC carries the number
-/// (exceptType 0x6d, docs/research/gr-preemption-2026-09-29.md).
+/// (exceptType 0x6d, llm/research/gr-preemption-2026-09-29.md).
 pub const XID_CTXSW_TIMEOUT: u32 = 109;
 
 impl OpEvent {
@@ -321,27 +317,6 @@ impl OpEvent {
             timestamp_us,
             xid,
             message,
-        }
-    }
-
-    /// The device's self-test event (`CARAXES_GOE_SELFTEST`): a debug-category group
-    /// marked SIMULATED (`NV_OPERATIONAL_EVENT_GROUP_ATTR_SIMULATED`, cl90d0.h:109), so no
-    /// consumer takes it for a real error.
-    pub fn selftest(n: u64, timestamp_us: u64) -> Self {
-        OpEvent {
-            signature: "CARAXES-TEST",
-            category: CATEGORY_DEBUG,
-            code: 1,
-            severity: SEVERITY_INFORMATIONAL,
-            attributes: ATTR_PRIMARY,
-            group_attributes: GROUP_ATTR_SIMULATED,
-            scope: SCOPE_DEVICE_EVENT,
-            originator: ORIGINATOR_PF_GSP_FW,
-            reporting_source: SOURCE_SW_CHECK,
-            log_level: LOG_LEVEL_DIAGNOSTIC,
-            timestamp_us,
-            xid: 0,
-            message: format!("Caraxes device self-test operational event {n} (simulated)"),
         }
     }
 
@@ -522,47 +497,11 @@ pub struct GspMemory {
     next_bind_id: u8,
     /// The sum of the memories' [`Registered::cost`].
     registered: usize,
-    /// `CARAXES_GOE_SELFTEST=<seconds>`: a SIMULATED debug event every so often once a
-    /// GOE bind exists, for the guest probe (caraxes/tools/goe-probe.sh). Off by default.
-    pub selftest: Option<SelfTest>,
-}
-
-/// The self-test event's schedule.
-#[derive(Debug, Clone)]
-pub struct SelfTest {
-    pub period: std::time::Duration,
-    pub last: Option<std::time::Instant>,
-    pub sent: u64,
 }
 
 impl GspMemory {
     pub fn new() -> Self {
-        let selftest = std::env::var("CARAXES_GOE_SELFTEST")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .map(|s| SelfTest {
-                period: std::time::Duration::from_secs(s),
-                last: None,
-                sent: 0,
-            });
-        GspMemory {
-            selftest,
-            ..Self::default()
-        }
-    }
-
-    /// The number of the next self-test event when one is due (a GOE bind exists and the
-    /// period passed since the last), counting it as sent.
-    pub fn selftest_due(&mut self) -> Option<u64> {
-        let bound = self.has_goe_bind();
-        let t = self.selftest.as_mut()?;
-        if !bound || t.last.is_some_and(|l| l.elapsed() < t.period) {
-            return None;
-        }
-        t.last = Some(std::time::Instant::now());
-        t.sent += 1;
-        Some(t.sent)
+        Self::default()
     }
 
     /// `ALLOC_MEMORY`: record the registration after checking what GSP-RM's
@@ -993,7 +932,7 @@ mod tests {
     use super::*;
 
     fn guest(tag: &str) -> (GuestMemory, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("nvgpu-gspmem-{tag}-{}", std::process::id()));
+        let path = crate::msgq::tests::own_path(&format!("nvgpu-gspmem-{tag}"));
         let f = std::fs::File::options()
             .read(true)
             .write(true)
@@ -1008,7 +947,7 @@ mod tests {
     }
 
     /// The request the first 615 boot sent for the import's header buffer
-    /// (caraxes/runs/transport-615-2026-09-24/boot/device-events.txt:517: client
+    /// (the transport-615 experiment: client
     /// 0xc1e00007, device 0xcaf00000, memory 0xcaf00002, class 0x81), with one PTE.
     fn request(h_memory: u32, class: u32, length: u64, pfns: &[u64]) -> Vec<u8> {
         let mut p = vec![0u8; AM_LAYOUT_610.ptes + 8 * pfns.len()];
@@ -1216,7 +1155,7 @@ mod tests {
         let (mem, path) = guest("produce");
         let mut g = imported(&mem, 4);
         let (hdr, rec, var) = (0x1_0000_0000u64, 0x1_0000_1000u64, 0x1_0000_3000u64);
-        let ev = OpEvent::rc(31, 1234, "Caraxes: channel 2 error (host mirror)".into());
+        let ev = OpEvent::rc(31, 1234, "Leandro: channel 2 error (host mirror)".into());
         let (wake, notes) = g.produce(&mem, &ev);
         assert_eq!(wake, [(0xc1e0_0007, 0x30)], "{notes:?}");
         // Header: recordPut 1, recordCount 1; recordGet is the kernel's and untouched.
@@ -1246,7 +1185,7 @@ mod tests {
         assert_eq!(rd32(&mem, var + 8), 31);
         let mut msg = [0u8; 9];
         mem.read(var + 12, &mut msg);
-        assert_eq!(&msg, b"Caraxes: ");
+        assert_eq!(&msg, b"Leandro: ");
         assert_eq!(rd32(&mem, var + 4) + CTX_HEADER as u32, total, "dataSize + header");
         // A second event before the drain: written, no second wake-up.
         let (wake, _) = g.produce(&mem, &ev);
@@ -1273,29 +1212,6 @@ mod tests {
         g.control(0xc1e0_0007, 0x20, CMD_EVENT_BUFFER_ENABLE_EVENTS, &[0; 8]).unwrap();
         let (wake, notes) = g.produce(&mem, &ev);
         assert!(wake.is_empty() && notes[0].contains("disabled"), "{notes:?}");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// The self-test event is SIMULATED, debug category, and only due with a GOE bind.
-    #[test]
-    fn selftest_events_are_marked_simulated() {
-        let (mem, path) = guest("selftest");
-        let ev = OpEvent::selftest(3, 99);
-        assert_eq!(ev.group_attributes & GROUP_ATTR_SIMULATED, GROUP_ATTR_SIMULATED);
-        assert_eq!(ev.category, CATEGORY_DEBUG);
-        let mut g = GspMemory::new();
-        g.selftest = Some(SelfTest { period: std::time::Duration::from_secs(3600), last: None, sent: 0 });
-        assert_eq!(g.selftest_due(), None, "no bind yet");
-        let mut g2 = imported(&mem, 8);
-        g2.selftest = g.selftest.take();
-        assert_eq!(g2.selftest_due(), Some(1));
-        assert_eq!(g2.selftest_due(), None, "not before the period");
-        let (wake, _) = g2.produce(&mem, &ev);
-        assert_eq!(wake.len(), 1);
-        let rec = 0x1_0000_1000u64;
-        let mut attrs = [0u8; 4];
-        mem.read(rec + 52, &mut attrs);
-        assert_eq!(attrs[2], GROUP_ATTR_SIMULATED);
         let _ = std::fs::remove_file(&path);
     }
 }

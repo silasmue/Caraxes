@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
-# The GH100 overlay on chips/gb206/boot.toml (src/chip/derived.rs; docs/caraxes/
+# The GH100 overlay on chips/gb206/boot.toml (src/chip/derived.rs; llm/design/vfio/
 # costume-ladder.md, rung 4). The FSP Chain-of-Trust boot of the GB206 model with the
 # registers where Hopper keeps them. Paths are relative to vendor/open-gpu-kernel-modules
 # at 610.57.04.

@@ -6,17 +6,17 @@
 //! `GspStaticConfigInfo`, `GspSystemInfo`, `GspFwWprMeta`, the libos arguments),
 //! the RM class and control numbers, and the control parameter layouts the
 //! handlers in `ctrl.rs`, `kgr.rs`, `nvml.rs`, `uvm.rs` and `channel.rs` read and
-//! write (docs/caraxes/other-architectures.md §6: one ABI per driver release, shared
+//! write (llm/design/vfio/other-architectures.md §6: one ABI per driver release, shared
 //! by every chip).
 //!
 //! One module per vendored driver version, mirroring `crates/nvrm-sys`, and every one is
-//! compiled into every build (docs/research/one-abi-binary-2026-09-28.md). The guest
+//! compiled into every build (llm/research/one-abi-binary-2026-09-28.md). The guest
 //! chooses (decision D14): the device serves the ABI of the guest in front of it, read at
 //! run time from what the guest prepared for its GSP boot ([`guest`], detected by
-//! `BootModel`), or the one `--guest-abi` / `CARAXES_GUEST_ABI` pinned. Generic code reads
+//! `BootModel`), or the one `--guest-abi` / `LVFIO_GUEST_ABI` pinned. Generic code reads
 //! what all guest ABIs share through [`common`] and what differs through [`layouts`]; the
 //! transport follows [`GuestAbi::transport`]. The guest accepts only the GSP firmware whose
-//! `.fwversion` equals its own `NV_VERSION_STRING` (docs/caraxes/gsp-abi-610.md (e),
+//! `.fwversion` equals its own `NV_VERSION_STRING` (llm/design/vfio/gsp-abi-610.md (e),
 //! "Version selection"); the device notes a guest that announces a version other than the
 //! served one in `SET_GUEST_SYSTEM_INFO` or the GMCAPI init.
 //!
@@ -25,11 +25,11 @@
 //! numbers the handlers were written against. The GSP message structs are not in
 //! `nvrm-sys` (gsp-abi-610.md (e) proposes a generated `nvgsp-sys` for them); their
 //! hand-written offsets are checked against the compiler-measured tables of
-//! gsp-abi-610.md (a) instead. How to add a version: docs/caraxes/versatility.md.
+//! gsp-abi-610.md (a) instead. How to add a version: llm/design/vfio/versatility.md.
 
 pub mod v610;
 /// Driver 615.71.09 as the guest's driver: the 615 control layouts over the 610 module
-/// (docs/caraxes/gsp-transport-615.md). It also serves the 617.14 Windows guest, whose
+/// (llm/design/vfio/gsp-transport-615.md). It also serves the 617.14 Windows guest, whose
 /// model is 615's.
 pub mod v615;
 /// Driver 620.85.02 as the guest's driver: the 615 module with the layouts that moved. It
@@ -37,11 +37,11 @@ pub mod v615;
 pub mod v620;
 
 /// Driver 570.144's GSP boot vocabulary, the firmware nova-core speaks (Linux 7.2.7,
-/// docs/caraxes/nova-guest.md): data only, over the 610 control vocabulary
+/// llm/design/vfio/nova-guest.md): data only, over the 610 control vocabulary
 /// ([`GuestAbi::V570`], [`older_guest`]).
 pub mod v570;
 
-// Driver 580.178.04's GSP vocabulary, the firmware nvdriver loads (docs/vfio/nvdriver.md),
+// Driver 580.178.04's GSP vocabulary, the firmware nvdriver loads (llm/design/vfio/nvdriver.md),
 // over the 610 control vocabulary (`GuestAbi::V580`).
 pub mod v580;
 
@@ -49,8 +49,8 @@ pub mod v580;
 /// which are private there and read through [`layouts`] (src/ver/common.rs).
 pub mod common;
 
-// The generated control tables of every guest ABI (caraxes/tools/gsp-tables.py and
-// caraxes/tools/ctrl-layouts.py; docs/caraxes/gsp-surface.md). They are data, not code,
+// The generated control tables of every guest ABI (vfio/tools/gsp-tables.py and
+// vfio/tools/ctrl-layouts.py; llm/design/vfio/gsp-surface.md). They are data, not code,
 // and compiled into every build, so the tests check a chip's tables against each ABI;
 // the running device uses the guest's ([`Abi::active`]).
 #[path = "v610/surface.rs"]
@@ -73,7 +73,7 @@ pub mod dmodel615;
 pub mod dmodel620;
 
 /// One feature family of category E controls ("never expected from a stock client on
-/// this chip", docs/caraxes/gsp-surface.md §3.E) of one driver version.
+/// this chip", llm/design/vfio/gsp-surface.md §3.E) of one driver version.
 #[derive(Debug)]
 pub struct Family {
     pub name: &'static str,
@@ -96,7 +96,7 @@ pub struct Routed {
     pub other: bool,
 }
 
-/// The answer kind of a category D control (docs/caraxes/gsp-plan/d-device-model.md §2).
+/// The answer kind of a category D control (llm/design/vfio/gsp-plan/d-device-model.md §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DAnswer {
     /// NV_ERR_NOT_SUPPORTED (or the status the header names): feature absent on this board.
@@ -114,7 +114,7 @@ pub enum DAnswer {
 }
 
 /// One category D control and the plan's answer to it (generated from d-controls.tsv by
-/// caraxes/tools/gsp-dtable.py).
+/// vfio/tools/gsp-dtable.py).
 #[derive(Debug)]
 pub struct DRule {
     pub id: u32,
@@ -214,7 +214,7 @@ pub struct Abi {
     pub e_inventory: usize,
     pub a_inventory: usize,
     pub layouts: &'static [CtrlLayout],
-    /// The category D rule table (docs/caraxes/gsp-plan/d-device-model.md, dmodel.rs).
+    /// The category D rule table (llm/design/vfio/gsp-plan/d-device-model.md, dmodel.rs).
     pub d_rules: &'static [DRule],
     /// The D rows that belong to E, as feature families beside `families`.
     pub d_families: &'static [Family],
@@ -364,17 +364,17 @@ pub enum GspTransport {
     /// Up to 610: message queue v0 with the read and write pointers in the shared queue
     /// headers, checksummed and sequence-numbered elements, and the init RPCs
     /// GSP_SET_SYSTEM_INFO, SET_REGISTRY, GET_GSP_STATIC_INFO and the GSP_INIT_DONE event
-    /// (docs/caraxes/gsp-rpc-protocol.md).
+    /// (llm/history/gsp-rpc-protocol-610.md).
     MsgqV1,
     /// From 615: message queue v2 with the pointers in `NV_PGSP_QUEUE_HEAD/TAIL(0)` and
     /// `NV_PGSP_MSGQ_HEAD/TAIL(0)`, MCTP-framed elements without checksum or sequence
     /// number, and one `GMCAPI_CMD_GSP_INIT` with NVKV-encoded request and response
-    /// (docs/caraxes/gsp-transport-615.md; `msgq::v2`, `gmcapi`).
+    /// (llm/design/vfio/gsp-transport-615.md; `msgq::v2`, `gmcapi`).
     MsgqV2,
 }
 
 impl GspTransport {
-    /// The guest ABI a transport stands for, as `--guest-abi` and `CARAXES_GUEST_ABI` name it.
+    /// The guest ABI a transport stands for, as `--guest-abi` and `LVFIO_GUEST_ABI` name it.
     pub fn guest_abi(self) -> u32 {
         match self {
             GspTransport::MsgqV1 => 610,
@@ -388,15 +388,15 @@ impl GspTransport {
 /// device chooses ([`guest`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GuestAbi {
-    /// 570.144, the firmware nova-core loads (Linux 7.2.7, docs/caraxes/nova-guest.md):
+    /// 570.144, the firmware nova-core loads (Linux 7.2.7, llm/design/vfio/nova-guest.md):
     /// pre-610 queue elements, the GSP_RUN_CPU_SEQUENCER event before GSP_INIT_DONE, the
     /// 570 static info; controls as 610 ([`v570`]).
     V570,
-    /// 580.178.04, the firmware nvdriver loads (docs/vfio/nvdriver.md): the 570 boot with
+    /// 580.178.04, the firmware nvdriver loads (llm/design/vfio/nvdriver.md): the 570 boot with
     /// the 610 control frame and its own static info; controls as 610 but for the internal
     /// GR structs ([`v580`]).
     V580,
-    /// 595.91.07, the Ubuntu driver experiment of docs/caraxes/guest-driver-versions.md:
+    /// 595.91.07, the Ubuntu driver experiment of llm/design/vfio/guest-driver-versions.md:
     /// pre-610 elements and the 595 static info. Only by pin: its elements look like 570's.
     V595,
     /// 610.57.04: message queue v0 with 610 elements and the four init RPCs.
@@ -419,7 +419,7 @@ impl GuestAbi {
         GuestAbi::V620,
     ];
 
-    /// As `--guest-abi` and `CARAXES_GUEST_ABI` name it.
+    /// As `--guest-abi` and `LVFIO_GUEST_ABI` name it.
     pub fn number(self) -> u32 {
         match self {
             GuestAbi::V570 => 570,
@@ -650,7 +650,7 @@ thread_local! {
     /// A test's guest ABI in force (per test thread), set by [`TestGuest`] or by a boot
     /// model's detection within the test ([`set_guest`]).
     static TEST_GUEST: std::cell::Cell<Option<GuestAbi>> = const { std::cell::Cell::new(None) };
-    /// A test's stand-in for `CARAXES_GUEST_ABI` (per test thread): `Some(pin)`. Unset, a
+    /// A test's stand-in for `LVFIO_GUEST_ABI` (per test thread): `Some(pin)`. Unset, a
     /// test sees no pin: the environment of the shell that runs the tests does not count.
     static TEST_PIN: std::cell::Cell<Option<Option<GuestAbi>>> = const { std::cell::Cell::new(None) };
 }
@@ -740,7 +740,7 @@ pub fn layouts() -> &'static GuestLayouts {
 }
 
 /// `--guest-abi` (fail closed): it may pin one of 570, 580, 595, 610, 615 and 620. Unset: `None`, the
-/// guest chooses (every build serves every guest ABI; the variable `CARAXES_GUEST_ABI` went
+/// guest chooses (every build serves every guest ABI; the variable `LVFIO_GUEST_ABI` went
 /// on 2026-09-30, the launcher passes the flag).
 pub fn check_guest_abi(flag: Option<u32>) -> Result<Option<GuestAbi>, String> {
     match flag {
@@ -752,7 +752,7 @@ pub fn check_guest_abi(flag: Option<u32>) -> Result<Option<GuestAbi>, String> {
 }
 
 /// The frame of the first command-queue element of message queue v0: where the RPC header
-/// ("VRPC", version 3.0) sits tells the generation (docs/caraxes/guest-driver-versions.md
+/// ("VRPC", version 3.0) sits tells the generation (llm/design/vfio/guest-driver-versions.md
 /// §6, detection (b)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementFrame {
@@ -958,7 +958,7 @@ mod abi_tests {
     }
 }
 
-/// The compiler-measured layout tables of docs/caraxes/gsp-abi-610.md (a), parsed
+/// The compiler-measured layout tables of llm/design/vfio/gsp-abi-610.md (a), parsed
 /// for the tests: `(struct, field) -> offset`, and `struct -> sizeof`.
 #[cfg(test)]
 pub(crate) mod measured {
@@ -1010,7 +1010,7 @@ pub(crate) mod measured {
 }
 
 /// Queue-element layout of the guest's driver. The element header is the first thing
-/// guests of different versions disagree on (docs/caraxes/guest-driver-versions.md):
+/// guests of different versions disagree on (llm/design/vfio/guest-driver-versions.md):
 /// before 610 it is `authTagBuffer[16]`, `aadBuffer[16]`, `checkSum`, `seqNum`,
 /// `elemCount` and the RPC header at 0x30 (595.91.07 `message_queue_priv.h:43-51`); from
 /// 610 on `mctpHeader`, `nvdmHeader`, `checkSum`, `seqNum` and the payload at 0x10
@@ -1060,8 +1060,8 @@ impl ElementLayout {
 }
 
 /// The guest older than 610 in force ([`guest`]): 570 (570.144, the firmware Linux
-/// 7.2.7's nova-core loads, docs/caraxes/nova-guest.md; detected from its pre-610 queue
-/// elements) or 595 (the Ubuntu driver experiment of docs/caraxes/guest-driver-versions.md;
+/// 7.2.7's nova-core loads, llm/design/vfio/nova-guest.md; detected from its pre-610 queue
+/// elements) or 595 (the Ubuntu driver experiment of llm/design/vfio/guest-driver-versions.md;
 /// by pin only). `None`: 610 or later.
 pub fn older_guest() -> Option<u32> {
     guest().older()
@@ -1093,20 +1093,16 @@ pub struct RmControlFrame {
     pub params: usize,
     /// `rmctrlFlags` (GSS legacy caching), where the frame has it.
     pub rmctrl_flags: Option<usize>,
-    /// `rmctrlAccessRight`, where the frame has it.
-    pub access_right: Option<usize>,
 }
 
 impl RmControlFrame {
     pub const V570: RmControlFrame = RmControlFrame {
         params: v570::RM_CONTROL_PARAMS,
         rmctrl_flags: None,
-        access_right: None,
     };
     pub const V610: RmControlFrame = RmControlFrame {
         params: v610::RM_CONTROL_PARAMS,
         rmctrl_flags: Some(v610::RM_CONTROL_RMCTRL_FLAGS),
-        access_right: Some(v610::RM_CONTROL_RMCTRL_ACCESS_RIGHT),
     };
 }
 
@@ -1160,7 +1156,10 @@ pub fn link_events(guest: Option<u32>) -> Vec<(u32, Vec<u8>)> {
     match guest {
         Some(570 | 580) => vec![
             (v570::EV_GSP_RUN_CPU_SEQUENCER, v570::empty_sequence()),
-            (common::EV_GSP_INIT_DONE, vec![0u8; v570::INIT_DONE_SIZE]),
+            // The 570/580 rpc_init_done_v17_00 has only a reserved "not_used" word.
+            // GspInitDone in nova-core gsp/commands.rs and kgspWaitForRmInitDone
+            // in 580 kernel_gsp.c consume just the event header.
+            (common::EV_GSP_INIT_DONE, Vec::new()),
         ],
         _ => vec![(common::EV_GSP_INIT_DONE, vec![0u8])],
     }
@@ -1170,7 +1169,7 @@ pub fn link_events(guest: Option<u32>) -> Vec<(u32, Vec<u8>)> {
 /// 595.91.07 lacks `vbiosRevision`/`vbiosOemRevision` (610: 0x5fc, 0x600),
 /// `bSysL2CacheCoherentMode` (610: 0x616) and `bBusResetRequired` (610: 0x638), so
 /// its tail sits 8 bytes lower and the struct is 0x638 bytes, not 0x640
-/// (gsp-abi-sizes of both trees, docs/caraxes/guest-driver-versions.md). Everything
+/// (gsp-abi-sizes of both trees, llm/design/vfio/guest-driver-versions.md). Everything
 /// before 0x5fc is identical. Unchanged for a 610 guest.
 pub fn static_info_for_guest(info: Vec<u8>) -> Vec<u8> {
     static_info_for(older_guest(), info)

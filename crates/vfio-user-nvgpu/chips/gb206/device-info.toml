@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: MIT
 #
 # The GB206 FIFO device-info table, from the lab capture
-# caraxes/reference/gb206/rm-tools/fifo-host-query.txt (RTX 5060 Ti, driver 615.71.09;
-# docs/caraxes/blackwell-gb206.md). Same format as chips/tu106/device-info.toml; loaded
+# vfio/reference/gb206/rm-tools/fifo-host-query.txt (RTX 5060 Ti, driver 615.71.09;
+# llm/design/vfio/blackwell-gb206.md). Same format as chips/tu106/device-info.toml; loaded
 # by src/chip/gb206.rs.
 #
 # Host columns (from the capture): the engine list (GET_ENGINES_V2, :4), the MMU fault
 # ids (GET_ENGINE_FAULT_INFO, :5-14), the runqueue partner of GR0 (COPY0 in rq0,
 # :5-6: GR0 and CE0 form the GRCE pair), and the PCE masks (:6-8).
 # Synthesized columns (runlist, PBDMA ids, PBDMA fault ids) follow the TU106 rule of
-# docs/caraxes/fifo-device-info.md and are NOT checked against the GB20x kernel
+# llm/design/vfio/fifo-device-info.md and are NOT checked against the GB20x kernel
 # constraints yet (kfifo GB202 HALs, src/kernel/gpu/fifo/arch/blackwell/kernel_fifo_gb202.c).
 # The host's own FIFO_GET_DEVICE_INFO_TABLE was refused (status 0x1F, :38): its
 # parameter struct grew from 3212 to 3340 bytes in 615.71.09 (rm-tools/abi-check-home.txt:7-8),

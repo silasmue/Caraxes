@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
-# The TU106 display engine as the device presents it (docs/caraxes/display-ab.md,
+# The TU106 display engine as the device presents it (llm/design/vfio/display-ab.md,
 # display-adapter.md sections 3-5, display-scaling.md section 3.1). Values are Turing
 # header resets or choices for the emulated display (4 heads, 8 windows, 4 SORs),
 # except the IHUB resource geometry, captured from the card as documented below.
@@ -43,7 +43,7 @@ dsc = true
 fec = true
 
 # The NVC573 capabilities page at BAR0 0x640000 (4096 bytes, clc573.h), as the TU106
-# answers it: caraxes/reference/rtx2070/display-caps-2026-09-27.txt (the RTX 2070 under host
+# answers it: vfio/reference/rtx2070/display-caps-2026-09-27.txt (the RTX 2070 under host
 # RM 615.71.09, READ_32 only). Offsets are relative to 0x640000; every dword not listed reads
 # 0, as on the card (NVKMS reads the precomp caps of all 32 windows; windows 8-31 are 0).
 # Every nonzero dword of the capture is served, including those clc573.h does not name,
@@ -56,7 +56,7 @@ fec = true
 # The earlier synthesized page (NVKMS-shaped: no scalers, no pipe widths, every CSC stage on
 # every window) left the window pipes without FULL_WIDTH/UNIT_WIDTH and the scaler line
 # limits at 0, unlike any TU106; the Windows KMD accepted flips on it but never programmed a
-# window (docs/research/windows-findings.md, CH step 4: the suspected cause).
+# window (llm/research/windows-findings.md, CH step 4: the suspected cause).
 [[caps]]
 offset = 0x000
 name = "SYS_CAP"

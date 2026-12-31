@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 //! GR context-switch preemption of the host contexts
-//! (docs/research/gr-preemption-2026-09-29.md, steps 0 and 1).
+//! (llm/research/gr-preemption-2026-09-29.md, steps 0 and 1).
 //!
 //! - Step 0, read only: the host modes of every host GR TSG, read once right after its
 //!   build (before its first `GPFIFO_SCHEDULE`) and once at its teardown, by

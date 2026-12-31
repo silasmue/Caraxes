@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 /*
- * Wayland port of Leandro-Test scripts/guest/vkprobe.c for the Caraxes display gate
- * (docs/caraxes/display-e.md): the same steps, verdict lines and options, with a
+ * Wayland port of acceptance-tests scripts/guest/vkprobe.c for the Leandro VFIO display gate
+ * (llm/design/vfio/display-e.md): the same steps, verdict lines and options, with a
  * wl_surface + xdg_toplevel and VK_KHR_wayland_surface instead of an X window.
  * Report each Vulkan swapchain setup/acquire/present result on a Wayland compositor.
  * --present clears frames to cycling colors and records the first failure and FPS.

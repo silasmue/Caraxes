@@ -226,7 +226,7 @@ fn a_channel_on_a_private_page_writes_nothing() {
 fn a_changed_init_request_is_parsed_or_refused() {
     let mut rng = Rng::new(0x1417);
     let mut g = Guest615::boot("hostile-init");
-    let slot = std::fs::read("../../caraxes/runs/guest-driver-2026-09-24/615.71.09/linked/gmcapi-gsp-init-slot0.bin").unwrap();
+    let slot = std::fs::read("tests/fixtures/guest-615.71.09/gmcapi-gsp-init-slot0.bin").unwrap();
     let size = u32::from_le_bytes(slot[16..20].try_into().unwrap()) as usize;
     let request = &slot[24..24 + size];
     for i in 0..rounds(400) as u64 {

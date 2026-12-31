@@ -22,7 +22,7 @@ set -euo pipefail
 
 mib=${1:?usage: load.sh DISPLAY_RESERVE_MIB [NVIDIA_PARAM=VALUE...]}
 shift
-dir=/opt/caraxes/display-reserve-v2/$(uname -r)
+dir=/opt/leandro/display-reserve-v2/$(uname -r)
 
 die() { echo "load.sh: $*" >&2; exit 1; }
 (( EUID == 0 )) || die "run as root"

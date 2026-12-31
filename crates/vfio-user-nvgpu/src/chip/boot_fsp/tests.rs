@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The FSP boot model driven the way the 610.57.04 kernel RM drives it on GB206
-//! (docs/caraxes/gsp-boot-blackwell.md section 2), register by register, up to the
+//! (llm/design/vfio/gsp-boot-blackwell.md section 2), register by register, up to the
 //! linked GSP message queues.
 
 use super::*;
@@ -248,11 +248,57 @@ fn multi_packet_messages_are_reassembled() {
     );
 }
 
+/// The captured 615 guest's RMARGS and queues behind an FSP boot: the block at the COT's address
+/// names itself (`" CMF"`), the queues link when GSP-RM starts, and their pointers are registers.
+#[test]
+fn a_615_guest_links_its_queues_at_the_cot() {
+    use crate::ver::{GspTransport, GuestAbi, TestGuest};
+    let _g = TestGuest::pin(None);
+    let (mem, path) = crate::boot::tests::guest_615("fsp");
+    let (fmc, meta, libos) = (0x0769_f000u64, 0x0769_c000u64, 0x0769_d000u64);
+    assert!(mem.write(fmc, &[0u8; fmc_stable::SIZE]));
+    assert!(mem.write(fmc, b"FMC "));
+    assert!(mem.write(fmc + 4, &(fmc_stable::SIZE as u16).to_le_bytes()));
+    assert!(mem.write(fmc + fmc_stable::GSP_RM_DESC_SIZE as u64, &256u32.to_le_bytes()));
+    put64(&mem, fmc + fmc_stable::GSP_RM_DESC_OFFSET as u64, meta);
+    put64(&mem, fmc + fmc_stable::BOOT_ARGS_OFFSET as u64, libos);
+
+    let fx = crate::fixture::rtx5060ti();
+    let mut b = BootModel::new(fx.chip, FbLayout::plain(4 << 30), fx.identity(4 << 30));
+    let d = data();
+    // msgqTxCreate's write before the boot is no doorbell.
+    b.wr(d.gsp_queue_head, 0, &mem);
+    let (resp, notes) = cpu_exchange(&mut b, &nvdm_packet(NVDM_TYPE_COT, &cot(fmc)), &mem);
+    assert_fsp_ok(&resp, NVDM_TYPE_COT);
+    let all = notes.join("\n");
+    assert!(all.contains(&format!("gspRmDesc {meta:#x} (256 bytes), libos args {libos:#x}")), "{all}");
+    assert!(all.contains("queues linked (v2)"), "{all}");
+    assert_eq!((b.transport(), crate::ver::guest()), (GspTransport::MsgqV2, GuestAbi::V615));
+    assert_eq!((b.rd(d.gsp_queue_tail), b.rd(d.gsp_msgq_head)), (0, 0));
+
+    // GMCAPI suspend takes the same shutdown path as the older unload RPC.
+    let pages = QueueMemory::read_page_table(&mem, 0x88a0_0000, 129).unwrap();
+    let qm = QueueMemory::new(&mem, &pages);
+    let mut cpu = crate::msgq::v2::tests::Cpu::create(&qm);
+    let hdr = crate::gmcapi::Header {
+        command: crate::gmcapi::CMD_GSP_SUSPEND,
+        size: 8,
+        sequence: 1,
+        request_or_status: 0,
+    };
+    let mut body = hdr.encode().to_vec();
+    body.extend_from_slice(&0u64.to_le_bytes());
+    cpu.send(&qm, crate::msgq::v2::NVDM_TYPE_GMCAPI, &body);
+    b.wr(d.gsp_queue_head, cpu.write_ptr, &mem);
+    assert_eq!(b.rd(d.gsp_riscv_cpuctl), RISCV_CPUCTL_HALTED);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// The whole GB206 bootstrap as kgspBootstrap_GH100 runs it, against the generic boot
 /// model with the GB206 chip, up to the linked message queues. The guest side is the
 /// 610 transport (message queue v0 through `msgq::tests`): RMARGS without the 615 magic,
 /// which the device reads as message queue v0 (a 615 guest links v2 instead,
-/// docs/caraxes/gsp-transport-615.md §8).
+/// llm/design/vfio/gsp-transport-615.md §8).
 #[test]
 fn gb206_bootstrap_reaches_the_message_queues() {
     let fx = crate::fixture::rtx5060ti();
@@ -350,6 +396,21 @@ fn gb206_bootstrap_reaches_the_message_queues() {
     let at = |o: usize| u64::from_le_bytes(info[o..o + 8].try_into().unwrap());
     assert_eq!(at(v::SI_FW_WPR_NON_WPR_HEAP_OFFSET), non_wpr);
     assert_eq!(at(v::SI_FW_WPR_FRTS_OFFSET), frts);
+    // Unload and boot again without a function-level reset.
+    cpu_send(&qm, &mut cmd, 2, &request(crate::gsprpc::FN_UNLOADING_GUEST_DRIVER), &[0; 8]);
+    b.wr(d.gsp_queue_head, 0, &mem);
+    assert_eq!(b.rd(d.gsp_riscv_cpuctl), RISCV_CPUCTL_HALTED);
+    assert_eq!(b.rd(0x88_A828), 0, "WPR2 must be down for a second boot");
+    assert_eq!(b.rd(0x11_00F4), hwcfg2);
+    assert_eq!(b.rd(0x11_0040), 1 << 31);
+    b.wr(0x11_0044, 1, &mem);
+    // Cmdq::new creates an empty queue on re-probe. Do not replay the unload.
+    assert!(qm.write(0x1000, &TxHeader::standard(0x4_0000).encode()));
+    cpu_fmc_params(&mem, fmc, meta, libos);
+    let (resp, _) = cpu_exchange(&mut b, &nvdm_packet(NVDM_TYPE_COT, &cot(fmc)), &mem);
+    assert_fsp_ok(&resp, NVDM_TYPE_COT);
+    assert_eq!(b.rd(d.gsp_riscv_cpuctl), RISCV_CPUCTL_ACTIVE_STAT);
+    assert_eq!((b.rd(0x11_0040), b.rd(0x11_0044)), (0, 0));
     // A function-level reset brings the FSP back to its post-boot state.
     b.reset();
     assert_eq!(b.rd(0x88_A828), 0);

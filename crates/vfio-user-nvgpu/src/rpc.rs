@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The RPC vocabulary the device answers during init (docs/caraxes/gsp-rpc-protocol.md §3-4,
-//! docs/caraxes/gsp-abi-610.md (b)-(d)) and the `GspStaticConfigInfo` reply built from
+//! The RPC vocabulary the device answers during init (llm/history/gsp-rpc-protocol-610.md §3-4,
+//! llm/design/vfio/gsp-abi-610.md (b)-(d)) and the `GspStaticConfigInfo` reply built from
 //! the profile, the chip, the board and the WPR layout the guest itself computed. The
 //! function numbers and layouts are the guest ABI's ([`crate::ver`]). Every field of the reply is
-//! labelled with its provenance (decision D9 in docs/caraxes/README.md): `profile`,
+//! labelled with its provenance (decision D9 in llm/design/vfio/overview.md): `profile`,
 //! `card` (captured from the physical card), `guest` (derived from what the guest wrote),
 //! `synthesized` (a constant chosen here, to be replaced by host data in E4).
 
@@ -14,7 +14,7 @@ use crate::config::PciIds;
 use crate::fb::FbLayout;
 use crate::guestmem::GuestMemory;
 use crate::ver::common as v;
-use nvrm_abi::naming::{self, Backend, NameFormat, Personality, Transport, VirtualGpuSpec};
+use nvrm_abi::naming::{self, Backend, Personality, Transport, VirtualGpuSpec};
 
 pub use crate::ver::common::{
     EV_GSP_INIT_DONE, FN_CONTINUATION_RECORD, FN_DUP_OBJECT, FN_FREE, FN_GET_GSP_STATIC_INFO,
@@ -112,6 +112,19 @@ pub fn work_key(function: u32, payload: &[u8]) -> String {
     }
 }
 
+/// Whether an engine of the host card may start to read the guest's video memory because of
+/// this request, so the guest's writes through every BAR1 mapping must have reached it
+/// (llm/design/vfio/bar1-pool.md §18). Of the controls only those of a channel or a channel
+/// group (class 0x..6C and 0x..6F, bind and schedule among them) and those of the
+/// subdevice's FIFO (0x2080_11xx) can; every other request counts.
+pub fn may_start_an_engine(function: u32, payload: &[u8]) -> bool {
+    if function != FN_GSP_RM_CONTROL {
+        return true;
+    }
+    let cmd = u32_at(payload, v::RM_CONTROL_CMD);
+    matches!((cmd >> 16) & 0xFF, 0x6C | 0x6F) || cmd >> 8 == 0x20_8011
+}
+
 /// One line describing a request payload, for the trace.
 pub fn describe(function: u32, payload: &[u8]) -> String {
     match function {
@@ -202,7 +215,7 @@ fn cstr(b: &[u8], off: usize, max: usize) -> String {
 }
 
 /// What the guest computed for its framebuffer, read from `GspFwWprMeta`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct WprLayout {
     pub fb_size: u64,
     pub gsp_fw_rsvd_start: u64,
@@ -238,7 +251,7 @@ impl WprLayout {
     }
 }
 
-/// The identity the device presents (docs/caraxes/identity-profile.md): the profile
+/// The identity the device presents (llm/design/vfio/identity-profile.md): the profile
 /// (name, FB size, GID), the chip (short name), and the board (PCI ids from the
 /// config-space capture, VBIOS version, BAR sizes).
 #[derive(Clone, Debug)]
@@ -261,8 +274,7 @@ pub struct StaticIdentity {
 
 impl StaticIdentity {
     /// The identity from the chip, the board, the captured config space and the
-    /// profile's FB size and board name, with the default name (transport word,
-    /// `Leandro VFIO RTX 2070-4G`). The label
+    /// profile's FB size and board name (`Leandro VFIO RTX 2070-4G`). The label
     /// string is created once per call and lives for the process (one call per device).
     pub fn new(
         chip: &ChipData,
@@ -272,23 +284,19 @@ impl StaticIdentity {
         fb_bytes: u64,
     ) -> Self {
         let spec = Self::spec(board_name, fb_bytes);
-        Self::from_spec(chip, board, pci, &spec, NameFormat::default(), fb_bytes)
+        Self::from_spec(chip, board, pci, &spec, fb_bytes)
     }
 
-    /// The identity with the guest name generated from `spec` in `format`
-    /// (`nvrm_abi::naming`). The GID follows the legacy-format name whatever the
-    /// format, so neither the choice nor the 2026-09-24 default switch changes the
-    /// guest's UUID.
+    /// The identity with the guest name generated from `spec` (`nvrm_abi::naming`).
     pub fn from_spec(
         chip: &ChipData,
         board: &Board,
         pci: PciIds,
         spec: &VirtualGpuSpec,
-        format: NameFormat,
         fb_bytes: u64,
     ) -> Self {
-        let gpu_name = spec.guest_name_within(format, v::SI_NAME_LEN);
-        let gid_seed = spec.guest_name_within(NameFormat::Legacy, v::SI_NAME_LEN);
+        let gpu_name = spec.guest_name_within(v::SI_NAME_LEN);
+        let gid_seed = spec.uuid_seed_within(v::SI_NAME_LEN);
         StaticIdentity {
             gid: Self::synthetic_gid(&gid_seed, fb_bytes),
             gpu_name,
@@ -306,7 +314,7 @@ impl StaticIdentity {
         }
     }
 
-    /// The Caraxes device's spec: transport VFIO, personality `board` (the board
+    /// The Leandro VFIO device's spec: transport VFIO, personality `board` (the board
     /// data's `name` or `--board`), profile the guest FB size, backend the host RM.
     pub fn spec(board: &str, fb_bytes: u64) -> VirtualGpuSpec {
         VirtualGpuSpec {
@@ -317,16 +325,11 @@ impl StaticIdentity {
         }
     }
 
-    /// The default guest name (`nvrm_abi::naming`, transport format):
+    /// The guest name (`nvrm_abi::naming`), bounded by the static info's name field:
     /// `Leandro VFIO <board>-<size>` with whole GiB as `G`, else MiB as `M`, the same
     /// rule as Leandro v1.
     pub fn guest_name(board: &str, fb_bytes: u64) -> String {
-        Self::guest_name_as(board, fb_bytes, NameFormat::default())
-    }
-
-    /// The guest name in `format`, bounded by the static info's name field.
-    pub fn guest_name_as(board: &str, fb_bytes: u64, format: NameFormat) -> String {
-        Self::spec(board, fb_bytes).guest_name_within(format, v::SI_NAME_LEN)
+        Self::spec(board, fb_bytes).guest_name_within(v::SI_NAME_LEN)
     }
 
     /// A stable, non-zero GID derived from the name and size (`synthesized`; E3 replaces
@@ -354,7 +357,7 @@ pub struct Labelled {
 }
 
 /// Build the `GspStaticConfigInfo` of the emulated driver (offsets from
-/// docs/caraxes/gsp-abi-610.md); `chip` supplies the engine list.
+/// llm/design/vfio/gsp-abi-610.md); `chip` supplies the engine list.
 pub fn build_static_info(
     chip: &'static ChipData,
     id: &StaticIdentity,
@@ -401,7 +404,7 @@ pub fn build_static_info(
             b,
             e,
             e,
-            "reservation (host VRAM fixed allocation; usable = reservation minus the carve-out, the BAR1 pool and the owned-GFXP slots below it, docs/caraxes/bar1-pool.md, gfxpslot.rs)",
+            "reservation (host VRAM fixed allocation; usable = reservation minus the carve-out, the BAR1 pool and the owned-GFXP slots below it, llm/design/vfio/bar1-pool.md, gfxpslot.rs)",
         ),
         (Some((b, e)), _) => (
             b,
@@ -427,7 +430,7 @@ pub fn build_static_info(
     // lives, is compressible; `None` keeps D16 below.
     let compression = crate::compression::GuestView::of(layout, chip);
     // nova-core (since Linux 7.4) and nouveau, the r570 guests, use only regions that
-    // support compression and ISO, as every region of a card does (docs/caraxes/nova.md
+    // support compression and ISO, as every region of a card does (llm/design/vfio/nova.md
     // item 13). Without a host reservation no guest PTE reaches a card, so D16 has nothing
     // to protect; with one the slice decides for them too.
     let r570_emulated = layout.reservation.is_none() && crate::ver::older_guest() == Some(570);
@@ -528,12 +531,12 @@ pub fn build_static_info(
         (Some((bar2, bar1)), _) => (
             bar1,
             bar2,
-            "reservation carve-out (top 2 MiB; docs/caraxes/memory-model.md)",
+            "reservation carve-out (top 2 MiB; llm/design/vfio/memory-model.md)",
         ),
         (None, Some(w)) if w.non_wpr_heap_offset > 0 => (
             w.non_wpr_heap_offset + 0x1000,
             w.non_wpr_heap_offset,
-            "guest (WPR meta nonWprHeapOffset; docs/caraxes/fb-model.md)",
+            "guest (WPR meta nonWprHeapOffset; llm/design/vfio/fb-model.md)",
         ),
         _ => (rsvd_start + 0x1000, rsvd_start, "synthesized fallback"),
     };
@@ -724,7 +727,7 @@ pub fn static_info_nvkv(
             format!("; no NVGMC id for NV2080 types {}", hex_list(&unmapped))
         }
     ));
-    // B2 (docs/caraxes/gsp-plan/boot-exchange.md §3.1): the keys with a source. The
+    // B2 (llm/design/vfio/gsp-plan/boot-exchange.md §3.1): the keys with a source. The
     // chip's: silicon, not an emulation model (EMULATION_REV1 0); no SR-IOV on TU106
     // (the `vgpu` family is absent, chip.toml `[features]`: SRIOV_MAX_GFID and the three
     // VF BAR sizes 0); a desktop part without GC6 (POWER_FEATURES 0 above, so the RTD3
@@ -797,6 +800,25 @@ pub(crate) mod tests {
 
     /// The 610 guest's registry reaches the device through SET_REGISTRY (the 615 guest's
     /// through GSP_INIT); the device reads its DWORD entries and checks the keys it needs.
+    /// The requests before which the guest's writes through every BAR1 mapping go home.
+    #[test]
+    fn the_requests_that_may_start_an_engine() {
+        let control = |cmd: u32| {
+            let mut p = vec![0u8; 64];
+            p[v::RM_CONTROL_CMD..v::RM_CONTROL_CMD + 4].copy_from_slice(&cmd.to_le_bytes());
+            may_start_an_engine(FN_GSP_RM_CONTROL, &p)
+        };
+        // Bind and schedule of a channel and a group, a preempt, the FIFO's channel switch.
+        for cmd in [0xA06F_0103, 0xA06F_0104, 0xA06C_0101, 0xA06C_0105, 0x2080_110B] {
+            assert!(control(cmd), "{cmd:#x}");
+        }
+        // The clock and power queries of the Windows driver, a display control.
+        for cmd in [0x2080_A613, 0x2080_A612, 0x2080_9004, 0x0073_0120, 0x5070_0117] {
+            assert!(!control(cmd), "{cmd:#x}");
+        }
+        assert!(may_start_an_engine(FN_GSP_RM_ALLOC, &[0; 64]));
+    }
+
     #[test]
     fn set_registry_entries() {
         use crate::gmcapi::RegValue;
@@ -816,7 +838,7 @@ pub(crate) mod tests {
             ]
         );
         assert!(crate::gspboot::missing_guest_keys(&e).is_empty());
-        // The ladder's vm6 guest: no caraxes.conf, so none of the three keys.
+        // The ladder's vm6 guest: no leandro.conf, so none of the three keys.
         let bare = packed_registry(&packed_table(&[("ResmanDebugLevel", 1, 0)]));
         assert_eq!(crate::gspboot::missing_guest_keys(&bare).len(), 3);
         // Truncated tables and names without a NUL inside the payload are skipped.
@@ -1150,20 +1172,7 @@ pub(crate) mod tests {
             StaticIdentity::guest_name("RTX 2070", 130 << 20),
             "Leandro VFIO RTX 2070-130M"
         );
-        let spec = StaticIdentity::spec("RTX 2070", 4 << 30);
-        assert_eq!(spec.guest_name(NameFormat::Legacy), "Leandro RTX 2070-4G");
-        let t = StaticIdentity::from_spec(
-            f.chip.data(),
-            &f.board,
-            id.pci,
-            &spec,
-            NameFormat::Legacy,
-            4 << 30,
-        );
-        assert_eq!(t.gpu_name, "Leandro RTX 2070-4G");
-        assert_eq!(t.gid, id.gid, "the name format leaves the GID alone");
-        // The seed is the legacy name, so the default switch kept the guest UUID
-        // every recorded run shows (GPU-9bd7b93d-3d23-c074-6704-984ef33ab7a7).
+        // The name without the transport seeds the synthetic guest UUID.
         assert_eq!(
             id.gid,
             StaticIdentity::synthetic_gid("Leandro RTX 2070-4G", 4 << 30)

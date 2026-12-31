@@ -244,18 +244,66 @@ impl Registrar {
     }
 }
 
-/// Fault the pages of a piece in before it is pinned, outside hostmem's lock (the slow part
-/// under host memory pressure). Content is unchanged; errors are ignored (the pin faults
-/// them in itself).
-pub fn prefault(p: &Piece) {
-    // SAFETY: `va..va + size` is the device's own MAP_SHARED mapping of this guest RAM,
-    // alive while the piece is queued or in flight (`cancel` before munmap).
-    unsafe {
-        libc::madvise(
-            p.va as *mut libc::c_void,
-            p.size as usize,
-            libc::MADV_POPULATE_WRITE,
-        );
+/// What one step of [`Prefault`] faults in.
+const STEP: u64 = 16 << 20;
+/// A step's fair time. Clearing 16 MiB takes 2 to 4 ms.
+const STEP_TIME: Duration = Duration::from_millis(8);
+/// What the search for huge pages may cost over that, for all of the guest's RAM. The guest's
+/// first MMU invalidate waits for the registration, and its driver gives up after 4 s.
+const PATIENCE: Duration = Duration::from_millis(500);
+
+/// Faults the guest's RAM in before it is pinned, outside hostmem's lock (the slow part under
+/// host memory pressure): in huge pages (guestmem.rs) as long as the host has them at hand. On
+/// a host with fragmented memory the kernel moves pages around for each one; 6 GiB took it 10 s.
+/// After `PATIENCE` the rest gets small pages.
+#[derive(Default)]
+pub struct Prefault {
+    late: Duration,
+    small: u64,
+}
+
+impl Prefault {
+    /// Whether the next step may ask for huge pages.
+    fn patient(&self) -> bool {
+        self.late <= PATIENCE
+    }
+
+    /// A step in huge pages took `took`.
+    fn stepped(&mut self, took: Duration) {
+        self.late += took.saturating_sub(STEP_TIME);
+    }
+
+    /// Fault `p` in. Content is unchanged; errors are ignored (the pin faults the pages in
+    /// itself). The first piece that ends in small pages gives a line for the log.
+    pub fn run(&mut self, p: &Piece) -> Option<String> {
+        let had = self.small;
+        let mut at = 0;
+        while at < p.size {
+            let huge = self.patient();
+            let size = if huge { STEP.min(p.size - at) } else { p.size - at };
+            let start = (p.va as u64 + at) as *mut libc::c_void;
+            let t = std::time::Instant::now();
+            // SAFETY: `va..va + size` is the device's own MAP_SHARED mapping of this guest RAM,
+            // alive while the piece is queued or in flight (`cancel` before munmap).
+            unsafe {
+                if !huge {
+                    libc::madvise(start, size as usize, libc::MADV_NOHUGEPAGE);
+                    self.small += size;
+                }
+                libc::madvise(start, size as usize, libc::MADV_POPULATE_WRITE);
+            }
+            if huge {
+                self.stepped(t.elapsed());
+            }
+            at += size;
+        }
+        (had == 0 && self.small > 0).then(|| {
+            format!(
+                "guest RAM from {:#x} on is in small pages: the host's memory is too fragmented for huge ones ({} ms lost); its CPU-bound code runs up to 10 % slower",
+                p.gpa + p.size - self.small,
+                self.late.as_millis()
+            )
+        })
     }
 }
 
@@ -266,6 +314,37 @@ mod tests {
     use std::sync::mpsc;
 
     const IOVA: u64 = 0x7ff0_0000_0000;
+
+    /// Steps in fair time cost nothing. Slow ones use up the patience of the whole RAM, not of
+    /// one piece; the rest is then faulted in at once, in small pages, and said once.
+    #[test]
+    fn a_host_without_huge_pages_delays_the_guest_only_so_long() {
+        // SAFETY: a plain syscall with a static name; the result is checked, then owned.
+        let f = unsafe {
+            let fd = libc::memfd_create(c"prefault-test".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0);
+            <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd)
+        };
+        f.set_len(3 * STEP).unwrap();
+        let mut m = GuestMemory::default();
+        m.map(0, 3 * STEP, 0, &f).unwrap();
+        let piece = |n: u64| Piece { gpa: n * STEP, size: STEP, va: m.host_ptr(n * STEP, STEP).unwrap() as usize };
+        let mut p = Prefault::default();
+        for _ in 0..1000 {
+            p.stepped(STEP_TIME);
+        }
+        assert!(p.patient());
+        p.stepped(PATIENCE);
+        assert!(p.patient());
+        p.late = Duration::ZERO;
+        assert_eq!(p.run(&piece(0)), None);
+        p.stepped(PATIENCE + 2 * STEP_TIME);
+        let line = p.run(&piece(1)).unwrap();
+        assert!(line.starts_with(&format!("guest RAM from {STEP:#x} on is in small pages")), "{line}");
+        assert_eq!((p.run(&piece(2)), p.small), (None, 2 * STEP));
+        // All of it is there: the file has its blocks.
+        assert_eq!(std::os::unix::fs::MetadataExt::blocks(&f.metadata().unwrap()) * 512, 3 * STEP);
+    }
 
     /// A registrar whose worker registers a piece at `IOVA + gpa` once the test lets it.
     fn gated() -> (

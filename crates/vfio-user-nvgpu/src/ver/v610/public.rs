@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The public controls of the GSP plan (docs/caraxes/gsp-plan/b-host-forwardable.md and
+//! The public controls of the GSP plan (llm/design/vfio/gsp-plan/b-host-forwardable.md and
 //! c-guest-state.md) that are not a plain forward: forwards whose answer is filtered
 //! before it reaches the guest, answers the device owns, controls on the guest's own
 //! channels and TSGs, and refusals. One row per control, the handler is `crate::public`.
@@ -25,7 +25,7 @@ pub enum Rule {
     Guest(Guest),
 }
 
-/// Controls on the guest's objects (docs/caraxes/gsp-plan/c-guest-state.md). The host side
+/// Controls on the guest's objects (llm/design/vfio/gsp-plan/c-guest-state.md). The host side
 /// is only ever the guest object's own mirror (`mirror::Mirror::forward_control`, which
 /// looks the object up by the guest's handle), never another host handle, and never the
 /// device's host RM client.

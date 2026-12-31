@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
 # Build nvidia.ko and nvidia-modeset.ko with the display reserve patch (patches/nvidia/) for the
-# running kernel, for game tests only (docs/research/display-reserve-2026-09-29.md). In the guest,
+# running kernel, for game tests only. In the guest,
 # as root:
 #
 #   build.sh SOURCE.tar.gz SOURCE_SHA256 PATCH
@@ -12,7 +12,7 @@
 # changes the RM core (src/nvidia), the NVKMS core (src/nvidia-modeset) and nvidia-modeset's
 # kernel interface; distribution packages ship both cores prebuilt, so the script builds the whole
 # patched tree with the kernel's own build tree and installs only nvidia.ko and nvidia-modeset.ko,
-# with load.sh, to /opt/caraxes/display-reserve-v2/<kernel>/. That is neither updates/ nor dkms/,
+# with load.sh, to /opt/leandro/display-reserve-v2/<kernel>/. That is neither updates/ nor dkms/,
 # and depmod is not run: a normal boot never loads them. The installed nvidia-drm and nvidia-uvm
 # load on top of them: the patch changes no exported symbol, and the kernel's modversion check
 # refuses them at load if one differed. The MANIFEST records the version line nvidia.ko reports
@@ -24,9 +24,9 @@ src_sha=${2:?usage: build.sh SOURCE.tar.gz SOURCE_SHA256 PATCH}
 patch_file=${3:?usage: build.sh SOURCE.tar.gz SOURCE_SHA256 PATCH}
 here=$(cd "$(dirname "$0")" && pwd)
 kver=$(uname -r)
-top=/opt/caraxes/display-reserve-v2
+top=/opt/leandro/display-reserve-v2
 prefix=$top/$kver
-work=/var/tmp/caraxes-display-reserve-v2
+work=/var/tmp/leandro-display-reserve-v2
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 (( EUID == 0 )) || die "run as root"

@@ -8,7 +8,7 @@
  * With vdisplay=1, serve NVIDIA's displayless class and guest callbacks
  * through nvidia_get_rm_ops(). nvrm_nodes.ko supplies procfs with
  * create_nodes=0; this module owns the device nodes. See
- * docs/ARCHITECTURE.md and docs/DISPLAY.md. */
+ * docs/virtio/architecture.md and docs/virtio/display.md. */
 
 #include <linux/build_bug.h>
 #include <linux/cdev.h>
@@ -47,6 +47,10 @@
  * Type 60 is the project's unassigned ID; keep it equal to the backend's ID
  * in crates/vhost-user-nvrm/src/nvrm.rs. */
 #define VIRTIO_ID_NVRM 60
+/* QEMU's generic vhost-user device refuses ids above its own table. There the
+ * device carries 38, assigned to a device type no Linux driver exists for;
+ * nvrm_probe takes it only with our shared memory region. */
+#define VIRTIO_ID_NVRM_QEMU 38
 
 /* The shmid under which the host-visible window (the shared-memory
  * region the host places this guest's mappings into) lives. The backend
@@ -166,8 +170,7 @@ MODULE_PARM_DESC(vdisplay_vblank_hz,
 
 /* Hold VRAM inside the guest's quota; release chunks and retry when NVKMS
  * gets NV_ERR_NO_MEMORY for a display buffer.
- * Measured 2026-09-17 on .23 (4Q, 2816 MiB FB): 7/9 SotTR runs stalled
- * after refusal of an 8.4 MiB Xwayland scanout. Scanout has no sysmem
+ * Scanout has no sysmem
  * fallback (nvidia-drm-gem-nvkms-memory.c:654-673).
  * -1: auto reserve with display enabled, five scanouts plus 1 MiB of
  * cursors. Measured peaks: 44/76/161 MiB at 1080p/1440p/4K; see
@@ -762,7 +765,7 @@ static int nvrm_xfer_run(struct nvrm_dev *dev, struct nvrm_xfer **owned,
 		 * rejects a second attach (nv.c, nvlfp->num_attached_gpus).
 		 * Only fatal signals may abandon a submitted user request.
 		 * The queue-full wait remains interruptible because it submits
-		 * nothing before returning. See docs/OPEN-QUESTIONS.md, item 45. */
+		 * nothing before returning. See llm/design/virtio/open-questions.md, item 45. */
 		if (wait_event_killable(x->wq, READ_ONCE(x->done))) {
 			/* Transfer ownership only while the submitted
 			 * request is unfinished. */
@@ -3669,6 +3672,10 @@ static int nvrm_probe(struct virtio_device *vdev)
 	struct virtio_shm_region shm;
 	u64 token = 0;
 	int ret;
+
+	if (vdev->id.device != VIRTIO_ID_NVRM &&
+	    !virtio_get_shm_region(vdev, &shm, NVRM_SHM_ID_HOST_VISIBLE))
+		return -ENODEV;
 
 	mutex_lock(&nvrm_device_lock);
 	if (nvrm_bound) {
@@ -6657,6 +6664,7 @@ EXPORT_SYMBOL(nvidia_get_rm_ops);
 
 static const struct virtio_device_id nvrm_ids[] = {
 	{ VIRTIO_ID_NVRM, VIRTIO_DEV_ANY_ID },
+	{ VIRTIO_ID_NVRM_QEMU, VIRTIO_DEV_ANY_ID },
 	{ 0 },
 };
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! The `mig` and `mig_partitioning` families (docs/caraxes/gsp-plan/e-families.md §3.8,
-//! docs/caraxes/limits-mig-ecc-vgpu.md §3): the MIG mode and the GPU and compute instances
+//! The `mig` and `mig_partitioning` families (llm/design/vfio/gsp-plan/e-families.md §3.8,
+//! llm/design/vfio/limits-mig-ecc-vgpu.md §3): the MIG mode and the GPU and compute instances
 //! as per-VM bookkeeping, from `kernel_mig_manager.c` and the headers of the emulated driver
 //! version. Paths are relative to the 610.57.04 tree; KMM is
 //! src/nvidia/src/kernel/gpu/mig_mgr/kernel_mig_manager.c.
@@ -344,7 +344,7 @@ impl MigData {
                 }
                 // Slot 0 at the top of the range: the kernel's own allocations sit at the
                 // bottom of PMA, and a GI whose range overlaps them cannot reserve its
-                // context-buffer pool (ctx_buf_pool.c:315; caraxes/runs/limits-2026-09-25/
+                // context-buffer pool (ctx_buf_pool.c:315; llm/runs/limits-2026-09-25/README.md
                 // mig/gh100-2, with slot 0 at the bottom). Which end a real GSP-RM uses is
                 // its AMAP's; the kernel only takes the ranges as given.
                 let (lo, hi) = span(s, 8);
@@ -357,7 +357,7 @@ impl MigData {
 
 fn uuid(swizz: u32, ci: Option<u32>) -> [u8; 16] {
     // A per-VM instance UUID: "MIG" instances are this device's, never a host card's.
-    let mut u = *b"CARAXES-MIG-GI\0\0";
+    let mut u = *b"LEANDRO-MIG-GI\0\0";
     u[14] = swizz as u8;
     u[15] = ci.map_or(0xFF, |c| c as u8);
     u
@@ -911,7 +911,7 @@ const NV_U32_MAX: u32 = u32::MAX;
 /// their sum in the instance's context-buffer pool when it creates the instance
 /// (kmigmgrInitGPUInstanceGrBufPools, kernel_mig_manager.c:7266-7327; ctxBufPoolReserve,
 /// ctx_buf_pool.c:274-318); NV_U32_MAX there is a reservation of 4 GiB per buffer, which no
-/// instance holds (caraxes/runs/limits-2026-09-25/mig/gh100-4: `-cgi` fails "Insufficient
+/// instance holds (llm/runs/limits-2026-09-25/README.md: `-cgi` fails "Insufficient
 /// Memory" at ctx_buf_pool.c:315). Line numbers of the 610.57.04 guest.
 pub fn global_ctx_buffers(f: &Families, cmd: u32, a: &mut Answer) {
     if cmd != v::CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO

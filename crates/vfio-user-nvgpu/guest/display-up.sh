@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Guest: load the display modules after `tools/caraxes-vm.sh probe` loaded nvidia.ko
-# (docs/caraxes/display-cd.md): video, nvidia-modeset, nvidia-drm modeset=1 fbdev=0, and
+# Guest: load the display modules after `tools/vfio-vm.sh probe` loaded nvidia.ko
+# (llm/design/vfio/display-cd.md): video, nvidia-modeset, nvidia-drm modeset=1 fbdev=0, and
 # the device nodes the image lacks (it has no nvidia-modprobe). Prints the connector state.
 set -u
 modprobe video

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
 #
 # The GA106 overlay on chips/tu106/boot.toml (src/chip/derived.rs). Empty until a run shows
-# what the GA102-family boot HAL reads differently (docs/caraxes/other-architectures.md
+# what the GA102-family boot HAL reads differently (llm/design/vfio/other-architectures.md
 # section 1: kgspBootstrap, the FWSEC-FRTS preparation, the VBIOS extraction and the Booter
 # flow are the TU102 ones; kgspExecuteHsFalcon_GA102 and kgspConfigureFalcon_GA102 differ).
 

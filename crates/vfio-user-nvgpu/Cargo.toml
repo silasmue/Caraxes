@@ -5,7 +5,7 @@ name = "vfio-user-nvgpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Caraxes: a synthetic NVIDIA PCI device served over vfio-user for stock guest drivers"
+description = "Leandro VFIO: a synthetic NVIDIA PCI device served over vfio-user for stock guest drivers"
 
 [lib]
 name = "vfio_user_nvgpu"
@@ -19,12 +19,12 @@ path = "src/main.rs"
 anyhow.workspace = true
 libc.workspace = true
 # All supported host layouts in every build: the host driver is chosen at run time from the
-# running driver (src/hostabi.rs, docs/caraxes/cutover-615.md), the guest ABI from what the
-# guest sends (src/ver, docs/research/one-abi-binary-2026-09-28.md).
+# running driver (src/hostabi.rs, llm/history/cutover-615-2026-09-24.md), the guest ABI from what the
+# guest sends (src/ver, llm/research/one-abi-binary-2026-09-28.md).
 nvrm-sys = { workspace = true, features = ["v610", "v615", "v620", "v621"] }
 nvrm-abi.workspace = true
 nvrm-client = { path = "../nvrm-client" }
-# The DisplayPort sink behind the emulated connector (docs/caraxes/display-ab.md).
+# The DisplayPort sink behind the emulated connector (llm/design/vfio/display-ab.md).
 dp-sink = { path = "../dp-sink" }
 log = "0.4"
 env_logger = "0.11"
@@ -36,11 +36,11 @@ vfio-bindings = { version = "0.7", features = ["fam-wrappers"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
-# The GSP driver-version axis (decision D14, docs/caraxes/versatility.md): `src/ver` holds
+# The GSP driver-version axis (decision D14, llm/design/vfio/versatility.md): `src/ver` holds
 # one module per guest driver version, and every build carries all of them; the device
 # serves the guest ABI the guest shows at its GSP boot (570 nova-core, 610, 615 Linux and
-# the 617 Windows guest on the 615 model), or the one `--guest-abi`/`CARAXES_GUEST_ABI`
-# pins (docs/research/one-abi-binary-2026-09-28.md). The two features are no-ops kept so
+# the 617 Windows guest on the 615 model), or the one `--guest-abi`/`LVFIO_GUEST_ABI`
+# pins (llm/research/one-abi-binary-2026-09-28.md). The two features are no-ops kept so
 # that older scripts' `--features v615` still build the one binary.
 [features]
 default = ["v610"]

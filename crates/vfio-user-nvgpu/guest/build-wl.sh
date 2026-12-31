@@ -1,12 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Build the display probes in the guest: kmsflip, and wlframes (needs libwayland-dev,
-# libwayland-bin and wayland-protocols; offline .debs in ~/caraxes-debs2 are installed
+# libwayland-bin and wayland-protocols; offline .debs in ~/leandro-debs2 are installed
 # first when present).
 set -e
 cd "$(dirname "$0")"
-if ! command -v wayland-scanner >/dev/null && ls ../caraxes-debs2/*.deb >/dev/null 2>&1; then
-    sudo dpkg -i ../caraxes-debs2/*.deb >/dev/null
+if ! command -v wayland-scanner >/dev/null && ls ../leandro-debs2/*.deb >/dev/null 2>&1; then
+    sudo dpkg -i ../leandro-debs2/*.deb >/dev/null
 fi
 P=/usr/share/wayland-protocols
 wayland-scanner client-header $P/stable/xdg-shell/xdg-shell.xml xdg-shell-client-protocol.h

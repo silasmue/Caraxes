@@ -394,7 +394,7 @@ fn hotplug_and_irq_are_separate_events() {
     );
     // A new EDID while plugged is a replug (two long pulses).
     let mut spec = EdidSpec::first_monitor();
-    spec.name = "Caraxes DP 2".into();
+    spec.name = "Leandro DP 2".into();
     s.set_edid(spec.build().unwrap()).unwrap();
     assert_eq!(s.take_events(), [HpdEvent::Unplug, HpdEvent::Plug]);
     assert_eq!(s.link_state(), LinkState::Connected);

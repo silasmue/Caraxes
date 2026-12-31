@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! What one VM may take of the host at most (docs/vfio/host-resources.md §8).
+//! What one VM may take of the host at most (llm/design/vfio/host-resources.md §8).
 //! The host driver gives every client the same card: its channel IDs, the GSP heap, the
 //! runlists, its locks. A device that passes on whatever its guest asks for lets one guest use
 //! them up for the desktop and for every other VM.
@@ -171,6 +171,9 @@ pub const GR_GROUP: &str = "shadow-gr-tsg";
 /// A channel in one.
 pub const GR_CHANNEL: &str = "shadow-gr-channel";
 
+/// VRAM for page tables of our own (owntables.rs).
+pub const TABLES: &str = "shadow-tables";
+
 /// Host VRAM an allocation `what` may take outside the VM's slice, for the floor
 /// (hostfloor.rs), so that a burst inside one reading of the free size counts. Estimates
 /// above the real sizes: a Windows desktop with 19 graphics contexts took less than 81 MiB for
@@ -179,10 +182,21 @@ pub fn vram_need(what: &str) -> u64 {
     match what {
         GR_GROUP => 16 << 20,
         "shadow map" => 16 << 10,
+        TABLES => crate::owntables::CHUNK_MAX,
         w => match Kind::of(w) {
             Some(Kind::Channel | Kind::VaSpace) => 1 << 20,
             _ => 0,
         },
+    }
+}
+
+/// How far below the floor (hostfloor.rs) an allocation `what` may go: maps into a shadow VA
+/// space and the ranges they need ([`crate::hostfloor::MAP_RESERVE`]), nothing else.
+pub fn map_reserve(what: &str) -> u64 {
+    if what == "shadow map" || what == TABLES || what.starts_with("shadow-virtual") {
+        crate::hostfloor::MAP_RESERVE
+    } else {
+        0
     }
 }
 
@@ -240,9 +254,10 @@ impl NoteRing {
 // ---- interrupts --------------------------------------------------------------------------
 
 /// Raises of one guest vector per second (seen: 280 in the mean over twelve minutes of a
-/// Windows desktop with 3D load). The host's non-stall events are engine-wide, so another
-/// client's work raises this guest's vectors too.
-pub const RAISES_PER_SECOND: u32 = 10_000;
+/// Windows desktop with 3D load, 50,000 while a CUDA program launches and waits blocked: at
+/// 10,000 every wait beyond the burst took 100 us). The host's non-stall events are
+/// engine-wide, so another client's work raises this guest's vectors too.
+pub const RAISES_PER_SECOND: u32 = 100_000;
 /// Raises that pass at once after a quiet time.
 pub const RAISE_BURST: u32 = 1_000;
 
@@ -288,7 +303,7 @@ impl RaisePacer {
         false
     }
 
-    /// Whether a raise waits; the caller comes back after [`Self::INTERVAL`].
+    /// Whether a raise waits; the caller comes back after `Self::INTERVAL`.
     pub fn wait(&self) -> Option<Duration> {
         (self.held != 0).then_some(Self::INTERVAL)
     }
@@ -308,48 +323,38 @@ impl RaisePacer {
 
 // ---- the card's and the host driver's time -----------------------------------------------
 
-/// The number `env` holds, or `default`; a value that is no number is reported.
-fn env_number(env: &str, default: u64) -> u64 {
-    match std::env::var(env) {
-        Err(_) => default,
-        Ok(v) => v.trim().parse().unwrap_or_else(|_| {
-            eprintln!("vfio-user-nvgpu: ERROR: {env}={v:?} is no number; using {default}");
-            default
-        }),
-    }
-}
-
 /// The longest time slice in us of a guest's channel group on the graphics engine, which it
-/// shares with the desktop; 0: the guest's own value.
-pub const TSG_SLICE_ENV: &str = "CARAXES_TSG_SLICE_MAX_US";
-/// The host driver gives a group 1024 us, CUDA asks for 2048 us, a Windows guest for 400,
-/// 1000 and 16000 us.
+/// shares with the desktop. The host driver gives a group 1024 us, CUDA asks for 2048 us, a
+/// Windows guest for 400, 1000 and 16000 us.
 pub const GR_SLICE_MAX_US: u64 = 4000;
 /// The longest slice on every other engine (seen: 16000).
 pub const OTHER_SLICE_MAX_US: u64 = 16_000;
 /// The shortest slice (seen: 400): below it the engine mostly switches.
 pub const SLICE_MIN_US: u64 = 400;
 
+/// The shortest time slice in us of a guest's channel group on the graphics engine, and of a
+/// group with a 3D object where the guest asks for none. Two busy VMs take turns at the end of
+/// a slice, and each turn waits until the engine is idle. With 2000 us, 95 of 100 frames of a
+/// third client beside two busy VMs take at most 7 ms, one refresh at 144 Hz; with 4000 us it
+/// needs [`gr_low`] for that (llm/design/performance-records.md).
+pub fn graphics_slice_min() -> u64 {
+    if gr_low() { 4000 } else { 2000 }
+}
+
 /// The time slice a host group gets when the guest asks for `us`; `graphics`: it is on the
 /// graphics engine (mirror.rs `graphics_group`).
 pub fn host_timeslice(graphics: bool, us: u64) -> u64 {
-    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    clamp_timeslice(graphics, us, *MAX.get_or_init(|| env_number(TSG_SLICE_ENV, GR_SLICE_MAX_US)))
+    clamp_timeslice(graphics, if graphics { us.max(graphics_slice_min()) } else { us })
 }
 
-fn clamp_timeslice(graphics: bool, us: u64, gr_max: u64) -> u64 {
-    if gr_max == 0 {
-        return us;
-    }
-    let max = if graphics { gr_max } else { gr_max.max(OTHER_SLICE_MAX_US) };
-    us.max(SLICE_MIN_US).min(max)
+fn clamp_timeslice(graphics: bool, us: u64) -> u64 {
+    us.clamp(SLICE_MIN_US, if graphics { GR_SLICE_MAX_US } else { OTHER_SLICE_MAX_US })
 }
 
 /// The longest single wait of the host driver for a guest's channel group to leave its
-/// engine, in ms; 0: the host's own timeout in one call. The driver holds its lock for the
-/// whole wait, so nothing else on the card can be allocated, freed or displayed meanwhile.
-pub const PREEMPT_STEP_ENV: &str = "CARAXES_PREEMPT_STEP_MS";
-/// As long as an idle request may take (gsprpc.rs `IDLE_WAIT_CAP`).
+/// engine. The driver holds its lock for the whole wait, so nothing else on the card can be
+/// allocated, freed or displayed meanwhile. As long as an idle request may take (gsprpc.rs
+/// `IDLE_WAIT_CAP`).
 pub const PREEMPT_STEP: Duration = Duration::from_millis(50);
 /// Between two such waits the lock is free.
 pub const PREEMPT_PAUSE: Duration = Duration::from_millis(10);
@@ -358,12 +363,6 @@ pub const PREEMPT_PAUSE: Duration = Duration::from_millis(10);
 pub const PREEMPT_LIMIT: Duration = Duration::from_secs(5);
 /// The most a guest may ask for (`NVA06C_CTRL_CMD_PREEMPT_MAX_MANUAL_TIMEOUT_US`).
 const MANUAL_MAX_US: u32 = 1_000_000;
-
-/// The step from the environment, zero for none.
-pub fn preempt_step() -> Duration {
-    static STEP: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *STEP.get_or_init(|| Duration::from_millis(env_number(PREEMPT_STEP_ENV, PREEMPT_STEP.as_millis() as u64).min(1000)))
-}
 
 /// How long a guest's `NVA06C PREEMPT` {bWait @0, bManualTimeout @1, timeoutUs @4} may take in
 /// all; `None`: not its 8 bytes. Without bWait it gets one step: a second request before the
@@ -432,11 +431,9 @@ pub fn in_steps(
     }
 }
 
-/// The share of the host driver's time in percent the VM's calls may take over long; 0: no
-/// limit.
-pub const HOST_TIME_ENV: &str = "CARAXES_HOST_TIME_SHARE";
-/// Seen: 17 % over a whole run (12.5 s of 72 s, a Linux guest).
-pub const HOST_TIME_SHARE: u64 = 50;
+/// The share of the host driver's time in percent the VM's calls may take over long. Seen:
+/// 17 % over a whole run (12.5 s of 72 s, a Linux guest).
+pub const HOST_TIME_SHARE: u32 = 50;
 /// Time that passes at once after a quiet time (seen: 12.5 s in a whole run).
 pub const HOST_TIME_BURST: Duration = Duration::from_secs(10);
 /// The longest pause at a time.
@@ -444,8 +441,8 @@ const HOST_TIME_PAUSE_MAX: Duration = Duration::from_secs(2);
 
 /// The time this process's calls spent in the host driver, in a bucket that empties at the
 /// VM's share. The driver serializes most calls of all its clients.
+#[derive(Default)]
 pub struct HostTime {
-    share: u64,
     s: std::sync::Mutex<HostTimeState>,
 }
 
@@ -461,14 +458,10 @@ struct HostTimeState {
 }
 
 impl HostTime {
-    pub fn new(share: u64) -> Self {
-        HostTime { share: share.min(100), s: Default::default() }
-    }
-
     fn state(&self, now: Instant) -> std::sync::MutexGuard<'_, HostTimeState> {
         let mut s = self.s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let gone = s.at.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
-        s.level = s.level.saturating_sub(gone * self.share as u32 / 100);
+        s.level = s.level.saturating_sub(gone * HOST_TIME_SHARE / 100);
         s.at = Some(s.at.map_or(now, |t| t.max(now)));
         s
     }
@@ -485,11 +478,8 @@ impl HostTime {
     /// How long the caller waits before the VM's next host calls: until the bucket is down at
     /// the burst again.
     pub fn owed(&self, now: Instant) -> Duration {
-        if self.share == 0 {
-            return Duration::ZERO;
-        }
         let over = self.state(now).level.saturating_sub(HOST_TIME_BURST);
-        (over * 100 / self.share as u32).min(HOST_TIME_PAUSE_MAX)
+        (over * 100 / HOST_TIME_SHARE).min(HOST_TIME_PAUSE_MAX)
     }
 
     /// Wait for [`Self::owed`]. The caller holds no lock another VM or the host waits for.
@@ -506,8 +496,7 @@ impl HostTime {
         };
         if first {
             eprintln!(
-                "vfio-user-nvgpu: limit: the VM's host calls took more than {} % of the time; its requests wait [host protection]",
-                self.share
+                "vfio-user-nvgpu: limit: the VM's host calls took more than {HOST_TIME_SHARE} % of the time; its requests wait [host protection]"
             );
         }
         std::thread::sleep(d);
@@ -531,7 +520,7 @@ impl HostTime {
 /// This process's calls (one VM).
 pub fn host_time() -> &'static HostTime {
     static T: std::sync::OnceLock<HostTime> = std::sync::OnceLock::new();
-    T.get_or_init(|| HostTime::new(env_number(HOST_TIME_ENV, HOST_TIME_SHARE)))
+    T.get_or_init(HostTime::default)
 }
 
 /// `call` with its time charged to [`host_time`].
@@ -545,11 +534,9 @@ pub fn host_call<R>(call: impl FnOnce() -> R) -> R {
 
 // ---- hung graphics work ------------------------------------------------------------------
 
-/// How many hung graphics groups within [`STRIKE_WINDOW`] pause the VM's graphics work; 0:
-/// never, and the host writes a channel's errors into the guest's own page as before.
-pub const STRIKES_ENV: &str = "CARAXES_GR_STRIKES";
-/// One hang happens to a faulty application (seen in 107 real runs: none).
-pub const STRIKES: u64 = 2;
+/// How many hung graphics groups within [`STRIKE_WINDOW`] pause the VM's graphics work. One
+/// hang happens to a faulty application (seen in 107 real runs: none).
+pub const STRIKES: usize = 2;
 pub const STRIKE_WINDOW: Duration = Duration::from_secs(60);
 /// As many within [`STRIKE_FORGOTTEN`] pause it too, however far apart.
 pub const STRIKES_LONG: usize = 5;
@@ -565,7 +552,6 @@ pub const LEAVE_MAX: Duration = Duration::from_millis(500);
 /// graphics work waits meanwhile, up to the host's context-switch timeout for each. It lives
 /// with the host connection, so a guest reboot does not clear it.
 pub struct Strikes {
-    allowed: usize,
     recent: VecDeque<Instant>,
     last: Option<Instant>,
     paused_until: Option<Instant>,
@@ -576,14 +562,7 @@ pub struct Strikes {
 
 impl Default for Strikes {
     fn default() -> Self {
-        Self::new(env_number(STRIKES_ENV, STRIKES) as usize)
-    }
-}
-
-impl Strikes {
-    pub fn new(allowed: usize) -> Self {
         Strikes {
-            allowed,
             recent: VecDeque::new(),
             last: None,
             paused_until: None,
@@ -592,17 +571,11 @@ impl Strikes {
             pauses: 0,
         }
     }
+}
 
-    /// Whether hangs count at all.
-    pub fn on(&self) -> bool {
-        self.allowed != 0
-    }
-
+impl Strikes {
     /// One group hung. The length of the pause it starts, if it does.
     pub fn strike(&mut self, now: Instant) -> Option<Duration> {
-        if !self.on() {
-            return None;
-        }
         self.count += 1;
         if self.last.is_some_and(|t| now.saturating_duration_since(t) >= STRIKE_FORGOTTEN) {
             self.next_pause = STRIKE_PAUSE;
@@ -611,7 +584,7 @@ impl Strikes {
         self.recent.retain(|t| now.saturating_duration_since(*t) < STRIKE_FORGOTTEN);
         self.recent.push_back(now);
         let close = self.recent.iter().filter(|t| now.saturating_duration_since(**t) < STRIKE_WINDOW).count();
-        if close < self.allowed && self.recent.len() < STRIKES_LONG.max(self.allowed) {
+        if close < STRIKES && self.recent.len() < STRIKES_LONG {
             return None;
         }
         self.recent.clear();
@@ -627,32 +600,22 @@ impl Strikes {
     }
 }
 
-/// End a guest's graphics group that has held the engine longer than this many ms without
-/// letting others in (mirror.rs `probe_graphics`); 0: wait for the host's own timeout. A
-/// legal computation in one long shader ends with it too.
-pub const GR_HANG_ENV: &str = "CARAXES_GR_HANG_MS";
-
-pub fn gr_hang() -> Duration {
-    static D: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *D.get_or_init(|| Duration::from_millis(env_number(GR_HANG_ENV, 0)))
-}
-
 /// 1: the guest's graphics groups at interleave level LOW, below the desktop's MEDIUM: the
-/// host runs the desktop between two of them.
-pub const GR_LOW_ENV: &str = "CARAXES_GR_INTERLEAVE_LOW";
+/// desktop's groups stand in the runlist before every one of them, so the desktop waits for
+/// one slice at most, not for one of each VM. Any client may ask for LOW (ctrla06c.h).
+///
+/// Off by default: the runlist grows by the desktop's entries times the LOW groups, and what
+/// the driver does when they no longer fit is not known. Run with 36 LOW groups (two Windows
+/// VMs) beside a desktop of eight programs.
+pub const GR_LOW_ENV: &str = "LVFIO_GR_INTERLEAVE_LOW";
 
 pub fn gr_low() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_number(GR_LOW_ENV, 0) != 0)
-}
-
-/// 1: every graphics context of the guest switches compute work at instruction level (CILP),
-/// whatever its driver asked for, so a compute shader without an end leaves the engine too.
-pub const GR_CILP_ENV: &str = "CARAXES_GR_CILP";
-
-pub fn gr_cilp() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_number(GR_CILP_ENV, 0) != 0)
+    // Host drivers before 620 build the runlist without levels (`_gpuGetSchedulerPolicyGr`).
+    *ON.get_or_init(|| {
+        std::env::var(GR_LOW_ENV).is_ok_and(|v| v.trim() == "1")
+            && matches!(crate::hostabi::current().version, nvrm_sys::DriverVersion::V620 | nvrm_sys::DriverVersion::V621)
+    })
 }
 
 #[cfg(test)]
@@ -783,20 +746,15 @@ mod tests {
     /// The time slice below, at and above both ends, on the graphics engine and elsewhere.
     #[test]
     fn a_time_slice_stays_between_its_ends() {
-        let on = |graphics, us| clamp_timeslice(graphics, us, GR_SLICE_MAX_US);
         for (us, want) in [
             (0, 400), (399, 400), (400, 400), (1024, 1024), (2048, 2048), (3999, 3999), (4000, 4000),
             (4001, 4000), (16_000, 4000), (1 << 32, 4000), (u64::MAX, 4000),
         ] {
-            assert_eq!(on(true, us), want, "{us}");
+            assert_eq!(clamp_timeslice(true, us), want, "{us}");
         }
         for (us, want) in [(0, 400), (400, 400), (4001, 4001), (16_000, 16_000), (16_001, 16_000), (u64::MAX, 16_000)] {
-            assert_eq!(on(false, us), want, "{us}");
+            assert_eq!(clamp_timeslice(false, us), want, "{us}");
         }
-        assert_eq!(clamp_timeslice(true, 20_000, 20_000), 20_000, "a larger limit");
-        assert_eq!(clamp_timeslice(false, 20_000, 20_000), 20_000);
-        assert_eq!(clamp_timeslice(true, 100, 100), 100, "a limit below the shortest slice");
-        assert_eq!(clamp_timeslice(true, u64::MAX, 0), u64::MAX, "off");
     }
 
     #[test]
@@ -854,7 +812,7 @@ mod tests {
     /// time gives it back.
     #[test]
     fn host_time_above_the_burst_is_waited_for() {
-        let h = HostTime::new(50);
+        let h = HostTime::default();
         let t = Instant::now();
         let ms = Duration::from_millis;
         h.charge(t, HOST_TIME_BURST - ms(1));
@@ -868,14 +826,14 @@ mod tests {
         assert_eq!(h.owed(t + ms(200)), HOST_TIME_PAUSE_MAX);
         assert_eq!(h.owed(t + Duration::from_secs(120)), Duration::ZERO);
         // At the share for an hour: never a wait.
-        let h = HostTime::new(50);
+        let h = HostTime::default();
         for i in 0..36_000u32 {
             let now = t + ms(100) * i;
             h.charge(now, ms(50));
             assert_eq!(h.owed(now), Duration::ZERO, "{i}");
         }
         // Three quarters: a wait after the burst.
-        let h = HostTime::new(50);
+        let h = HostTime::default();
         let first = (0..36_000u32).find(|i| {
             let now = t + ms(100) * *i;
             h.charge(now, ms(75));
@@ -883,9 +841,6 @@ mod tests {
         });
         assert_eq!(first, Some(398), "10 s at 25 ms per 100 ms");
         assert!(h.line().contains("waited 0 time(s)"), "{}", h.line());
-        let h = HostTime::new(0);
-        h.charge(t, Duration::from_secs(3600));
-        assert_eq!(h.owed(t), Duration::ZERO, "off");
     }
 
     /// Hangs below the number in a minute do nothing, the last one pauses graphics work, the
@@ -894,7 +849,7 @@ mod tests {
     fn hung_groups_pause_graphics_work_for_a_time() {
         let s = |n: u64| Duration::from_secs(n);
         let t = Instant::now();
-        let mut k = Strikes::new(2);
+        let mut k = Strikes::default();
         assert_eq!(k.strike(t), None, "one hang");
         assert!(!k.paused(t));
         assert_eq!(k.strike(t + STRIKE_WINDOW), None, "the first one is a minute old");
@@ -915,17 +870,13 @@ mod tests {
         assert_eq!(k.strike(now), Some(STRIKE_PAUSE), "forgotten");
         assert_eq!((k.count, k.pauses), (15, 7));
         // Far apart: the fifth within an hour pauses, and one that is an hour old does not count.
-        let mut k = Strikes::new(2);
+        let mut k = Strikes::default();
         for i in 0..4 {
             assert_eq!(k.strike(t + (STRIKE_WINDOW + s(1)) * i), None, "{i}");
         }
         assert_eq!(k.strike(t + STRIKE_FORGOTTEN), None, "the first one is an hour old");
         assert_eq!(k.strike(t + STRIKE_FORGOTTEN + s(60)), Some(STRIKE_PAUSE));
         assert_eq!(k.strike(t + STRIKE_FORGOTTEN + s(200)), None, "the count starts again");
-        let mut k = Strikes::new(8);
-        assert!((0..7).all(|_| k.strike(t).is_none()) && k.strike(t).is_some(), "a larger number of its own");
-        let mut k = Strikes::new(0);
-        assert!(!k.on() && (0..100).all(|_| k.strike(t).is_none()) && !k.paused(t));
     }
 
     /// During a pause new graphics groups and channels are refused, other work is not.
@@ -943,9 +894,9 @@ mod tests {
         }
         assert_eq!(l.refused(), 2);
         // The pause of a hang long ago is over.
-        *l.strikes.borrow_mut() = Strikes::new(1);
+        *l.strikes.borrow_mut() = Strikes::default();
         if let Some(past) = now.checked_sub(STRIKE_PAUSE) {
-            assert!(l.strikes.borrow_mut().strike(past).is_some());
+            assert!((0..STRIKES).filter_map(|_| l.strikes.borrow_mut().strike(past)).count() == 1);
             assert_eq!(l.admit(GR_GROUP, &[]), Ok(()));
         }
         assert!(l.line().contains("2 object(s) refused"), "{}", l.line());

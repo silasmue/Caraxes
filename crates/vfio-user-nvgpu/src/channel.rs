@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! Channel emulation for experiment E5a (docs/caraxes/uvm.md): the host (PBDMA)
+//! Channel emulation for experiment E5a (llm/design/vfio/uvm.md): the host (PBDMA)
 //! and copy-engine methods that `nvidia-uvm` pushes while it registers a GPU,
 //! executed by the device against the fake framebuffer and guest RAM. No work
 //! reaches the physical GPU.
@@ -37,7 +37,7 @@ use crate::chip::ChannelClasses;
 use crate::fb::{FakeFb, Target};
 use crate::guestmem::GuestMemory;
 use crate::ver::common::{
-    self as v, ADDR_FBMEM, ADDR_SYSMEM, CTXSHARE_HVASPACE, FERMI_CONTEXT_SHARE_A, FERMI_VASPACE_A,
+    self as v, ADDR_FBMEM, ADDR_SYSMEM, CTXSHARE_FLAGS, CTXSHARE_HVASPACE, CTXSHARE_SUBCTX_ID, FERMI_CONTEXT_SHARE_A, FERMI_VASPACE_A,
     KEPLER_CHANNEL_GROUP_A, TSG_ENGINE_TYPE, TSG_HVASPACE,
 };
 
@@ -52,9 +52,6 @@ const ROOT_PAGE_SHIFT_V2: u8 = 47;
 /// USERD offsets of GPGet and GPPut (`clc46f.h:61-62`).
 const USERD_GP_GET: u64 = 0x88;
 const USERD_GP_PUT: u64 = 0x8C;
-/// Hard diagnostic bounds: semaphore capture is optional and must not grow with runtime.
-const SEM_DIAG_TUPLES: usize = 32;
-const SEM_DIAG_PEERS: usize = 32;
 /// `NV_VASPACE_ALLOCATION_INDEX_GPU_DEVICE` (nvos.h:3178): "acquire reference to device
 /// vaspace".
 const VAS_INDEX_GPU_DEVICE: u32 = 3;
@@ -62,6 +59,9 @@ const VAS_INDEX_GPU_DEVICE: u32 = 3;
 /// top-level `virtAddress` of `GPU_PROMOTE_CTX`, falcon/kernel_falcon.c:266-270) is kept:
 /// GR buffer ids stop at 12 (`NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*`).
 pub const PROMOTE_ID_FALCON_CTX: u16 = 0x100;
+
+/// The GPU's time when it is asked for.
+type Now<'a> = &'a dyn Fn() -> u64;
 
 /// Where a GPU virtual address space's root page directory lives.
 fn gmmu_aperture(aperture: u32, pa: u64) -> Option<Target> {
@@ -99,6 +99,15 @@ impl GpuMem<'_> {
         }
     }
 
+    /// [`Self::write`] without its bus round trip: the card has the bytes after the next
+    /// `fb.flush()`, which every ring of a software channel ends with.
+    fn post(&mut self, t: Target, data: &[u8]) -> bool {
+        match t {
+            Target::Fb(pa) => self.fb.post_guest(pa, data),
+            t => self.write(t, data),
+        }
+    }
+
     pub fn read_u32(&self, t: Target) -> Option<u32> {
         let mut b = [0u8; 4];
         self.read(t, &mut b).then(|| u32::from_le_bytes(b))
@@ -108,7 +117,6 @@ impl GpuMem<'_> {
     /// so every larger page splits consistently) into physical pieces. The tables are read
     /// once per 2 MiB unit (fb.rs `translate_pages`), not per page.
     fn pieces(&self, root: Target, va: u64, len: u64) -> Result<Vec<(Target, usize)>, String> {
-        let _spent = crate::dlock::Spend::new(crate::dlock::Part::Translate);
         let mut out = Vec::new();
         let mut a = va;
         for (t, n) in self.fb.translate_pages(Some(self.sys), root, va, len) {
@@ -144,6 +152,40 @@ impl GpuMem<'_> {
     }
 }
 
+/// GPFIFO entries the guest has published, read in one piece: one by one, each costs a walk and
+/// a read of its own.
+#[derive(Default)]
+struct Ahead {
+    first: u32,
+    bytes: Vec<u8>,
+}
+
+impl Ahead {
+    const MOST: u32 = 64;
+
+    /// Entry `get` of the ring at `va`; `put` is not `get`.
+    fn entry(&mut self, mem: &GpuMem, root: Target, va: u64, get: u32, put: u32, entries: u32) -> Result<[u8; 8], String> {
+        let of = |a: &Self| {
+            let at = get.checked_sub(a.first)? as usize * 8;
+            a.bytes.get(at..at + 8).map(|e| e.try_into().expect("eight bytes"))
+        };
+        if let Some(e) = of(self) {
+            return Ok(e);
+        }
+        let at = va.wrapping_add(8 * u64::from(get));
+        // Not past GPPut, the ring's end or the page.
+        let to = if put > get { put } else { entries };
+        let page = ((4096 - at % 4096) / 8).max(1) as u32;
+        self.first = get;
+        self.bytes = vec![0; 8 * (to - get).min(page).min(Self::MOST) as usize];
+        let read = mem.read_va(root, at, &mut self.bytes);
+        if read.is_err() {
+            self.bytes.clear();
+        }
+        read.map(|()| of(self).expect("read"))
+    }
+}
+
 /// A semaphore the host class executes itself (`clc46f.h` `NVC46F_SEM_*`), found in a push.
 struct HostSemaphore {
     va: u64,
@@ -167,7 +209,7 @@ impl HostSemaphore {
 }
 
 /// The host semaphores of one push, in order (for [`Registry::state_lines`]).
-fn host_semaphores(raw: &[u8]) -> Vec<HostSemaphore> {
+fn host_semaphores(raw: &[u8], wide_address: bool) -> Vec<HostSemaphore> {
     const ADDR_LO: u32 = 0x5c;
     const EXECUTE: u32 = 0x6c;
     let words: Vec<u32> = raw.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
@@ -178,7 +220,8 @@ fn host_semaphores(raw: &[u8]) -> Vec<HostSemaphore> {
         }
         if m == EXECUTE {
             out.push(HostSemaphore {
-                va: u64::from(regs[1] & 0xFF) << 32 | u64::from(regs[0] & !3),
+                va: u64::from(regs[1] & if wide_address { 0x1ff_ffff } else { 0xff }) << 32
+                    | u64::from(regs[0] & !3),
                 payload: u64::from(regs[3]) << 32 | u64::from(regs[2]),
                 execute: v,
             });
@@ -210,6 +253,7 @@ fn host_semaphores(raw: &[u8]) -> Vec<HostSemaphore> {
 /// Copy-engine method state (`clc5b5.h`).
 #[derive(Clone, Debug, Default)]
 struct CeState {
+    chid: u32,
     sem_upper: u32,
     sem_lower: u32,
     sem_payload: u32,
@@ -228,17 +272,52 @@ struct CeState {
     progress: Option<CeProgress>,
     /// A transfer running on the device CE (devce.rs): the push it waits for.
     device_wait: Option<DeviceWait>,
+    /// How far a transfer of several pushes is on the device CE.
+    device_at: Option<CeProgress>,
+    /// Copies planned for the device CE and not handed to it yet ([`CeBatch`]).
+    batch: Option<Box<CeBatch>>,
     /// The transfer wrote guest RAM from the CPU, and the card's L2 may still hold the old
     /// bytes ([`FakeFb::drop_l2_guest_ram`]).
     wrote_sys: bool,
 }
 
-/// The device-CE push a LAUNCH_DMA waits for, and the FB ranges it writes.
+/// Small copies in a row, planned for the device CE and handed to it as one push. The Windows
+/// driver moves managed memory with a LAUNCH_DMA per 4 KiB page, up to 256 in a segment, and
+/// none of them says when it is done; a push for each waited about 4 us for the card.
+///
+/// The batch ends before the first method that is not the copy class's or a LAUNCH_DMA of another
+/// kind, and at the segment's end ([`Registry::finish_batch`]): nothing the guest can see comes before its bytes.
+#[derive(Clone, Default)]
+struct CeBatch {
+    ops: Vec<crate::devce::Op>,
+    /// The FB ranges it writes.
+    ranges: Vec<(u64, u64)>,
+    /// Source and target of each copy, for the CPU if the card does not take the push.
+    copies: Vec<(Pieces, Pieces)>,
+    bytes: u64,
+    /// One of them writes to a physical address, where page tables may be.
+    physical: bool,
+    /// The push that has it.
+    push: Option<(crate::devce::SharedEngine, u32)>,
+}
+
+type Pieces = Vec<(Target, usize)>;
+
+impl std::fmt::Debug for CeBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CeBatch {{ {} copies, push {:?} }}", self.copies.len(), self.push.as_ref().map(|p| p.1))
+    }
+}
+
+/// The device-CE push a LAUNCH_DMA waits for.
 #[derive(Clone)]
 struct DeviceWait {
     key: CeKey,
     seq: u32,
-    ranges: Vec<(u64, u64)>,
+    /// Where the transfer goes on after this push; `None`: it is all of it, or the last.
+    next: Option<(u64, u64)>,
+    /// How long to wait for it at once.
+    inline: std::time::Duration,
     engine: crate::devce::SharedEngine,
     /// A remap with NO_WRITE components: the FB address of its first element and the bytes
     /// it must hold afterwards (its old bytes with the written components replaced), checked
@@ -253,12 +332,7 @@ static DEVCE_NO_WRITE_BAD: std::sync::atomic::AtomicBool =
 
 impl std::fmt::Debug for DeviceWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "DeviceWait {{ push {}, {} range(s) }}",
-            self.seq,
-            self.ranges.len()
-        )
+        write!(f, "DeviceWait {{ push {} }}", self.seq)
     }
 }
 
@@ -289,20 +363,35 @@ struct CeProgress {
 enum CeOutcome {
     Done(String),
     Sliced(String),
+    /// The transfer waits for the device CE (devce.rs), its own push or another channel's.
+    OnDevice(String),
+}
+
+/// A software CE transfer waits for the device CE: the `ce-slices` clock continues it once the
+/// push is done.
+static DEVICE_CE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the slice clock has to continue: `None` for nothing. A transfer on the device CE is
+/// waited for here, without the device lock, but not past other work of the clock.
+pub fn ce_work_pending() -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let sliced = CE_SLICES_PENDING.swap(false, AcqRel);
+    if !DEVICE_CE_WAITS.swap(false, AcqRel) {
+        return sliced;
+    }
+    if !sliced {
+        crate::devce::wait_done(|| CE_SLICES_PENDING.load(Acquire));
+    }
+    true
 }
 
 /// Sliced software CE transfers are pending: the device's `ce-slices` clock continues them
-/// ([`ce_slices_pending`]).
+/// ([`ce_work_pending`]).
 static CE_SLICES_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a software CE transfer waits for its next slice (cleared by the check).
 /// Ask the slice clock for a pass (a deferred method waiting for its context's build).
 pub fn request_ce_slice() {
     CE_SLICES_PENDING.store(true, std::sync::atomic::Ordering::Release);
-}
-
-pub fn ce_slices_pending() -> bool {
-    CE_SLICES_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// Diagnostic (the L2 cache lead): the guest's cache maintenance since the start. The
@@ -315,6 +404,10 @@ static L2_CONTROL_HITS: [std::sync::atomic::AtomicU64; L2_CONTROLS.len()] =
 static L2_REGISTER_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Software CE transfers that wrote guest RAM from the CPU.
 static CE_SYS_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Transfers from or to compressed memory the CPU did, on its raw words.
+pub static CE_RAW_PACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The first of them, with the reason.
+pub static CE_RAW_FIRST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// The guest controls counted as L2 cache maintenance: the kernel driver's internal ones
 /// (ctrl2080internal.h) and the public flushes (ctrl2080fb.h, ctrl0041.h, ctrl0080dma.h).
@@ -392,6 +485,27 @@ pub fn l2_maintenance_line() -> String {
     )
 }
 
+/// A software channel waits for the shadow worker ([`Channel::shadow_wait`]).
+static SHADOW_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The `ce-slices` clock's thread, woken from its pause for such a channel.
+static SLICE_CLOCK: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// The calling thread is the `ce-slices` clock and pauses with `park_timeout`.
+pub fn set_slice_clock() {
+    let _ = SLICE_CLOCK.set(std::thread::current());
+}
+
+/// The shadow worker finished a job: a software channel that waits for one is looked at
+/// again by the slice clock, at once.
+pub fn shadow_job_done() {
+    if SHADOW_WAITS.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        request_ce_slice();
+        if let Some(t) = SLICE_CLOCK.get() {
+            t.unpark();
+        }
+    }
+}
+
 /// The pauses of the `ce-slices` clock between two passes, during which the accesses that wait
 /// for the device lock take it (Windows C81: the KMD's paging channel is the critical path of
 /// a context creation; a 1 ms pause after every 2 ms run idled a third of it).
@@ -401,31 +515,26 @@ pub fn l2_maintenance_line() -> String {
 /// is as long as the last pass. So the thread takes at most half a core in the long run,
 /// however the guest cuts its work into runs.
 pub struct SlicePace {
-    /// `CARAXES_SLICE_REST=0`: never the longer pause.
-    rest: bool,
     credit: std::time::Duration,
 }
 
 /// Software work without a rest. In the Windows runs with 3D load the continued runs of a whole
 /// session took 2.1 s in 17,000 passes.
 pub const RUN_CREDIT: std::time::Duration = std::time::Duration::from_secs(1);
-pub const SLICE_REST_ENV: &str = "CARAXES_SLICE_REST";
+
+impl Default for SlicePace {
+    fn default() -> Self {
+        SlicePace { credit: RUN_CREDIT }
+    }
+}
 
 impl SlicePace {
-    pub fn from_env() -> Self {
-        Self::new(std::env::var(SLICE_REST_ENV).map_or(true, |v| v != "0"))
-    }
-
-    pub fn new(rest: bool) -> Self {
-        SlicePace { rest, credit: RUN_CREDIT }
-    }
-
     /// The pause after a pass that continued a run for `took` (`None`: nothing was pending).
     pub fn pause(&mut self, took: Option<std::time::Duration>) -> std::time::Duration {
         let short = std::time::Duration::from_micros(50);
         if let Some(took) = took {
             self.credit = self.credit.saturating_sub(took);
-            if self.rest && self.credit.is_zero() {
+            if self.credit.is_zero() {
                 // This pause pays for the pass itself and gives nothing back.
                 return took.max(short);
             }
@@ -577,6 +686,8 @@ pub struct Channel {
     /// The guest stopped it (`NVA06F_CTRL_CMD_STOP_CHANNEL`): a PREEMPTIVE_REMOVAL in its
     /// error notifier is the guest kernel's own stop notice, not a host RC (boot.rs).
     pub stopped: bool,
+    /// The guest was told of an error that ended it (RC_TRIGGERED, boot.rs).
+    pub ended: bool,
     pub chid: u32,
     /// Registry-unique identity for this allocation, even when the guest reuses a ChID.
     pub generation: u64,
@@ -584,8 +695,12 @@ pub struct Channel {
     /// Guest allocation flags, decoded with the selected guest ABI. These never grant
     /// the host channel additional privileges.
     pub alloc_flags: u32,
+    /// The subcontext of the channel's context share; `None` without one.
+    pub subctx: Option<Subcontext>,
     pub gpfifo_va: u64,
     pub gpfifo_entries: u32,
+    /// Hopper/Blackwell GPFIFO opcode 4 supplies VA bits 56:40 for later entries.
+    pb_segment_base: u64,
     /// USERD (GPGet/GPPut page), from `userdMem`.
     pub userd: Option<Target>,
     /// The VAS the channel runs in: its own `hVASpace` or its TSG's.
@@ -615,6 +730,13 @@ pub struct Channel {
     /// mirror): the token-less ioeventfd doorbell path rings a channel only when the
     /// guest published GPFIFO entries since ([`Registry::pending`]).
     gp_put_seen: u32,
+    /// `gp_put_seen` was read for the ring under way: the run need not read it again.
+    gp_put_fresh: bool,
+    /// The GPFIFO entry the push stopped in, as it was fetched: its place and its bytes. The ring
+    /// may be in VRAM, where a read takes a microsecond.
+    fetched: Option<(u32, [u8; 8])>,
+    /// The last full ring, kept with [`Registry::scanned`].
+    rung_at: Option<std::time::Instant>,
     /// Resume point after a host semaphore acquire that was not yet satisfied:
     /// the pushbuffer dword index of the blocking method within entry `gp_get`.
     resume: Option<usize>,
@@ -631,6 +753,9 @@ pub struct Channel {
     /// `MEM_OP` TLB invalidates of this channel's pushes since the registry drained them:
     /// the page directory each names (`None`: all, pdbwatch.rs `memop_pdb`).
     tlb_invalidates: Vec<Option<Target>>,
+    /// Likewise its fault operations, and `FAULT_CANCEL_A`, `_B` of GP100_UVM_SW.
+    fault_ops: Vec<crate::uvm::FaultOp>,
+    fault_cancel: [u32; 2],
     /// A failed software method is terminal until this channel is reallocated.
     software_failed: bool,
     software_failure: Option<String>,
@@ -641,12 +766,15 @@ pub struct Channel {
     /// The last run stopped at its budget ([`RUN_BUDGET`]) with entries left: the slice
     /// clock continues it at the same GPGet ([`Registry::blocked_software_channels`]).
     budget_stop: bool,
+    /// Stopped after a TLB invalidate until the shadow worker applied the roots it named
+    /// ([`Registry::doorbell_holding`]); `resume` is where the push goes on.
+    shadow_wait: Option<ShadowWait>,
+    /// Stopped after a fault operation ([`Registry::fault_stops`]).
+    fault_wait: bool,
     /// Fail-closed software execution for management channels whose deferred APIs are
     /// completed by the dispatcher through a prepared host context.
     deferred_management: bool,
     deferred: Option<DeferredState>,
-    /// Semaphore diagnostics already emitted as `(VA, payload)`; bounds retry logging.
-    sem_diag_seen: std::collections::BTreeSet<(u64, u32)>,
     /// The acquire the channel's last run blocked on ([`AcquireWait`]).
     acquire_wait: Option<AcquireWait>,
     /// Deferred ring migrations registered on this channel's 0x5080 object ([`RingSwitch`]).
@@ -671,6 +799,32 @@ pub struct RingSwitch {
 }
 
 impl Channel {
+    /// Whether the last run stopped in the middle of a push.
+    fn stopped_in_push(&self) -> bool {
+        self.resume.is_some() && self.fetched.is_some_and(|(at, _)| at == self.gp_get)
+    }
+
+    /// Whether GPPut `gp_put` says that there is something to ring for.
+    fn behind(&self, gp_put: u32) -> bool {
+        if self.mirrored {
+            gp_put != self.gp_put_seen
+        } else {
+            self.gp_get != gp_put % self.gpfifo_entries.max(1)
+        }
+    }
+
+    /// Whether it stopped at something whose end continues it: a transfer on the card, a
+    /// semaphore, the shadow worker, a fault operation.
+    fn continued(&self) -> bool {
+        !self.mirrored
+            && (self.clock_continues() || self.acquire_wait.is_some() || self.shadow_wait.is_some() || self.fault_wait)
+    }
+
+    /// Stopped after a TLB invalidate until the shadow worker applied its roots.
+    pub fn waits_for_shadow(&self) -> bool {
+        self.shadow_wait.is_some()
+    }
+
     /// NVOS04_FLAGS_PRIVILEGED_CHANNEL, bit 5 in alloc_channel.h.
     pub fn privileged(&self) -> bool {
         self.alloc_flags & (1 << 5) != 0
@@ -683,6 +837,14 @@ impl Channel {
             .copied()
             .zip(self.engine_objects.iter())
             .map(|(handle, (class, params))| (handle, *class, params.as_slice()))
+    }
+
+    /// Whether its transfer is on the card's copy engine and the slice clock looks after it: the
+    /// clock waits without the device lock and goes on here once the card is done
+    /// ([`ce_work_pending`]). Nobody else has to look, and a look reads over the bus.
+    fn clock_continues(&self) -> bool {
+        let batch = self.ce.batch.as_ref().is_some_and(|b| b.push.is_some());
+        (batch || self.ce.device_wait.is_some()) && SLICE_CLOCK.get().is_some()
     }
 
     fn bound_class(&self, binding: u32) -> u32 {
@@ -810,9 +972,9 @@ pub struct Registry {
     /// honoured by the GSP build at :273-285), by (hClient, hTsg).
     tsg_ids: BTreeMap<(u32, u32), u32>,
     tsg_policy: BTreeMap<(u32, u32), TsgPolicy>,
-    /// (hClient, hCtxShare) → hVASpace (`FERMI_CONTEXT_SHARE_A`): GR channels name their
-    /// VAS only through their context share (cuda-lookahead.md §5 item 2).
-    ctxshares: BTreeMap<(u32, u32), u32>,
+    /// (hClient, hCtxShare) → its hVASpace and subcontext (`FERMI_CONTEXT_SHARE_A`): GR
+    /// channels name their VAS only through their context share (cuda-lookahead.md §5 item 2).
+    ctxshares: BTreeMap<(u32, u32), CtxShare>,
     /// (hClient, hObject) of a `DUP_OBJECT` → its source, for VA spaces: UVM duplicates
     /// CUDA's VAS and sets the page directory on its own handle (§5 item 1).
     aliases: BTreeMap<(u32, u32), (u32, u32)>,
@@ -824,6 +986,8 @@ pub struct Registry {
     /// promoted buffers. A fresh stamp (ptcache.rs `fresh_generation`) at every change of
     /// those ([`Self::set_b_changed`]); [`Self::channel_mut`] callers change none of them.
     set_b_gen: u64,
+    /// [`Self::shares_root_with`]'s answers since `set_b_gen` was the number in front.
+    shares_root: std::cell::RefCell<(u64, BTreeMap<u32, bool>)>,
     /// (hClient, hVASpace) of a `FERMI_VASPACE_A` with `index` GPU_DEVICE → its device:
     /// the kernel announces a device's default VAS to GSP through such a transient
     /// handle, `COPY_SERVER_RESERVED_PDES` on it and its FREE
@@ -841,19 +1005,31 @@ pub struct Registry {
     /// client per channel with the device sharing its main client's VAS; a channel there that
     /// names no VAS runs in the share client's default VAS.
     client_share: BTreeMap<u32, u32>,
-    /// ChID → channel.
+    /// Internal ChID → channel. CA6F includes runlist bits above the guest's 12-bit ChID.
     channels: BTreeMap<u32, Channel>,
+    /// RM engine type → runlist from the chip's device-info table, for CA6F.
+    runlists: Option<BTreeMap<u32, u32>>,
     /// Last generation assigned to an accepted channel or TSG allocation.
     allocation_generation: u64,
     /// Logical GSP CPU/display-interval epoch, preserved across function reset.
     /// GPU timestamps select `gpu_clock` separately during host execution.
     start: Option<std::time::Instant>,
     gpu_clock: Option<crate::gpuclock::GpuClock>,
+    /// The last look of [`Self::both_clocks`].
+    clocks: std::cell::Cell<(u64, u64)>,
     pub doorbells: u64,
     /// TLB invalidates the software executor ran into (`MEM_OP` MMU_TLB_INVALIDATE):
     /// the page directory (`None`: all), for the host mirrors of the same page
     /// directories (part 2); drained by the dispatcher after each doorbell.
     pub tlb_invalidates: Vec<Option<Target>>,
+    /// What nvidia-uvm's pushes asked of the page faults since the device last looked (uvm.rs
+    /// `FaultOp`), in their order.
+    pub fault_ops: Vec<crate::uvm::FaultOp>,
+    /// A push stops after such an operation until [`Self::take_fault_held`]: nvidia-uvm takes the
+    /// semaphore release after a replay for the word that every access still without its page is
+    /// in the fault buffer again.
+    pub fault_stops: bool,
+    fault_held: Vec<u32>,
     /// The shadow roots whose `MEM_OP` TLB invalidate stops the software executor right
     /// after the method, for one doorbell ([`Self::doorbell_holding`]); `None`: never stop.
     memop_hold: Option<std::collections::BTreeSet<u64>>,
@@ -861,19 +1037,19 @@ pub struct Registry {
     held_at_invalidate: Vec<u32>,
     /// The guest's TLB invalidates against the VAS roots recorded here (fix 2 of run P17).
     pdb_watch: crate::pdbwatch::PdbWatch,
-    /// The doorbell token pool (`CARAXES_DOORBELL_TOKENS`, tokens.rs): which channel
+    /// The doorbell token pool (tokens.rs): which channel
     /// holds which pool token.
     pub tokens: Option<crate::tokens::TokenPool>,
+    /// Scans look for channels whose doorbell was lost (um_page.rs), so each ring notes GPPut.
+    pub scanned: bool,
     /// Host-backed execution confines software CE accesses to this VM's reservation.
     pub software_fb_range: Option<(u64, u64)>,
-    /// The software CE's slice ([`CE_SLICE`]; shorter in tests).
+    /// The software CE's slice (`CE_SLICE`; shorter in tests).
     pub ce_slice: std::time::Duration,
     /// A software run's budget between GPFIFO entries ([`RUN_BUDGET`]; other in tests).
     pub run_budget: std::time::Duration,
     /// Lets the dispatcher avoid software-event scans on the mirrored hot path.
     pub software_runs: u64,
-    sem_diag: bool,
-    sem_diag_chid: Option<u32>,
     /// The guest's `GR_SET_CTXSW_PREEMPTION_MODE` requests by guest TSG (or bare channel),
     /// for the host TSG's build (preempt.rs, [`Self::record_preemption`]).
     preempt: crate::preempt::Ledger,
@@ -892,6 +1068,33 @@ fn rd64(b: &[u8], off: usize) -> u64 {
     b.get(off..off + 8)
         .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
         .unwrap_or(0)
+}
+
+/// A guest's `FERMI_CONTEXT_SHARE_A`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CtxShare {
+    /// hVASpace, 0: the device's default.
+    vas: u32,
+    /// Its subcontext ([`subctx_of`]).
+    subctx: Option<Subcontext>,
+}
+
+/// A subcontext (VEID) of a TSG, as a context share names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subcontext {
+    pub id: u32,
+    /// The one of the graphics work (`SUBCONTEXT_SYNC`, always 0); the others are for compute
+    /// beside it. The RM takes engine objects on the first runqueue only in this one, and on
+    /// the second only in the others.
+    pub sync: bool,
+}
+
+/// The subcontext of a context share's `flags` and `subctxId`: the guest's RM has assigned
+/// the id when the allocation reaches the GSP. Bits 30:0 (31: whether PREFER_LOWER found a
+/// lower one, nvos.h). Turing has 64; anything else is no assigned one.
+fn subctx_of(flags: u32, subctx_id: u32) -> Option<Subcontext> {
+    let id = subctx_id & 0x7FFF_FFFF;
+    (id < 64).then_some(Subcontext { id, sync: flags & 3 == 0 })
 }
 
 /// The channel ID a GSP client passes in its allocation's `flags`: USERD_INDEX_VALUE (10:8)
@@ -931,29 +1134,32 @@ impl Registry {
             aliases: BTreeMap::new(),
             promoted: BTreeMap::new(),
             set_b_gen: crate::ptcache::fresh_generation(),
+            shares_root: Default::default(),
             device_vas: BTreeMap::new(),
             default_vas: BTreeMap::new(),
             client_device: BTreeMap::new(),
             client_share: BTreeMap::new(),
             channels: BTreeMap::new(),
+            runlists: None,
             allocation_generation: 0,
             start: Some(device_epoch()),
             gpu_clock: None,
+            clocks: Default::default(),
             doorbells: 0,
             tlb_invalidates: Vec::new(),
+            fault_ops: Vec::new(),
+            fault_stops: false,
+            fault_held: Vec::new(),
             memop_hold: None,
             held_at_invalidate: Vec::new(),
             pdb_watch: crate::pdbwatch::PdbWatch::default(),
             tokens: None,
+            scanned: false,
             software_fb_range: None,
             ce_slice: CE_SLICE,
             // Unit tests run whole doorbells unless they test the budget.
             run_budget: if cfg!(test) { std::time::Duration::from_secs(1) } else { RUN_BUDGET },
             software_runs: 0,
-            sem_diag: std::env::var("CARAXES_SEMAPHORE_DIAG").as_deref() == Ok("1"),
-            sem_diag_chid: std::env::var("CARAXES_SEMAPHORE_DIAG_CHID")
-                .ok()
-                .and_then(|s| s.parse().ok()),
             preempt: crate::preempt::Ledger::default(),
             zcull: crate::zcull::Ledger::default(),
         }
@@ -961,6 +1167,32 @@ impl Registry {
 
     pub fn channels(&self) -> impl Iterator<Item = &Channel> {
         self.channels.values()
+    }
+
+    pub fn with_runlists(mut self, engines: &[crate::chip::DeviceInfoEntry]) -> Self {
+        if self.classes.gpfifo == 0xCA6F {
+            self.runlists = Some(engines.iter().map(|e| (e.rm_engine_type, e.runlist)).collect());
+        }
+        self
+    }
+
+    fn channel_key(&self, chid: u32, engine_type: u32) -> Option<u32> {
+        let Some(runlists) = &self.runlists else { return Some(chid) };
+        let runlist = *runlists.get(&engine_type)?;
+        (runlist < 128 && chid < 4096).then_some((runlist << 12) | chid)
+    }
+
+    /// The Blackwell VF token names a runlist and a 12-bit ChID (gb202/dev_vm.h:27-32).
+    pub fn channel_key_for_token(&self, token: u32) -> Option<u32> {
+        if self.runlists.is_some() {
+            (token & (1 << 30) != 0).then_some(((token >> 16) & 0x7f) << 12 | (token & 0xfff))
+        } else {
+            Some(token & 0xfff)
+        }
+    }
+
+    pub fn channel_for_token(&self, token: u32) -> Option<&Channel> {
+        self.channels.get(&self.channel_key_for_token(token)?)
     }
 
     /// Find an engine object by its client-scoped guest handle.
@@ -1320,25 +1552,30 @@ impl Registry {
         let mut ready = Vec::new();
         let mut waiting = false;
         for ch in self.channels.values() {
-            let Some(w) = ch.acquire_wait else { continue };
-            if ch.mirrored || ch.software_failed || ch.resume.is_none() {
-                continue;
-            }
-            let n = if w.wide { 8 } else { 4 };
-            let mut b = [0u8; 8];
-            let read = ce_pieces(mem, w.root, false, 0, w.va, n as u64, ch.software_fb_range)
-                .and_then(|pieces| ce_read(mem, &pieces, &mut b[..n]));
-            match read {
-                Ok(()) if w.op.ready(u64::from_le_bytes(b), w.payload, w.wide) => ready.push(ch.chid),
-                // Unreadable now: the channel's next run reports it.
-                Err(_) => ready.push(ch.chid),
-                Ok(()) => waiting = true,
+            match Self::acquire_ready(mem, ch) {
+                Some(true) => ready.push(ch.chid),
+                Some(false) => waiting = true,
+                None => {}
             }
         }
         if waiting {
             ACQUIRE_WAITS.store(true, std::sync::atomic::Ordering::Release);
         }
         ready
+    }
+
+    /// Whether the acquire `ch` is blocked at holds now; `None` when it is at none.
+    fn acquire_ready(mem: &GpuMem, ch: &Channel) -> Option<bool> {
+        let w = ch.acquire_wait?;
+        if ch.mirrored || ch.software_failed || ch.resume.is_none() {
+            return None;
+        }
+        let n = if w.wide { 8 } else { 4 };
+        let mut b = [0u8; 8];
+        let read = ce_pieces(mem, w.root, false, 0, w.va, n as u64, ch.software_fb_range)
+            .and_then(|pieces| ce_read(mem, &pieces, &mut b[..n]));
+        // Unreadable now: the channel's next run reports it.
+        Some(read.is_err() || w.op.ready(u64::from_le_bytes(b), w.payload, w.wide))
     }
 
     /// One line per guest channel for a live state dump (main.rs `device-ctl`, "state"):
@@ -1387,7 +1624,9 @@ impl Registry {
                     ch.entries_done,
                     ch.resume,
                     if ch.budget_stop { " budget-stop" } else { "" },
-                ) + &self.stalled_line(mem, ch)
+                ) + &ch.shadow_wait.as_ref().map_or(String::new(), |w| format!(", waits for the shadow worker (done: {})", w.is_done()))
+                    + if ch.fault_wait { ", waits for a fault operation" } else { "" }
+                    + &self.stalled_line(mem, ch)
             })
             .collect()
     }
@@ -1423,7 +1662,7 @@ impl Registry {
                 out += " unreadable";
                 continue;
             }
-            for s in host_semaphores(&raw) {
+            for s in host_semaphores(&raw, matches!(self.classes.gpfifo, 0xC86F | 0xCA6F)) {
                 let mut now = [0u8; 8];
                 let now = mem
                     .read_va(root, s.va, &mut now)
@@ -1496,6 +1735,7 @@ impl Registry {
         if !ch.mirrored {
             ch.gp_get = get;
             ch.gp_put_seen = get;
+            ch.fetched = None;
             ch.resume = None;
         }
         Ok(note)
@@ -1508,6 +1748,16 @@ impl Registry {
             .filter(|ch| !ch.mirrored && !ch.software_failed && (ch.resume.is_some() || ch.budget_stop))
             .map(|ch| ch.chid)
             .collect()
+    }
+
+    /// Whether the client allocated VA space `key` with replayable faults
+    /// (`NV_VASPACE_ALLOCATION_FLAGS_ENABLE_PAGE_FAULTING`, nvos.h) and gave it a root of its own:
+    /// one of nvidia-uvm's.
+    pub fn vas_faults(&self, key: (u32, u32)) -> bool {
+        const ENABLE_PAGE_FAULTING: u32 = 1 << 6;
+        let k = self.resolve(key);
+        self.root_entries.contains_key(&k)
+            && self.vas_params.get(&k).is_some_and(|p| rd32(p, 4) & ENABLE_PAGE_FAULTING != 0)
     }
 
     pub fn vas_root(&self, key: (u32, u32)) -> Option<Target> {
@@ -1582,13 +1832,63 @@ impl Registry {
     /// (ctrl.rs `doorbell_pending`) never creates a host mirror for it. One FB-store or
     /// guest-RAM read per call.
     pub fn pending(&self, mem: &GpuMem, chid: u32) -> bool {
-        let Some((ch, gp_put)) = self.gp_put_of(mem, chid) else {
-            return false;
-        };
-        if ch.mirrored {
-            gp_put != ch.gp_put_seen
-        } else {
-            ch.gp_get != gp_put % ch.gpfifo_entries.max(1)
+        self.gp_put_of(mem, chid).is_some_and(|(ch, gp_put)| ch.behind(gp_put))
+    }
+
+    /// Those of `chids` that are [`Self::pending`], for one look at all of them.
+    pub fn pending_of(&self, mem: &GpuMem, chids: impl Iterator<Item = u32>) -> Vec<u32> {
+        let (mut chs, mut puts, mut found) = (Vec::new(), Vec::new(), Vec::new());
+        for ch in chids.filter_map(|c| self.channels.get(&c)) {
+            match ch.userd {
+                Some(Target::Fb(pa)) => {
+                    chs.push(ch);
+                    puts.push(pa + USERD_GP_PUT);
+                }
+                _ if self.pending(mem, ch.chid) => found.push(ch.chid),
+                _ => {}
+            }
+        }
+        for (ch, put) in chs.iter().zip(mem.fb.watched_dwords(&puts)) {
+            if put.is_some_and(|p| ch.behind(p)) {
+                found.push(ch.chid);
+            }
+        }
+        found
+    }
+
+    /// The channels rung within `age` that have a doorbell unrung. One that stopped half way and
+    /// that somebody continues when it can go on has none.
+    pub fn pending_within(&self, mem: &GpuMem, age: std::time::Duration, skip: &[u32]) -> Vec<u32> {
+        self.pending_of(mem, self.rung_within(age).filter(|c| !skip.contains(c) && !self.channels[c].continued()))
+    }
+
+    /// What [`Self::pending_within`] looks at, of the channels with their USERD in guest RAM: the
+    /// channel, the address of its GPPut and the value that says that nothing waits. For a look
+    /// without the device (early.rs).
+    pub fn watch_within(&self, age: std::time::Duration) -> Vec<(u32, u64, u32)> {
+        let now = std::time::Instant::now();
+        self.channels
+            .values()
+            .filter(|c| c.rung_at.is_some_and(|t| now.saturating_duration_since(t) < age) && !c.continued())
+            .filter_map(|c| match (c.userd?, if c.mirrored { c.gp_put_seen } else { c.gp_get }) {
+                // Forgotten ([`Self::forget_rung`]): no value says it.
+                (_, u32::MAX) => None,
+                (Target::Sys(pa), seen) => Some((c.chid, pa + USERD_GP_PUT, seen)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the device ran a channel itself within `age`.
+    pub fn ran_within(&self, age: std::time::Duration) -> bool {
+        self.channels.values().any(|c| !c.mirrored && c.rung_at.is_some_and(|t| t.elapsed() < age))
+    }
+
+    /// `chid` was rung without a look at its GPPut (early.rs): the next scan rings it once more,
+    /// whatever GPPut says, for it may have come around to the last value noted.
+    pub fn forget_rung(&mut self, chid: u32) {
+        if let Some(ch) = self.channels.get_mut(&chid).filter(|c| c.mirrored) {
+            ch.gp_put_seen = u32::MAX;
         }
     }
 
@@ -1599,16 +1899,46 @@ impl Registry {
         // and it excludes the token pool (main.rs): with the pool on, the fast ring path
         // (launch.rs `FAST_ENV`) spares the read, an uncached one for a USERD in the pool.
         if crate::launch::fast()
+            && !self.scanned
             && self.tokens.is_some()
             && self.channels.get(&chid).is_some_and(|ch| ch.mirrored)
         {
             return;
         }
+        // A software push stopped half way goes on without a look at GPPut, and looks when it is
+        // through ([`Self::run`]).
+        if self.channels.get(&chid).is_some_and(|ch| !ch.mirrored && ch.stopped_in_push()) {
+            return;
+        }
         if let Some((_, gp_put)) = self.gp_put_of(mem, chid) {
             if let Some(ch) = self.channels.get_mut(&chid) {
                 ch.gp_put_seen = gp_put;
+                ch.gp_put_fresh = true;
+                ch.rung_at = self.scanned.then(std::time::Instant::now);
             }
         }
+    }
+
+    /// The channels whose last full ring is younger than `age`.
+    pub fn rung_within(&self, age: std::time::Duration) -> impl Iterator<Item = u32> + '_ {
+        self.channels.values().filter(move |c| c.rung_at.is_some_and(|t| t.elapsed() < age)).map(|c| c.chid)
+    }
+
+    /// Whether the card's GPGet of mirrored channel `chid` is behind the guest's GPPut.
+    pub fn unfetched(&self, mem: &GpuMem, chid: u32) -> Option<bool> {
+        let ch = self.channels.get(&chid)?;
+        // GPGet and GPPut are one aligned qword: one read, which costs a microsecond in VRAM.
+        const _: () = assert!(USERD_GP_GET % 8 == 0 && USERD_GP_PUT == USERD_GP_GET + 4);
+        let at = match ch.userd? {
+            Target::Fb(pa) => Target::Fb(pa + USERD_GP_GET),
+            Target::Sys(pa) => Target::Sys(pa + USERD_GP_GET),
+            _ => return None,
+        };
+        let mut b = [0u8; 8];
+        if !mem.read(at, &mut b) {
+            return None;
+        }
+        Some(ch.mirrored && b[..4] != b[4..])
     }
 
     /// `(hVASpace, engineType)` of a guest TSG.
@@ -1640,6 +1970,14 @@ impl Registry {
         if let Some(pool) = self.tokens.as_mut() {
             for c in self.channels.values().filter(|c| owned(c)) {
                 pool.release(c.chid);
+            }
+        }
+        // Its memory may be somebody else's as soon as the channel is gone.
+        for c in self.channels.values().filter(|c| owned(c)) {
+            let wait = c.ce.device_wait.as_ref().map(|w| (&w.engine, w.seq));
+            let batch = c.ce.batch.as_ref().and_then(|b| b.push.as_ref()).map(|(e, seq)| (e, *seq));
+            for (engine, seq) in wait.into_iter().chain(batch) {
+                engine.lock().unwrap_or_else(|e| e.into_inner()).drain(seq);
             }
         }
         self.channels.retain(|_, c| !owned(c));
@@ -1792,6 +2130,20 @@ impl Registry {
         self.set_b_gen
     }
 
+    /// Whether another channel for which `is` holds runs in `ch`'s address space. Every doorbell
+    /// of the Windows kernel driver's channels asks, so the answer is kept while the channels
+    /// and their address spaces stay as they are; `is` must be the same question every time.
+    pub fn shares_root_with(&self, ch: &Channel, is: impl Fn(&Channel) -> bool) -> bool {
+        let mut kept = self.shares_root.borrow_mut();
+        if kept.0 != self.set_b_gen {
+            *kept = (self.set_b_gen, BTreeMap::new());
+        }
+        *kept.1.entry(ch.chid).or_insert_with(|| {
+            let root = self.root_of(ch);
+            root.is_some() && self.channels.values().any(|c| c.chid != ch.chid && is(c) && self.root_of(c) == root)
+        })
+    }
+
     /// A set-B input changed ([`Self::set_b_gen`]).
     fn set_b_changed(&mut self) {
         self.set_b_gen = crate::ptcache::fresh_generation();
@@ -1892,6 +2244,21 @@ impl Registry {
         self.start.map_or(0, |s| s.elapsed().as_nanos() as u64)
     }
 
+    /// The card's time and `CLOCK_MONOTONIC`'s at one moment, for comparisons. The card's is
+    /// read once a millisecond, three bus round trips: the two run apart by less than a
+    /// microsecond in between.
+    pub fn both_clocks(&self) -> (u64, u64) {
+        const AGAIN: u64 = 1_000_000;
+        let host = crate::uvmhost::now_ns();
+        let (gpu, at) = match self.clocks.get() {
+            (gpu, at) if at != 0 && host.wrapping_sub(at) < AGAIN => (gpu, at),
+            _ => (self.gpu_now_ns(), crate::uvmhost::now_ns()),
+        };
+        self.clocks.set((gpu, at));
+        let host = host.max(at);
+        (gpu + (host - at), host)
+    }
+
     /// GPU timestamps use the physical timer with host execution; GSP OS time
     /// continues to use `now_ns`. The provider survives function reset.
     pub fn gpu_now_ns(&self) -> u64 {
@@ -1909,6 +2276,7 @@ impl Registry {
 
     pub fn set_gpu_clock(&mut self, clock: crate::gpuclock::GpuClock) {
         self.gpu_clock = Some(clock);
+        self.clocks.set((0, 0));
     }
 
     /// Whether an allocation this module would record is beyond what it keeps for a guest
@@ -1940,7 +2308,11 @@ impl Registry {
                 if chid >= channels {
                     return Some(Refusal::new(NO_FREE_FIFOS, "guest channel IDs", format!("chid {chid} of {channels}")));
                 }
-                (self.channels.len() >= MAX_CHANNELS && !self.channels.contains_key(&chid))
+                let engine_type = rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_engineType);
+                let Some(key) = self.channel_key(chid, engine_type) else {
+                    return Some(Refusal::new(NO_FREE_FIFOS, "guest runlist", format!("engine type {engine_type:#x} has no supported runlist")));
+                };
+                (self.channels.len() >= MAX_CHANNELS && !self.channels.contains_key(&key))
                     .then(|| Refusal::new(NO_FREE_FIFOS, "guest channels", format!("{MAX_CHANNELS} are live")))
             }
             _ => {
@@ -2011,9 +2383,17 @@ impl Registry {
                 ))
             }
             FERMI_CONTEXT_SHARE_A => {
-                let vas = rd32(params, CTXSHARE_HVASPACE);
-                self.ctxshares.insert((h_client, h_object), vas);
-                Some(format!("ctxshare {h_object:#x} vaspace {vas:#x} [guest]"))
+                let share = CtxShare {
+                    vas: rd32(params, CTXSHARE_HVASPACE),
+                    subctx: subctx_of(rd32(params, CTXSHARE_FLAGS), rd32(params, CTXSHARE_SUBCTX_ID)),
+                };
+                self.ctxshares.insert((h_client, h_object), share);
+                Some(format!(
+                    "ctxshare {h_object:#x} vaspace {:#x} flags {:#x} subctxId {:#x} [guest]",
+                    share.vas,
+                    rd32(params, CTXSHARE_FLAGS),
+                    rd32(params, CTXSHARE_SUBCTX_ID)
+                ))
             }
             KEPLER_CHANNEL_GROUP_A => {
                 let vas = rd32(params, TSG_HVASPACE);
@@ -2047,25 +2427,24 @@ impl Registry {
                     .expect("channel generation exhausted");
                 let flags = rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_flags);
                 let chid = chid_of(flags);
+                let engine_type = rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_engineType);
+                let key = self.channel_key(chid, engine_type)?;
                 let own_vas = rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_hVASpace);
                 let ctxshare = rd32(
                     params,
                     <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_hContextShare,
                 );
+                let share = self.ctxshares.get(&(h_client, ctxshare)).copied();
                 // The channel's own VAS, else its TSG's, else its context share's.
                 let vas = if own_vas != 0 {
                     Some((h_client, own_vas))
                 } else {
                     self.tsgs
                         .get(&(h_client, h_parent))
-                        .map(|(v, _)| v)
-                        .filter(|v| **v != 0)
-                        .or_else(|| {
-                            self.ctxshares
-                                .get(&(h_client, ctxshare))
-                                .filter(|v| **v != 0)
-                        })
-                        .map(|v| (h_client, *v))
+                        .map(|(v, _)| *v)
+                        .filter(|v| *v != 0)
+                        .or_else(|| share.map(|s| s.vas).filter(|v| *v != 0))
+                        .map(|v| (h_client, v))
                 };
                 let ch = Channel {
                     h_client,
@@ -2078,10 +2457,12 @@ impl Registry {
                     software_object_model_valid: true,
                     mirrored: false,
                     stopped: false,
-                    chid,
+                    ended: false,
+                    chid: key,
                     generation: self.allocation_generation,
-                    engine_type: rd32(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_engineType),
+                    engine_type,
                     alloc_flags: flags,
+                    subctx: share.and_then(|s| s.subctx),
                     gpfifo_va: rd64(
                         params,
                         <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_gpFifoOffset,
@@ -2090,6 +2471,7 @@ impl Registry {
                         params,
                         <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_gpFifoEntries,
                     ),
+                    pb_segment_base: 0,
                     userd: mem_desc(params, <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_userdMem),
                     vas,
                     error_notifier: mem_desc(
@@ -2121,9 +2503,12 @@ impl Registry {
                     ) & 3,
                     gp_get: 0,
                     gp_put_seen: 0,
+                    gp_put_fresh: false,
+                    fetched: None,
+                    rung_at: None,
                     resume: None,
                     objects: [0; 8],
-                    ce: CeState::default(),
+                    ce: CeState { chid: key, ..Default::default() },
                     compute: ComputeState::default(),
                     host: HostState::default(),
                     strict_reports: [StrictReportState::default(); 8],
@@ -2131,21 +2516,24 @@ impl Registry {
                     methods_done: 0,
                     launches_refused: 0,
                     tlb_invalidates: Vec::new(),
+                    fault_ops: Vec::new(),
+                    fault_cancel: [0; 2],
                     software_failed: false,
                     software_failure: None,
                     software_nonstall: false,
                     software_fb_range: None,
                     ce_slice: CE_SLICE,
                     budget_stop: false,
+                    shadow_wait: None,
+                    fault_wait: false,
                     deferred_management: false,
                     deferred: None,
-                    sem_diag_seen: std::collections::BTreeSet::new(),
                     acquire_wait: None,
                     ring_switches: Vec::new(),
                     switched: Vec::new(),
                 };
                 let mut note = format!(
-                    "channel {h_object:#x} chid {chid} engineType {:#x} gpfifo va {:#x} x {} userd {:?} vaspace {:?} errorNotifier {:?}{} alloc_flags {flags:#x} [guest]",
+                    "channel {h_object:#x} chid {chid} slot {key} engineType {:#x} gpfifo va {:#x} x {} userd {:?} vaspace {:?} errorNotifier {:?}{} alloc_flags {flags:#x} [guest]",
                     ch.engine_type,
                     ch.gpfifo_va,
                     ch.gpfifo_entries,
@@ -2157,12 +2545,12 @@ impl Registry {
                 );
                 // A ChID the guest reuses without a FREE the device saw: the old
                 // channel's pool token must not ring the new one.
-                if let Some(t) = self.tokens.as_mut().and_then(|p| p.release(chid)) {
+                if let Some(t) = self.tokens.as_mut().and_then(|p| p.release(key)) {
                     note.push_str(&format!(
                         "; doorbell token {t:#x} of the previous chid {chid} released"
                     ));
                 }
-                self.channels.insert(chid, ch);
+                self.channels.insert(key, ch);
                 self.set_b_changed();
                 Some(note)
             }
@@ -2438,7 +2826,7 @@ impl Registry {
     /// GR channels; the guest freed the owner first, the channels resolved to no root, their
     /// set-B exclusions and held ranges vanished while the host TSGs stood, and the next
     /// shadow re-sync mapped over the host's GR context (31 refused fixed VA allocations per
-    /// teardown; docs/research/va-alloc-bursts-2026-09-26.md).
+    /// teardown; llm/research/va-alloc-bursts-2026-09-26.md).
     fn rehome_duplicated_vas(&mut self, h_client: u32, h_object: u32) -> Vec<String> {
         let rehomes = self.vas_rehomes_for_free(h_client, h_object);
         let mut notes = Vec::new();
@@ -2484,6 +2872,7 @@ impl Registry {
 
     /// The surviving DUP handles that keep each freed VAS alive. The mirror and registry
     /// must choose the same first heir before either changes its ownership keys.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn vas_rehomes_for_free(
         &self,
         h_client: u32,
@@ -2741,8 +3130,13 @@ impl Registry {
         self.doorbells += 1;
         // NV_CTRL_VF_DOORBELL_VECTOR 11:0 is the ChID, RUNLIST_ID 22:16
         // (tu102/dev_ctrl.h:36-37; kernel_fifo_tu102.c:122-124).
-        let chid = token & 0xFFF;
-        let mut notes = vec![format!(
+        // Internal retries pass the scoped slot directly; a guest VF token has bit 30.
+        let Some(chid) = (token & (1 << 30) == 0 && self.channels.contains_key(&token))
+            .then_some(token)
+            .or_else(|| self.channel_key_for_token(token)) else {
+            return vec![format!("doorbell {token:#x}: unsupported channel token; refused")];
+        };
+        let mut notes = vec![crate::note!(
             "doorbell {}: token {token:#x} chid {chid} runlist {}",
             self.doorbells,
             (token >> 16) & 0x7F
@@ -2751,35 +3145,55 @@ impl Registry {
             notes.push(format!("chid {chid}: no such channel recorded"));
             return notes;
         }
-        let ran = self.run(mem, chid);
-        let diagnosed = self.sem_diag && ran.iter().any(|n| n.starts_with("SEMAPHORE DIAG"));
-        notes.extend(ran);
-        if diagnosed {
-            notes.push(self.semaphore_diag_peers(mem, chid, off));
-        }
+        notes.extend(self.run(mem, chid));
+        // A channel that waits for a semaphore is looked at below.
         let blocked: Vec<u32> = self
             .channels
             .iter()
-            .filter(|(c, ch)| **c != chid && ch.resume.is_some() && !off.contains(c))
+            .filter(|(c, ch)| **c != chid && ch.resume.is_some() && ch.acquire_wait.is_none() && !off.contains(c))
+            .filter(|(_, ch)| !ch.clock_continues())
             .map(|(c, _)| *c)
             .collect();
         for c in blocked {
-            let ran = self.run(mem, c);
-            let diagnosed = self.sem_diag && ran.iter().any(|n| n.starts_with("SEMAPHORE DIAG"));
-            notes.extend(ran);
-            if diagnosed {
-                notes.push(self.semaphore_diag_peers(mem, c, off));
-            }
+            notes.extend(self.run(mem, c));
         }
+        self.run_released(mem, off, &mut notes);
         notes
     }
 
+    /// The channels whose semaphore was released go on now, and those they release in turn.
+    /// What is left after a bounded number of passes goes on at the slice clock.
+    fn run_released(&mut self, mem: &mut GpuMem, off: &std::collections::BTreeSet<u32>, notes: &mut Vec<String>) {
+        for _ in 0..RELEASED_PASSES {
+            let mut ready = self.ready_acquires(mem);
+            ready.retain(|c| !off.contains(c));
+            if ready.is_empty() {
+                break;
+            }
+            for c in ready {
+                notes.extend(self.run(mem, c));
+            }
+        }
+    }
+
+    /// `Channel::clock_continues` of channel `chid`.
+    pub fn clock_continues(&self, chid: u32) -> bool {
+        self.channels.get(&chid).is_some_and(Channel::clock_continues)
+    }
+
+    /// Whether channel `chid` waits for a semaphore that is not released yet.
+    pub fn still_waits(&self, mem: &GpuMem, chid: u32) -> bool {
+        self.channels.get(&chid).is_some_and(|ch| Self::acquire_ready(mem, ch) == Some(false))
+    }
+
     /// [`Self::doorbell_except`] for a dispatcher with shadow VA spaces
-    /// (docs/research/shadow-fault-race-2026-09-28.md). A `MEM_OP` TLB invalidate that names
-    /// one of the `hold` roots (or every root) stops its channel right after the method;
+    /// (llm/research/shadow-fault-race-2026-09-28.md). A `MEM_OP` TLB invalidate that names
+    /// one of the `hold` roots (or every root) stops its channel before the next method that is
+    /// not another invalidate;
     /// `on_invalidates` then gets every invalidate run so far (the dispatcher plans the
-    /// shadows it names and waits until the worker applied them), and only then do the
-    /// stopped channels continue. So nothing after such an invalidate in a push, above all
+    /// shadows it names), and only when the worker applied them do the stopped channels
+    /// continue: here, or on the slice clock when that takes longer
+    /// (`Channel::shadow_wait`). So nothing after such an invalidate in a push, above all
     /// the semaphore release nvidia-uvm waits for before it reports a mapping done, reaches
     /// the guest before the host mappings exist. Without `hold` this is `doorbell_except`
     /// followed by one `on_invalidates` call, as before.
@@ -2798,8 +3212,28 @@ impl Registry {
         loop {
             let inv = std::mem::take(&mut self.tlb_invalidates);
             if !inv.is_empty() {
-                let _spent = crate::dlock::Spend::new(crate::dlock::Part::Invalidate);
-                notes.extend(on_invalidates(self, mem, &inv));
+                let since = std::time::Instant::now();
+                let (n, wait) = on_invalidates(self, mem, &inv);
+                crate::flight::span("invalidate", since, inv.len() as u64, wait.is_some().into());
+                notes.extend(n);
+                if let Some(w) = wait {
+                    if self.held_at_invalidate.is_empty() {
+                        w.wait();
+                    } else {
+                        // Not applied yet: the stopped channels go on when it is
+                        // ([`shadow_job_done`]), and the device lock is free meanwhile.
+                        for c in std::mem::take(&mut self.held_at_invalidate) {
+                            if let Some(ch) = self.channels.get_mut(&c) {
+                                ch.shadow_wait = Some(w.clone());
+                            }
+                        }
+                        SHADOW_WAITS.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if w.is_done() {
+                            shadow_job_done();
+                        }
+                        break;
+                    }
+                }
             }
             // The invalidates of every stopped channel were handed over above: continuing
             // them is safe from here on, also later through the held-doorbell replay
@@ -2813,50 +3247,42 @@ impl Registry {
                     notes.extend(self.run(mem, c));
                 }
             }
+            self.run_released(mem, off, &mut notes);
         }
         self.memop_hold = None;
         self.held_at_invalidate.clear();
         notes
     }
 
-    fn semaphore_diag_peers(
-        &self,
-        mem: &GpuMem,
-        chid: u32,
-        off: &std::collections::BTreeSet<u32>,
-    ) -> String {
-        let peer_count = self.channels.len().saturating_sub(1);
-        let mut peers = self
-            .channels
-            .iter()
-            .filter(|(peer, _)| **peer != chid)
-            .take(SEM_DIAG_PEERS)
-            .map(|(&peer, p)| {
-                let put = self.gp_put_of(mem, peer).map(|(_, put)| put);
-                format!(
-                    "chid {peer}: engine {:#x}, mirrored {}, disabled {}, gp {}/{put:?}, resume {:?}",
-                    p.engine_type,
-                    p.mirrored,
-                    off.contains(&peer),
-                    p.gp_get,
-                    p.resume
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        if peer_count > SEM_DIAG_PEERS {
-            peers.push_str(&format!(
-                "; ... {} peer(s) truncated",
-                peer_count - SEM_DIAG_PEERS
-            ));
+    /// The channels stopped after a fault operation: the device has done what [`Self::fault_ops`]
+    /// asked for, and rings them again.
+    pub fn take_fault_held(&mut self) -> Vec<u32> {
+        let held = std::mem::take(&mut self.fault_held);
+        for c in &held {
+            if let Some(ch) = self.channels.get_mut(c) {
+                ch.fault_wait = false;
+            }
         }
-        format!("SEMAPHORE DIAG peers: {peers}")
+        held
+    }
+
+    fn run(&mut self, mem: &mut GpuMem, chid: u32) -> Vec<String> {
+        let at = |s: &Self| s.channels.get(&chid).map_or(0, |c| u64::from(c.gp_get));
+        let (since, from) = (std::time::Instant::now(), at(self));
+        let notes = self.run_from_get(mem, chid);
+        crate::flight::span("run", since, chid.into(), from << 32 | at(self));
+        notes
     }
 
     /// Consume the channel's GPFIFO from GPGet up to GPPut.
-    fn run(&mut self, mem: &mut GpuMem, chid: u32) -> Vec<String> {
+    fn run_from_get(&mut self, mem: &mut GpuMem, chid: u32) -> Vec<String> {
         let mut notes = Vec::new();
-        let now = self.gpu_now_ns();
+        // Read where a release writes it: a look at the card's timer is a bus round trip.
+        let (clock, start) = (self.gpu_clock.clone(), self.start);
+        let now = move || match &clock {
+            Some(c) => c.now_ns(),
+            None => start.map_or(0, |s| s.elapsed().as_nanos() as u64),
+        };
         let classes = self.classes;
         let Some(root) = self.channels.get(&chid).and_then(|c| self.root_of(c)) else {
             notes.push(format!("chid {chid}: VAS root unknown, nothing run"));
@@ -2866,12 +3292,23 @@ impl Registry {
         if ch.mirrored || ch.software_failed {
             return notes;
         }
+        if ch.fault_wait {
+            return notes;
+        }
+        if let Some(w) = &ch.shadow_wait {
+            // Said before the look: a job done after it wakes the clock.
+            SHADOW_WAITS.store(true, std::sync::atomic::Ordering::SeqCst);
+            if !w.is_done() {
+                return notes;
+            }
+            ch.shadow_wait = None;
+        }
         self.software_runs = self.software_runs.wrapping_add(1);
         ch.software_fb_range = self.software_fb_range;
         ch.ce_slice = self.ce_slice;
         ch.budget_stop = false;
         ch.acquire_wait = None;
-        let started = std::time::Instant::now();
+        let started = crate::watch::Watch::start();
         let budget = self.run_budget;
         let Some(userd) = ch.userd else {
             notes.push(format!("chid {chid}: no USERD, nothing run"));
@@ -2882,28 +3319,58 @@ impl Registry {
             Target::Sys(pa) => Target::Sys(pa + off),
             t => t,
         };
-        let Some(gp_put) = mem.read_u32(userd_at(USERD_GP_PUT)) else {
-            notes.push(format!("chid {chid}: USERD {userd:?} unreadable"));
-            return notes;
-        };
-        // The software idle predicate follows the put actually consumed by this run,
-        // including clock-driven retries that do not pass through note_rung.
-        ch.gp_put_seen = gp_put;
         let entries = ch.gpfifo_entries.max(1);
         let mut guard = 0u32;
         let mut held = false;
-        while ch.gp_get != gp_put % entries && guard < entries {
-            guard += 1;
-            let mut e = [0u8; 8];
-            let entry_va = ch.gpfifo_va.wrapping_add(8 * ch.gp_get as u64);
-            let fetched = {
-                let _spent = crate::dlock::Spend::new(crate::dlock::Part::Fetch);
-                mem.read_va(root, entry_va, &mut e)
-            };
-            if let Err(err) = fetched {
-                notes.push(format!("chid {chid}: gpfifo entry {}: {err}", ch.gp_get));
+        let stopped = ch.stopped_in_push();
+        let fresh = std::mem::take(&mut ch.gp_put_fresh);
+        let mut gp_put = (fresh || stopped).then_some(ch.gp_put_seen);
+        // What the guest publishes from here on has a doorbell of its own. While a push is
+        // stopped, doorbells go by without a look ([`Self::note_rung`]).
+        let mut looked = fresh && !stopped;
+        // Entries read ahead, the last entry if its push held no method, and whether GPGet is
+        // still to be stored for such entries.
+        let mut ahead = Ahead::default();
+        let mut empty = None;
+        let mut owed = false;
+        while guard < entries {
+            if !looked && gp_put.is_none_or(|p| ch.gp_get == p % entries) {
+                let Some(p) = mem.read_u32(userd_at(USERD_GP_PUT)) else {
+                    notes.push(format!("chid {chid}: USERD {userd:?} unreadable"));
+                    break;
+                };
+                // The software idle predicate follows the put actually consumed by this run,
+                // including clock-driven retries that do not pass through note_rung.
+                ch.gp_put_seen = p;
+                gp_put = Some(p);
+                looked = true;
+            }
+            let gp_put = gp_put.expect("read above");
+            if ch.gp_get == gp_put % entries {
                 break;
             }
+            guard += 1;
+            let e = match ch.fetched.take().filter(|(at, _)| *at == ch.gp_get && ch.resume.is_some()) {
+                Some((_, e)) => e,
+                None => match ahead.entry(mem, root, ch.gpfifo_va, ch.gp_get, gp_put % entries, entries) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        notes.push(format!("chid {chid}: gpfifo entry {}: {err}", ch.gp_get));
+                        break;
+                    }
+                },
+            };
+            // The Windows driver pads each paging operation with about thirty entries that name
+            // one empty push. Nothing ran since it was read, so it is empty still.
+            if empty == Some(e) {
+                notes.push(crate::note!("chid {chid} gp {}: the same empty push", ch.gp_get));
+                ch.gp_get = (ch.gp_get + 1) % entries;
+                ch.entries_done += 1;
+                owed = true;
+                continue;
+            }
+            empty = None;
+            let methods_before = ch.methods_done;
             let (e0, e1) = (rd32(&e, 0), rd32(&e, 4));
             // GP_ENTRY0 GET 31:2, GP_ENTRY1 GET_HI 7:0, LENGTH 30:10 (dwords), OPCODE 7:0
             // when LENGTH is 0 (clc46f.h:264-282).
@@ -2919,11 +3386,25 @@ impl Registry {
                     notes.push(failure);
                     break;
                 }
-                notes.push(format!(
-                    "chid {chid} gp {}: control entry opcode {} (no pushbuffer)",
-                    ch.gp_get,
-                    e1 & 0xFF
-                ));
+                if matches!(classes.gpfifo, 0xC86F | 0xCA6F) {
+                    // clca6f.h:51-72, uvm_hopper_host.c:419-456.
+                    if e1 & 0xff == 4 && e0 & !0x01ff_ff00 == 0 && e1 & !0xff == 0 {
+                        ch.pb_segment_base = u64::from((e0 >> 8) & 0x1ffff) << 40;
+                        notes.push(format!("chid {chid} gp {}: PB extended base {:#x}", ch.gp_get, ch.pb_segment_base));
+                    } else {
+                        let failure = format!("chid {chid} gp {}: unsupported GPFIFO control {e0:#x}/{e1:#x}", ch.gp_get);
+                        ch.software_failed = true;
+                        ch.software_failure = Some(failure.clone());
+                        notes.push(failure);
+                        break;
+                    }
+                } else {
+                    notes.push(format!(
+                        "chid {chid} gp {}: control entry opcode {} (no pushbuffer)",
+                        ch.gp_get,
+                        e1 & 0xFF
+                    ));
+                }
             } else {
                 if ch.deferred_management && length > 4096 {
                     let failure =
@@ -2933,27 +3414,27 @@ impl Registry {
                     notes.push(failure);
                     break;
                 }
-                let pb_va = ((e1 as u64 & 0xFF) << 32) | (e0 as u64 & !3);
-                let diagnose = self.sem_diag && self.sem_diag_chid.is_none_or(|c| c == chid);
+                let pb_va = ch.pb_segment_base | ((e1 as u64 & 0xFF) << 32) | (e0 as u64 & !3);
                 match Self::segment(
                     ch,
                     mem,
                     root,
                     pb_va,
                     length as usize,
-                    now,
+                    &now,
                     &classes,
-                    diagnose,
                     self.memop_hold.as_ref(),
+                    self.fault_stops,
                 ) {
                     Ok((seg_notes, stop)) => {
-                        notes.push(format!(
+                        notes.push(crate::note!(
                             "chid {chid} gp {}: pushbuffer va {pb_va:#x} {} dwords{}",
                             ch.gp_get,
                             length,
                             match stop {
                                 Stop::End => "",
                                 Stop::Blocked => ", blocked on acquire",
+                                Stop::HeldAtInvalidate if ch.fault_wait => ", stopped after a fault operation",
                                 Stop::HeldAtInvalidate => {
                                     ", stopped after a TLB invalidate of a shadow root until the shadow is applied"
                                 }
@@ -2962,8 +3443,12 @@ impl Registry {
                         notes.extend(seg_notes);
                         match stop {
                             Stop::End => {}
-                            Stop::Blocked => break,
+                            Stop::Blocked => {
+                                ch.fetched = Some((ch.gp_get, e));
+                                break;
+                            }
                             Stop::HeldAtInvalidate => {
+                                ch.fetched = Some((ch.gp_get, e));
                                 held = true;
                                 break;
                             }
@@ -2980,11 +3465,14 @@ impl Registry {
                     }
                 }
             }
+            if length != 0 && ch.methods_done == methods_before {
+                empty = Some(e);
+            }
             ch.gp_get = (ch.gp_get + 1) % entries;
             ch.entries_done += 1;
+            owed = false;
             let stored = {
-                let _spent = crate::dlock::Spend::new(crate::dlock::Part::GpGet);
-                mem.write(userd_at(USERD_GP_GET), &ch.gp_get.to_le_bytes())
+                mem.post(userd_at(USERD_GP_GET), &ch.gp_get.to_le_bytes())
             };
             if !stored {
                 notes.push(format!("chid {chid}: GPGet write to {userd:?} failed"));
@@ -3007,13 +3495,19 @@ impl Registry {
                 break;
             }
         }
+        if owed && !mem.post(userd_at(USERD_GP_GET), &ch.gp_get.to_le_bytes()) {
+            notes.push(format!("chid {chid}: GPGet write to {userd:?} failed"));
+        }
         let inv = std::mem::take(&mut ch.tlb_invalidates);
         let switched = std::mem::take(&mut ch.switched);
         for pdb in &inv {
             self.pdb_watch.note_invalidate(*pdb);
         }
         self.tlb_invalidates.extend(inv);
-        if held {
+        self.fault_ops.append(&mut ch.fault_ops);
+        if ch.fault_wait {
+            self.fault_held.push(chid);
+        } else if held {
             self.held_at_invalidate.push(chid);
         }
         for s in switched {
@@ -3041,8 +3535,8 @@ impl Registry {
 
     /// Execute one pushbuffer segment. Returns the notes and where it stopped: at its end,
     /// at a host semaphore acquire that blocked (the entry is then resumed at that method),
-    /// or right after a `MEM_OP` TLB invalidate of a `hold` root (resumed after it,
-    /// [`Self::doorbell_holding`]).
+    /// or after a `MEM_OP` TLB invalidate of a `hold` root and those that follow it directly
+    /// (resumed after them, [`Self::doorbell_holding`]).
     #[allow(clippy::too_many_arguments)]
     fn segment(
         ch: &mut Channel,
@@ -3050,14 +3544,13 @@ impl Registry {
         root: Target,
         va: u64,
         dwords: usize,
-        now: u64,
+        now: Now<'_>,
         classes: &ChannelClasses,
-        diagnose: bool,
         hold: Option<&std::collections::BTreeSet<u64>>,
+        fault_stops: bool,
     ) -> Result<(Vec<String>, Stop), String> {
         let mut raw = vec![0u8; dwords * 4];
         {
-            let _spent = crate::dlock::Spend::new(crate::dlock::Part::Fetch);
             mem.read_va(root, va, &mut raw)
         }
         .map_err(|e| format!("pushbuffer: {e}"))?;
@@ -3067,8 +3560,21 @@ impl Registry {
             .collect();
         let skip_to = ch.resume.take().unwrap_or(0);
         let mut notes = Vec::new();
+        // An invalidate of a held root ran: the push stops before the next method that is not
+        // part of another plain invalidate, so that one shadow update answers them all.
+        let mut held = false;
         let mut i = 0usize;
         while i < w.len() {
+            // Start only at a packet boundary, never in the skipped part of a resumed push.
+            if w[i] & !(7 << 13) == 0x2003_01c0 && i >= skip_to && !held
+                && !ch.deferred_management && ch.fault_ops.is_empty()
+            {
+                let n = Self::pte_fills(ch, mem, &w[i..], classes, &mut notes)?;
+                if n != 0 {
+                    i += n;
+                    continue;
+                }
+            }
             let hdr = w[i];
             i += 1;
             // NVC46F_DMA_*: SEC_OP 31:29, COUNT/IMMD 28:16, SUBCHANNEL 15:13, ADDRESS 11:0
@@ -3077,7 +3583,8 @@ impl Registry {
             let count = ((hdr >> 16) & 0x1FFF) as usize;
             let subch = ((hdr >> 13) & 7) as usize;
             let addr = (hdr & 0xFFF) << 2;
-            let methods: Vec<(usize, u32, u32)> = match sec_op {
+            // The first data dword, how many, and how the method moves on (the opcode).
+            let (first, n, step) = match sec_op {
                 // INC_METHOD, NON_INC_METHOD, ONE_INC
                 1 | 3 | 5 => {
                     if i + count > w.len() {
@@ -3093,23 +3600,13 @@ impl Registry {
                         ));
                     }
                     let n = count.min(w.len() - i);
-                    let m = (0..n)
-                        .map(|k| {
-                            let a = match sec_op {
-                                1 => addr + 4 * k as u32,
-                                3 => addr,
-                                _ => addr + if k == 0 { 0 } else { 4 },
-                            };
-                            (i + k, a, w[i + k])
-                        })
-                        .collect();
                     i += n;
-                    m
+                    (i - n, n, sec_op)
                 }
                 // IMMD_DATA_METHOD: the data is the count field.
-                4 => vec![(i - 1, addr, count as u32)],
+                4 => (i - 1, 1, sec_op),
                 // GRP0_USE_TERT: NOP (all zero) and the subdevice-mask opcodes.
-                0 => Vec::new(),
+                0 => (i, 0, sec_op),
                 // END_PB_SEGMENT
                 7 => break,
                 _ => {
@@ -3124,9 +3621,20 @@ impl Registry {
                     break;
                 }
             };
-            for (pos, a, data) in methods {
+            for k in 0..n {
+                let pos = first + k;
+                let (a, data) = match step {
+                    1 => (addr + 4 * k as u32, w[pos]),
+                    3 => (addr, w[pos]),
+                    4 => (addr, count as u32),
+                    _ => (addr + if k == 0 { 0 } else { 4 }, w[pos]),
+                };
                 if pos < skip_to {
                     continue;
+                }
+                if held && !plain_invalidate(&ch.host.mem_op, a, data) {
+                    ch.resume = Some(pos);
+                    return Ok((notes, Stop::HeldAtInvalidate));
                 }
                 ch.methods_done += 1;
                 let invalidates_before = ch.tlb_invalidates.len();
@@ -3135,8 +3643,11 @@ impl Registry {
                 // engine (UVM's CE channels, E5a).
                 let binding = ch.objects[subch];
                 let class = ch.bound_class(binding);
-                let r = if a < 0x100 {
-                    Self::host_method(ch, mem, root, subch, a, data, now, ch.deferred_management)
+                let batch_over = ch.ce.batch.is_some() && !(a == 0x8 || a >= 0x100 && (class == classes.copy || class == 0));
+                let r = if let Some(stop) = batch_over.then(|| Self::finish_batch(&mut ch.ce, mem).err()).flatten() {
+                    Err(stop)
+                } else if a < 0x100 {
+                    Self::host_method(ch, mem, root, subch, a, data, now, ch.deferred_management, matches!(classes.gpfifo, 0xC86F | 0xCA6F))
                 } else if ch.deferred_management && class == 0x5080 {
                     Self::deferred_management_method(ch, binding, a, data)
                 } else if class == 0x5080 && a == 0x200 && ch.ring_switches.iter().any(|s| s.api == data) {
@@ -3160,19 +3671,27 @@ impl Registry {
                         "strict management chid {} rejects UVM method {a:#x}",
                         ch.chid
                     )))
+                } else if class == classes.uvm_sw && (0x104..=0x10C).contains(&a) {
+                    Ok(Some(Self::fault_cancel_method(ch, a, data)))
                 } else if class == classes.uvm_sw {
-                    Ok(Some(format!(
-                        "sw method subch {subch} {a:#x} = {data:#x} ignored (GP100_UVM_SW)"
-                    )))
+                    if classes.gpfifo == 0xCA6F {
+                        Err(MethodError::Failed(format!("UVM SW method {a:#x} = {data:#x} unsupported")))
+                    } else {
+                        Ok(Some(crate::note!(
+                            "sw method subch {subch} {a:#x} = {data:#x} ignored (GP100_UVM_SW)"
+                        )))
+                    }
                 } else if class == classes.compute {
                     Ok(Self::compute_method(ch, mem, root, a, data, now))
                 } else if class == classes.copy || class == 0 {
-                    Self::ce_method(ch, mem, root, a, data, now)
+                    Self::ce_method(ch, mem, root, a, data, now, matches!(classes.copy, 0xC8B5 | 0xCAB5))
                 } else if ch.deferred_management {
                     Err(MethodError::Failed(format!(
                         "strict management chid {} rejects class {class:#x} method {a:#x}",
                         ch.chid
                     )))
+                } else if classes.gpfifo == 0xCA6F {
+                    Err(MethodError::Failed(format!("subch {subch} class {class:#x} method {a:#x} = {data:#x} unsupported")))
                 } else {
                     Ok(Some(format!(
                         "subch {subch} class {class:#x} method {a:#x} = {data:#x} skipped (class not modelled)"
@@ -3183,46 +3702,6 @@ impl Registry {
                     Ok(_) => {}
                     Err(MethodError::Blocked(n)) => {
                         notes.push(n);
-                        if diagnose && a == 0x1C {
-                            let h = &ch.host;
-                            let sem_va = ((h.legacy_sem[0] as u64 & 0xFF) << 32)
-                                | (h.legacy_sem[1] as u64 & !3);
-                            let payload = h.legacy_sem[2];
-                            if ch.sem_diag_seen.len() < SEM_DIAG_TUPLES
-                                && ch.sem_diag_seen.insert((sem_va, payload))
-                            {
-                                let start = sem_va.saturating_sub(8);
-                                let mut nearby = [0u8; 20];
-                                let resolved = mem.pieces(root, start, nearby.len() as u64);
-                                let words = mem
-                                    .read_va(root, start, &mut nearby)
-                                    .map(|()| {
-                                        nearby
-                                            .chunks_exact(4)
-                                            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                                            .map(|v| format!("{v:#x}"))
-                                            .collect::<Vec<_>>()
-                                            .join(" ")
-                                    })
-                                    .unwrap_or_else(|e| format!("unreadable: {e}"));
-                                let raw = w
-                                    .iter()
-                                    .take(64)
-                                    .map(|v| format!("{v:08x}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                                notes.push(format!(
-                                    "SEMAPHORE DIAG chid {} gp {} push va {va:#x} dwords {} raw[0..{}] [{raw}]; blocked decoded dword {pos}: subch {subch} method {a:#x} data {data:#x}, legacy A/B/C [{:#x} {:#x} {payload:#x}], target window {start:#x}+{:#x} -> {resolved:?}, words [{words}]",
-                                    ch.chid,
-                                    ch.gp_get,
-                                    w.len(),
-                                    w.len().min(64),
-                                    h.legacy_sem[0],
-                                    h.legacy_sem[1],
-                                    nearby.len()
-                                ));
-                            }
-                        }
                         ch.resume = Some(pos);
                         return Ok((notes, Stop::Blocked));
                     }
@@ -3247,24 +3726,57 @@ impl Registry {
                         return Err(n);
                     }
                 }
+                if fault_stops && !ch.fault_ops.is_empty() {
+                    ch.fault_wait = true;
+                    ch.resume = Some(pos + 1);
+                    return Ok((notes, Stop::HeldAtInvalidate));
+                }
                 // A TLB invalidate of a held shadow root (nvidia-uvm's page-table update
                 // of a CUDA VA space ends in one): the rest of the push, above all the
                 // semaphore release UVM waits for, runs only after the dispatcher applied
-                // the shadow ([`Self::doorbell_holding`]). Resumed after this method.
-                if a < 0x100
+                // the shadow ([`Self::doorbell_holding`]). Resumed after the invalidates.
+                held |= a < 0x100
                     && ch.tlb_invalidates.len() > invalidates_before
                     && hold.is_some_and(|h| {
                         ch.tlb_invalidates[invalidates_before..]
                             .iter()
                             .any(|pdb| crate::untrapped::memop_holds(*pdb, h))
-                    })
-                {
-                    ch.resume = Some(pos + 1);
-                    return Ok((notes, Stop::HeldAtInvalidate));
-                }
+                    });
             }
         }
+        match Self::finish_batch(&mut ch.ce, mem) {
+            Ok(()) => {}
+            Err(MethodError::Blocked(n)) => {
+                notes.push(n);
+                ch.resume = Some(w.len());
+                return Ok((notes, Stop::Blocked));
+            }
+            Err(MethodError::Failed(n)) => {
+                ch.software_failed = true;
+                ch.software_failure = Some(n.clone());
+                ch.software_nonstall = false;
+                return Err(n);
+            }
+        }
+        if held {
+            ch.resume = Some(w.len());
+            return Ok((notes, Stop::HeldAtInvalidate));
+        }
         Ok((notes, Stop::End))
+    }
+
+    /// `GP100_UVM_SW` FAULT_CANCEL_A..C (clc076.h): the instance block, then the trigger. The
+    /// targeted form names a GPC client too; every access of the channel is meant here.
+    fn fault_cancel_method(ch: &mut Channel, a: u32, data: u32) -> String {
+        if a < 0x10C {
+            ch.fault_cancel[(a as usize - 0x104) / 4] = data;
+            return crate::note!("fault cancel {a:#x} = {data:#x}");
+        }
+        let [lo, hi] = ch.fault_cancel;
+        let pa = u64::from(hi) << 32 | u64::from(lo & 0xFFFF_F000);
+        let instance = if lo & 3 == 0 { Target::Fb(pa) } else { Target::Sys(pa) };
+        ch.fault_ops.push(crate::uvm::FaultOp::Cancel(Some(instance)));
+        format!("fault cancel of instance block {instance:x?}, {data:#x}")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3275,15 +3787,16 @@ impl Registry {
         subch: usize,
         addr: u32,
         data: u32,
-        now: u64,
+        now: Now<'_>,
         strict: bool,
+        wide_address: bool,
     ) -> Result<Option<String>, MethodError> {
         let h = &mut ch.host;
         Ok(match addr {
             // SET_OBJECT: NVCLASS 15:0 (clc46f.h:68-71).
             0x00 => {
                 ch.objects[subch] = data & 0xFFFF;
-                Some(format!(
+                Some(crate::note!(
                     "host SET_OBJECT subch {subch} class {:#x}",
                     data & 0xFFFF
                 ))
@@ -3319,12 +3832,12 @@ impl Registry {
                     let mut b = [0u8; 16];
                     b[..4].copy_from_slice(&payload.to_le_bytes());
                     if size == 16 {
-                        b[8..].copy_from_slice(&now.to_le_bytes());
+                        b[8..].copy_from_slice(&now().to_le_bytes());
                     }
                     ce_publish(mem, &pieces, &b[..size as usize], 4)
                         .map_err(MethodError::Failed)?;
                     mem.fb.flush();
-                    Some(format!(
+                    Some(crate::note!(
                         "host legacy semaphore release va {va:#x} = {payload:#x} [guest]"
                     ))
                 } else if matches!(op, 1 | 4 | 8) {
@@ -3401,19 +3914,24 @@ impl Registry {
                 };
                 let mut forwarded = "";
                 let mut pdb_note = String::new();
-                if op == 9 || op == 0xA {
+                let faults = (op == 9 || op == 0xA).then(|| crate::uvm::fault_op(h.mem_op[0], h.mem_op[1], h.mem_op[2], data)).flatten();
+                ch.fault_ops.extend(faults);
+                if faults == Some(crate::uvm::FaultOp::Replay) {
+                    // It names a page directory that is none, so that no translation goes.
+                    forwarded = "; a fault replay";
+                } else if op == 9 || op == 0xA {
                     let pdb = crate::pdbwatch::memop_pdb(h.mem_op[2], data);
                     ch.tlb_invalidates.push(pdb);
                     // The executor's own cached translations end here too (fb.rs `ExecTlb`).
-                    mem.fb.exec_tlb_flush();
+                    mem.fb.exec_tlb_invalidate(pdb);
                     pdb_note = match pdb {
-                        Some(p) => format!(" pdb {p:?}"),
+                        Some(p) => crate::note!(" pdb {p:?}"),
                         None => " all pdbs".into(),
                     };
                     forwarded = "; queued for the host mirrors";
                 }
                 mem.fb.flush();
-                Some(format!(
+                Some(crate::note!(
                     "host MEM_OP {what} (op {op:#x}, A {:#x} B {:#x} C {:#x}{pdb_note}): no cache to act on{forwarded}",
                     h.mem_op[0], h.mem_op[1], h.mem_op[2]
                 ))
@@ -3456,6 +3974,9 @@ impl Registry {
                 None
             }
             0x60 => {
+                if wide_address && data & !0x1ff_ffff != 0 {
+                    return Err(MethodError::Failed(format!("host SEM_ADDR_HI {data:#x}: reserved address bits")));
+                }
                 h.sem_addr_hi = data;
                 None
             }
@@ -3469,8 +3990,10 @@ impl Registry {
             }
             0x6C => {
                 // SEM_EXECUTE: OPERATION 2:0, PAYLOAD_SIZE 24, RELEASE_TIMESTAMP 25
-                // (clc46f.h:209-241); address SEM_ADDR_HI 7:0 : SEM_ADDR_LO 31:2.
-                let va = ((h.sem_addr_hi as u64 & 0xFF) << 32) | (h.sem_addr_lo as u64 & !3);
+                // (clc46f.h:209-241, clca6f.h:35-49); address HI : LO 31:2.
+                // clca6f.h:35-49 has 25 upper bits; clc46f.h:202-230 has eight.
+                let hi_mask = if wide_address { 0x1ff_ffff } else { 0xff };
+                let va = ((h.sem_addr_hi as u64 & hi_mask) << 32) | (h.sem_addr_lo as u64 & !3);
                 let wide = data & (1 << 24) != 0;
                 let payload = ((h.sem_payload_hi as u64) << 32) | h.sem_payload_lo as u64;
                 match data & 7 {
@@ -3478,7 +4001,7 @@ impl Registry {
                         let mut b = [0u8; 16];
                         let size = if data & (1 << 25) != 0 {
                             b[..8].copy_from_slice(&payload.to_le_bytes());
-                            b[8..].copy_from_slice(&now.to_le_bytes());
+                            b[8..].copy_from_slice(&now().to_le_bytes());
                             16
                         } else if wide {
                             b[..8].copy_from_slice(&payload.to_le_bytes());
@@ -3493,7 +4016,7 @@ impl Registry {
                         ce_publish(mem, &pieces, &b[..size as usize], if wide { 8 } else { 4 })
                             .map_err(MethodError::Failed)?;
                         mem.fb.flush();
-                        Some(format!(
+                        Some(crate::note!(
                             "host semaphore release va {va:#x} payload {payload:#x}{} [guest]",
                             if data & (1 << 25) != 0 {
                                 " + timestamp [synthesized]"
@@ -3562,6 +4085,9 @@ impl Registry {
                     "strict management chid {} rejects unmodelled host method {a:#x}",
                     ch.chid
                 )))
+            }
+            a if wide_address => {
+                return Err(MethodError::Failed(format!("chid {} rejects unmodelled host method {a:#x}", ch.chid)))
             }
             a => Some(format!("host method {a:#x} = {data:#x} not modelled")),
         })
@@ -3698,7 +4224,7 @@ impl Registry {
         root: Target,
         addr: u32,
         data: u32,
-        now: u64,
+        now: Now<'_>,
     ) -> Option<String> {
         let c = &mut ch.compute;
         match addr {
@@ -3841,7 +4367,7 @@ impl Registry {
                 } else {
                     let mut b = [0u8; 16];
                     b[..4].copy_from_slice(&value.to_le_bytes());
-                    b[8..].copy_from_slice(&now.to_le_bytes());
+                    b[8..].copy_from_slice(&now().to_le_bytes());
                     mem.write_va(root, va, &b)
                 };
                 Some(match r {
@@ -3871,7 +4397,7 @@ impl Registry {
         c: &mut ComputeState,
         mem: &mut GpuMem,
         root: Target,
-        now: u64,
+        now: Now<'_>,
     ) -> Option<String> {
         let (launch, _, buf) = c.i2m.take()?;
         let dst = ((c.offset_out.0 as u64) << 32) | c.offset_out.1 as u64;
@@ -3894,13 +4420,6 @@ impl Registry {
                 Ok(()) => format!("compute I2M {} bytes -> va {dst:#x} [guest]", buf.len()),
                 Err(e) => format!("compute I2M -> va {dst:#x} FAILED: {e}"),
             });
-            // For a host-side replay of the guest's exact kernel bytes and parameter
-            // uploads (caraxes/tools/host-kernel.rs): dump the payload as hex, up to 4 KiB,
-            // behind CARAXES_DUMP_KERNEL=1 so the default trace stays quiet.
-            if std::env::var("CARAXES_DUMP_KERNEL").as_deref() == Ok("1") {
-                let hex: String = buf.iter().take(4096).map(|b| format!("{b:02x}")).collect();
-                parts.push(format!("I2M BYTES va {dst:#x} len {}: {hex}", buf.len()));
-            }
         }
         // COMPLETION_TYPE 5:4 = 2: release the I2M semaphore; STRUCT_SIZE 12 one word.
         if (launch >> 4) & 3 == 2 {
@@ -3910,7 +4429,7 @@ impl Registry {
             } else {
                 let mut b = [0u8; 16];
                 b[..4].copy_from_slice(&c.i2m_sem[2].to_le_bytes());
-                b[8..].copy_from_slice(&now.to_le_bytes());
+                b[8..].copy_from_slice(&now().to_le_bytes());
                 mem.write_va(root, va, &b)
             };
             parts.push(match r {
@@ -3933,21 +4452,44 @@ impl Registry {
         root: Target,
         addr: u32,
         data: u32,
-        now: u64,
+        now: Now<'_>,
+        wide_address: bool,
     ) -> Result<Option<String>, MethodError> {
         let c = &mut ch.ce;
+        // clc8b5.h:28-32,95-104 and clc5b5.h:39-45,139-154.
+        let upper_mask = if wide_address { 0x1ff_ffff } else { 0x1_ffff };
+        if wide_address && matches!(addr, 0x240 | 0x400 | 0x408) && data & !upper_mask != 0 {
+            return Err(MethodError::Failed(format!("CE upper address {data:#x}: reserved bits")));
+        }
+        // clc8b5.h:83-94: secure/nondefault copy, scrub and four-word payload
+        // need separate handling; no completion may stand in for them.
+        if wide_address && addr == 0x300 && data & ((3 << 20) | (1 << 23) | (1 << 27)) != 0 {
+            return Err(MethodError::Failed(format!("CE LAUNCH_DMA {data:#x}: unsupported Blackwell mode")));
+        }
         match addr {
             0x100 => {}
-            0x240 => c.sem_upper = data & 0x1_FFFF,
+            0x240 => c.sem_upper = data & upper_mask,
             0x244 => c.sem_lower = data,
             0x248 => c.sem_payload = data,
             0x260 => c.src_phys = data,
             0x264 => c.dst_phys = data,
             0x300 => {
                 let (fb_range, slice) = (ch.software_fb_range, ch.ce_slice);
-                return match Self::launch_dma(&mut ch.ce, mem, root, data, now, fb_range, slice)
-                    .map_err(MethodError::Failed)?
-                {
+                if let Some(note) = Self::join_batch(&mut ch.ce, mem, root, data, fb_range) {
+                    return Ok(Some(note));
+                }
+                Self::finish_batch(&mut ch.ce, mem)?;
+                let mut r = Self::launch_dma(&mut ch.ce, mem, root, data, now, fb_range, slice);
+                let t0 = crate::watch::Watch::start();
+                while matches!(r, Ok(CeOutcome::OnDevice(_))) && ch.ce.device_wait.as_ref().is_some_and(|w| t0.elapsed() < w.inline) {
+                    std::hint::spin_loop();
+                    r = Self::launch_dma(&mut ch.ce, mem, root, data, now, fb_range, slice);
+                }
+                // The device lock is held here: only a short push is worth it, and only once.
+                if let Some(w) = &mut ch.ce.device_wait {
+                    w.inline = std::time::Duration::ZERO;
+                }
+                return match r.map_err(MethodError::Failed)? {
                     CeOutcome::Done(note) => {
                         ch.software_nonstall |= (data >> 5) & 3 != 0;
                         Ok(Some(note))
@@ -3956,11 +4498,18 @@ impl Registry {
                         CE_SLICES_PENDING.store(true, std::sync::atomic::Ordering::Release);
                         Err(MethodError::Blocked(note))
                     }
+                    CeOutcome::OnDevice(note) => {
+                        DEVICE_CE_WAITS.store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(clock) = SLICE_CLOCK.get() {
+                            clock.unpark();
+                        }
+                        Err(MethodError::Blocked(note))
+                    }
                 };
             }
-            0x400 => c.offset_in.0 = data & 0x1_FFFF,
+            0x400 => c.offset_in.0 = data & upper_mask,
             0x404 => c.offset_in.1 = data,
-            0x408 => c.offset_out.0 = data & 0x1_FFFF,
+            0x408 => c.offset_out.0 = data & upper_mask,
             0x40C => c.offset_out.1 = data,
             0x410 => c.pitch_in = data,
             0x414 => c.pitch_out = data,
@@ -3978,6 +4527,302 @@ impl Registry {
         Ok(None)
     }
 
+    /// Take the copy of LAUNCH_DMA `v` into the batch ([`CeBatch`]), if it is one for the device
+    /// CE that says nothing about its end.
+    fn join_batch(c: &mut CeState, mem: &mut GpuMem, root: Target, v: u32, fb_range: Option<(u64, u64)>) -> Option<String> {
+        // Pitch layouts, and besides them the type, FLUSH_ENABLE, MULTI_LINE of a single line,
+        // FORCE_RMWDISABLE, the address types, the L2 bypasses and DISABLE_PLC.
+        const PITCH: u32 = 1 << 7 | 1 << 8;
+        const PLAIN: u32 = 7 | PITCH | 1 << 9 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 20 | 1 << 21 | 1 << 26;
+        let n = u64::from(c.line_length_in);
+        if v & !PLAIN != 0
+            || v & PITCH != PITCH
+            || v & (1 << 9) != 0 && c.line_count != 1
+            || !matches!(v & 3, 1 | 2)
+            || !(DEVCE_VRAM_READ_MIN..=CE_BATCH_COPY).contains(&n)
+            || c.progress.is_some()
+            || c.device_wait.is_some()
+            || c.device_at.is_some()
+            || c.batch.as_ref().is_some_and(|b| b.push.is_some() || b.bytes + n > CE_BATCH_BYTES)
+        {
+            return None;
+        }
+        let engine = mem.fb.device_ce()?;
+        let src = ((c.offset_in.0 as u64) << 32) | c.offset_in.1 as u64;
+        let dst = ((c.offset_out.0 as u64) << 32) | c.offset_out.1 as u64;
+        let (src_phys, dst_phys) = (v & (1 << 12) != 0, v & (1 << 13) != 0);
+        // An address the batch may be writing the page table of.
+        if !(src_phys && dst_phys) && c.batch.as_ref().is_some_and(|b| b.physical) {
+            return None;
+        }
+        if mem.fb.ce_packed() {
+            let packed = |phys: bool, at: u64| !phys && [at, at.saturating_add(n - 1)].iter().any(|&a| mem.fb.packed_at(Some(mem.sys), root, a));
+            if packed(src_phys, src) || packed(dst_phys, dst) {
+                return None;
+            }
+        }
+        crate::flight::note("ce plan", n, v.into());
+        let from = ce_pieces(mem, root, src_phys, c.src_phys, src, n, fb_range).ok()?;
+        let to = ce_pieces(mem, root, dst_phys, c.dst_phys, dst, n, fb_range).ok()?;
+        // The first of a batch as for a push of its own ([`Self::launch_dma`]): a small copy that
+        // reads no VRAM is the CPU's, unless its target has no window yet.
+        let in_vram = |p: &Pieces| p.iter().any(|(t, _)| matches!(t, Target::Fb(_)));
+        let cold = || n >= DEVCE_COLD_MIN && to.iter().any(|&(t, n)| matches!(t, Target::Fb(pa) if !mem.fb.window_ready(pa, n)));
+        if c.batch.is_none() && n < crate::devce::MIN_BYTES && !in_vram(&from) && !cold() {
+            return None;
+        }
+        let w = {
+            let e = engine.lock().unwrap_or_else(|e| e.into_inner());
+            if e.off().is_some() {
+                return None;
+            }
+            e.window()
+        };
+        let ops = crate::devce::plan_copy(&w.view(false), &w.view(false), mem.fb, &|a, n| mem.sys.host_iova(a, n), &from, &to, v & 3 == 1).ok()?;
+        let b = c.batch.get_or_insert_default();
+        if b.ops.len() + ops.len() > crate::devce::MAX_OPS {
+            return None;
+        }
+        for op in ops {
+            crate::devce::append(&mut b.ops, op);
+        }
+        for &(t, n) in &to {
+            if let Target::Fb(pa) = t {
+                match b.ranges.last_mut() {
+                    Some((a, l)) if *a + *l == pa => *l += n as u64,
+                    _ => b.ranges.push((pa, n as u64)),
+                }
+            }
+        }
+        b.copies.push((from, to));
+        b.bytes += n;
+        b.physical |= dst_phys;
+        Some(crate::note!("ce memcopy {n} bytes -> {dst:#x} joins a batch of {} [host]", b.copies.len()))
+    }
+
+    /// Hand the open batch to the card and wait for it. Blocked: not done yet, the channel comes
+    /// back to the same method.
+    fn finish_batch(c: &mut CeState, mem: &mut GpuMem) -> Result<(), MethodError> {
+        let Some(b) = c.batch.as_mut() else {
+            return Ok(());
+        };
+        let later = |what: String| {
+            DEVICE_CE_WAITS.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(clock) = SLICE_CLOCK.get() {
+                clock.unpark();
+            }
+            Err(MethodError::Blocked(what))
+        };
+        // Under the device lock only as long as a push of this size takes, and only once.
+        let mut patience = std::time::Duration::ZERO;
+        let refused = loop {
+            let Some((engine, seq)) = &b.push else {
+                let Some(engine) = mem.fb.device_ce() else {
+                    break Some("no device CE".to_string());
+                };
+                let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
+                if e.busy(mem.fb) {
+                    return later(crate::note!("ce batch of {} waits for the device CE (busy) [host]", b.copies.len()));
+                }
+                let (n, chid) = (b.copies.len(), c.chid);
+                crate::flight::note("ce planned", b.ops.len() as u64, n as u64);
+                match e.submit(mem.fb, &b.ops, chid, b.ranges.clone()) {
+                    Ok(seq) => {
+                        CE_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        CE_BATCHED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                        patience = e.inline(b.bytes) * 3;
+                        drop(e);
+                        b.push = Some((engine, seq));
+                    }
+                    Err(why) => break Some(why),
+                }
+                continue;
+            };
+            let seq = *seq;
+            let t0 = crate::watch::Watch::start();
+            let polled = loop {
+                let polled = engine.lock().unwrap_or_else(|e| e.into_inner()).poll(mem.fb, seq);
+                if polled != crate::devce::Poll::Pending || t0.elapsed() >= patience {
+                    break polled;
+                }
+                std::hint::spin_loop();
+            };
+            match polled {
+                crate::devce::Poll::Done => break None,
+                crate::devce::Poll::Pending => return later(crate::note!("ce batch of {} waits for device CE push {seq} [host]", b.copies.len())),
+                crate::devce::Poll::Failed(why) => break Some(why),
+            }
+        };
+        let b = c.batch.take().expect("checked");
+        let Some(why) = refused else {
+            return Ok(());
+        };
+        eprintln!("vfio-user-nvgpu: device CE: {why}; {} copies in a row run on the CPU", b.copies.len());
+        for (from, to) in &b.copies {
+            let mut data = Vec::new();
+            for &(t, n) in from {
+                let at = data.len();
+                data.resize(at + n, 0);
+                if !mem.read(t, &mut data[at..]) {
+                    return Err(MethodError::Failed(format!("CE read {t:?}+{n:#x} failed")));
+                }
+            }
+            let mut done = 0;
+            for &(t, n) in to {
+                if !mem.write(t, &data[done..done + n]) {
+                    return Err(MethodError::Failed(format!("CE write {t:?}+{n:#x} failed")));
+                }
+                done += n;
+                c.wrote_sys |= matches!(t, Target::Sys(_));
+            }
+        }
+        if std::mem::take(&mut c.wrote_sys) {
+            CE_SYS_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            mem.fb.drop_l2_guest_ram();
+        }
+        Ok(())
+    }
+
+    /// uvm_pte_batch_flush_ptes_memset: up to four adjacent 64-bit constants. Only
+    /// physical vidmem, so no earlier store can change a later address translation.
+    /// Leave every other packet (including a flush or release) to the usual decoder.
+    fn pte_fills(
+        ch: &mut Channel,
+        mem: &mut GpuMem,
+        words: &[u32],
+        classes: &ChannelClasses,
+        notes: &mut Vec<String>,
+    ) -> Result<usize, String> {
+        let sub = words[0] & (7 << 13);
+        let class = ch.bound_class(ch.objects[(sub >> 13) as usize]);
+        let c = &mut ch.ce;
+        if (class != classes.copy && class != 0) || c.batch.is_some() || c.progress.is_some()
+            || c.device_wait.is_some() || c.device_at.is_some() || c.wrote_sys
+        {
+            return Ok(0);
+        }
+        let inc = |addr: u32, n: u32| (1u32 << 29) | sub | (n << 16) | (addr >> 2);
+        let mut bytes = [0u8; 32];
+        let mut start = 0;
+        let mut len = 0;
+        for p in words.chunks_exact(13).take(4) {
+            if p[0] != inc(0x700, 3) || p[3] != 0x0103_0054
+                || p[4] != inc(0x264, 1) || p[5] != 0
+                || p[6] != inc(0x408, 2) || p[7] > 0x1_ffff
+                || p[9] != inc(0x418, 1) || p[10] != 1
+                || p[11] != inc(0x300, 1) || !matches!(p[12], 0x2581 | 0x0400_2581)
+            {
+                break;
+            }
+            let dst = (u64::from(p[7]) << 32) | u64::from(p[8]);
+            if len == 0 {
+                start = dst;
+            }
+            if dst & 7 != 0 || dst != start + len as u64 || dst >> 12 != start >> 12 {
+                break;
+            }
+            bytes[len..len + 4].copy_from_slice(&p[1].to_le_bytes());
+            bytes[len + 4..len + 8].copy_from_slice(&p[2].to_le_bytes());
+            len += 8;
+        }
+        // On refusal run the ordinary methods: a valid prefix still has to land.
+        let to = Target::Fb(start);
+        if len == 0 || ce_reachable(mem, to, len as u64, ch.software_fb_range).is_err() {
+            return Ok(0);
+        }
+        // A failed window map drops the store after the watchers have seen it.
+        // On a cold window let the decoder expose only the first entry on failure.
+        if len > 8 && !mem.fb.window_ready(mem.fb.remap(start), len) {
+            return Ok(0);
+        }
+        let failed = mem.fb.vram_stats().map_or(0, |s| s.failed);
+        let ok = mem.post(to, &bytes[..len]) && mem.fb.vram_stats().map_or(0, |s| s.failed) == failed;
+        // The decoder installs the registers and counts the launch before attempting it.
+        let executed = if ok { len } else { 8 };
+        let used = executed / 8 * 13;
+        let last = &words[used - 13..used];
+        c.remap_const_a = last[1];
+        c.remap_const_b = last[2];
+        c.remap_components = last[3];
+        c.dst_phys = 0;
+        c.offset_out = (last[7], last[8]);
+        c.line_length_in = 1;
+        ch.methods_done += executed as u64; // eight methods per eight bytes
+        if !ok {
+            let why = format!("CE fill {to:?}+{len:#x} failed");
+            ch.software_failed = true;
+            ch.software_failure = Some(why.clone());
+            ch.software_nonstall = false;
+            return Err(why);
+        }
+        for off in (0..len).step_by(8).take(MAX_SEGMENT_NOTES.saturating_sub(notes.len())) {
+            notes.push(crate::note!("ce memset 8 bytes -> {:?} [guest]", Target::Fb(start + off as u64)));
+        }
+        Ok(used)
+    }
+
+    /// A copy of a few bytes and nothing else, as nvidia-uvm writes page tables: an entry per
+    /// LAUNCH_DMA, thousands for one repaired range. `None`: not one of those.
+    fn small_copy(
+        c: &mut CeState,
+        mem: &mut GpuMem,
+        root: Target,
+        v: u32,
+        fb_range: Option<(u64, u64)>,
+    ) -> Result<Option<CeOutcome>, String> {
+        // DATA_TRANSFER_TYPE, the layouts and the address types; no FLUSH_ENABLE, semaphore,
+        // interrupt, MULTI_LINE, REMAP or anything of the general way.
+        const PLAIN: u32 = 3 | 1 << 7 | 1 << 8 | 1 << 12 | 1 << 13;
+        let n = c.line_length_in as usize;
+        if v & !PLAIN != 0
+            || !matches!(v & 3, 1 | 2)
+            || !(1..=CE_SMALL).contains(&n)
+            || c.progress.is_some()
+            || c.device_wait.is_some()
+            || c.device_at.is_some()
+            || mem.fb.ce_packed()
+        {
+            return Ok(None);
+        }
+        let src = ((c.offset_in.0 as u64) << 32) | c.offset_in.1 as u64;
+        let dst = ((c.offset_out.0 as u64) << 32) | c.offset_out.1 as u64;
+        let place = |mem: &GpuMem, phys: bool, mode: u32, at: u64| -> Result<Option<Target>, String> {
+            let t = match (phys, mode) {
+                (false, _) => match mem.fb.translate_within_page(Some(mem.sys), root, at, n as u64) {
+                    Some(t) => t,
+                    None => return Ok(None),
+                },
+                (true, 0) => Target::Fb(at),
+                (true, 1 | 2) => Target::Sys(at),
+                _ => return Err(format!("CE physical mode/kind {mode:#x} not implemented")),
+            };
+            ce_reachable(mem, t, n as u64, fb_range)?;
+            Ok(Some(t))
+        };
+        let (Some(from), Some(to)) = (
+            place(mem, v & (1 << 12) != 0, c.src_phys, src)?,
+            place(mem, v & (1 << 13) != 0, c.dst_phys, dst)?,
+        ) else {
+            return Ok(None);
+        };
+        let failed = |mem: &GpuMem| mem.fb.vram_stats().map_or(0, |s| s.failed);
+        let before = failed(mem);
+        let mut b = [0u8; CE_SMALL];
+        if !mem.read(from, &mut b[..n]) || failed(mem) != before {
+            return Err(format!("CE read {from:?}+{n:#x} failed"));
+        }
+        if !mem.post(to, &b[..n]) || failed(mem) != before {
+            return Err(format!("CE write {to:?}+{n:#x} failed"));
+        }
+        c.wrote_sys |= matches!(to, Target::Sys(_));
+        // Guest RAM behind the card's L2: the lines go now, for nothing after it may.
+        if std::mem::take(&mut c.wrote_sys) {
+            CE_SYS_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            mem.fb.drop_l2_guest_ram();
+        }
+        Ok(Some(CeOutcome::Done(crate::note!("ce memcopy {n} bytes -> {dst:#x} [guest]"))))
+    }
+
     /// Execute the bounded linear/constant-remap subset before publishing completion.
     /// Unsupported shapes and inaccessible memory leave GPGet and semaphores unchanged. A
     /// transfer runs for at most `budget` per call: a longer one returns
@@ -3990,11 +4835,13 @@ impl Registry {
         mem: &mut GpuMem,
         root: Target,
         v: u32,
-        now: u64,
+        now: Now<'_>,
         fb_range: Option<(u64, u64)>,
         budget: std::time::Duration,
     ) -> Result<CeOutcome, String> {
-        let start = std::time::Instant::now();
+        if let Some(done) = Self::small_copy(c, mem, root, v, fb_range)? {
+            return Ok(done);
+        }
         let transfer = v & 3;
         let sem = (v >> 3) & 3;
         let interrupt = (v >> 5) & 3;
@@ -4112,6 +4959,26 @@ impl Registry {
             // loop never waits for it). The guest's semaphore follows as on the CPU path; a
             // failed or refused device CE leaves the transfer to the CPU, never an RC.
             let mut on_device = None;
+            // Memory the guest maps compressible: only the engine reads and writes it as such,
+            // however short the transfer. The CPU would take the raw words. A surface is of one
+            // kind, so the first and the last byte say it; when they differ the CPU's way stays.
+            let last = lines.saturating_sub(1);
+            let ends = |phys: bool, base: u64, pitch: u32, len: u64| {
+                if phys || !mem.fb.ce_packed() {
+                    return (false, false);
+                }
+                let end = row_at(base, pitch, last).and_then(|a| a.checked_add(len.max(1) - 1));
+                let at = |a: u64| mem.fb.packed_at(Some(mem.sys), root, a);
+                (at(base), end.is_some_and(at))
+            };
+            let from = if reads_src { ends(src_phys, src, c.pitch_in, src_bytes_per_line) } else { (false, false) };
+            let to = ends(dst_phys, dst, c.pitch_out, bytes_per_line);
+            let (from_packed, to_packed) = (from.0 && from.1, to.0 && to.1);
+            let packed = from_packed || to_packed;
+            let mut refused = None;
+            let mut to_cpu = false;
+            // Not yet begun by the CPU.
+            let fresh = c.progress.is_none();
             if let Some(w) = c.device_wait.take().filter(|w| w.key == key) {
                 let polled = w
                     .engine
@@ -4120,9 +4987,6 @@ impl Registry {
                     .poll(mem.fb, w.seq);
                 match polled {
                     crate::devce::Poll::Done => {
-                        for &(pa, len) in &w.ranges {
-                            mem.fb.note_range_changed(pa, len);
-                        }
                         if let Some((pa, want)) = &w.check {
                             let mut got = vec![0u8; want.len()];
                             if !mem.read(Target::Fb(*pa), &mut got) || &got != want {
@@ -4134,66 +4998,98 @@ impl Registry {
                                 ));
                             }
                         }
-                        on_device = Some(w.seq);
+                        match w.next {
+                            Some((line, offset)) => c.device_at = Some(CeProgress { key, line, offset }),
+                            None => on_device = Some(w.seq),
+                        }
                     }
                     crate::devce::Poll::Pending => {
                         let seq = w.seq;
                         c.device_wait = Some(w);
-                        return Ok(CeOutcome::Sliced(format!(
+                        return Ok(CeOutcome::OnDevice(crate::note!(
                             "ce {what} of {bytes} bytes waits for device CE push {seq} [host]"
                         )));
                     }
                     crate::devce::Poll::Failed(why) => {
                         parts.push(format!("device CE: {why}; this transfer runs on the CPU"));
-                        c.progress = None;
+                        (c.progress, c.device_at) = (None, None);
+                        to_cpu = true;
                     }
                 }
-            } else if c.progress.is_none()
+            }
+            if on_device.is_none()
+                && !to_cpu
+                && c.progress.is_none()
                 // A remap that reads no source (constants and NO_WRITE components) runs on
                 // the host engine as the guest set it; a remap copy stays on the CPU.
                 && shape.is_none_or(|s| !s.reads_source())
                 && !(general && DEVCE_NO_WRITE_BAD.load(std::sync::atomic::Ordering::Relaxed))
-                && (bytes >= crate::devce::MIN_BYTES || (!remap && bytes >= DEVCE_VRAM_READ_MIN))
+                && !(general && to_packed)
+                && (bytes >= crate::devce::MIN_BYTES || packed || (!remap && bytes >= DEVCE_VRAM_READ_MIN))
             {
                 if let Some(engine) = mem.fb.device_ce() {
                     let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
+                    // Not planned for nothing: a transfer of this size waits for its turn.
+                    if (bytes >= crate::devce::MIN_BYTES || packed) && e.busy(mem.fb) {
+                        return Ok(CeOutcome::OnDevice(crate::note!(
+                            "ce {what} of {bytes} bytes waits for the device CE (busy) [host]"
+                        )));
+                    }
+                    let at = c.device_at.take().filter(|p| p.key == key).map(|p| (p.line, p.offset));
+                    crate::flight::note("ce plan", bytes, v.into());
                     if e.off().is_none() {
                         let w = e.window();
+                        let elem = shape.map_or(1, |s| s.dst_elem()) as u64;
+                        // From `at` to the end, or (`part`) as much as one push takes: the
+                        // operations, the FB ranges they write, and where the next push begins.
                         #[allow(clippy::type_complexity)]
-                        let plan =
-                            (|| -> Result<(Vec<crate::devce::Op>, Vec<(u64, u64)>), String> {
+                        let plan_from =
+                            |at: (u64, u64), part: bool| -> Result<(Vec<crate::devce::Op>, Vec<(u64, u64)>, Option<(u64, u64)>), String> {
                                 let (mut from, mut to) = (Vec::new(), Vec::new());
-                                for line in 0..lines {
-                                    let s_at = row_at(src, c.pitch_in, line).ok_or("overflow")?;
-                                    let d_at = row_at(dst, c.pitch_out, line).ok_or("overflow")?;
-                                    if !remap {
-                                        from.extend(ce_pieces(
-                                            mem,
-                                            root,
-                                            src_phys,
-                                            c.src_phys,
-                                            s_at,
-                                            bytes_per_line,
-                                            fb_range,
-                                        )?);
+                                let mut runs = [crate::devce::RunCount::default(); 2];
+                                let mut next = None;
+                                let (mut line, mut offset) = at;
+                                while line < lines {
+                                    let s_at = row_at(src, c.pitch_in, line).and_then(|a| a.checked_add(offset)).ok_or("overflow")?;
+                                    let d_at = row_at(dst, c.pitch_out, line).and_then(|a| a.checked_add(offset)).ok_or("overflow")?;
+                                    let mut n = bytes_per_line - offset;
+                                    if part {
+                                        n = n.min(DEVCE_PART_STEP / elem * elem);
                                     }
-                                    to.extend(ce_pieces(
-                                        mem,
-                                        root,
-                                        dst_phys,
-                                        c.dst_phys,
-                                        d_at,
-                                        bytes_per_line,
-                                        fb_range,
-                                    )?);
+                                    let s = match remap {
+                                        true => Vec::new(),
+                                        false => ce_pieces(mem, root, src_phys, c.src_phys, s_at, n, fb_range)?,
+                                    };
+                                    let d = ce_pieces(mem, root, dst_phys, c.dst_phys, d_at, n, fb_range)?;
+                                    if part {
+                                        runs[0].add(&s);
+                                        runs[1].add(&d);
+                                        if runs[0].runs + runs[1].runs > crate::devce::MAX_OPS && !to.is_empty() {
+                                            next = Some((line, offset));
+                                            break;
+                                        }
+                                    }
+                                    from.extend(s);
+                                    to.extend(d);
+                                    offset += n;
+                                    if offset >= bytes_per_line {
+                                        (line, offset) = (line + 1, 0);
+                                    }
                                 }
                                 // A small copy goes to the device CE only when it reads VRAM:
                                 // the CPU reads VRAM through the BAR1 windows at about 10 MB/s
                                 // (Windows C81: 63512 CPU copies, 19.9 s), while writes and guest
-                                // RAM reads are fast on the CPU.
+                                // RAM reads are fast on the CPU, unless a page goes where no
+                                // window is mapped: every new block of managed memory.
+                                let cold = |to: &[(Target, usize)]| {
+                                    bytes >= DEVCE_COLD_MIN
+                                        && to.iter().any(|&(t, n)| matches!(t, Target::Fb(pa) if !mem.fb.window_ready(pa, n)))
+                                };
                                 if !remap
+                                    && !packed
                                     && bytes < crate::devce::MIN_BYTES
                                     && !from.iter().any(|(t, _)| matches!(t, Target::Fb(_)))
+                                    && !cold(&to)
                                 {
                                     return Err("a small copy without a VRAM source stays on the CPU".into());
                                 }
@@ -4207,14 +5103,15 @@ impl Registry {
                                         components: c.remap_components & !(3 << 20),
                                     };
                                     crate::devce::plan_fill(
-                                        &w,
+                                        &w.view(to_packed),
                                         mem.fb,
+                                        &|a, n| mem.sys.host_iova(a, n),
                                         &to,
-                                        shape.map_or(1, |s| s.dst_elem()) as u64,
+                                        elem,
                                         r,
                                     )?
                                 } else {
-                                    crate::devce::plan_copy(&w, mem.fb, &from, &to)?
+                                    crate::devce::plan_copy(&w.view(from_packed), &w.view(to_packed), mem.fb, &|a, n| mem.sys.host_iova(a, n), &from, &to, false)?
                                 };
                                 // The written FB ranges, merged where contiguous.
                                 let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -4226,11 +5123,19 @@ impl Registry {
                                         }
                                     }
                                 }
-                                Ok((ops, ranges))
-                            })();
+                                Ok((ops, ranges, next))
+                            };
+                        let plan = match at {
+                            Some(at) => plan_from(at, true),
+                            // A general remap is checked in its first element: one push or none.
+                            None => plan_from((0, 0), false).or_else(|why| match why == crate::devce::TOO_MANY && !general {
+                                true => plan_from((0, 0), true),
+                                false => Err(why),
+                            }),
+                        };
                         // A NO_WRITE remap: the first element's old bytes, to check the result.
                         let check = match (&plan, shape) {
-                            (Ok((_, ranges)), Some(s)) if general => {
+                            (Ok((_, ranges, _)), Some(s)) if general => {
                                 ranges.first().and_then(|&(pa, _)| {
                                     let mut old = vec![0u8; s.dst_elem()];
                                     mem.read(Target::Fb(pa), &mut old).then(|| {
@@ -4247,41 +5152,90 @@ impl Registry {
                             }
                             _ => None,
                         };
-                        if let Some((ops, ranges)) =
+                        refused = plan.as_ref().err().cloned();
+                        if let Some((ops, ranges, next)) =
                             plan.ok().filter(|_| !general || check.is_some())
                         {
-                            match e.submit(mem.fb, &ops) {
+                            crate::flight::note("ce planned", ops.len() as u64, ranges.len() as u64);
+                            match e.submit(mem.fb, &ops, c.chid, ranges) {
                                 Ok(seq) => {
+                                    let inline = e.inline(if next.is_some() || at.is_some() { u64::MAX } else { bytes });
+                                    if at.is_none() && next.is_some() {
+                                        DEVCE_IN_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                     drop(e);
                                     c.device_wait = Some(DeviceWait {
                                         key,
                                         seq,
-                                        ranges,
+                                        next,
+                                        inline,
                                         engine,
                                         check,
                                     });
-                                    return Ok(CeOutcome::Sliced(format!(
+                                    return Ok(CeOutcome::OnDevice(crate::note!(
                                         "ce {what} of {bytes} bytes submitted to the device CE as push {seq} ({} op(s)) [host]",
                                         ops.len()
                                     )));
                                 }
                                 Err(why) if why.contains("busy") => {
-                                    return Ok(CeOutcome::Sliced(format!(
+                                    c.device_at = at.map(|(line, offset)| CeProgress { key, line, offset });
+                                    return Ok(CeOutcome::OnDevice(crate::note!(
                                         "ce {what} of {bytes} bytes waits for the device CE (busy) [host]"
                                     )));
                                 }
-                                Err(_) => {}
+                                Err(why) => refused = Some(why),
+                            }
+                        }
+                        // Compressed memory with a page the guest had in the BAR1 pool a moment
+                        // ago: the page goes home first, then the card takes the transfer.
+                        if refused.is_some() && packed {
+                            let mut ranges = Vec::new();
+                            for line in 0..lines {
+                                let mut add = |phys: bool, how: u32, base: u64, pitch: u32, len: u64| -> Result<(), String> {
+                                    let at = row_at(base, pitch, line).ok_or("overflow")?;
+                                    let pieces = ce_pieces(mem, root, phys, how, at, len, fb_range)?;
+                                    ranges.extend(pieces.iter().filter_map(|&(t, n)| match t {
+                                        Target::Fb(pa) => Some((pa, n as u64)),
+                                        _ => None,
+                                    }));
+                                    Ok(())
+                                };
+                                if reads_src {
+                                    add(src_phys, c.src_phys, src, c.pitch_in, src_bytes_per_line)?;
+                                }
+                                add(dst_phys, c.dst_phys, dst, c.pitch_out, bytes_per_line)?;
+                            }
+                            if crate::bar1pool::send_home(mem.fb, &ranges) {
+                                c.device_at = at.map(|(line, offset)| CeProgress { key, line, offset });
+                                return Ok(CeOutcome::OnDevice(crate::note!(
+                                    "ce {what} of {bytes} bytes waits for pages of the BAR1 pool to go home [host]"
+                                )));
                             }
                         }
                     }
+                    // The CPU goes on where the card stopped.
+                    c.progress = at.map(|(line, offset)| CeProgress { key, line, offset });
                 }
             }
+            if (from.0 || from.1 || to.0 || to.1) && on_device.is_none() && fresh {
+                CE_RAW_PACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut first = CE_RAW_FIRST.lock().unwrap_or_else(|e| e.into_inner());
+                if first.len() < 4 {
+                    first.push(format!(
+                        "{what} of {lines} x {bytes_per_line} bytes, compressed at (first, last byte) source {from:?}, target {to:?}, components {:#x}: {}",
+                        c.remap_components,
+                        refused.as_deref().unwrap_or("not a transfer for the device CE")
+                    ));
+                }
+            }
+            c.device_at = None;
             let (mut line, mut offset) = match c.progress.take() {
                 // Done on the device CE: nothing left for the CPU.
                 _ if on_device.is_some() => (lines, 0),
                 Some(p) if p.key == key => (p.line, p.offset),
                 _ => {
-                    if bytes <= CE_VALIDATE_WHOLE {
+                    // One chunk is resolved whole below, before its first write.
+                    if bytes <= CE_VALIDATE_WHOLE && (lines > 1 || bytes > CE_ONE_CHUNK) {
                         for line in 0..lines {
                             let s_at = row_at(src, c.pitch_in, line)
                                 .ok_or("CE source address overflow")?;
@@ -4322,8 +5276,8 @@ impl Registry {
             // general remap works in whole destination elements (a row is a whole number of
             // them, so every chunk and slice starts on one).
             let chunk = match shape {
-                // Masked stores cost about 1.7 us per run through the store windows (C91):
-                // 16 KiB keeps a chunk near 2 ms, inside the slice bound.
+                // Masked stores that go run by run cost about 1.7 us each (C91): 16 KiB keeps
+                // such a chunk near 2 ms, inside the slice bound.
                 Some(s) if general => {
                     let e = s.dst_elem() as u64;
                     ((16 << 10) / e).max(1) * e
@@ -4332,6 +5286,7 @@ impl Registry {
                 None => CE_COPY_CHUNK as u64,
             };
             let mut data = Vec::new();
+            let start = crate::watch::Watch::start();
             while line < lines {
                 let s_at = row_at(src, c.pitch_in, line)
                     .and_then(|a| a.checked_add(offset))
@@ -4389,7 +5344,7 @@ impl Registry {
                 }
             }
             let dst_desc = if dst_phys {
-                format!(
+                crate::note!(
                     "{:?}",
                     if c.dst_phys & 3 == 0 {
                         Target::Fb(dst)
@@ -4398,9 +5353,9 @@ impl Registry {
                     }
                 )
             } else {
-                format!("va {dst:#x}")
+                crate::note!("va {dst:#x}")
             };
-            parts.push(format!(
+            parts.push(crate::note!(
                 "ce {what} {bytes} bytes -> {dst_desc}{} [guest{}]",
                 if general {
                     format!(" (components {:#x})", c.remap_components)
@@ -4410,9 +5365,14 @@ impl Registry {
                 on_device.map_or(String::new(), |seq| format!(", device CE push {seq}"))
             ));
         }
-        // BAR1 WC stores must be visible before a CPU/GPU waiter observes completion.
-        mem.fb.flush();
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        // BAR1 WC stores must be visible before a CPU/GPU waiter observes completion. A launch
+        // without one (FLUSH_ENABLE 2:2 included) leaves that to whatever publishes next:
+        // nvidia-uvm writes page tables an entry per launch.
+        let publishes = sem != 0 || interrupt != 0 || v & (1 << 2) != 0;
+        if publishes {
+            mem.fb.flush();
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
         // A copy engine writes guest RAM through the card's L2, so no line of it stays old.
         // The CPU wrote behind the L2 here: it drops its lines before a waiter goes on.
         if std::mem::take(&mut c.wrote_sys) {
@@ -4433,25 +5393,31 @@ impl Registry {
                 c.sem_payload
             };
             ce_publish(mem, &sem_pieces, &payload.to_le_bytes(), 4)?;
-            parts.push(format!(
+            parts.push(crate::note!(
                 "ce semaphore release va {sem_va:#x} = {payload:#x} [guest]"
             ));
         } else if sem == 2 {
             let mut b = [0u8; 16];
             b[..4].copy_from_slice(&c.sem_payload.to_le_bytes());
+            let now = now();
             b[8..].copy_from_slice(&now.to_le_bytes());
             ce_publish(mem, &sem_pieces, &b, 4)?;
-            parts.push(format!("ce semaphore release (four words) va {sem_va:#x} = {:#x} [guest] + timestamp {now} [synthesized]", c.sem_payload));
+            parts.push(crate::note!("ce semaphore release (four words) va {sem_va:#x} = {:#x} [guest] + timestamp {now} [synthesized]", c.sem_payload));
         }
-        mem.fb.flush();
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if publishes {
+            mem.fb.flush();
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
         if interrupt == 2 {
             parts.push("non-stall interrupt queued after completion".into());
         }
         if parts.is_empty() {
             parts.push(format!("ce LAUNCH_DMA {v:#x}: nothing to do"));
         }
-        Ok(CeOutcome::Done(parts.join("; ")))
+        Ok(CeOutcome::Done(match parts.len() {
+            1 => parts.remove(0),
+            _ => parts.join("; "),
+        }))
     }
 }
 
@@ -4467,7 +5433,7 @@ const CE_MAX_BYTES: u64 = 4 << 30;
 const CE_SLICE: std::time::Duration = std::time::Duration::from_millis(4);
 /// The longest a software channel's run works through its GPFIFO under the device lock
 /// before it stops between two entries; the slice clock (the device's `ce-slices` thread,
-/// 1 ms) continues it at the same GPGet (docs/caraxes/execution.md §9.7). A doorbell only
+/// 1 ms) continues it at the same GPGet (llm/design/vfio/execution.md §9.7). A doorbell only
 /// promises that the entries run eventually; the channel's own entries, semaphores and
 /// events keep their order, and other channels run in between as on the GPU. Windows C67:
 /// software doorbells of the KMD's channel held the lock 516-562 ms.
@@ -4476,9 +5442,26 @@ pub const RUN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 /// [`crate::devce::MIN_BYTES`] the rest stays on the CPU): at 10 MB/s a CPU read of 1 KiB of
 /// VRAM costs about 100 us, a device CE push and its completion about as much.
 const DEVCE_VRAM_READ_MIN: u64 = 1 << 10;
+/// A transfer in several pushes is planned in steps of this size: at most 17 pages of 4 KiB.
+const DEVCE_PART_STEP: u64 = 64 << 10;
+/// Transfers that took more than one push.
+pub static DEVCE_IN_PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// One that writes VRAM without a window (fb.rs `FbStore::window_ready`) from this size on: a
+/// device CE push takes about 6 us, a window 0.2 ms.
+const DEVCE_COLD_MIN: u64 = 4 << 10;
+/// The longest copy a batch takes, and its bytes together ([`CeBatch`]).
+const CE_BATCH_COPY: u64 = 64 << 10;
+const CE_BATCH_BYTES: u64 = crate::devce::INLINE_BYTES;
+/// Pushes of a batch, and the copies in them.
+pub static CE_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CE_BATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A copy's chunk between two slice checks: 64 KiB take 6.5 ms at the 10 MB/s of VRAM reads
 /// through the BAR1 windows (run P29), so a slice ends within about 11 ms.
 const CE_COPY_CHUNK: usize = 64 << 10;
+/// The most [`Registry::small_copy`] takes.
+const CE_SMALL: usize = 256;
+/// Every kind of transfer takes this much in its first chunk.
+const CE_ONE_CHUNK: u64 = 8 << 10;
 /// Transfers up to this size are validated whole before their first write.
 const CE_VALIDATE_WHOLE: u64 = 16 << 20;
 /// A memset's bound: at most the guest's own memory it may address (ce_pieces checks each
@@ -4525,26 +5508,32 @@ fn ce_pieces(
         return Err("CE page-table read failed while resolving the address".into());
     }
     for &(target, n) in &pieces {
-        let ok = match target {
-            // The device's private pages (fb.rs `FbLayout::private_ranges`: the owned-GFXP
-            // slots, the device CE's and the invalidator's pages) are no VM backing.
-            Target::Fb(pa) => pa.checked_add(n as u64).is_some_and(|end| {
-                end <= mem.fb.size()
-                    && fb_range.is_none_or(|(lo, hi)| pa >= lo && end <= hi)
-                    && !mem.fb.private_overlaps(pa, n as u64)
-            }),
-            Target::Sys(pa) => mem.sys.covers(pa, n as u64),
-            _ => false,
-        };
-        if !ok {
-            return Err(format!("CE range {target:?}+{n:#x} outside VM backing"));
-        }
+        ce_reachable(mem, target, n as u64, fb_range)?;
     }
     Ok(pieces)
 }
 
+/// Whether the software CE may touch `n` bytes at `target`: memory of the guest's.
+fn ce_reachable(mem: &GpuMem, target: Target, n: u64, fb_range: Option<(u64, u64)>) -> Result<(), String> {
+    let ok = match target {
+        // The device's private pages (fb.rs `FbLayout::private_ranges`: the owned-GFXP
+        // slots, the device CE's and the invalidator's pages) are no VM backing.
+        Target::Fb(pa) => pa.checked_add(n).is_some_and(|end| {
+            end <= mem.fb.size()
+                && fb_range.is_none_or(|(lo, hi)| pa >= lo && end <= hi)
+                && !mem.fb.private_overlaps(pa, n)
+        }),
+        Target::Sys(pa) => mem.sys.covers(pa, n),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("CE range {target:?}+{n:#x} outside VM backing"))
+    }
+}
+
 fn ce_read(mem: &GpuMem, pieces: &[(Target, usize)], data: &mut [u8]) -> Result<(), String> {
-    let _spent = crate::dlock::Spend::new(crate::dlock::Part::Copy);
     let mut off = 0;
     for &(target, n) in pieces {
         let failed = mem.fb.vram_stats().map_or(0, |s| s.failed);
@@ -4558,12 +5547,12 @@ fn ce_read(mem: &GpuMem, pieces: &[(Target, usize)], data: &mut [u8]) -> Result<
     Ok(())
 }
 
+/// Posted as in [`ce_fill`]: whatever tells of the bytes flushes them first.
 fn ce_write(mem: &mut GpuMem, pieces: &[(Target, usize)], data: &[u8]) -> Result<(), String> {
-    let _spent = crate::dlock::Spend::new(crate::dlock::Part::Copy);
     let mut off = 0;
     for &(target, n) in pieces {
         let failed = mem.fb.vram_stats().map_or(0, |s| s.failed);
-        if !mem.write(target, &data[off..off + n])
+        if !mem.post(target, &data[off..off + n])
             || mem.fb.vram_stats().map_or(0, |s| s.failed) != failed
         {
             return Err(format!("CE write {target:?}+{n:#x} failed"));
@@ -4625,14 +5614,29 @@ enum Stop {
     End,
     /// At a host semaphore acquire not yet satisfied (resumed at that method).
     Blocked,
-    /// Right after a `MEM_OP` TLB invalidate of a held shadow root (resumed after it,
-    /// [`Registry::doorbell_holding`]).
+    /// After the `MEM_OP` TLB invalidates of a held shadow root (resumed after them,
+    /// [`Registry::doorbell_holding`]), or after a fault operation ([`Registry::fault_stops`]).
     HeldAtInvalidate,
 }
 
 /// What [`Registry::doorbell_holding`] hands the software executor's `MEM_OP` TLB
 /// invalidates to (the page directory each names, `None`: all); returns the trace notes.
-pub type OnInvalidates<'a> = dyn FnMut(&Registry, &mut GpuMem, &[Option<Target>]) -> Vec<String> + 'a;
+/// Returns the notes and, when the shadows are not applied yet, what to wait for.
+pub type OnInvalidates<'a> =
+    dyn FnMut(&Registry, &mut GpuMem, &[Option<Target>]) -> (Vec<String>, Option<ShadowWait>) + 'a;
+/// The shadow worker's jobs a stopped channel waits for.
+pub type ShadowWait = std::sync::Arc<crate::invgate::Waiter>;
+
+/// Whether host method `a` belongs to a TLB invalidate that asks for nothing else: the operands
+/// `MEM_OP_A` to `C`, or a `MEM_OP_D` that invalidates and replays or cancels no fault.
+fn plain_invalidate(operands: &[u32; 3], a: u32, data: u32) -> bool {
+    let [x, y, z] = *operands;
+    match a {
+        0x28 | 0x2C | 0x30 => true,
+        0x34 => matches!(data >> 27, 9 | 0xA) && crate::uvm::fault_op(x, y, z, data).is_none(),
+        _ => false,
+    }
+}
 
 /// The notes one pushbuffer segment leaves: a segment may hold two million methods.
 const MAX_SEGMENT_NOTES: usize = 4096;
@@ -4641,13 +5645,15 @@ const MAX_SEGMENT_NOTES: usize = 4096;
 /// after them continues through the held-doorbell replay (its invalidates are handed over).
 const MAX_INVALIDATE_ROUNDS: usize = 256;
 
+/// The passes of [`Registry::run_released`] in one ring.
+const RELEASED_PASSES: usize = 16;
+
 /// One memset line from the remap constants: LINE_LENGTH_IN elements of
 /// NUM_DST_COMPONENTS (25:24, +1) components of COMPONENT_SIZE (17:16, +1)
 /// bytes, each component from CONST_A (4) or CONST_B (5) (clc5b5.h:155-206).
 /// Write the element `elem` repeated over `pieces` (the destination rows of a memset),
 /// in [`CE_FILL_CHUNK`] writes, the pattern continuing across pieces.
 fn ce_fill(mem: &mut GpuMem, pieces: &[(Target, usize)], elem: &[u8]) -> Result<(), String> {
-    let _spent = crate::dlock::Spend::new(crate::dlock::Part::Copy);
     let e = elem.len().max(1);
     // One chunk of whole elements plus one element of slack for the phase at a piece start;
     // never longer than the fill itself (Windows C83: every memset, 8 bytes or not, built a
@@ -4675,7 +5681,7 @@ fn ce_fill(mem: &mut GpuMem, pieces: &[(Target, usize)], elem: &[u8]) -> Result<
                 t => t,
             };
             let failed = mem.fb.vram_stats().map_or(0, |s| s.failed);
-            if !mem.write(at, &pattern[phase..phase + len])
+            if !mem.post(at, &pattern[phase..phase + len])
                 || mem.fb.vram_stats().map_or(0, |s| s.failed) != failed
             {
                 return Err(format!("CE fill {at:?}+{len:#x} failed"));
@@ -4789,41 +5795,39 @@ impl RemapShape {
     }
 }
 
-/// Write the bytes of `data` that `mask` marks over `pieces`, each run of marked bytes in one
-/// write; unmarked bytes (NO_WRITE components) are never touched.
+/// Write the bytes of `data` that `mask` marks over `pieces`; unmarked bytes (NO_WRITE
+/// components) are never touched. A VRAM piece is one write ([`FakeFb::write_guest_masked`])
+/// where that is possible, else each run of marked bytes is.
 fn ce_write_masked(
     mem: &mut GpuMem,
     pieces: &[(Target, usize)],
     data: &[u8],
     mask: &[bool],
 ) -> Result<(), String> {
-    let _spent = crate::dlock::Spend::new(crate::dlock::Part::Copy);
+    let failed = |mem: &GpuMem| mem.fb.vram_stats().map_or(0, |s| s.failed);
     let mut off = 0usize;
     for &(target, n) in pieces {
-        let mut i = 0usize;
-        while i < n {
-            if !mask[off + i] {
-                i += 1;
+        let (data, mask) = (&data[off..off + n], &mask[off..off + n]);
+        off += n;
+        let before = failed(mem);
+        if let Target::Fb(pa) = target {
+            if mem.fb.write_guest_masked(pa, data, mask) {
+                if failed(mem) != before {
+                    return Err(format!("CE write {target:?}+{n:#x} failed"));
+                }
                 continue;
             }
-            let mut j = i;
-            while j < n && mask[off + j] {
-                j += 1;
-            }
+        }
+        for (i, j) in crate::fb::marked_runs(mask) {
             let at = match target {
                 Target::Fb(pa) => Target::Fb(pa + i as u64),
                 Target::Sys(pa) => Target::Sys(pa + i as u64),
                 t => t,
             };
-            let failed = mem.fb.vram_stats().map_or(0, |s| s.failed);
-            if !mem.write(at, &data[off + i..off + j])
-                || mem.fb.vram_stats().map_or(0, |s| s.failed) != failed
-            {
+            if !mem.write(at, &data[i..j]) || failed(mem) != before {
                 return Err(format!("CE write {at:?}+{:#x} failed", j - i));
             }
-            i = j;
         }
-        off += n;
     }
     Ok(())
 }
@@ -4922,6 +5926,7 @@ mod tests {
     use super::*;
 
     mod hostile;
+    mod uvm_batch;
 
     const TURING_CHANNEL_GPFIFO_A: u32 = 0xC46F;
     const TURING_DMA_COPY_A: u32 = 0xC5B5;
@@ -5087,7 +6092,7 @@ mod tests {
                         mem.sys.read_u32(0x4000_1010),
                         reg.channel(9).unwrap().gp_get,
                     ));
-                    vec!["shadow applied".to_string()]
+                    (vec!["shadow applied".to_string()], None)
                 },
             )
             .join("\n")
@@ -5096,7 +6101,7 @@ mod tests {
         (seen, notes, fb, sys, reg)
     }
 
-    /// The Xid 31 of 2026-09-28 (docs/research/shadow-fault-race-2026-09-28.md): nvidia-uvm
+    /// The Xid 31 of 2026-09-28 (llm/research/shadow-fault-race-2026-09-28.md): nvidia-uvm
     /// maps a CUDA allocation with PTE writes, a `MEM_OP` TLB invalidate of the VA space's
     /// root and the semaphore release it waits for, all on its software CE channel. With
     /// the root held the push stops right after the invalidate, so the release reaches the
@@ -5117,6 +6122,79 @@ mod tests {
         assert!(reg.blocked_software_channels().is_empty());
         assert!(reg.tlb_invalidates.is_empty());
         assert!(reg.memop_hold.is_none());
+    }
+
+    /// A shadow that takes longer: the doorbell returns without the release, further
+    /// doorbells run nothing, and the first run after the worker's job continues the push.
+    #[test]
+    fn a_channel_waits_for_a_slow_shadow_without_blocking_the_doorbell() {
+        let mut pb = memop_invalidate(Some(0x1_0000));
+        pb.extend(release(0x1000_9000, 1));
+        let (mut fb, sys, path, mut reg) = software_fixture("memop-slow", &pb);
+        let mut mem = GpuMem { fb: &mut fb, sys: &sys };
+        let progress = std::sync::Arc::new(crate::invgate::Progress::default());
+        progress.begin(7, 0x1_0000);
+        let off = std::collections::BTreeSet::new();
+        let hold = Some(std::collections::BTreeSet::from([0x1_0000u64]));
+        let mut asked = 0;
+        for _ in 0..3 {
+            reg.doorbell_holding(&mut mem, 9, &off, hold.clone(), &mut |_, _, _| {
+                asked += 1;
+                let target = crate::invgate::Target::Roots(vec![(0x1_0000, 7)]);
+                (Vec::new(), Some(crate::invgate::Waiter::new(progress.clone(), target)))
+            });
+            assert_eq!(sys.read_u32(0x4000_1000), Some(0));
+            assert_eq!(reg.blocked_software_channels(), vec![9]);
+            assert_eq!(progress.urgent_roots(), vec![0x1_0000]);
+        }
+        assert_eq!(asked, 1, "the invalidate is handed over once");
+        progress.finish(7);
+        reg.doorbell_holding(&mut mem, 9, &off, hold, &mut |_, _, _| unreachable!());
+        assert_eq!(sys.read_u32(0x4000_1000), Some(1));
+        assert!(reg.blocked_software_channels().is_empty());
+        assert!(progress.urgent_roots().is_empty());
+        std::fs::remove_file(path).ok();
+    }
+
+    /// Neither the replay nor a doorbell of the guest loses a channel that still waits: with
+    /// it lost, the guest waits for its paging channel until it resets the adapter.
+    #[test]
+    fn a_channel_that_waits_for_the_shadow_stays_on_the_replay_list() {
+        let mut pb = memop_invalidate(Some(0x1_0000));
+        pb.extend(release(0x1000_9000, 1));
+        let (mut fb, sys, path, reg) = software_fixture("memop-replay", &pb);
+        let mut mem = GpuMem { fb: &mut fb, sys: &sys };
+        let f = crate::fixture::rtx2070();
+        let mut d = crate::ctrl::Dispatcher::new(f.chip.data(), &f.identity(4 << 30), None);
+        d.channels = reg;
+        let progress = std::sync::Arc::new(crate::invgate::Progress::default());
+        progress.begin(7, 0x1_0000);
+        let hold = Some(std::collections::BTreeSet::from([0x1_0000u64]));
+        d.channels.doorbell_holding(&mut mem, 9, &Default::default(), hold, &mut |_, _, _| {
+            let target = crate::invgate::Target::Roots(vec![(0x1_0000, 7)]);
+            (Vec::new(), Some(crate::invgate::Waiter::new(progress.clone(), target)))
+        });
+        d.dstate.rc.held.insert(9);
+        for _ in 0..2 {
+            d.replay_held(&mut mem);
+            assert!(d.dstate.rc.held.contains(&9), "after a replay");
+            d.doorbell(&mut mem, 9);
+            assert!(d.dstate.rc.held.contains(&9), "after a doorbell");
+            assert_eq!(sys.read_u32(0x4000_1000), Some(0));
+        }
+        // Its first root page is another VA space's root by now, and the guest names that one.
+        // The watch holds host channels for it; this one runs in software.
+        let root = d.channels.vas_root((1, 0x20)).unwrap();
+        let first = Target::Fb(0x5_0000);
+        d.channels.pdb_watch_mut().set_root((1, 0x20), Some(first));
+        d.channels.pdb_watch_mut().set_root((1, 0x20), Some(root));
+        d.channels.note_guest_invalidate(Some(first));
+        assert!(d.channels.root_mismatch(9).is_some());
+        progress.finish(7);
+        d.replay_held(&mut mem);
+        assert_eq!(sys.read_u32(0x4000_1000), Some(1));
+        assert!(d.dstate.rc.held.is_empty());
+        std::fs::remove_file(path).ok();
     }
 
     /// The order before the fix, still the order without a hold: the release is in guest
@@ -5157,6 +6235,38 @@ mod tests {
         assert!(reg.blocked_software_channels().is_empty());
     }
 
+    /// Invalidates that follow each other directly are answered by one shadow update, before
+    /// anything after them runs: a release, a membar, or the end of the push.
+    #[test]
+    fn held_invalidates_in_a_row_stop_a_push_once() {
+        let (a, all) = (Some(Target::Fb(0x1_0000)), None);
+        let row = || [memop_invalidate(Some(0x1_0000)), memop_invalidate(None), memop_invalidate(Some(0x1_0000))].concat();
+        for (tag, then) in [("release", vec![]), ("membar", inc(0, 0x28, &[0, 0, 0, 5 << 27])), ("end", vec![])] {
+            let mut pb = row();
+            pb.extend(then);
+            if tag != "end" {
+                pb.extend(release(0x1000_9000, 1));
+            }
+            let (seen, notes, fb, sys, reg) = doorbell_seen(&format!("memop-row-{tag}"), &pb, Some([0x1_0000u64].into()));
+            assert_eq!(seen, vec![(vec![a, all, a], Some(0), Some(0), 0)], "{tag}");
+            assert_eq!(notes.matches("stopped after a TLB invalidate").count(), 1, "{notes}");
+            assert_eq!(sys.read_u32(0x4000_1000), Some(u32::from(tag != "end")), "{tag}");
+            assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 1);
+            assert!(reg.blocked_software_channels().is_empty());
+        }
+    }
+
+    /// A replay in the row is no plain invalidate: it runs after the shadow update.
+    #[test]
+    fn a_replay_after_a_held_invalidate_waits_for_the_shadow() {
+        let mut pb = memop_invalidate(Some(0x1_0000));
+        // MEM_OP_C REPLAY 4:2 START, no page directory named.
+        pb.extend(inc(0, 0x28, &[0, 0, 1 << 2 | 1, 9 << 27]));
+        let (seen, _, _, _, reg) = doorbell_seen("memop-replay", &pb, Some([0x1_0000u64].into()));
+        assert_eq!(seen, vec![(vec![Some(Target::Fb(0x1_0000))], Some(0), Some(0), 0)]);
+        assert_eq!(reg.fault_ops.len(), 1);
+    }
+
     /// A physical FB-to-FB copy of `len` bytes from `src` to `dst` (CeState only).
     fn physical_copy(src: u64, dst: u64, len: u32) -> CeState {
         CeState {
@@ -5186,7 +6296,7 @@ mod tests {
         for (target, dst, want) in [(0, 0x4000, 0), (1, 0x4000_0000, 1), (1, 0x4000_0000, 2)] {
             let mut ce = physical_copy(0, dst, 0x1000);
             ce.dst_phys = target;
-            let r = Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, CE_SLICE);
+            let r = Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, &|| 1, None, CE_SLICE);
             assert!(matches!(r, Ok(CeOutcome::Done(_))), "{r:?}");
             assert_eq!(drops.load(Relaxed), want);
         }
@@ -5195,7 +6305,7 @@ mod tests {
         ce.dst_phys = 1;
         let mut slices = 0;
         while let CeOutcome::Sliced(_) =
-            Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, std::time::Duration::ZERO).unwrap()
+            Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, &|| 1, None, std::time::Duration::ZERO).unwrap()
         {
             slices += 1;
             assert_eq!(drops.load(Relaxed), 2);
@@ -5231,7 +6341,7 @@ mod tests {
         let mut done = 0u64;
         for _ in 0..4 {
             let (t, c) = (std::time::Instant::now(), cpu());
-            let r = Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, CE_SLICE);
+            let r = Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, &|| 1, None, CE_SLICE);
             let (took, worked) = (t.elapsed(), cpu() - c);
             assert!(worked <= bound, "one slice worked {worked:?}");
             assert!(took <= std::time::Duration::from_secs(1), "one slice took {took:?}");
@@ -5252,7 +6362,7 @@ mod tests {
         use std::time::Duration;
         let short = Duration::from_micros(50);
         let run = RUN_BUDGET;
-        let mut p = SlicePace::new(true);
+        let mut p = SlicePace::default();
         assert_eq!(p.pause(None), Duration::from_millis(1));
         for _ in 0..2 {
             // Each pass takes 2 ms and gives 50 us back: 1 s is gone after 513.
@@ -5267,7 +6377,7 @@ mod tests {
             assert_eq!(p.credit, RUN_CREDIT);
         }
         for cut in [1, 10, 100] {
-            let (mut p, mut worked, mut rested) = (SlicePace::new(true), Duration::ZERO, Duration::ZERO);
+            let (mut p, mut worked, mut rested) = (SlicePace::default(), Duration::ZERO, Duration::ZERO);
             for k in 0..20_000 {
                 let took = if k % cut == 0 { run / 4 } else { run };
                 worked += took;
@@ -5275,8 +6385,6 @@ mod tests {
             }
             assert!(worked <= rested + RUN_CREDIT + run, "{cut}: {worked:?} of work, {rested:?} of rest");
         }
-        let mut off = SlicePace::new(false);
-        assert!((0..2000).all(|_| off.pause(Some(run)) == short));
     }
 
     /// A sliced copy and a sliced fill end exactly as a whole one: every byte once, the fill
@@ -5295,8 +6403,8 @@ mod tests {
         let mut ce = physical_copy(0x100_0000, 0x200_0000, n);
         let mut slices = 0;
         loop {
-            match Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, 1, None, zero).unwrap() {
-                CeOutcome::Sliced(_) => slices += 1,
+            match Registry::launch_dma(&mut ce, &mut gm, root, PHYS_COPY, &|| 1, None, zero).unwrap() {
+                CeOutcome::Sliced(_) | CeOutcome::OnDevice(_) => slices += 1,
                 CeOutcome::Done(note) => {
                     assert!(note.contains(&format!("memcopy {n} bytes")), "{note}");
                     break;
@@ -5322,7 +6430,7 @@ mod tests {
         let v = 0x2582;
         let mut fills = 0;
         while let CeOutcome::Sliced(_) =
-            Registry::launch_dma(&mut fill, &mut gm, root, v, 1, None, zero).unwrap()
+            Registry::launch_dma(&mut fill, &mut gm, root, v, &|| 1, None, zero).unwrap()
         {
             fills += 1;
         }
@@ -5370,7 +6478,7 @@ mod tests {
         }
         assert!(runs > 1, "the fill was not sliced");
         assert_eq!(reg.software_channel_idle(9), Some(true));
-        assert!(ce_slices_pending());
+        assert!(ce_work_pending());
         assert_eq!(sys.read_u32(0x4000_1004), Some(1));
         assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 1);
         assert_eq!(
@@ -5389,12 +6497,15 @@ mod tests {
         delay: u32,
         fail: bool,
         polls: u32,
-        seq: u32,
-        running: Option<(u32, Vec<crate::devce::Op>)>,
+        ops: Vec<crate::devce::Op>,
+        pushes: crate::devce::Pushes,
         submitted: usize,
         off: Option<String>,
         /// Whether a done push writes its bytes (off for the timing test's 1 GiB).
         execute: bool,
+        inline: std::time::Duration,
+        /// Every operation handed over.
+        seen: Vec<crate::devce::Op>,
     }
 
     impl TestEngine {
@@ -5408,53 +6519,60 @@ mod tests {
                     guest_base: 0,
                     len,
                     dva: 1 << 32,
+                    packed: None,
+                    ram: std::sync::Arc::new([]),
                 },
                 delay,
                 fail,
                 polls: 0,
-                seq: 0,
-                running: None,
+                ops: Vec::new(),
+                pushes: Default::default(),
                 submitted: 0,
                 off: None,
                 execute: true,
+                inline: std::time::Duration::ZERO,
+                seen: Vec::new(),
             }))
         }
     }
 
     impl crate::devce::Engine for TestEngine {
         fn window(&self) -> crate::devce::Window {
-            self.window
+            self.window.clone()
         }
-        fn submit(&mut self, _fb: &mut FakeFb, ops: &[crate::devce::Op]) -> Result<u32, String> {
-            if let Some(w) = &self.off {
-                return Err(w.clone());
-            }
-            if self.running.is_some() {
-                return Err("device CE busy".into());
-            }
-            self.seq += 1;
+        fn inline(&self, _: u64) -> std::time::Duration {
+            self.inline
+        }
+        fn pushes(&mut self) -> &mut crate::devce::Pushes {
+            &mut self.pushes
+        }
+        fn start(&mut self, _fb: &mut FakeFb, _seq: u32, ops: &[crate::devce::Op]) -> Result<(), String> {
             self.polls = 0;
             self.submitted += 1;
-            self.running = Some((self.seq, ops.to_vec()));
-            Ok(self.seq)
+            self.seen.extend(ops);
+            self.ops = ops.to_vec();
+            Ok(())
         }
-        fn poll(&mut self, fb: &mut FakeFb, seq: u32) -> crate::devce::Poll {
-            use crate::devce::{Op, Poll};
-            if self.fail {
-                self.running = None;
-                self.off = Some("push timed out (test)".into());
-                return Poll::Failed("push timed out (test)".into());
-            }
+        fn turn_off(&mut self, why: String) {
+            self.off = Some(why);
+        }
+        fn timeout(&self) -> std::time::Duration {
+            if self.fail { std::time::Duration::ZERO } else { crate::devce::TIMEOUT }
+        }
+        fn finished(&mut self, fb: &mut FakeFb, _seq: u32) -> bool {
+            use crate::devce::Op;
             self.polls += 1;
-            if self.polls < self.delay {
-                return Poll::Pending;
+            if self.fail || self.polls < self.delay {
+                return false;
             }
-            let (s, ops) = self.running.take().expect("a push runs");
-            assert_eq!(s, seq);
+            let ops = std::mem::take(&mut self.ops);
             if !self.execute {
-                return Poll::Done;
+                return true;
             }
-            let pa = |dva: u64| self.window.guest_base + (dva - self.window.dva);
+            let pa = |dva: u64| {
+                let view = self.window.packed.filter(|p| dva >= *p).unwrap_or(self.window.dva);
+                self.window.guest_base + (dva - view)
+            };
             for op in ops {
                 match op {
                     Op::Fill {
@@ -5492,14 +6610,14 @@ mod tests {
                             .collect();
                         fb.write_behind(pa(dst), &bytes);
                     }
-                    Op::Copy { src, dst, len } => {
+                    Op::Copy { src, dst, len, .. } => {
                         let mut b = vec![0u8; len as usize];
                         assert!(fb.read(pa(src), &mut b));
                         fb.write_behind(pa(dst), &b);
                     }
                 }
             }
-            Poll::Done
+            true
         }
         fn off(&self) -> Option<String> {
             self.off.clone()
@@ -5552,6 +6670,291 @@ mod tests {
         std::fs::remove_file(path).ok();
     }
 
+    /// What the guest maps with a generic compressible kind goes through the engine's
+    /// compressible view, however short it is; everything else as before.
+    #[test]
+    fn transfers_of_compressed_memory_use_the_compressible_view() {
+        use crate::devce::Op;
+        const PACKED: u64 = 2 << 32;
+        // A 2 MiB page of `kind` at VA 0x20_0000, FB 0x40_0000.
+        let run = |kind: u64, packed: Option<u64>, pb: &[u32]| {
+            let mut pb = pb.to_vec();
+            pb.extend(inc(0, 0x20, &[0]));
+            let (mut fb, sys, path, mut reg) = software_fixture(&format!("devce-packed-{kind:x}-{}", packed.is_some()), &pb);
+            reg.software_fb_range = Some((0, 64 << 20));
+            fb.write_u64(0x13000 + 16, kind << 56 | (0x40_0000 >> 12) << 8 | 1);
+            fb.write(0x40_0100, &[0x5A; 64]);
+            let engine = TestEngine::shared(48 << 20, 2, false);
+            engine.lock().unwrap().window.packed = packed;
+            fb.set_device_ce(Some(engine.clone()));
+            doorbell_until_done(&mut fb, &sys, &mut reg);
+            assert_eq!(sys.read_u32(0x4000_1004), Some(1));
+            std::fs::remove_file(path).ok();
+            let seen = engine.lock().unwrap().seen.clone();
+            (seen, fb)
+        };
+        // 64 bytes of a constant to a virtual address.
+        let mut fill = physical_fill(0x20_0040, 16);
+        *fill.last_mut().unwrap() = 0x0400_058e;
+        for (kind, packed, want) in [
+            (0x09, Some(PACKED), Some(PACKED + 0x40_0040)),
+            (0x08, Some(PACKED), Some(PACKED + 0x40_0040)),
+            (0x06, Some(PACKED), None),
+            (0x0E, Some(PACKED), None),
+            (0x09, None, None),
+        ] {
+            let (seen, fb) = run(kind, packed, &fill);
+            let dst: Vec<u64> = seen.iter().map(|o| match *o { Op::Fill { dst, .. } | Op::Copy { dst, .. } => dst }).collect();
+            assert_eq!(dst, Vec::from_iter(want), "kind {kind:#x}");
+            assert_eq!(fb.read_u64(0x40_0040), Some(0xAABB_CCDD_AABB_CCDD));
+        }
+        // 64 bytes from there to an uncompressed page: each side in its own view.
+        let mut copy = inc(0, 0, &[TURING_DMA_COPY_A]);
+        copy.extend(inc(0, 0x400, &[0, 0x20_0100, 0, 0x1000_3000]));
+        copy.extend(inc(0, 0x418, &[64]));
+        copy.extend(inc(0, 0x240, &[0, 0x1000_9004, 1]));
+        copy.extend(inc(0, 0x300, &[0x18e]));
+        let (seen, fb) = run(0x09, Some(PACKED), &copy);
+        assert_eq!(seen, [Op::Copy { src: PACKED + 0x40_0100, dst: (1 << 32) + 0x10_3000, len: 64, pipelined: false }]);
+        assert_eq!(fb.read_u64(0x10_3000), Some(0x5A5A_5A5A_5A5A_5A5A));
+    }
+
+    /// A fill of compressed memory with a page in the BAR1 pool: retired, it goes home and the
+    /// engine takes the fill; still mapped by the guest, the CPU does it.
+    #[test]
+    fn a_fill_of_compressed_memory_waits_for_a_retired_pool_page() {
+        use crate::bar1pool::{poll, NoGpu};
+        use crate::devce::Op;
+        const PACKED: u64 = 2 << 32;
+        const X: u64 = 0x40_1000;
+        for retired in [true, false] {
+            // 2 MiB of a constant to VA 0x20_0000, a compressible page at FB 0x40_0000.
+            let mut pb = physical_fill(0x20_0000, 1 << 19);
+            *pb.last_mut().unwrap() = 0x0400_058e;
+            pb.extend(inc(0, 0x20, &[0]));
+            let (mut fb, sys, path, mut reg) = software_fixture(&format!("devce-pool-{retired}"), &pb);
+            reg.software_fb_range = Some((0, 64 << 20));
+            fb.write_u64(0x13000 + 16, 0x09 << 56 | (0x40_0000 >> 12) << 8 | 1);
+            let engine = TestEngine::shared(48 << 20, 2, false);
+            engine.lock().unwrap().window.packed = Some(PACKED);
+            fb.set_device_ce(Some(engine.clone()));
+            // The guest's BAR1 tables over the area, whose page 5 maps X.
+            let t = |k: u64| 0x80_0000 + k * 0x1000;
+            for k in 0..3 {
+                fb.write_u64(t(k), (t(k + 1) >> 12) << 8 | 2);
+            }
+            fb.write_u64(t(3) + 8, (t(4) >> 12) << 8 | 2);
+            fb.set_bar1_pool(t(0), 40 << 20, 2 << 20, (0, 40 << 20));
+            fb.write_u64(t(4) + 8 * 5, (X >> 12) << 8 | 1);
+            assert!(poll(&mut fb, &mut NoGpu));
+            assert_eq!(fb.remap(X), (40 << 20) + 0x5000);
+            if retired {
+                fb.write_u64(t(4) + 8 * 5, 0);
+                assert!(poll(&mut fb, &mut NoGpu));
+                for _ in 0..3 {
+                    reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9);
+                    assert_eq!((reg.blocked_software_channels().len(), engine.lock().unwrap().submitted), (1, 0), "waits");
+                }
+                assert!(poll(&mut fb, &mut NoGpu), "the parked batch");
+                assert_eq!(fb.remap(X), X);
+            }
+            doorbell_until_done(&mut fb, &sys, &mut reg);
+            let seen = engine.lock().unwrap().seen.clone();
+            match retired {
+                true => assert!(matches!(seen[..], [Op::Fill { dst, .. }] if dst == PACKED + 0x40_0000), "{seen:?}"),
+                false => assert!(seen.is_empty(), "{seen:?}"),
+            }
+            for at in [0x40_0000, X, 0x5F_FFF8] {
+                assert_eq!(fb.read_u64(at), Some(0xAABB_CCDD_AABB_CCDD), "{at:#x}");
+            }
+            std::fs::remove_file(path).ok();
+        }
+    }
+
+    /// A 4 MiB copy out of 1024 small pages that lie apart in VRAM, `lines` lines, the target
+    /// physical at 32 MiB with `gap` bytes after each line. Returns the engine and the pages.
+    fn scattered_copy(tag: &str, lines: u32, gap: u32) -> (FakeFb, GuestMemory, std::path::PathBuf, Registry, std::sync::Arc<std::sync::Mutex<TestEngine>>) {
+        let len = (4 << 20) / lines;
+        let mut pb = inc(0, 0, &[TURING_DMA_COPY_A]);
+        pb.extend(inc(0, 0x264, &[0]));
+        pb.extend(inc(0, 0x400, &[0, 0x40_0000, 0, 0x200_0000, len, len + gap, len, lines]));
+        pb.extend(inc(0, 0x240, &[0, 0x1000_9004, 1]));
+        pb.extend(inc(0, 0x300, &[0x238e]));
+        pb.extend(inc(0, 0x20, &[0]));
+        let (mut fb, sys, path, mut reg) = software_fixture(tag, &pb);
+        reg.software_fb_range = Some((0, 64 << 20));
+        for k in 0..1024u64 {
+            let pa = 0x100_0000 + (k ^ 1) * 0x1000;
+            fb.write_u64(0x15000 + 8 * k, (pa >> 12) << 8 | 1);
+            fb.write(pa, &(0..1024u32).flat_map(|w| (k as u32 * 1024 + w).to_le_bytes()).collect::<Vec<_>>());
+        }
+        for t in 0..2u64 {
+            fb.write_u64(0x13000 + 16 * (2 + t) + 8, (0x15 + t) << 8 | 0b010);
+        }
+        let engine = TestEngine::shared(48 << 20, 2, false);
+        fb.set_device_ce(Some(engine.clone()));
+        (fb, sys, path, reg, engine)
+    }
+
+    fn scattered_copy_arrived(fb: &FakeFb, lines: u64, gap: u64) {
+        let len = (4 << 20) / lines;
+        for l in 0..lines {
+            let mut got = vec![0u8; len as usize];
+            assert!(fb.read(0x200_0000 + l * (len + gap), &mut got));
+            for (i, w) in got.chunks(4).enumerate() {
+                assert_eq!(u32::from_le_bytes(w.try_into().unwrap()), (l * len / 4) as u32 + i as u32, "line {l}");
+            }
+        }
+    }
+
+    /// A copy with more pieces than one push takes: several pushes, one semaphore at the end.
+    #[test]
+    fn a_copy_of_many_pieces_takes_several_pushes_of_the_device_ce() {
+        // One target run: 27 steps of 16 pages a push. A target run per line of a page: 14.
+        for (lines, gap, pushes) in [(1, 0, 3), (1024, 0x1000, 5)] {
+            let (mut fb, sys, path, mut reg, engine) = scattered_copy(&format!("devce-parts-{lines}"), lines, gap);
+            doorbell_until_done(&mut fb, &sys, &mut reg);
+            assert_eq!(engine.lock().unwrap().submitted, pushes, "{lines} lines");
+            assert_eq!(engine.lock().unwrap().seen.len(), 1024, "every page once");
+            assert_eq!(sys.read_u32(0x4000_1004), Some(1));
+            scattered_copy_arrived(&fb, lines.into(), gap.into());
+            std::fs::remove_file(path).ok();
+        }
+    }
+
+    /// The engine hangs in the second push, or is off after the first: the CPU ends the copy.
+    #[test]
+    fn a_copy_in_parts_ends_on_the_cpu_when_the_device_ce_stops() {
+        for hang in [true, false] {
+            let (mut fb, sys, path, mut reg, engine) = scattered_copy(&format!("devce-parts-stop-{hang}"), 1, 0);
+            let want = if hang { 2 } else { 1 };
+            while engine.lock().unwrap().submitted < want {
+                reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9);
+                assert_eq!(sys.read_u32(0x4000_1004), Some(0));
+            }
+            match hang {
+                true => engine.lock().unwrap().fail = true,
+                false => engine.lock().unwrap().off = Some("off".into()),
+            }
+            doorbell_until_done(&mut fb, &sys, &mut reg);
+            assert_eq!(engine.lock().unwrap().submitted, want);
+            assert_eq!(sys.read_u32(0x4000_1004), Some(1));
+            scattered_copy_arrived(&fb, 1, 0);
+            std::fs::remove_file(path).ok();
+        }
+    }
+
+    /// Page after page in one segment, as Windows moves managed memory: one push for all, the
+    /// guest's semaphore after it, a copy that reads what an earlier one wrote included. The
+    /// same bytes when the card does not take the push.
+    #[test]
+    fn small_copies_in_a_row_are_one_push() {
+        let page = |src: u64, dst: u64, launch: u32| {
+            let mut pb = inc(0, 0x400, &[(src >> 32) as u32, src as u32, (dst >> 32) as u32, dst as u32]);
+            pb.extend(inc(0, 0x418, &[0x1000, 1]));
+            pb.extend(inc(0, 0x300, &[launch]));
+            pb
+        };
+        for (fail, delay, how) in [(false, 1, 2), (false, 4, 2), (true, 1, 2), (false, 1, 1)] {
+            let phys: u32 = 0x0400_3180 | how;
+            let mut pb = inc(0, 0, &[TURING_DMA_COPY_A]);
+            pb.extend(inc(0, 0x260, &[0, 0]));
+            pb.extend(inc(0, 0x240, &[0, 0x1000_9004, 1]));
+            for i in 0..20 {
+                pb.extend(page(0x40_0000 + 0x3000 * i, 0x50_0000 + 0x1000 * i, phys));
+            }
+            pb.extend(page(0x50_0000, 0x60_0000, phys));
+            // A fill in between ends the batch; two more copies are the next, at the segment's end.
+            pb.extend(inc(0, 0x700, &[0xAABB_CCDD, 0, 0x0003_0004]));
+            pb.extend(inc(0, 0x408, &[0, 0x60_1000]));
+            pb.extend(inc(0, 0x418, &[2]));
+            pb.extend(inc(0, 0x300, &[0x0400_2586]));
+            pb.extend(inc(0, 0x300, &[1 << 3 | 4]));
+            pb.extend(page(0x60_0000, 0x61_0000, phys));
+            pb.extend(page(0x61_0000, 0x62_0000, phys));
+            let (mut fb, sys, path, mut reg) = software_fixture(&format!("devce-batch-{fail}-{delay}"), &pb);
+            reg.software_fb_range = Some((0, 64 << 20));
+            for i in 0..20u64 {
+                fb.write(0x40_0000 + 0x3000 * i, &[i as u8 + 1; 0x1000]);
+            }
+            let engine = TestEngine::shared(48 << 20, delay, fail);
+            fb.set_device_ce(Some(engine.clone()));
+            let mut runs = 0;
+            loop {
+                reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9);
+                runs += 1;
+                if reg.blocked_software_channels().is_empty() {
+                    break;
+                }
+                let done = fb.read_u64(0x50_0000 + 0x1000 * 19) == Some(0x1414_1414_1414_1414);
+                assert!(sys.read_u32(0x4000_1004) == Some(0) || done, "released before the bytes");
+                assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 0, "the segment is not over");
+                assert!(runs < 64, "never finished");
+            }
+            let got = engine.lock().unwrap();
+            if fail {
+                assert_eq!(got.submitted, 1, "then it is off");
+            } else {
+                assert_eq!((got.submitted, got.seen.len()), (2, 23), "two pushes for 23 copies");
+            }
+            assert_eq!(sys.read_u32(0x4000_1004), Some(1));
+            assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 1);
+            for i in 0..20u64 {
+                assert_eq!(fb.read_u64(0x50_0FF8 + 0x1000 * i), Some(u64::from_ne_bytes([i as u8 + 1; 8])));
+            }
+            assert_eq!(fb.read_u64(0x62_0FF8), Some(0x0101_0101_0101_0101), "each reads what the one before wrote");
+            assert_eq!(fb.read_u64(0x60_1000), Some(0xAABB_CCDD_AABB_CCDD));
+            std::fs::remove_file(path).ok();
+        }
+    }
+
+    /// A push whose channel never looks again (freed, switched off) ends with the engine's word.
+    /// Before, the engine stayed busy and every later large copy of the guest waited for good.
+    #[test]
+    fn a_push_nobody_asks_for_does_not_hold_the_next() {
+        use crate::devce::{Engine, Op, Poll};
+        let mut pb = physical_fill(0x30_0000, 1 << 18);
+        pb.extend(inc(0, 0x20, &[0]));
+        let (mut fb, sys, path, mut reg) = software_fixture("devce-orphan", &pb);
+        reg.software_fb_range = Some((0, 64 << 20));
+        let engine = TestEngine::shared(48 << 20, 3, false);
+        fb.set_device_ce(Some(engine.clone()));
+        let (from, to) = (1 << 32 | 0x50_0000, 1 << 32 | 0x60_0000);
+        fb.write(0x50_0000, &[0x5A; 64]);
+        let orphan = engine.lock().unwrap().submit(&mut fb, &[Op::Copy { src: from, dst: to, len: 64, pipelined: false }], 5, vec![(0x60_0000, 64)]).unwrap();
+        doorbell_until_done(&mut fb, &sys, &mut reg);
+        assert_eq!(sys.read_u32(0x4000_1004), Some(1), "the next one is done");
+        assert_eq!(engine.lock().unwrap().submitted, 2);
+        assert_eq!(fb.read_u64(0x60_0000), Some(0x5A5A_5A5A_5A5A_5A5A));
+        // Its channel comes back after all.
+        assert_eq!(engine.lock().unwrap().poll(&mut fb, orphan), Poll::Done);
+        std::fs::remove_file(path).ok();
+    }
+
+    /// Only the doorbell that submits a push waits for it at once. A later look at the same push
+    /// is one poll and leaves the wait to the slice clock, which holds no device lock.
+    #[test]
+    fn a_push_is_waited_for_under_the_lock_only_once() {
+        let mut pb = physical_fill(0x30_0000, 1 << 18);
+        pb.extend(inc(0, 0x20, &[0]));
+        let (mut fb, sys, path, mut reg) = software_fixture("devce-inline", &pb);
+        reg.software_fb_range = Some((0, 64 << 20));
+        let engine = TestEngine::shared(48 << 20, u32::MAX, false);
+        engine.lock().unwrap().inline = std::time::Duration::from_millis(2);
+        fb.set_device_ce(Some(engine.clone()));
+        let mut look = || {
+            let mut gm = GpuMem { fb: &mut fb, sys: &sys };
+            reg.doorbell(&mut gm, 9);
+            let e = engine.lock().unwrap();
+            (e.submitted, e.polls)
+        };
+        let (submitted, first) = look();
+        assert!(submitted == 1 && first > 1, "{first}");
+        assert_eq!(look(), (1, first + 1));
+        assert_eq!(look(), (1, first + 2));
+        std::fs::remove_file(path).ok();
+    }
+
     /// The state dump's reading of a push: an acquire and a release by incrementing methods, an
     /// execute by an immediate one, and a method count past the push's end.
     #[test]
@@ -5563,9 +6966,73 @@ mod tests {
             inc(0x5c, 9), 0x30,
         ];
         let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let s = host_semaphores(&raw);
+        let s = host_semaphores(&raw, false);
         let got: Vec<_> = s.iter().map(|s| (s.op(), s.va, s.payload)).collect();
         assert_eq!(got, [("acquire circular >=", 0x12_1000_0010, 7), ("release", 0x20, 0x1_0000_0009)]);
+    }
+
+    #[test]
+    fn blackwell_high_semaphore_does_not_write_its_low_alias() {
+        let (sys, _, _, path) = queue_fixture("gb-high-sem");
+        let mut fb = FakeFb::new(64 << 20).with_mmu_format("gmmu-v3-57bit");
+        let root = 0x10000u64;
+        for (index, base, pa) in [(0, 0x11000, 0x4000_1000), (1, 0x16000, 0x4000_0000)] {
+            // hopper/gh100/dev_mmu.h:52-128,130-188: PD4..PD0, small PT, sys PTE.
+            assert!(fb.write_u64(root + index * 8, base | 2));
+            for level in 0..3 {
+                assert!(fb.write_u64(base + level * 0x1000, (base + (level + 1) * 0x1000) | 2));
+            }
+            assert!(fb.write_u64(base + 0x3008, (base + 0x4000) | 2));
+            assert!(fb.write_u64(base + 0x4008, pa | 5));
+        }
+        let c = crate::fixture::rtx5060ti().chip.data().channel;
+        let mut reg = Registry::new(c);
+        reg.record_alloc(1, 0x10, 0x40, c.gpfifo, &channel_params(9, 0, 0x20_0000, 0))
+            .unwrap();
+        let ch = reg.channels.get_mut(&9).unwrap();
+        let mut mem = GpuMem { fb: &mut fb, sys: &sys };
+        let mut host = |a, v, wide| Registry::host_method(ch, &mut mem, Target::Fb(root), 0, a, v, &|| 0, false, wide);
+        assert!(host(0x5c, 0x1000, true).is_ok());
+        assert!(host(0x60, 0x100_0000, true).is_ok());
+        assert!(host(0x64, 0x1234_5678, true).is_ok());
+        assert!(host(0x6c, 1, true).is_ok());
+        assert_eq!(sys.read_u32(0x4000_0000), Some(0x1234_5678));
+        assert_eq!(sys.read_u32(0x4000_1000), Some(0));
+        assert!(host(0x60, 0x200_0000, true).is_err(), "bit 57 is reserved");
+        assert!(host(0x60, 0x100_0000, false).is_ok());
+        assert!(host(0x64, 0x8765_4321, false).is_ok());
+        assert!(host(0x6c, 1, false).is_ok());
+        assert_eq!(sys.read_u32(0x4000_0000), Some(0x1234_5678));
+        assert_eq!(sys.read_u32(0x4000_1000), Some(0x8765_4321));
+        let mut ce = |a, v, wide| Registry::ce_method(ch, &mut mem, Target::Fb(root), a, v, &|| 0, wide);
+        for a in [0x240, 0x400, 0x408] {
+            assert!(ce(a, 0x100_0000, true).is_ok());
+        }
+        assert_eq!((ch.ce.sem_upper, ch.ce.offset_in.0, ch.ce.offset_out.0), (0x100_0000, 0x100_0000, 0x100_0000));
+        let mut ce = |a, v, wide| Registry::ce_method(ch, &mut mem, Target::Fb(root), a, v, &|| 0, wide);
+        assert!(ce(0x240, 0x200_0000, true).is_err());
+        for a in [0x240, 0x400, 0x408] {
+            assert!(ce(a, 0x100_0000, false).is_ok());
+        }
+        assert_eq!((ch.ce.sem_upper, ch.ce.offset_in.0, ch.ce.offset_out.0), (0, 0, 0));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn blackwell_same_vector_on_two_runlists_keeps_both_channels() {
+        let chip = crate::fixture::rtx5060ti().chip.data();
+        let mut reg = Registry::new(chip.channel).with_runlists(&chip.device_info.engines);
+        for (engine, object) in [(0x0d, 0x41), (0x10, 0x42)] {
+            let mut params = channel_params(9, 0x1200_0000, 0x20_0000, 0);
+            let off = <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_engineType;
+            params[off..off + 4].copy_from_slice(&u32::to_le_bytes(engine));
+            assert!(reg.record_alloc(1, 0x10, object, chip.channel.gpfifo, &params).is_some());
+        }
+        assert_eq!(reg.channel_for_token(0x4001_0009).map(|c| c.h_object), Some(0x41));
+        assert_eq!(reg.channel_for_token(0x4002_0009).map(|c| c.h_object), Some(0x42));
+        reg.record_free(1, 0x41);
+        assert!(reg.channel_for_token(0x4001_0009).is_none());
+        assert_eq!(reg.channel_for_token(0x4002_0009).map(|c| c.h_object), Some(0x42));
     }
 
     /// The device's private pages (its own copy engine's page tables and rings) are no
@@ -5599,6 +7066,37 @@ mod tests {
                 assert_eq!(got == [0x5A; 64], private, "{what} at {va:#x}: {log}");
                 std::fs::remove_file(path).ok();
             }
+        }
+    }
+
+    /// The short way for a few bytes stores what the general one does, and refuses what it does.
+    #[test]
+    fn a_small_copy_stores_its_bytes_and_no_others() {
+        let push = |len: u32| {
+            let mut pb = inc(0, 0, &[TURING_DMA_COPY_A]);
+            pb.extend(inc(0, 0x264, &[0]));
+            pb.extend(inc(0, 0x400, &[0, 0x1000_9200, 0, 0x30_0010]));
+            pb.extend(inc(0, 0x418, &[len]));
+            pb.extend(inc(0, 0x300, &[0x182 | 1 << 13]));
+            pb
+        };
+        let data: Vec<u8> = (0..300u32).map(|i| i as u8 | 1).collect();
+        for (len, private) in [(1usize, false), (8, false), (255, false), (256, false), (257, false), (8, true), (257, true)] {
+            let (mut fb, sys, path, mut reg) = software_fixture("ce-small", &push(len as u32));
+            reg.software_fb_range = Some((0, 64 << 20));
+            assert!(sys.write(0x4000_1200, &data));
+            fb.write(0x30_0000, &[0xEE; 0x200]);
+            if private {
+                fb.set_private(vec![(0x30_0000, 0x30_1000)]);
+            }
+            let log = reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, 9).join("\n");
+            let mut got = [0u8; 0x200];
+            assert!(fb.read(0x30_0000, &mut got));
+            let end = 0x10 + if private { 0 } else { len };
+            assert_eq!(got[0x10..end], data[..end - 0x10], "{len}: {log}");
+            assert!(got[..0x10].iter().chain(&got[end..]).all(|b| *b == 0xEE), "{len}: {log}");
+            assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, u32::from(!private), "{log}");
+            std::fs::remove_file(path).ok();
         }
     }
 
@@ -5650,13 +7148,13 @@ mod tests {
         for k in 0..8u64 {
             fb.write_u64(pt + 8 * k, (((0x100000 + k * 0x1000) >> 12) << 8) | 1);
         }
-        fb.walk_update(None, Target::Fb(root), false, 1 << 16);
+        fb.walk_update(None, Target::Fb(root), 1 << 16);
         let leaves = |fb: &FakeFb| fb.with_walk(Target::Fb(root), |c| c.leaf_count()).unwrap();
         assert_eq!(leaves(&fb), 8);
         fb.set_device_ce(Some(TestEngine::shared(48 << 20, 2, false)));
         doorbell_until_done(&mut fb, &sys, &mut reg);
         assert_eq!(fb.read_u64(pt).unwrap(), 0, "the engine cleared the table");
-        fb.walk_update(None, Target::Fb(root), false, 1 << 16);
+        fb.walk_update(None, Target::Fb(root), 1 << 16);
         assert_eq!(leaves(&fb), 0, "the cached walk re-read the cleared table");
         std::fs::remove_file(path).ok();
     }
@@ -5711,7 +7209,7 @@ mod tests {
         loop {
             let t = std::time::Instant::now();
             let r =
-                Registry::launch_dma(&mut ce, &mut gm, root, 0x2582, 1, None, CE_SLICE).unwrap();
+                Registry::launch_dma(&mut ce, &mut gm, root, 0x2582, &|| 1, None, CE_SLICE).unwrap();
             assert!(t.elapsed() <= bound, "a call took {:?}", t.elapsed());
             calls += 1;
             if let CeOutcome::Done(note) = r {
@@ -5839,28 +7337,28 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, 1, None, CE_SLICE)
+            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, &|| 1, None, CE_SLICE)
                 .unwrap_err()
                 .contains("overflow")
         );
         ce.offset_out = (0, 0x30_0000);
         ce.line_length_in = u32::MAX;
         assert!(
-            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, 1, None, CE_SLICE)
+            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, &|| 1, None, CE_SLICE)
                 .unwrap_err()
                 .contains("budget")
         );
         // Zero rows must not hide an oversized per-row staging allocation.
         ce.line_count = 0;
         assert!(
-            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_278e, 1, None, CE_SLICE)
+            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_278e, &|| 1, None, CE_SLICE)
                 .unwrap_err()
                 .contains("budget")
         );
         ce.line_length_in = 1;
         ce.dst_phys = 3;
         assert!(
-            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, 1, None, CE_SLICE)
+            Registry::launch_dma(&mut ce, &mut gm, root, 0x0400_258e, &|| 1, None, CE_SLICE)
                 .unwrap_err()
                 .contains("mode/kind")
         );
@@ -5872,36 +7370,15 @@ mod tests {
     fn legacy_acquire_blocks_and_resumes_without_repeating_earlier_work() {
         let pb = inc(0, 0x10, &[0, 0x1000_9000, 7, 1]);
         let (mut fb, sys, path, mut reg) = software_fixture("ce-acquire-resume", &pb);
-        reg.sem_diag = true;
-        reg.sem_diag_chid = Some(9);
-        let first = reg.doorbell(
+        reg.doorbell(
             &mut GpuMem {
                 fb: &mut fb,
                 sys: &sys,
             },
             9,
         );
-        let diag = first
-            .iter()
-            .find(|n| n.starts_with("SEMAPHORE DIAG chid"))
-            .expect("first blocked tuple has a diagnostic");
-        assert!(diag.contains("raw[0..5]"), "{diag}");
-        assert!(diag.contains("method 0x1c data 0x1"), "{diag}");
-        assert!(diag.contains("Sys(1073745912)"), "{diag}");
-        assert!(first.iter().any(|n| n.starts_with("SEMAPHORE DIAG peers:")));
         assert_eq!(reg.blocked_software_channels(), vec![9]);
         assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 0);
-        let retry = reg.doorbell(
-            &mut GpuMem {
-                fb: &mut fb,
-                sys: &sys,
-            },
-            9,
-        );
-        assert!(
-            retry.iter().all(|n| !n.starts_with("SEMAPHORE DIAG")),
-            "same blocked tuple must not repeat diagnostics: {retry:?}"
-        );
         assert!(sys.write(0x4000_1000, &7u32.to_le_bytes()));
         reg.doorbell(
             &mut GpuMem {
@@ -6369,35 +7846,72 @@ mod tests {
         std::fs::remove_file(path).ok();
     }
 
-    #[test]
-    fn semaphore_diagnostic_tuple_cap_does_not_change_the_acquire() {
-        let pb = inc(0, 0x10, &[0, 0x1000_9000, 7, 1]);
-        let (mut fb, sys, path, mut reg) = software_fixture("sem-diag-cap", &pb);
-        reg.sem_diag = true;
-        reg.sem_diag_chid = Some(9);
-        reg.channel_mut(9)
-            .unwrap()
-            .sem_diag_seen
-            .extend((0..SEM_DIAG_TUPLES).map(|n| (n as u64, n as u32)));
-
-        let notes = reg.doorbell(
-            &mut GpuMem {
-                fb: &mut fb,
-                sys: &sys,
-            },
-            9,
-        );
-        assert!(notes.iter().all(|n| !n.starts_with("SEMAPHORE DIAG")));
-        assert_eq!(reg.channel(9).unwrap().sem_diag_seen.len(), SEM_DIAG_TUPLES);
-        assert_eq!(reg.blocked_software_channels(), vec![9]);
-        assert_eq!(fb.read_u64(0x20_0000 + USERD_GP_GET).unwrap() as u32, 0);
-        std::fs::remove_file(path).ok();
-    }
-
     /// A software run stops between two GPFIFO entries once its budget is spent
     /// ([`RUN_BUDGET`], execution.md §9.7): the entries before ran with their semaphore
     /// release, GPGet stands after them, the channel waits for the slice clock, and the next
     /// run continues at the same GPGet with the rest, in order.
+    /// The Windows driver's paging channel: every operation is followed by about thirty entries
+    /// that name one push without a method. They are read in one piece and skipped, in order
+    /// and around the ring's end, and a push that was empty is read again after other work.
+    #[test]
+    fn entries_that_repeat_an_empty_push_are_skipped_in_order() {
+        let (mut fb, sys, _path, _root) = world("padding");
+        let mut reg = Registry::new(classes());
+        reg.record_alloc(1, 0x10, 0x20, FERMI_VASPACE_A, &[]);
+        let mut pdes = vec![0u8; 40 + 24 * 6];
+        pdes[40..48].copy_from_slice(&0x10000u64.to_le_bytes());
+        pdes[56..60].copy_from_slice(&1u32.to_le_bytes());
+        reg.record_server_reserved_pdes(1, 0x20, &pdes);
+        let mut tsg = vec![0u8; 20];
+        tsg[8..12].copy_from_slice(&0x20u32.to_le_bytes());
+        reg.record_alloc(1, 0x10, 0x30, KEPLER_CHANNEL_GROUP_A, &tsg);
+        reg.record_alloc(
+            1,
+            0x30,
+            0x40,
+            TURING_CHANNEL_GPFIFO_A,
+            &channel_params(9, 0x1000_0000, 0x20_0000, 0),
+        )
+        .unwrap();
+        // Two pushbuffers in guest RAM (VA pages 8 and 9): host semaphore releases of 1
+        // and 2 into VA page 10 (GPA 0x4000_2000).
+        let push = |payload: u32| -> Vec<u8> {
+            inc(0, 0x5C, &[0x1000_A000, 0x0, payload, 0, 1])
+                .iter()
+                .flat_map(|d| d.to_le_bytes())
+                .collect()
+        };
+        let entry = |va: u32, dwords: u32| (u64::from(dwords) << 42 | u64::from(va)).to_le_bytes();
+        let (work, pad) = (entry(0x1000_8000, 6), entry(0x1000_9000, 1));
+        let entries = reg.channels().next().unwrap().gpfifo_entries;
+        let mut put = 0;
+        for round in 1..=5 {
+            assert!(sys.write(0x4000_0000, &push(round)));
+            for k in 0..20 {
+                let e = if k == 0 { work } else { pad };
+                fb.write(0x100000 + 8 * u64::from((put + k) % entries), &e);
+            }
+            put = (put + 20) % entries;
+            fb.write(0x20_0000 + USERD_GP_PUT, &put.to_le_bytes());
+            let mut mem = GpuMem { fb: &mut fb, sys: &sys };
+            reg.doorbell(&mut mem, (1 << 16) | 9);
+            assert_eq!(sys.read_u32(0x4000_2000), Some(round));
+            assert_eq!(mem.read_u32(Target::Fb(0x20_0000 + USERD_GP_GET)), Some(put));
+            assert_eq!(reg.channels().next().unwrap().entries_done, u64::from(20 * round));
+        }
+        // The release makes a method of the empty push (host method 0x50, immediate data): the
+        // entry after it is read again.
+        let release: Vec<u8> = inc(0, 0x5C, &[0x1000_9000, 0, 0x8000_0014, 0, 1]).iter().flat_map(|d| d.to_le_bytes()).collect();
+        assert!(sys.write(0x4000_0000, &release));
+        for (k, e) in [pad, pad, work, pad].iter().enumerate() {
+            fb.write(0x100000 + 8 * u64::from((put + k as u32) % entries), e);
+        }
+        fb.write(0x20_0000 + USERD_GP_PUT, &((put + 4) % entries).to_le_bytes());
+        let before = reg.channels().next().unwrap().methods_done;
+        reg.doorbell(&mut GpuMem { fb: &mut fb, sys: &sys }, (1 << 16) | 9);
+        assert_eq!(reg.channels().next().unwrap().methods_done - before, 6);
+    }
+
     #[test]
     fn a_run_past_its_budget_stops_between_entries_and_continues_in_order() {
         let (mut fb, sys, _path, _root) = world("budget");
@@ -6550,9 +8064,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The post-mortem of a host graphics exception (ctrl.rs `gr_exception_postmortem`,
-    /// the SotTR "2D KIND Violation" of 2026-09-28): a blit of the channel's last entries is
-    /// reported with both surfaces' layout, VA and the guest PTE's kind.
     #[test]
     fn a_gr_exception_postmortem_names_the_2d_surfaces_and_their_kinds() {
         let (mut fb, sys, path, _root) = world("grpm");
@@ -6777,7 +8288,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The doorbell token pool through the dispatcher (docs/caraxes/doorbell-token-pool.md):
+    /// The doorbell token pool through the dispatcher (llm/design/vfio/doorbell-token-pool.md):
     /// the first ring traps with the guest token and hands out a pool token through the
     /// work-submit-token notifier entry; later rings by pool token (eventfd or trapped)
     /// reach the same channel; stale, mismatched and freed cases fail closed.
@@ -7151,6 +8662,16 @@ mod tests {
         crate::launch::set_fast_here(false);
         reg.note_rung(&mem, 9);
         assert!(!reg.pending(&mem, 9), "switch off: recorded again");
+        // With the usermode page as memory the scans need it in the fast path too; and a
+        // channel rung early is rung once more although GPPut came around to the noted value.
+        crate::launch::set_fast_here(true);
+        reg.scanned = true;
+        mem.fb.write(0x20_0000 + USERD_GP_PUT, &5u32.to_le_bytes());
+        reg.note_rung(&mem, 9);
+        assert!(!reg.pending(&mem, 9), "scanned: recorded with the pool on");
+        reg.forget_rung(9);
+        assert!(reg.pending(&mem, 9));
+        crate::launch::set_fast_here(false);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -7192,13 +8713,33 @@ mod tests {
         mem.fb.write(0x20_0000 + USERD_GP_PUT, &1u32.to_le_bytes());
         mem.fb.write(0x20_1000 + USERD_GP_PUT, &1u32.to_le_bytes());
         let notes = d.doorbell_pending(&mut mem);
-        assert_eq!(crate::um_page::pending_count(&notes[0]), 2, "{notes:#?}");
-        assert!(notes[0].contains("[9, 10]"), "{notes:#?}");
+        assert!(notes[0].ends_with("pending [9, 10]"), "{notes:#?}");
         assert_eq!(mem.read_u32(Target::Fb(0x20_0000 + USERD_GP_GET)), Some(1));
         assert_eq!(mem.read_u32(Target::Fb(0x20_1000 + USERD_GP_GET)), Some(1));
         // Nothing advanced since: a second scan (the watchdog's) rings nothing.
         let notes = d.doorbell_pending(&mut mem);
-        assert_eq!(crate::um_page::pending_count(&notes[0]), 0, "{notes:#?}");
+        assert!(notes[0].ends_with("pending []"), "{notes:#?}");
+        // Beside a ring only the channels rung lately count, and none that stopped where
+        // somebody continues it.
+        let long = std::time::Duration::from_secs(3600);
+        d.channels.scanned = true;
+        let publish = |mem: &mut GpuMem, n: u32| {
+            for userd in [0x20_0000u64, 0x20_1000] {
+                mem.fb.write(userd + USERD_GP_PUT, &n.to_le_bytes());
+            }
+        };
+        publish(&mut mem, 2);
+        assert!(!d.channels.ran_within(long));
+        d.doorbell(&mut mem, 9);
+        assert!(d.channels.pending_within(&mem, long, &[]).is_empty());
+        assert!(d.channels.ran_within(long));
+        d.doorbell(&mut mem, 10);
+        publish(&mut mem, 3);
+        assert_eq!(d.channels.pending_within(&mem, long, &[]), [9, 10]);
+        assert_eq!(d.channels.pending_within(&mem, long, &[9]), [10]);
+        assert!(d.channels.pending_within(&mem, std::time::Duration::ZERO, &[]).is_empty());
+        d.channels.channel_mut(9).unwrap().fault_wait = true;
+        assert_eq!(d.channels.pending_within(&mem, long, &[]), [10]);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -7486,12 +9027,18 @@ mod tests {
         reg.record_alloc(1, 0x10, 0x30, KEPLER_CHANNEL_GROUP_A, &[0u8; 20]);
         let mut share = vec![0u8; 12];
         share[0..4].copy_from_slice(&0x20u32.to_le_bytes());
+        // ASYNC_PREFER_LOWER, assigned 5.
+        share[4..8].copy_from_slice(&3u32.to_le_bytes());
+        share[8..12].copy_from_slice(&0x8000_0005u32.to_le_bytes());
         reg.record_alloc(1, 0x30, 0x31, FERMI_CONTEXT_SHARE_A, &share);
         let mut cp = channel_params(3, 0x1000_0000, 0x20_0000, 0);
         let o = <Abi as RmAbi>::ALLOC_CHANNEL_PARAMS_OFF_hContextShare;
         cp[o..o + 4].copy_from_slice(&0x31u32.to_le_bytes());
         reg.record_alloc(1, 0x30, 0x40, TURING_CHANNEL_GPFIFO_A, &cp);
         assert_eq!(reg.channels().next().unwrap().vas, Some((1, 0x20)));
+        assert_eq!(reg.channels().next().unwrap().subctx, Some(Subcontext { id: 5, sync: false }));
+        assert_eq!(subctx_of(0, 0), Some(Subcontext { id: 0, sync: true }));
+        assert_eq!(subctx_of(1, u32::MAX), None, "not assigned");
 
         // Compute on subchannel 1: I2M of 8 bytes into VA page 9 with its semaphore,
         // a one-word report semaphore with ADD reduction, and a launch.
@@ -7846,8 +9393,8 @@ mod tests {
         let zero = std::time::Duration::ZERO;
         let mut slices = 0;
         let note = loop {
-            match Registry::launch_dma(&mut ce, &mut gm, root, 0x2582, 1, None, zero).unwrap() {
-                CeOutcome::Sliced(_) => slices += 1,
+            match Registry::launch_dma(&mut ce, &mut gm, root, 0x2582, &|| 1, None, zero).unwrap() {
+                CeOutcome::Sliced(_) | CeOutcome::OnDevice(_) => slices += 1,
                 CeOutcome::Done(note) => break note,
             }
         };
@@ -7897,9 +9444,9 @@ mod tests {
         // Physical source and destination, pitch both, remap, multi-line.
         let v = PHYS_COPY | (1 << 10) | (1 << 9);
         let second = std::time::Duration::from_secs(1);
-        let note = match Registry::launch_dma(&mut ce, &mut gm, root, v, 1, None, second).unwrap() {
+        let note = match Registry::launch_dma(&mut ce, &mut gm, root, v, &|| 1, None, second).unwrap() {
             CeOutcome::Done(note) => note,
-            CeOutcome::Sliced(s) => panic!("sliced: {s}"),
+            CeOutcome::Sliced(s) | CeOutcome::OnDevice(s) => panic!("sliced: {s}"),
         };
         assert!(note.contains("ce remap 60 bytes"), "{note}");
         let mut got = vec![0u8; (pitch_out * h) as usize];

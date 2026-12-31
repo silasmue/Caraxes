@@ -9,13 +9,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use vhost::vhost_user::message::{
     VhostUserMMap, VhostUserMMapFlags, VhostUserProtocolFeatures, VhostUserShMemConfig,
 };
 use vhost::vhost_user::VhostUserFrontendReqHandler;
-use vhost_user_backend::{VhostUserBackendMut, VhostUserDaemon, VringRwLock, VringT};
+use vhost_user_backend::{
+    VhostUserBackend, VhostUserBackendMut, VhostUserDaemon, VringRwLock, VringT,
+};
 use virtio_queue::QueueT;
 use vm_memory::{GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
@@ -157,6 +160,8 @@ enum PollSrc {
     /// Waiter completions, delivered through a persistent eventfd counter.
     /// NVIDIA waiter FDs use poll(2) in waiters.rs because epoll consumes wakes.
     WaiterNotify,
+    /// Wakes of the `Client` files, read by client_events.rs.
+    ClientNotify,
 }
 
 /// The dedupe key of a `PollSrc`: `(guest_proc, token, h_client)` with the
@@ -208,6 +213,8 @@ pub struct NvrmDevice<A: RmAbi> {
     /// The semaphore-surface waiter poller (waiters.rs): its own thread,
     /// `poll(2)`, reporting through an eventfd in `poll`.
     waiters: crate::waiters::WaiterPoller,
+    /// The files behind `PollSrc::Client`, with their own reader.
+    clients: crate::client_events::ClientEvents,
     event_error: Option<String>,
 }
 
@@ -248,19 +255,24 @@ impl<A: RmAbi> NvrmDevice<A> {
             ev_dropped_noqueue: 0,
             ev_announced: false,
             waiters: crate::waiters::WaiterPoller::new()?,
+            clients: crate::client_events::ClientEvents::new()?,
             event_error: None,
         })
     }
 
     /// An eventfd retains readiness until read, so it is safe in epoll.
-    fn register_waiter_notify(&mut self) -> std::io::Result<()> {
-        let fd = self.waiters.notify_fd();
-        let id = self.next_poll_id;
-        self.next_poll_id += 1;
-        self.poll
-            .ctl(ControlOperation::Add, fd, EpollEvent::new(EventSet::IN, id))?;
-        self.poll_srcs.insert(id, PollSrc::WaiterNotify);
-        dlog!("poll +{id}: WaiterNotify fd {fd}");
+    fn register_notifiers(&mut self) -> std::io::Result<()> {
+        for (fd, src) in [
+            (self.waiters.notify_fd(), PollSrc::WaiterNotify),
+            (self.clients.notify_fd(), PollSrc::ClientNotify),
+        ] {
+            let id = self.next_poll_id;
+            self.next_poll_id += 1;
+            self.poll
+                .ctl(ControlOperation::Add, fd, EpollEvent::new(EventSet::IN, id))?;
+            self.poll_srcs.insert(id, src);
+            dlog!("poll +{id}: {src:?} fd {fd}");
+        }
         Ok(())
     }
 
@@ -277,7 +289,7 @@ impl<A: RmAbi> NvrmDevice<A> {
     }
 
     /// Register event FDs. Event controls are level-triggered and drained here;
-    /// client FDs are edge-triggered and drained by the guest to avoid a busy loop.
+    /// client FDs have their own reader and are drained by the guest.
     fn register_pollables(&mut self, guest_proc: u32, new: Vec<Pollable>) -> std::io::Result<()> {
         for p in new {
             // Waiters use the dedicated poller; registration retains the FD.
@@ -295,7 +307,7 @@ impl<A: RmAbi> NvrmDevice<A> {
             if self.poll_ids.contains_key(&key) {
                 continue;
             }
-            let (fd, src, set) = match p {
+            let (fd, src) = match p {
                 Pollable::EventCtl { h_client, fd } => (
                     fd,
                     PollSrc::EventCtl {
@@ -303,7 +315,6 @@ impl<A: RmAbi> NvrmDevice<A> {
                         h_client,
                         fd,
                     },
-                    EventSet::IN,
                 ),
                 Pollable::Client { token, fd, owner } => (
                     fd,
@@ -314,16 +325,18 @@ impl<A: RmAbi> NvrmDevice<A> {
                         token,
                         fd,
                     },
-                    EventSet::IN | EventSet::EDGE_TRIGGERED,
                 ),
                 Pollable::Waiter { .. } => unreachable!("diverted above"),
             };
             let id = self.next_poll_id;
             self.next_poll_id += 1;
-            match self
-                .poll
-                .ctl(ControlOperation::Add, fd, EpollEvent::new(set, id))
-            {
+            let added = match src {
+                PollSrc::Client { .. } => self.clients.watch(id, fd),
+                _ => self
+                    .poll
+                    .ctl(ControlOperation::Add, fd, EpollEvent::new(EventSet::IN, id)),
+            };
+            match added {
                 Ok(()) => {
                     self.poll_srcs.insert(id, src);
                     self.poll_ids.insert(key, id);
@@ -361,16 +374,23 @@ impl<A: RmAbi> NvrmDevice<A> {
                 eprintln!("vhost-user-nvrm: waiter notify fd left the poll set -- semsurf waiter fences will hang");
                 return;
             }
+            PollSrc::ClientNotify => {
+                eprintln!("vhost-user-nvrm: client notify fd left the poll set -- blocking waits will time out");
+                return;
+            }
         };
         self.poll_ids.remove(&key);
         let fd = fd_hint.unwrap_or(fd);
         // EBADF/ENOENT when the file is already gone: the kernel dropped it
         // for us, and that is fine.
-        let _ = self.poll.ctl(
-            ControlOperation::Delete,
-            fd,
-            EpollEvent::new(EventSet::IN, id),
-        );
+        let _ = match src {
+            PollSrc::Client { .. } => self.clients.forget(id, fd),
+            _ => self.poll.ctl(
+                ControlOperation::Delete,
+                fd,
+                EpollEvent::new(EventSet::IN, id),
+            ),
+        };
         dlog!("poll -{id}: {src:?}");
     }
 
@@ -405,7 +425,7 @@ impl<A: RmAbi> NvrmDevice<A> {
                 .filter(|(_, s)| match **s {
                     PollSrc::EventCtl { guest_proc: g, .. }
                     | PollSrc::Client { guest_proc: g, .. } => g == guest_proc,
-                    PollSrc::WaiterNotify => false,
+                    PollSrc::WaiterNotify | PollSrc::ClientNotify => false,
                 })
                 .map(|(&id, _)| id)
                 .collect();
@@ -511,8 +531,11 @@ impl<A: RmAbi> NvrmDevice<A> {
                 let id = e.data();
                 let set = EventSet::from_bits(e.events()).unwrap_or(EventSet::empty());
                 if set.intersects(EventSet::HANG_UP | EventSet::ERROR) {
-                    if matches!(self.poll_srcs.get(&id), Some(PollSrc::WaiterNotify)) {
-                        return Err(std::io::Error::other("waiter notification FD failed"));
+                    if matches!(
+                        self.poll_srcs.get(&id),
+                        Some(PollSrc::WaiterNotify | PollSrc::ClientNotify)
+                    ) {
+                        return Err(std::io::Error::other("event notification FD failed"));
                     }
                     // The fd died under us; the kernel drops it from the set
                     // when the last reference goes, but forget it now.
@@ -521,24 +544,38 @@ impl<A: RmAbi> NvrmDevice<A> {
                     continue;
                 }
                 match self.poll_srcs.get(&id).copied() {
-                    Some(PollSrc::Client {
-                        guest_proc, token, ..
-                    }) => {
-                        let seq = self.next_seq();
-                        let req = Req {
-                            seq,
-                            kind: proto::KIND_EVENT_FIRED,
-                            ioctl_nr: sys::NV01_EVENT_OS_EVENT,
-                            target_token: token,
-                            guest_proc,
-                            ..Req::default()
-                        };
-                        dlog!(
-                            "EVENT_FIRED class {:#x} proc {guest_proc} tok {token}",
-                            sys::NV01_EVENT_OS_EVENT
-                        );
-                        wrote_any |= self.push_event(evq, &req);
-                        self.ev_wakes += 1;
+                    Some(PollSrc::ClientNotify) => {
+                        for ready in self.clients.take()? {
+                            let Some(PollSrc::Client {
+                                guest_proc, token, ..
+                            }) = self.poll_srcs.get(&ready.id).copied()
+                            else {
+                                continue; // freed since
+                            };
+                            if ready.gone {
+                                dlog!("poll id {}: client file hung up", ready.id);
+                                self.unregister_id(ready.id, None);
+                                continue;
+                            }
+                            let seq = self.next_seq();
+                            let req = Req {
+                                seq,
+                                kind: proto::KIND_EVENT_FIRED,
+                                ioctl_nr: sys::NV01_EVENT_OS_EVENT,
+                                target_token: token,
+                                guest_proc,
+                                ..Req::default()
+                            };
+                            dlog!(
+                                "EVENT_FIRED class {:#x} proc {guest_proc} tok {token}",
+                                sys::NV01_EVENT_OS_EVENT
+                            );
+                            wrote_any |= self.push_event(evq, &req);
+                            self.ev_wakes += 1;
+                        }
+                    }
+                    Some(PollSrc::Client { .. }) => {
+                        unreachable!("client files are in client_events, not in this set")
                     }
                     Some(PollSrc::EventCtl {
                         guest_proc,
@@ -1205,7 +1242,7 @@ impl<A: RmAbi> VhostUserBackendMut for NvrmDevice<A> {
             | VhostUserProtocolFeatures::SHMEM
     }
 
-    /// Requires the Cloud Hypervisor patches in patches/.
+    /// QEMU 11.2 asks for it, Cloud Hypervisor v55 with the patches in patches/.
     fn get_shmem_config(&self) -> std::io::Result<VhostUserShMemConfig> {
         Ok(shmem_config())
     }
@@ -1293,13 +1330,85 @@ pub fn serve(socket: &str) -> anyhow::Result<()> {
     nvrm_sys::dispatch(version, Serve(socket))
 }
 
+/// The device behind its lock, which a new memory table does not wait for.
+///
+/// QEMU answers SHMEM_MAP and SHMEM_UNMAP, then sends a new memory table and waits
+/// for its reply. By then the vring worker, which holds the device's lock, may wait
+/// for QEMU's answer to the next such request: taking the lock would stop both.
+struct Shared<A: RmAbi> {
+    dev: RwLock<NvrmDevice<A>>,
+    /// The daemon swaps every table into the one `GuestMemoryAtomic` it passes, so the
+    /// device needs only the first.
+    has_memory: AtomicBool,
+}
+
+impl<A: RmAbi> Shared<A> {
+    fn new(dev: NvrmDevice<A>) -> Self {
+        Self {
+            dev: RwLock::new(dev),
+            has_memory: AtomicBool::new(false),
+        }
+    }
+}
+
+impl<A: RmAbi> VhostUserBackend for Shared<A> {
+    type Bitmap = ();
+    type Vring = NvVring;
+
+    fn num_queues(&self) -> usize {
+        self.dev.num_queues()
+    }
+
+    fn max_queue_size(&self) -> usize {
+        self.dev.max_queue_size()
+    }
+
+    fn features(&self) -> u64 {
+        self.dev.features()
+    }
+
+    fn protocol_features(&self) -> VhostUserProtocolFeatures {
+        self.dev.protocol_features()
+    }
+
+    fn set_event_idx(&self, enabled: bool) {
+        self.dev.set_event_idx(enabled);
+    }
+
+    fn get_shmem_config(&self) -> std::io::Result<VhostUserShMemConfig> {
+        self.dev.get_shmem_config()
+    }
+
+    fn set_backend_req_fd(&self, backend: vhost::vhost_user::Backend) {
+        self.dev.set_backend_req_fd(backend);
+    }
+
+    fn update_memory(&self, mem: Mem) -> std::io::Result<()> {
+        if self.has_memory.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.dev.update_memory(mem)
+    }
+
+    fn handle_event(
+        &self,
+        device_event: u16,
+        evset: EventSet,
+        vrings: &[NvVring],
+        thread_id: usize,
+    ) -> std::io::Result<()> {
+        self.dev
+            .handle_event(device_event, evset, vrings, thread_id)
+    }
+}
+
 fn serve_with<A: RmAbi>(socket: &str) -> anyhow::Result<()> {
     // The card, and which VM this process serves (from the socket path),
     // before the ledger reads its profile: the encoder share and the VM's
     // own UUID come out of both (grid.rs).
     crate::grid::set_card(socket, crate::host_pool::card());
-    let backend = Arc::new(RwLock::new(NvrmDevice::<A>::new()?));
-    backend.write().unwrap().register_waiter_notify()?;
+    let backend = Arc::new(Shared::new(NvrmDevice::<A>::new()?));
+    backend.dev.write().unwrap().register_notifiers()?;
     let mut daemon = VhostUserDaemon::new(
         "vhost-user-nvrm".into(),
         backend.clone(),
@@ -1310,6 +1419,7 @@ fn serve_with<A: RmAbi>(socket: &str) -> anyhow::Result<()> {
     // Register before serving: register_listener reads the backend lock.
     // Copy the FD out first so no backend lock remains held during registration.
     let poll_fd = backend
+        .dev
         .read()
         .map_err(|_| anyhow::anyhow!("backend lock poisoned"))?
         .poll
@@ -1956,6 +2066,28 @@ mod vhost_user_tests {
         }
     }
 
+    /// QEMU waits for the reply to a new memory table while the worker, holding the
+    /// device's lock, waits for QEMU: the table must get through.
+    #[test]
+    fn a_new_memory_table_does_not_wait_for_a_busy_device() {
+        let device = Arc::new(Shared::new(dev()));
+        let mem = GuestMemoryAtomic::new(GuestMemoryMmap::new());
+        device.update_memory(mem.clone()).unwrap();
+        assert!(device.dev.read().unwrap().mem.is_some());
+
+        let busy = device.dev.write().unwrap();
+        let (done, answered) = std::sync::mpsc::channel();
+        let other = device.clone();
+        std::thread::spawn(move || {
+            other.update_memory(mem).unwrap();
+            done.send(()).unwrap();
+        });
+        answered
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the table waits for the device's lock");
+        drop(busy);
+    }
+
     /// The handshake of the patched frontend against the real daemon, then
     /// SHMEM_MAP and SHMEM_UNMAP over the backend channel it hands over.
     #[test]
@@ -1964,7 +2096,7 @@ mod vhost_user_tests {
             "vhost-user-nvrm-handshake-{}.sock",
             std::process::id()
         ));
-        let device = Arc::new(RwLock::new(dev()));
+        let device = Arc::new(Shared::new(dev()));
         let mut daemon = VhostUserDaemon::new(
             "handshake".into(),
             device.clone(),
@@ -2007,12 +2139,17 @@ mod vhost_user_tests {
 
         // A new backend channel means a new activation: the frontend dropped
         // the mappings of the previous one across the device reset.
-        device.write().unwrap().window.insert(0x5000, window_map(9));
+        device
+            .dev
+            .write()
+            .unwrap()
+            .window
+            .insert(0x5000, window_map(9));
         let recorder = Arc::new(Recorder::default());
         let mut channel = FrontendReqHandler::new(recorder.clone()).unwrap();
         channel.set_reply_ack_flag(true);
         fe.set_backend_request_fd(&channel.get_tx_raw_fd()).unwrap();
-        assert!(device.read().unwrap().window.is_empty());
+        assert!(device.dev.read().unwrap().window.is_empty());
 
         let peer = std::thread::spawn(move || {
             for _ in 0..2 {
@@ -2021,7 +2158,7 @@ mod vhost_user_tests {
         });
         let fd = std::fs::File::open("/dev/null").unwrap();
         {
-            let mut d = device.write().unwrap();
+            let mut d = device.dev.write().unwrap();
             let map = window_request(0x2000, 0x1000, VhostUserMMapFlags::WRITABLE);
             d.backend.as_ref().unwrap().shmem_map(&map, &fd).unwrap();
             d.window.insert(0x2000, window_map(7));

@@ -10,16 +10,16 @@
 //! [`confine`] runs when the start-up is over and before the first message of a guest: it needs
 //! the firmware files, `nvidia-smi` and the socket's name, the running device does not. Both of
 //! its parts cover every thread of the process, also those that already run:
-//! - Landlock ([`LANDLOCK_ENV`]): files by name only in the directories the device writes to,
+//! - Landlock: files by name only in the directories the device writes to,
 //!   the two NVIDIA device files and `/proc`; no network, no connection to a socket of another
 //!   program, no signal to one, no mount.
-//! - seccomp ([`SECCOMP_ENV`]): the system calls of [`CALLS`] and [`CHECKED`]. By default a call
+//! - seccomp ([`SECCOMP_ENV`]): the system calls of `CALLS` and `CHECKED`. By default a call
 //!   that is not listed is logged and runs; with `1` it is logged and fails with EPERM.
 //!
 //! seccomp writes to the kernel's log: `journalctl -k | grep type=1326`, `syscall=` is the
 //! number (`ausyscall <n>` or asm/unistd_64.h names it), `code=0x7ffc0000` a call that ran and
 //! `code=0x5....` a refused one. Without auditd the kernel prints at most 10 such lines in 5 s.
-//! One refused clone3 (435) in each run belongs to it, see [`program`]. A file Landlock refuses
+//! One refused clone3 (435) in each run belongs to it, see `program`. A file Landlock refuses
 //! shows as an error of the device (`Permission denied`), and as `type=1423` where auditing is on.
 //!
 //! CAP_SYS_ADMIN stays permitted (privilege.rs): the host RM asks for it at every registration of
@@ -31,9 +31,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub const LANDLOCK_ENV: &str = "CARAXES_LANDLOCK";
-pub const SECCOMP_ENV: &str = "CARAXES_SECCOMP";
-pub const DUMPABLE_ENV: &str = "CARAXES_DUMPABLE";
+pub const SECCOMP_ENV: &str = "LVFIO_SECCOMP";
+pub const DUMPABLE_ENV: &str = "LVFIO_DUMPABLE";
 
 fn check(r: libc::c_long, what: &str) -> std::io::Result<libc::c_long> {
     if r < 0 {
@@ -66,14 +65,10 @@ pub fn start() -> std::io::Result<()> {
 /// the lines for the log; an error only where a mode was asked for that the kernel refuses.
 pub fn confine(dirs: &[PathBuf]) -> std::io::Result<Vec<String>> {
     let mut log = Vec::new();
-    if std::env::var(LANDLOCK_ENV).is_ok_and(|v| v == "0") {
-        log.push(format!("confined: Landlock off ({LANDLOCK_ENV}=0)"));
-    } else {
-        log.push(match landlock(dirs) {
-            Ok(l) => format!("confined: {l}"),
-            Err(e) => format!("WARNING: not confined to the device's files: {e}"),
-        });
-    }
+    log.push(match landlock(dirs) {
+        Ok(l) => format!("confined: {l}"),
+        Err(e) => format!("WARNING: not confined to the device's files: {e}"),
+    });
     let mode = std::env::var(SECCOMP_ENV).unwrap_or_else(|_| "log".into());
     let enforce = match mode.as_str() {
         "0" => {
@@ -183,6 +178,12 @@ fn landlock(dirs: &[PathBuf]) -> std::io::Result<String> {
     for dev in ["/dev/nvidiactl", "/dev/nvidia0"] {
         let _ = allow(Path::new(dev), READ_FILE | WRITE_FILE | IOCTL_DEV);
     }
+    // One more descriptor of leandro_uvm for each VA space with page faults (uvmhost.rs).
+    if std::env::var(crate::uvmhost::ENV).as_deref() == Ok("1") {
+        for dev in [crate::uvmhost::DEVICE, crate::uvmhost::HOST_UVM] {
+            let _ = allow(Path::new(dev), READ_FILE | WRITE_FILE | IOCTL_DEV);
+        }
+    }
     let mut open = Vec::new();
     for d in dirs {
         let d = if d.as_os_str().is_empty() { Path::new(".") } else { d.as_path() };
@@ -231,7 +232,7 @@ const CALLS: &[libc::c_long] = &[
     // The vfio-user socket and the eventfds. No socket is made, bound or connected any more.
     libc::SYS_accept4, libc::SYS_recvfrom, libc::SYS_recvmsg, libc::SYS_sendto, libc::SYS_sendmsg,
     libc::SYS_shutdown, libc::SYS_poll, libc::SYS_ppoll, libc::SYS_eventfd2,
-    libc::SYS_epoll_create1, libc::SYS_epoll_ctl, libc::SYS_epoll_wait, libc::SYS_epoll_pwait,
+    libc::SYS_epoll_create1, libc::SYS_epoll_ctl, libc::SYS_epoll_wait, libc::SYS_epoll_pwait, libc::SYS_epoll_pwait2,
     // CAP_SYS_ADMIN raised and lowered around the privileged host controls (privilege.rs).
     libc::SYS_capget, libc::SYS_capset,
 ];
@@ -245,6 +246,11 @@ const CHECKED: &[(libc::c_long, u32, u32, u32)] = &[
     (libc::SYS_ioctl, 1, 0xFF00, (b'F' as u32) << 8),
     (libc::SYS_ioctl, 1, !0, libc::FIONBIO as u32),
     (libc::SYS_ioctl, 1, !0, libc::FIOCLEX as u32),
+    // leandro_uvm, and the host's nvidia-uvm up to the registration of the GPU (uvmhost.rs); the
+    // files open only with `LEA_UVM=1` (Landlock).
+    (libc::SYS_ioctl, 1, crate::uvmhost::IOCTL_MASK, crate::uvmhost::IOCTL_VALUE),
+    (libc::SYS_ioctl, 1, !0, crate::uvmhost::UVM_INITIALIZE as u32),
+    (libc::SYS_ioctl, 1, !0, crate::uvmhost::UVM_REGISTER_GPU as u32),
     // No new code.
     (libc::SYS_mmap, 2, libc::PROT_EXEC as u32, 0),
     (libc::SYS_mprotect, 2, libc::PROT_EXEC as u32, 0),
@@ -253,6 +259,10 @@ const CHECKED: &[(libc::c_long, u32, u32, u32)] = &[
     // The name of a thread and of a mapping.
     (libc::SYS_prctl, 0, !0, libc::PR_SET_NAME as u32),
     (libc::SYS_prctl, 0, !0, libc::PR_SET_VMA as u32),
+    // The calling thread's own timer slack and time slice (poll.rs `wake_promptly`).
+    (libc::SYS_prctl, 0, !0, libc::PR_SET_TIMERSLACK as u32),
+    (libc::SYS_sched_getattr, 0, !0, 0),
+    (libc::SYS_sched_setattr, 0, !0, 0),
 ];
 
 /// The filter: [`CHECKED`], then [`CALLS`]; everything else is `other`.
@@ -370,6 +380,9 @@ mod tests {
             .spawn(|| vec![1u8; 8 << 20].iter().map(|&b| b as usize).sum::<usize>())
             .unwrap();
         assert_eq!(n.join().unwrap(), 8 << 20);
+        if let Err(e) = crate::poll::wake_promptly(std::time::Duration::from_micros(100)) {
+            assert_ne!(e.raw_os_error(), Some(libc::EPERM));
+        }
         // SAFETY: plain calls whose results are checked and owned.
         unsafe {
             for fd in [
@@ -388,16 +401,13 @@ mod tests {
     #[test]
     fn a_confined_process_reaches_what_the_device_needs_and_no_more() {
         let Ok(case) = std::env::var(CASE) else {
-            for (case, landlock, seccomp) in
-                [("both", "1", "1"), ("landlock", "1", "0"), ("seccomp", "0", "1"), ("log", "0", "log")]
-            {
+            for (case, seccomp) in [("both", "1"), ("landlock", "0"), ("log", "log")] {
                 let base = std::env::temp_dir().join(format!("confine-{}-{case}", std::process::id()));
                 std::fs::create_dir(&base).unwrap();
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", TEST, "--nocapture"])
                     .env(CASE, case)
                     .env(DIR, &base)
-                    .env(LANDLOCK_ENV, landlock)
                     .env(SECCOMP_ENV, seccomp)
                     .env_remove(DUMPABLE_ENV)
                     .stdin(std::process::Stdio::null())
@@ -425,12 +435,11 @@ mod tests {
 
         start().unwrap();
         // A thread from before, as the device has many.
-        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (go, wait) = std::sync::mpsc::channel::<bool>();
         let (d, f) = (dir.clone(), foreign.clone());
-        let landlocked = matches!(case.as_str(), "both" | "landlock");
         let filtered = case != "landlock";
         let early = std::thread::spawn(move || {
-            wait.recv().unwrap();
+            let landlocked = wait.recv().unwrap();
             device_work(&d);
             limits(filtered);
             if landlocked {
@@ -439,17 +448,15 @@ mod tests {
         });
         let log = confine(std::slice::from_ref(&dir)).unwrap();
         println!("{log:?}");
-        if landlocked && log[0].starts_with("WARNING") {
-            println!("skipped: {}", log[0]);
-            return;
-        }
-        go.send(()).unwrap();
+        // A kernel without Landlock: the rest is tested all the same.
+        let landlocked = !log[0].starts_with("WARNING");
+        go.send(landlocked).unwrap();
         early.join().unwrap();
         device_work(&dir);
 
         limits(filtered);
         let mut core = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
-        if case != "both" && case != "seccomp" {
+        if case != "both" {
             // SAFETY: one reads a value of this process, one fills the limit given.
             unsafe {
                 assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
@@ -469,12 +476,12 @@ mod tests {
             let environ = format!("/proc/{parent}/environ");
             denied(std::fs::read(environ), libc::EACCES, "another process of the user");
         }
-        if case == "landlock" {
+        if case == "landlock" && landlocked {
             // By its path a socket is closed since ABI 9; the abstract ones since 6.
             println!("{:?}", std::os::unix::net::UnixStream::connect(&socket).err());
             denied(std::net::TcpListener::bind("127.0.0.1:0"), libc::EACCES, "a TCP port");
         }
-        if matches!(case.as_str(), "both" | "seccomp") {
+        if case == "both" {
             let e = libc::EPERM;
             denied(std::process::Command::new("/bin/true").status(), e, "a new process");
             denied(call(libc::SYS_execve, [0; 6]), e, "execve");

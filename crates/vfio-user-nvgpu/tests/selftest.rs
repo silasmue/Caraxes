@@ -18,7 +18,7 @@ use vfio_user_nvgpu::trace::Trace;
 
 /// The RTX 2070 as `main` builds it by default: board data, chip, captured config.
 fn rtx2070() -> (&'static dyn Chip, Board, ConfigSpace) {
-    let dump = include_str!("../../../caraxes/reference/rtx2070/config-space.txt");
+    let dump = include_str!("../../../vfio/reference/rtx2070/config-space.txt");
     let board = Board::load("rtx2070").unwrap();
     let chip = chip::by_name(&board.chip).unwrap();
     let cfg =

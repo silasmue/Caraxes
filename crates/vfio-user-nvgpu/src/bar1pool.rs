@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de>
-//! P21 design H, the BAR1 pool (docs/caraxes/bar1-pool.md, bar1-passthrough.md §4 H):
-//! `CARAXES_BAR1_PASSTHROUGH=pool`.
+//! P21 design H, the BAR1 pool (llm/design/vfio/bar1-pool.md, bar1-passthrough.md §4 H):
+//! `LVFIO_BAR1_PASSTHROUGH=pool`.
 //!
 //! A private pool of `len` bytes is carved from the top of the guest's usable FB (right
 //! below the device's carve-out; the region table reports it as reserved) and exported as
@@ -24,7 +24,7 @@
 //! page, inside its own reservation.
 //!
 //! The poll runs under the device lock after every trapped BAR0 write, so it is
-//! incremental (docs/caraxes/bar1-pool.md §11): it walks only the units whose tables were
+//! incremental (llm/design/vfio/bar1-pool.md §11): it walks only the units whose tables were
 //! written, decides only the area pages whose mapping changed (plus the paced retries and
 //! the replicas), learns of pooled pages that became table pages from the walks' new
 //! pages, refuses a USERD page before it waits for the shadow worker, and merges the
@@ -35,41 +35,40 @@ use std::time::{Duration, Instant};
 
 use crate::fb::{FakeFb, FbLayout, Target};
 use crate::guestmem::GuestMemory;
+use crate::latework::{found, looked, Late, Look};
 
 pub const PAGE: u64 = 4096;
 const MIB: u64 = 1 << 20;
 /// The area is walked and tracked in 2 MiB units (one PD0 entry each).
 const UNIT: u64 = 2 * MIB;
 
-/// The pool with host execution when `CARAXES_BAR1_POOL_MIB` is unset: what every production
+/// The pool with host execution when `LVFIO_BAR1_POOL_MIB` is unset: what every production
 /// launcher ran until 2026-09-30 (Linux B 615, nouveau+NVK, the Windows kit's
 /// `WIN_BAR1_POOL_MIB=32`).
 pub const DEFAULT_POOL_MIB: u64 = 32;
 /// The knob: the pool in MiB (0: no pool).
-pub const POOL_MIB_ENV: &str = "CARAXES_BAR1_POOL_MIB";
+pub const POOL_MIB_ENV: &str = "LVFIO_BAR1_POOL_MIB";
 /// The largest pool: the dma-buf maps all of it into the host's shared BAR1 (256 MiB on
-/// this card, docs/caraxes/parallel.md §2).
+/// this card, llm/design/vfio/parallel.md §2).
 pub const MAX_POOL_MIB: u64 = 128;
 /// Host BAR1 one device may hold with a pool: the pool plus its window budget
-/// (`fb::bar1_budget`, 2 x 16 MiB).
+/// (`fb::bar1_budget`, 8 x 4 MiB).
 pub const MAX_HOST_BAR1: u64 = 192 * MIB;
 /// Host BAR1 a new pool must leave free for the host's own clients (the desktop's Vulkan
 /// fails at vkCreateDevice without it, 2026-09-25: a game VM's 128 MiB pool plus a second
-/// device's pool exhausted the 256 MiB); `CARAXES_HOST_BAR1_FLOOR_MIB` overrides it, 0
-/// turns the check off.
-pub const HOST_BAR1_FLOOR_MIB: u64 = 96;
-pub const HOST_BAR1_FLOOR_ENV: &str = "CARAXES_HOST_BAR1_FLOOR_MIB";
+/// device's pool exhausted the 256 MiB).
+pub const HOST_BAR1_FLOOR: u64 = 64 * MIB;
 /// Refused remaps are retried at most this often (at the next sync point after).
 pub const RETRY_EVERY: Duration = Duration::from_millis(1);
 /// The retry interval doubles after every retry that moved nothing, up to this bound, and
 /// drops back to [`RETRY_EVERY`] at the first retry that moves a page. A retry runs under
 /// the device lock and may wait for the shadow worker (`PoolGpu::refs`) and read every
 /// mirrored channel's USERD (`PoolGpu::quiesce`): at 1 ms it ran up to 1000 times a second
-/// against a channel that stays busy (docs/caraxes/sottr-stage.md §11).
+/// against a channel that stays busy.
 pub const RETRY_MAX: Duration = Duration::from_millis(64);
 
 /// How long a page the guest unmapped from the area stays in the pool, retired (lazy move
-/// back, docs/caraxes/bar1-pool.md §13): mapped again at the same area page within this time
+/// back, llm/design/vfio/bar1-pool.md §13): mapped again at the same area page within this time
 /// it costs nothing, as a BAR1 remap costs no copy on the real card; older, or when another
 /// page wants its area page, it moves home (one copy, as every unmap did before).
 pub const RETIRE_AGE: Duration = Duration::from_secs(2);
@@ -80,17 +79,18 @@ pub const CHURN_EVERY: Duration = Duration::from_secs(1);
 /// Findings logged at most (the counters are complete).
 const LOG_FIRST: usize = 32;
 
-/// The pool: with host execution [`DEFAULT_POOL_MIB`] unless [`POOL_MIB_ENV`] sets another
+/// The pool: with host execution a 64th of the guest's `fb` bytes, from 8 MiB to
+/// [`DEFAULT_POOL_MIB`], unless [`POOL_MIB_ENV`] sets another
 /// size (an even number of MiB, 2..=128) or 0 (no pool); without host execution none.
 /// `Ok(Some(bytes))` when on; an invalid size is an error, never a silent default.
-pub fn config(host_exec: bool) -> Result<Option<u64>, String> {
-    parse_pool(std::env::var(POOL_MIB_ENV).ok().as_deref(), host_exec)
+pub fn config(host_exec: bool, fb: u64) -> Result<Option<u64>, String> {
+    parse_pool(std::env::var(POOL_MIB_ENV).ok().as_deref(), host_exec, fb)
 }
 
 /// [`config`] on a given value (`None`: unset).
-pub fn parse_pool(v: Option<&str>, host_exec: bool) -> Result<Option<u64>, String> {
+pub fn parse_pool(v: Option<&str>, host_exec: bool, fb: u64) -> Result<Option<u64>, String> {
     let mib = match v.map(str::trim).filter(|v| !v.is_empty()) {
-        None if host_exec => DEFAULT_POOL_MIB,
+        None if host_exec => ((fb / MIB / 64) & !1).clamp(8, DEFAULT_POOL_MIB),
         None | Some("0") => return Ok(None),
         Some(v) => v
             .parse::<u64>()
@@ -136,7 +136,7 @@ pub fn check_size(layout: &FbLayout, pool: u64, bar1: u64, windows: u64) -> Resu
     }
     if pool + windows > MAX_HOST_BAR1 {
         return Err(format!(
-            "BAR1 pool {} MiB plus the window budget {} MiB exceed the {} MiB of host BAR1 one device may hold (CARAXES_BAR1_POOL_MIB, CARAXES_BAR1_WINDOWS, CARAXES_BAR1_WINDOW_MIB)",
+            "BAR1 pool {} MiB plus the window budget {} MiB exceed the {} MiB of host BAR1 one device may hold (LVFIO_BAR1_POOL_MIB)",
             pool / MIB,
             windows / MIB,
             MAX_HOST_BAR1 / MIB
@@ -150,17 +150,6 @@ pub fn check_size(layout: &FbLayout, pool: u64, bar1: u64, windows: u64) -> Resu
         ));
     }
     Ok(())
-}
-
-/// `CARAXES_HOST_BAR1_FLOOR_MIB` (unset: [`HOST_BAR1_FLOOR_MIB`]), in bytes.
-pub fn host_bar1_floor(v: Option<&str>) -> Result<u64, String> {
-    match v.map(str::trim).filter(|v| !v.is_empty()) {
-        None => Ok(HOST_BAR1_FLOOR_MIB * MIB),
-        Some(v) => v
-            .parse::<u64>()
-            .map(|m| m * MIB)
-            .map_err(|_| format!("{HOST_BAR1_FLOOR_ENV}={v:?}: a number of MiB")),
-    }
 }
 
 /// `(total, used, free)` in bytes from the "BAR1 Memory Usage" block of
@@ -195,21 +184,17 @@ pub fn host_bar1_free() -> Result<u64, String> {
 }
 
 /// The host BAR1 floor (D11's rule for VRAM, applied to BAR1): a pool of `need` bytes
-/// (the pool and its window budget) is refused unless the host keeps `floor` free after
-/// it. Fail closed: an unknown free size (`Err`) refuses too; a floor of 0 skips the check.
-pub fn check_host_bar1(need: u64, free: Result<u64, String>, floor: u64) -> Result<(), String> {
-    if floor == 0 {
-        return Ok(());
-    }
-    let free = free.map_err(|e| {
-        format!("host BAR1 floor: the host's free BAR1 is unknown ({e}); refused ({HOST_BAR1_FLOOR_ENV}=0 skips the check)")
-    })?;
-    if free < need + floor {
+/// (the pool and its window budget) is refused unless the host keeps [`HOST_BAR1_FLOOR`]
+/// free after it. Fail closed: an unknown free size (`Err`) refuses too.
+pub fn check_host_bar1(need: u64, free: Result<u64, String>) -> Result<(), String> {
+    let free = free
+        .map_err(|e| format!("host BAR1 floor: the host's free BAR1 is unknown ({e}); refused"))?;
+    if free < need + HOST_BAR1_FLOOR {
         return Err(format!(
-            "host BAR1 floor: the pool and its windows need {} MiB, the host has {} MiB free and must keep {} MiB ({HOST_BAR1_FLOOR_ENV})",
+            "host BAR1 floor: the pool and its windows need {} MiB, the host has {} MiB free and must keep {} MiB",
             need / MIB,
             free / MIB,
-            floor / MIB
+            HOST_BAR1_FLOOR / MIB
         ));
     }
     Ok(())
@@ -260,6 +245,8 @@ pub struct RemapTable {
     len: u64,
     /// Guest FB page address `X` -> area offset `g`.
     fwd: BTreeMap<u64, u64>,
+    /// The same as `fwd`, for the lookup every VRAM access makes.
+    at: crate::pagemap::PageMap<u64>,
     /// Area offset `g` -> guest FB page address `X`.
     slots: BTreeMap<u64, u64>,
 }
@@ -270,6 +257,7 @@ impl RemapTable {
             pool0,
             len,
             fwd: BTreeMap::new(),
+            at: Default::default(),
             slots: BTreeMap::new(),
         }
     }
@@ -294,14 +282,14 @@ impl RemapTable {
 
     /// Where the device finds guest FB address `pa`.
     pub fn translate(&self, pa: u64) -> u64 {
-        match self.fwd.get(&(pa & !(PAGE - 1))) {
+        match self.at.get(&(pa & !(PAGE - 1))) {
             Some(g) => self.pool0 + g + (pa & (PAGE - 1)),
             None => pa,
         }
     }
 
     pub fn is_remapped(&self, pa: u64) -> bool {
-        self.fwd.contains_key(&(pa & !(PAGE - 1)))
+        self.at.contains_key(&(pa & !(PAGE - 1)))
     }
 
     /// The guest page area page `g` holds, if any.
@@ -317,7 +305,11 @@ impl RemapTable {
     /// Whether `[pa, pa + len)` has a remapped page.
     pub fn any_in(&self, pa: u64, len: u64) -> bool {
         let lo = pa & !(PAGE - 1);
-        self.fwd.range(lo..pa.saturating_add(len)).next().is_some()
+        let end = pa.saturating_add(len);
+        if end <= lo.saturating_add(PAGE) {
+            return end > lo && self.at.contains_key(&lo);
+        }
+        self.fwd.range(lo..end).next().is_some()
     }
 
     /// Check that `X` may move to area page `g` now; `usable` is the guest's usable FB.
@@ -364,7 +356,7 @@ impl RemapTable {
 
     /// The area page that holds FB page `x` now, if any.
     pub fn slot_of(&self, x: u64) -> Option<u64> {
-        self.fwd.get(&(x & !(PAGE - 1))).copied()
+        self.at.get(&(x & !(PAGE - 1))).copied()
     }
 
     /// Record that `X` lives at area page `g` (after [`Self::check`] and the copy).
@@ -372,6 +364,7 @@ impl RemapTable {
         self.check(g, x, usable)?;
         self.slots.insert(g, x);
         self.fwd.insert(x, g);
+        self.at.insert(x, g);
         Ok(())
     }
 
@@ -379,6 +372,7 @@ impl RemapTable {
     pub fn release(&mut self, g: u64) -> Option<u64> {
         let x = self.slots.remove(&g)?;
         self.fwd.remove(&x);
+        self.at.remove(&x);
         Some(x)
     }
 
@@ -471,11 +465,13 @@ pub struct PoolStats {
     /// words changed on both sides between two syncs (the area's value wins).
     pub replicas: u64,
     pub replica_syncs: u64,
+    /// Sync points that left the full merge to a later one ([`sync_untracked_paced`]).
+    pub merges_paced: u64,
     pub replica_to_home: u64,
     pub replica_to_area: u64,
     pub replica_conflicts: u64,
     /// Replica merges that read the home page (the others found it unchanged: no
-    /// device-visible write since the last merge, docs/caraxes/bar1-pool.md §12).
+    /// device-visible write since the last merge, llm/design/vfio/bar1-pool.md §12).
     pub replica_home_reads: u64,
     /// Pages moved into the pool while guest BAR2 maps them too (the BAR2 memfd holds
     /// them by guest address): the device's reads and writes and the memfd's write-back
@@ -497,6 +493,8 @@ pub struct PoolStats {
     pub relocations: u64,
     pub slot_evictions: u64,
     pub aged_out: u64,
+    /// Retired pages that went home for the device CE ([`send_home`]).
+    pub engine_homes: u64,
     /// FB store window maps the moves needed (a page's home outside the store's windows).
     pub move_window_maps: u64,
     /// Device-CE transfers kept on the CPU because a pooled page lies in them (fb.rs
@@ -531,7 +529,7 @@ pub struct PoolStats {
 }
 
 /// Where one poll spent its time (the slow-poll trace event prints it, device.rs
-/// `after_bar0_write`, docs/caraxes/bar1-pool.md §11).
+/// `after_bar0_write`, llm/design/vfio/bar1-pool.md §11).
 #[derive(Default, Debug, Clone)]
 pub struct PollBreakdown {
     /// The poll merged the replicas (a flush point) or only marked the pooled table pages.
@@ -665,8 +663,14 @@ impl Replica {
 /// walk caches assume none, ptcache.rs).
 pub const HOME_SWEEP: u32 = 64;
 
+/// The pause after a full merge at a point that starts no host engine, in lengths of that
+/// merge ([`sync_untracked_paced`]): the merges take at most a 17th of the time.
+pub const MERGE_REST: u32 = 16;
+
 /// The pool state inside [`FakeFb`].
 pub struct Bar1Pool {
+    /// When the last full merge ended and how long it took ([`Self::full_merge_due`]).
+    last_full: Option<(Instant, Duration)>,
     pub root: u64,
     pub table: RemapTable,
     usable: (u64, u64),
@@ -694,7 +698,7 @@ pub struct Bar1Pool {
     pub last: PollBreakdown,
     /// Write-through copies of the table pages the pool's walk reads (`page_units`):
     /// patched by every tracked write, dropped on a write of unknown content. A unit
-    /// walk reads VRAM only for a page it has not seen (docs/caraxes/bar1-pool.md §12).
+    /// walk reads VRAM only for a page it has not seen (llm/design/vfio/bar1-pool.md §12).
     pt_raw: crate::fb::TablePageCache,
     /// The home pages (4 KiB page numbers) of the replicas.
     replica_homes: HashSet<u64>,
@@ -730,7 +734,7 @@ pub struct Bar1Pool {
 }
 
 /// What the pool did since the last churn line: the pattern of the guest's BAR1 mapping
-/// changes (docs/caraxes/bar1-pool.md §13).
+/// changes (llm/design/vfio/bar1-pool.md §13).
 #[derive(Default, Debug, Clone)]
 pub struct Churn {
     since: Option<Instant>,
@@ -778,7 +782,7 @@ impl Churn {
 
     fn line(&self, secs: f64) -> String {
         format!(
-            "bar1 pool churn in {secs:.1} s: {} poll(s) with changes (slowest {} us); moved in {} and home {} page(s) ({} us of moves, {} window map(s)); retired {} (no copy), re-lived {} (no copy), relocated {}, home for another page {}, aged out {}; install runs of 1 / 2-15 / 16 / 17-511 / 512+ pages: {} / {} / {} / {} / {} (docs/caraxes/bar1-pool.md §13)",
+            "bar1 pool churn in {secs:.1} s: {} poll(s) with changes (slowest {} us); moved in {} and home {} page(s) ({} us of moves, {} window map(s)); retired {} (no copy), re-lived {} (no copy), relocated {}, home for another page {}, aged out {}; install runs of 1 / 2-15 / 16 / 17-511 / 512+ pages: {} / {} / {} / {} / {} (llm/design/vfio/bar1-pool.md §13)",
             self.polls,
             self.max_poll_us,
             self.installs,
@@ -816,7 +820,7 @@ impl Bar1Pool {
             pooled_tables: BTreeMap::new(),
             recheck_replicas: false,
             last: PollBreakdown::default(),
-            pt_raw: HashMap::new(),
+            pt_raw: crate::fb::TablePageCache::default(),
             replica_homes: HashSet::new(),
             replica_gen: 0,
             reported: HashSet::new(),
@@ -825,6 +829,7 @@ impl Bar1Pool {
             hazards: HashSet::new(),
             hazard_dirty: true,
             replicas: BTreeMap::new(),
+            last_full: None,
             last_retry: None,
             retry_every: RETRY_EVERY,
             retired: BTreeMap::new(),
@@ -871,7 +876,7 @@ impl Bar1Pool {
 
     /// The retired area pages older than [`RETIRE_AGE`] at `now`, checked at most every
     /// [`RETIRE_SCAN`].
-    /// Whether a poll has anything to do besides a replica merge (docs/caraxes/bar1-pool.md
+    /// Whether a poll has anything to do besides a replica merge (llm/design/vfio/bar1-pool.md
     /// §16): a unit to walk (the guest wrote a BAR1 table page through a tracked path), a
     /// paced retry, a table-page hazard, a replica to check again, a retired page to age, a
     /// pooled table page to mark, or a batch to continue. A trapped BAR0 write that is no
@@ -950,7 +955,8 @@ impl Bar1Pool {
         if self.page_units.is_empty() {
             return;
         }
-        for p in first..=last {
+        let u = &self.page_units;
+        for p in crate::fb::pages_in(first, last, u.len(), |p| u.contains_key(&p), u.keys().copied()) {
             if let Some(us) = self.page_units.get(&p) {
                 for &u in us {
                     if self.units[u].leaf_tables.contains(&p) {
@@ -998,6 +1004,14 @@ impl Bar1Pool {
         }
     }
 
+    /// [`Self::note_pages_unknown`] for every page in `[first, last]`.
+    pub fn note_range_unknown(&mut self, first: u64, last: u64) {
+        let (t, h) = (&self.pt_raw, &self.replica_homes);
+        let mut pages = crate::fb::pages_in(first, last, t.len(), |p| t.contains_key(&p), t.keys().copied());
+        pages.extend(crate::fb::pages_in(first, last, h.len(), |p| h.contains(&p), h.iter().copied()));
+        self.note_pages_unknown(&pages);
+    }
+
     /// A raw store write of `len` bytes at `pa` (a pool page, past the remap).
     pub fn note_raw_write(&mut self, pa: u64, len: usize) {
         if self.pt_raw.is_empty() || len == 0 {
@@ -1021,9 +1035,74 @@ impl Bar1Pool {
         self.replica_gen += 1;
     }
 
+    /// Lay the bytes the guest wrote through the replicas' area pages since the last merge
+    /// over `buf`, the home's bytes at `[pa, pa + buf.len())` (§18). So the engines the device
+    /// models itself (GSP-RM, the display, the software channels) see such a write as they
+    /// would on the card, and need no merge before they start.
+    pub fn overlay_replicas(&self, store: &dyn crate::fb::FbStore, pa: u64, buf: &mut [u8]) {
+        let end = pa + buf.len() as u64;
+        let mut at = pa;
+        while at < end {
+            let x = at & !(PAGE - 1);
+            let n = (x + PAGE).min(end) - at;
+            if self.replica_homes.contains(&(x >> 12)) {
+                let (o, b) = ((at - x) as usize, (at - pa) as usize);
+                let out = &mut buf[b..b + n as usize];
+                for (g, r) in self.replicas.iter().filter(|(_, r)| r.x == x) {
+                    // A merge holds the snapshot itself.
+                    let Some(snap) = r.snap.get(o..o + n as usize) else { continue };
+                    let mut area = vec![0u8; n as usize];
+                    store.read(self.table.pool().0 + g + o as u64, &mut area);
+                    for (d, (a, s)) in out.iter_mut().zip(area.iter().zip(snap)) {
+                        if a != s {
+                            *d = *a;
+                        }
+                    }
+                }
+            }
+            at += n;
+        }
+    }
+
+    /// The device wrote `data` at FB `pa`: the same bytes to the area pages of the replicas
+    /// whose home it hit, and into their snapshots (§18). The guest reads them through either
+    /// mapping at once, and a merge cannot carry an older guest write of the same bytes over
+    /// them.
+    pub fn write_through_replicas(&mut self, store: &mut dyn crate::fb::FbStore, pa: u64, data: &[u8]) {
+        let end = pa + data.len() as u64;
+        let pool0 = self.table.pool().0;
+        let mut at = pa;
+        while at < end {
+            let x = at & !(PAGE - 1);
+            let n = (x + PAGE).min(end) - at;
+            if self.replica_homes.contains(&(x >> 12)) {
+                let (o, b) = ((at - x) as usize, (at - pa) as usize);
+                let part = &data[b..b + n as usize];
+                for (g, r) in self.replicas.iter_mut().filter(|(_, r)| r.x == x) {
+                    if let Some(snap) = r.snap.get_mut(o..o + n as usize) {
+                        store.write(pool0 + g + o as u64, part);
+                        snap.copy_from_slice(part);
+                    }
+                }
+            }
+            at += n;
+        }
+    }
+
+    /// Whether a full merge is due at a point that does not need one for an engine (§18):
+    /// [`MERGE_REST`] times as long after the last one as that took.
+    pub fn full_merge_due(&self, now: Instant) -> bool {
+        self.last_full.is_none_or(|(end, took)| now.saturating_duration_since(end) >= took * MERGE_REST)
+    }
+
     /// The replicas now, (area page, home), and the generation of that set (§16).
     pub fn replica_set(&self) -> (u64, Vec<(u64, u64)>) {
         (self.replica_gen, self.replicas.iter().map(|(g, r)| (*g, r.x)).collect())
+    }
+
+    /// Whether a page of FB `[pa, pa + len)` has a replica.
+    pub fn has_replica_in(&self, pa: u64, len: u64) -> bool {
+        !self.replicas.is_empty() && (pa >> 12..=(pa + len - 1) >> 12).any(|p| self.replica_homes.contains(&p))
     }
 
     /// Whether there are replicas.
@@ -1118,7 +1197,7 @@ impl Bar1Pool {
         let s = &self.stats;
         let (pool0, len) = self.table.pool();
         format!(
-            "bar1 pool: guest BAR1 [0, {len:#x}) on the pool FB [{pool0:#x}, {:#x}); {} poll(s), {} unit walk(s); {} page(s) in the pool now; moved in {} cold + {} behind the barrier, back {} cold + {} behind the barrier; {} barrier(s) ({} refused, {} with channels stopped, {} TSG preempt(s)); {} refused, {} pending now, {} sysmem page(s) in the area; copied {} KiB in, {} KiB back in {} us; {} page-table hazard(s) ({} evicted, {} refused, {} re-read(s) while pooled); {} replica(s) made, {} now, {} merge(s) at sync points, {} page merge(s) to home, {} to the area, {} conflicting word(s); {} page(s) also behind the BAR2 memfd; {} retry poll(s), {} of them moved nothing (interval now {} ms, at most {} ms); slowest poll {} us (docs/caraxes/bar1-pool.md §10); lazy move back: {} retired now, {} retired in all (no copy), {} re-lived (no copy), home {} for another page, {} relocated, {} aged out after {} ms; {} FB store window map(s) for moves; {} device-CE transfer(s) kept on the CPU by a pooled page ({} by a retired one) (§13); lock holds: {} batch(es) in more than one hold ({} hold(s) left the rest for the next poll, longest batch {} us), {} wait(s) for a shadow job in flight ({} left to the next poll, {} us of worker waits in all), {} hold(s) left a barrier to the worker, GPU checks {} ms, barriers {} ms, moves {} ms, re-syncs {} ms in all (§14, §15); {} poll(s) skipped after a BAR0 write with nothing due; {} doorbell(s) merged {} replica(s) their channels see, {} carried area writes home (§16)",
+            "bar1 pool: guest BAR1 [0, {len:#x}) on the pool FB [{pool0:#x}, {:#x}); {} poll(s), {} unit walk(s); {} page(s) in the pool now; moved in {} cold + {} behind the barrier, back {} cold + {} behind the barrier; {} barrier(s) ({} refused, {} with channels stopped, {} TSG preempt(s)); {} refused, {} pending now, {} sysmem page(s) in the area; copied {} KiB in, {} KiB back in {} us; {} page-table hazard(s) ({} evicted, {} refused, {} re-read(s) while pooled); {} replica(s) made, {} now, {} merge(s) at sync points, {} page merge(s) to home, {} to the area, {} conflicting word(s); {} page(s) also behind the BAR2 memfd; {} retry poll(s), {} of them moved nothing (interval now {} ms, at most {} ms); slowest poll {} us (llm/design/vfio/bar1-pool.md §10); lazy move back: {} retired now, {} retired in all (no copy), {} re-lived (no copy), home {} for another page, {} relocated, {} aged out after {} ms, {} for the device CE; {} FB store window map(s) for moves; {} device-CE transfer(s) kept on the CPU by a pooled page ({} by a retired one) (§13); lock holds: {} batch(es) in more than one hold ({} hold(s) left the rest for the next poll, longest batch {} us), {} wait(s) for a shadow job in flight ({} left to the next poll, {} us of worker waits in all), {} hold(s) left a barrier to the worker, GPU checks {} ms, barriers {} ms, moves {} ms, re-syncs {} ms in all (§14, §15); {} poll(s) skipped after a BAR0 write with nothing due; {} doorbell(s) merged {} replica(s) their channels see, {} carried area writes home (§16); {} sync point(s) left the full merge to a later one (§18)",
             pool0 + len,
             s.polls,
             s.units_walked,
@@ -1160,6 +1239,7 @@ impl Bar1Pool {
             s.relocations,
             s.aged_out,
             RETIRE_AGE.as_millis(),
+            s.engine_homes,
             s.move_window_maps,
             s.devce_blocked.get(),
             s.devce_blocked_retired.get(),
@@ -1177,7 +1257,8 @@ impl Bar1Pool {
             s.polls_skipped,
             s.ring_merges,
             s.ring_replicas,
-            s.ring_to_home
+            s.ring_to_home,
+            s.merges_paced
         )
     }
 }
@@ -1443,7 +1524,7 @@ impl PoolGpu for MirrorGpu<'_> {
         }
         // A set-B change this re-sync made goes to the trace: `poll_at` keeps only REFUSED
         // and ERROR notes, so the recompute that emptied a root's exclusions here never
-        // showed (vm4-615, 2026-09-26, docs/research/va-alloc-bursts-2026-09-26.md).
+        // showed (vm4-615, 2026-09-26, llm/research/va-alloc-bursts-2026-09-26.md).
         for n in notes.iter().filter(|n| n.contains("set-B")) {
             self.mirror.trace_note(format!("bar1 pool re-sync: {n}"));
         }
@@ -1593,7 +1674,7 @@ pub fn poll_model(b: &mut crate::boot::BootModel, mem: &GuestMemory, merge: bool
         None => poll_sliced(&mut b.fb, &mut NoGpu, merge, pace),
     };
     // The pool emptied (a guest context went away): the counters so far, once per context,
-    // for a loop of workloads to read per iteration (docs/caraxes/bar1-pool.md §9).
+    // for a loop of workloads to read per iteration (llm/design/vfio/bar1-pool.md §9).
     if before > 0 && held(&b.fb) == 0 {
         if let Some(s) = b.fb.bar1_pool_summary() {
             let hold = b.ctrl.mirror.as_ref().map(|m| m.hold_summary()).unwrap_or_default();
@@ -1611,6 +1692,52 @@ pub fn continue_model(b: &mut crate::boot::BootModel, mem: &GuestMemory, pace: P
         return false;
     }
     poll_model(b, mem, false, pace);
+    true
+}
+
+/// Retired pages of the FB ranges `(start, length)` go home now, so that the device CE can take
+/// a transfer of compressed memory there: the CPU would write the raw words and leave the
+/// comptags of what was there before. The moves are a parked batch, which the ring completer
+/// runs (§17). Returns whether the transfer should wait and ask again; `false` when that
+/// cannot help: no retired page there, a page the guest still maps, or one that may not move.
+pub fn send_home(fb: &FakeFb, ranges: &[(u64, u64)]) -> bool {
+    let mut guard = fb.pool_mut();
+    let Some(p) = guard.as_mut() else { return false };
+    let inside = |x: u64| ranges.iter().any(|&(a, n)| x < a + n && a < x + PAGE);
+    let there: Vec<(u64, u64)> = p.table.held().into_iter().filter(|&(_, x)| inside(x)).collect();
+    if there.is_empty() || there.iter().any(|(g, _)| !p.retired.contains_key(g) || p.waiting.contains(g)) {
+        return false;
+    }
+    if p.batch.is_none() {
+        let mut releases: Vec<Op> = there
+            .iter()
+            .map(|&(g, x)| Op { install: false, g, x, evict: false, home: Some(Home::Engine) })
+            .collect();
+        releases.sort_by_key(|o| o.x);
+        p.batch = Some(Box::new(Batch {
+            ops: releases.clone().into(),
+            releases,
+            refused: Vec::new(),
+            replicate: Vec::new(),
+            notes: Vec::new(),
+            retry: false,
+            before: (p.pending.len(), p.waiting.len()),
+            moved: 0,
+            held: HashMap::new(),
+            stamp: None,
+            blocked: None,
+            wait: None,
+            stage: None,
+            since: Instant::now(),
+            slices: 0,
+            bd: PollBreakdown::default(),
+        }));
+    }
+    // The refused plan (fb.rs `plain_vram`) kept nothing on the CPU.
+    for n in [&p.stats.devce_blocked, &p.stats.devce_blocked_retired] {
+        n.set(n.get().saturating_sub(1));
+    }
+    crate::ringgate::global_ref().set_pool_parked(true);
     true
 }
 
@@ -1662,6 +1789,8 @@ enum Home {
     Relocate,
     /// It stayed retired for [`RETIRE_AGE`].
     Aged,
+    /// The device CE is to write or read compressed memory around it ([`send_home`]).
+    Engine,
 }
 
 /// Whether FB page `page` (a 4 KiB page number) is a guest page-table page whose writes
@@ -1697,6 +1826,80 @@ fn admit_after(
     Ok(())
 }
 
+/// The words of 8 bytes in which `now` differs from `before`, as runs `(offset, bytes)`.
+fn changed_runs(now: &[u8], before: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for o in (0..now.len()).step_by(8) {
+        if now[o..o + 8] != before[o..o + 8] {
+            match runs.last_mut() {
+                Some((s, l)) if *s + *l == o => *l += 8,
+                _ => runs.push((o, 8)),
+            }
+        }
+    }
+    runs
+}
+
+/// What a merge knows of the bytes of a page.
+enum Page {
+    /// Not read yet.
+    Unread,
+    /// Read: they are the replica's snapshot.
+    Same,
+    /// Read.
+    Bytes(Vec<u8>),
+}
+
+/// Whether a merge of `r` reads its home: when a write the device saw may have changed it,
+/// at the sweep, and always for a home in the pool (an aliased page), which the guest
+/// writes through its own area page and the GPU without the device seeing it.
+fn reads_home(r: &Replica, table: &RemapTable) -> bool {
+    r.home_dirty || r.quiet + 1 >= HOME_SWEEP || table.is_remapped(r.x)
+}
+
+/// Read the area pages of the replicas `gs`, and with `homes` the homes a merge reads, all
+/// in one go ([`FakeFb::read_pages_raw`]), and compare them with the snapshots: per replica
+/// its area page and its home.
+fn read_replicas(fb: &FakeFb, gs: &[u64], homes: bool) -> Vec<(Page, Page)> {
+    let mut out: Vec<(Page, Page)> = gs.iter().map(|_| (Page::Unread, Page::Unread)).collect();
+    // What to read: the store address, the replica's index, whether it is the home.
+    let mut want: Vec<(u64, usize, bool)> = Vec::with_capacity(gs.len());
+    {
+        let guard = fb.pool_mut();
+        let Some(pool) = guard.as_ref() else { return out };
+        let pool0 = pool.table.pool().0;
+        for (i, g) in gs.iter().enumerate() {
+            if pool.replicas.contains_key(g) {
+                want.push((pool0 + g, i, false));
+            }
+        }
+        if homes {
+            for (i, g) in gs.iter().enumerate() {
+                if let Some(r) = pool.replicas.get(g).filter(|r| reads_home(r, &pool.table)) {
+                    want.push((r.x, i, true));
+                }
+            }
+        }
+    }
+    want.retain_mut(|(pa, _, home)| {
+        let raw = if *home { fb.home_page_raw(*pa) } else { Some(*pa) };
+        raw.map(|raw| *pa = raw).is_some()
+    });
+    let pas: Vec<u64> = want.iter().map(|w| w.0).collect();
+    fb.read_pages_raw(&pas, &mut |k, now| {
+        let (_, i, home) = want[k];
+        let guard = fb.pool_mut();
+        let Some(r) = guard.as_ref().and_then(|p| p.replicas.get(&gs[i])) else { return };
+        let page = if r.snap == now { Page::Same } else { Page::Bytes(now.to_vec()) };
+        if home {
+            out[i].1 = page;
+        } else {
+            out[i].0 = page;
+        }
+    });
+    out
+}
+
 /// Merge the replica of area page `g` both ways: 8-byte words the guest changed through
 /// the area since the last merge are written to the page's home through
 /// [`FakeFb::write`] (so the shadow's walk caches, the BAR TLB, the pool's walk and the
@@ -1705,29 +1908,50 @@ fn admit_after(
 /// sides takes the area's value. With `last`, the replica is dropped after the merge.
 /// Returns whether anything was written.
 fn merge_replica(fb: &mut FakeFb, g: u64, last: bool) -> bool {
+    merge_read(fb, g, last, Page::Unread, Page::Unread)
+}
+
+/// [`merge_replica`] of pages that may have been read already ([`read_replicas`]).
+fn merge_read(fb: &mut FakeFb, g: u64, last: bool, area: Page, home: Page) -> bool {
     let (p, x, mut snap, read_home) = {
         let mut guard = fb.pool_mut();
         let Some(pool) = guard.as_mut() else { return false };
         let pool0 = pool.table.pool().0;
-        // A home in the pool (an aliased page) is written by the guest through its own
-        // area page and by the GPU without the device seeing it: always read.
-        let pooled = |x: u64| pool.table.is_remapped(x);
         let Some(r) = pool.replicas.get(&g) else { return false };
-        let read_home = last || r.home_dirty || r.quiet + 1 >= HOME_SWEEP || pooled(r.x);
+        let read_home = last || reads_home(r, &pool.table);
         let r = pool.replicas.get_mut(&g).expect("just found");
+        if !last && matches!(area, Page::Same) && (!read_home || matches!(home, Page::Same)) {
+            // Nothing changed on either side.
+            r.home_dirty = false;
+            r.quiet = if read_home { 0 } else { r.quiet + 1 };
+            r.merges += 1;
+            r.home_reads += u64::from(read_home);
+            pool.stats.replica_home_reads += u64::from(read_home);
+            return false;
+        }
         (pool0 + g, r.x, std::mem::take(&mut r.snap), read_home)
     };
     let n = PAGE as usize;
-    let mut area = vec![0u8; n];
-    fb.read_raw(p, &mut area);
-    let home = if read_home {
-        let mut home = vec![0u8; n];
-        fb.read(x, &mut home);
-        home
-    } else {
+    let area = match area {
+        Page::Bytes(b) => b,
+        Page::Same => snap.clone(),
+        Page::Unread => {
+            let mut b = vec![0u8; n];
+            fb.read_raw(p, &mut b);
+            b
+        }
+    };
+    let home = match home {
         // No device-visible write reached the home since the last merge: it holds the
         // snapshot.
-        snap.clone()
+        _ if !read_home => snap.clone(),
+        Page::Bytes(b) => b,
+        Page::Same => snap.clone(),
+        Page::Unread => {
+            let mut b = vec![0u8; n];
+            fb.read_home(x, &mut b);
+            b
+        }
     };
     let (mut to_home, mut to_area) = (Vec::new(), Vec::new());
     let mut conflicts = 0u64;
@@ -1747,7 +1971,7 @@ fn merge_replica(fb: &mut FakeFb, g: u64, last: bool) -> bool {
         }
     }
     for &(o, l) in &to_home {
-        fb.write(x + o as u64, &area[o..o + l]);
+        fb.write_home(x + o as u64, &area[o..o + l]);
         snap[o..o + l].copy_from_slice(&area[o..o + l]);
     }
     for &(o, l) in &to_area {
@@ -1757,6 +1981,8 @@ fn merge_replica(fb: &mut FakeFb, g: u64, last: bool) -> bool {
     let mut guard = fb.pool_mut();
     let pool = guard.as_mut().expect("on");
     pool.stats.replica_to_home += u64::from(!to_home.is_empty());
+    looked(Look::Bar1, 1);
+    found(Late::Bar1, u64::from(!to_home.is_empty()));
     pool.stats.replica_to_area += u64::from(!to_area.is_empty());
     pool.stats.replica_conflicts += conflicts;
     pool.stats.replica_home_reads += u64::from(read_home);
@@ -1782,36 +2008,20 @@ fn merge_replica(fb: &mut FakeFb, g: u64, last: bool) -> bool {
 /// are written home; changes at home reach the area at the next full merge (a flush point).
 /// Returns whether anything was written.
 pub fn merge_to_home(fb: &mut FakeFb, gs: &[u64]) -> bool {
-    let mut wrote = false;
-    let mut merged = 0u64;
-    let mut carried = 0u64;
-    for g in gs {
-        let (p, x, mut snap, dirty_before) = {
+    let (mut merged, mut carried) = (0u64, 0u64);
+    for (g, (area, _)) in gs.iter().zip(read_replicas(fb, gs, false)) {
+        merged += u64::from(!matches!(area, Page::Unread));
+        let Page::Bytes(area) = area else { continue };
+        let (x, mut snap, dirty_before) = {
             let mut guard = fb.pool_mut();
-            let Some(pool) = guard.as_mut() else { return false };
-            let pool0 = pool.table.pool().0;
-            let Some(r) = pool.replicas.get_mut(g) else { continue };
-            (pool0 + g, r.x, std::mem::take(&mut r.snap), r.home_dirty)
+            let Some(r) = guard.as_mut().and_then(|p| p.replicas.get_mut(g)) else { continue };
+            (r.x, std::mem::take(&mut r.snap), r.home_dirty)
         };
-        let n = PAGE as usize;
-        let mut area = vec![0u8; n];
-        fb.read_raw(p, &mut area);
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        for o in (0..n).step_by(8) {
-            if area[o..o + 8] != snap[o..o + 8] {
-                match runs.last_mut() {
-                    Some((s, l)) if *s + *l == o => *l += 8,
-                    _ => runs.push((o, 8)),
-                }
-            }
-        }
-        for &(o, l) in &runs {
-            fb.write(x + o as u64, &area[o..o + l]);
+        for (o, l) in changed_runs(&area, &snap) {
+            fb.write_home(x + o as u64, &area[o..o + l]);
             snap[o..o + l].copy_from_slice(&area[o..o + l]);
         }
-        merged += 1;
-        carried += u64::from(!runs.is_empty());
-        wrote |= !runs.is_empty();
+        carried += 1;
         let mut guard = fb.pool_mut();
         let pool = guard.as_mut().expect("on");
         if let Some(r) = pool.replicas.get_mut(g) {
@@ -1819,7 +2029,7 @@ pub fn merge_to_home(fb: &mut FakeFb, gs: &[u64]) -> bool {
             // Its own writes home are in the snapshot; a device write before them still
             // makes the next full merge read the home.
             r.home_dirty = dirty_before;
-            r.to_home += u64::from(!runs.is_empty());
+            r.to_home += 1;
         }
     }
     if let Some(pool) = fb.pool_mut().as_mut() {
@@ -1827,10 +2037,12 @@ pub fn merge_to_home(fb: &mut FakeFb, gs: &[u64]) -> bool {
         pool.stats.ring_replicas += merged;
         pool.stats.ring_to_home += carried;
     }
-    if wrote {
+    looked(Look::Bar1, merged);
+    found(Late::Bar1, carried);
+    if carried > 0 {
         fb.flush();
     }
-    wrote
+    carried > 0
 }
 
 /// The order in which a sync point merges the replicas: by home page, then area page.
@@ -1862,7 +2074,7 @@ fn make_replica(fb: &mut FakeFb, g: u64, x: u64) {
     pool.stats.replicas += 1;
 }
 
-/// The replicas now, one line each, for the exit summary (docs/caraxes/bar1-pool.md §16):
+/// The replicas now, one line each, for the exit summary (llm/design/vfio/bar1-pool.md §16):
 /// the area page, the home and where it lives (an alias: another area page holds it), the
 /// merges and how many carried area writes home or home changes to the area, the home
 /// reads, and what uses the home: a mirrored channel's USERD, the shadow roots whose walks
@@ -1946,13 +2158,22 @@ pub fn sync_untracked(fb: &mut FakeFb) -> bool {
     sync_inner(fb, true, &mut PollBreakdown::default())
 }
 
-/// [`sync_untracked`] at an MMU invalidate (docs/caraxes/bar2-memfd.md §3 rules 2 and 3):
-/// the marks, and the merges of the replicas whose home is a page table the device follows
-/// (the guest's PTE writes through the area reach the walks before the invalidate plans);
-/// a data replica waits for the next engine start, whose flush point merges every replica.
-/// SotTR run E: the full merge at every invalidate cost 675 us each, 144 s over the run.
 pub fn sync_untracked_tables(fb: &mut FakeFb) -> bool {
     sync_inner_where(fb, true, &mut PollBreakdown::default(), true)
+}
+
+/// [`sync_untracked`] at a point that starts no engine of the host card: the GSP command
+/// queue and an MMU invalidate (llm/design/vfio/bar1-pool.md §18). The table replicas are merged
+/// every time. What the device reads itself it reads with the area's writes
+/// ([`Bar1Pool::overlay_replicas`]), so a full merge only brings the guest's two mappings of a
+/// page together, and [`Bar1Pool::full_merge_due`] paces it. 3DMark Time Spy and Steel Nomad
+/// on Windows (96 replicas): 78568 full merges at these points held the device for 111 s.
+pub fn sync_untracked_paced(fb: &mut FakeFb) -> bool {
+    let full = fb.pool_mut().as_ref().is_some_and(|p| p.full_merge_due(Instant::now()));
+    if let Some(p) = fb.pool_mut().as_mut().filter(|p| !full && p.has_replicas()) {
+        p.stats.merges_paced += 1;
+    }
+    sync_inner_where(fb, true, &mut PollBreakdown::default(), !full)
 }
 
 /// [`sync_untracked`]; without `merge` only the marks (the pooled table pages'), which
@@ -1990,8 +2211,16 @@ fn sync_inner_where(fb: &mut FakeFb, merge: bool, bd: &mut PollBreakdown, tables
         .collect();
     let homes0 = fb.pool_mut().as_ref().map_or(0, |p| p.stats.replica_home_reads);
     let mut wrote = false;
-    for g in &gs {
-        wrote |= merge_replica(fb, *g, false);
+    let t0 = Instant::now();
+    for (g, (area, home)) in gs.iter().zip(read_replicas(fb, &gs, true)) {
+        // A page written meanwhile may be the home of a second replica: read it again.
+        let home = if wrote { Page::Unread } else { home };
+        wrote |= merge_read(fb, *g, false, area, home);
+    }
+    if merge && !tables_only && !gs.is_empty() {
+        if let Some(p) = fb.pool_mut().as_mut() {
+            p.last_full = Some((Instant::now(), t0.elapsed()));
+        }
     }
     bd.replicas_merged = gs.len();
     bd.homes_read = fb.pool_mut().as_ref().map_or(0, |p| p.stats.replica_home_reads) - homes0;
@@ -2031,7 +2260,7 @@ pub fn poll(fb: &mut FakeFb, gpu: &mut dyn PoolGpu) -> bool {
 /// twice, is served by its area page as a replica ([`sync_untracked`], merged when
 /// `merge`). Returns whether anything ran.
 ///
-/// Incremental (docs/caraxes/bar1-pool.md §11): the cost follows what changed, not the
+/// Incremental (llm/design/vfio/bar1-pool.md §11): the cost follows what changed, not the
 /// pool's size or the guest's page tables.
 /// - Only the units whose tables were written are walked; a unit whose directory page was
 ///   written (shared by every unit) is walked only when its path changed.
@@ -2725,12 +2954,14 @@ fn run_moves(fb: &mut FakeFb, gpu: &mut dyn PoolGpu, b: &mut Batch, run: Vec<Op>
                     Some(Home::Slot) => pool.stats.slot_evictions += 1,
                     Some(Home::Relocate) => pool.stats.relocations += 1,
                     Some(Home::Aged) => pool.stats.aged_out += 1,
+                    Some(Home::Engine) => pool.stats.engine_homes += 1,
                     None => {}
                 }
                 match op.home {
                     Some(Home::Slot) => pool.churn.slot_evictions += 1,
                     Some(Home::Relocate) => pool.churn.relocations += 1,
                     Some(Home::Aged) => pool.churn.aged_out += 1,
+                    Some(Home::Engine) => {}
                     None => {}
                 }
                 pool.churn.releases += 1;
@@ -3080,21 +3311,18 @@ mod floor_tests {
     use super::*;
 
     /// The host BAR1 floor: parsed from nvidia-smi's MEMORY block, refused below the
-    /// floor and when the free size is unknown, skipped at floor 0.
+    /// floor and when the free size is unknown.
     #[test]
     fn host_bar1_floor_fails_closed() {
         let out = "GPU 00000000:2D:00.0\n    FB Memory Usage\n        Total : 8192 MiB\n        Used : 4223 MiB\n        Free : 3556 MiB\n    BAR1 Memory Usage\n        Total                                          : 256 MiB\n        Used                                           : 165 MiB\n        Free                                           : 91 MiB\n";
         assert_eq!(parse_smi_bar1(out), Some((256 * MIB, 165 * MIB, 91 * MIB)));
         assert_eq!(parse_smi_bar1("no such block"), None);
-        assert_eq!(host_bar1_floor(None), Ok(96 * MIB));
-        assert_eq!(host_bar1_floor(Some("0")), Ok(0));
-        assert!(host_bar1_floor(Some("lots")).is_err());
         // The morning's case: 91 MiB free, a 32 MiB pool with 64 MiB of windows.
-        let e = check_host_bar1(96 * MIB, Ok(91 * MIB), 96 * MIB).unwrap_err();
-        assert!(e.contains("need 96 MiB, the host has 91 MiB free and must keep 96 MiB"), "{e}");
-        assert!(check_host_bar1(96 * MIB, Ok(192 * MIB), 96 * MIB).is_ok());
-        assert!(check_host_bar1(96 * MIB, Err("x".into()), 96 * MIB).is_err());
-        assert!(check_host_bar1(96 * MIB, Err("x".into()), 0).is_ok());
+        let e = check_host_bar1(96 * MIB, Ok(91 * MIB)).unwrap_err();
+        assert!(e.contains("need 96 MiB, the host has 91 MiB free and must keep 64 MiB"), "{e}");
+        assert!(check_host_bar1(96 * MIB, Ok(159 * MIB)).is_err());
+        assert!(check_host_bar1(96 * MIB, Ok(160 * MIB)).is_ok());
+        assert!(check_host_bar1(96 * MIB, Err("x".into())).is_err());
     }
 }
 
@@ -3106,16 +3334,19 @@ mod tests {
     /// execution; a malformed or out-of-range size is refused.
     #[test]
     fn the_pool_knob() {
-        assert_eq!(parse_pool(None, true), Ok(Some(32 * MIB)));
-        assert_eq!(parse_pool(Some(" "), true), Ok(Some(32 * MIB)));
-        assert_eq!(parse_pool(None, false), Ok(None));
-        assert_eq!(parse_pool(Some("0"), true), Ok(None));
-        assert_eq!(parse_pool(Some("0"), false), Ok(None));
-        assert_eq!(parse_pool(Some("64"), true), Ok(Some(64 * MIB)));
-        assert!(parse_pool(Some("64"), false).unwrap_err().contains("host execution"));
-        assert!(parse_pool(Some("3"), true).is_err());
-        assert!(parse_pool(Some("130"), true).is_err());
-        assert!(parse_pool(Some("pool"), true).is_err());
+        assert_eq!(parse_pool(None, true, 4096 * MIB), Ok(Some(32 * MIB)));
+        assert_eq!(parse_pool(Some(" "), true, 4096 * MIB), Ok(Some(32 * MIB)));
+        for (fb, pool) in [(256, 8), (512, 8), (1024, 16), (1500, 22), (2048, 32)] {
+            assert_eq!(parse_pool(None, true, fb * MIB), Ok(Some(pool * MIB)), "{fb} MiB");
+        }
+        assert_eq!(parse_pool(None, false, 4096 * MIB), Ok(None));
+        assert_eq!(parse_pool(Some("0"), true, 4096 * MIB), Ok(None));
+        assert_eq!(parse_pool(Some("0"), false, 4096 * MIB), Ok(None));
+        assert_eq!(parse_pool(Some("64"), true, 4096 * MIB), Ok(Some(64 * MIB)));
+        assert!(parse_pool(Some("64"), false, 4096 * MIB).unwrap_err().contains("host execution"));
+        assert!(parse_pool(Some("3"), true, 4096 * MIB).is_err());
+        assert!(parse_pool(Some("130"), true, 4096 * MIB).is_err());
+        assert!(parse_pool(Some("pool"), true, 4096 * MIB).is_err());
     }
 
     // A 64 MiB reservation [64 MiB, 128 MiB) in a 256 MiB FB with a 4 MiB pool: the pool is
@@ -3384,7 +3615,7 @@ mod tests {
         fb.write_u64(cpd0 + 8, vid(cpt));
         fb.write_u64(cpt + 8 * 3, pte(BASE + 0x40_0000));
         let root = Target::Fb(croot);
-        fb.walk_update(None, root, false, 1 << 20);
+        fb.walk_update(None, root, 1 << 20);
         (root, cpt)
     }
 
@@ -3396,7 +3627,7 @@ mod tests {
             .map(|l| l.1)
     }
 
-    /// The vm4-615 black stream (docs/caraxes/bar1-pool.md §10), first order: the shadow
+    /// The vm4-615 black stream (llm/design/vfio/bar1-pool.md §10), first order: the shadow
     /// watches a guest page table, then the guest maps it into the area. The page is never
     /// moved into the pool (it stays on the trapped path); the area page becomes its
     /// replica, and the sync points carry the guest's area writes to the page as tracked
@@ -3429,17 +3660,16 @@ mod tests {
         assert!(sync_untracked(&mut fb));
         assert_eq!(fb.read_u64(cpt + 8 * 4), Some(pte(BASE + 0x41_0000)));
         assert!(fb.tables_dirty(root));
-        fb.walk_update(None, root, false, 1 << 20);
+        fb.walk_update(None, root, 1 << 20);
         assert_eq!(leaf_at(&fb, root, 0x4000), Some(Target::Fb(BASE + 0x41_0000)));
-        // A device write of the page (BAR2, PRAMIN) reaches the area at the next sync.
+        // A device write of the page (BAR2, PRAMIN) reaches the area at once.
         fb.write_u64(cpt + 8 * 6, pte(BASE + 0x42_0000));
-        assert!(sync_untracked(&mut fb));
         fb.read_raw(p + 8 * 6, &mut w);
         assert_eq!(u64::from_le_bytes(w), pte(BASE + 0x42_0000));
         // Nothing changed: a sync merges and writes nothing.
         assert!(!sync_untracked(&mut fb));
         let st = stats(&fb);
-        assert_eq!((st.replica_to_home, st.replica_to_area, st.replica_conflicts), (1, 1, 0));
+        assert_eq!((st.replica_to_home, st.replica_to_area, st.replica_conflicts), (1, 0, 0));
         // Later polls leave the replica alone and log nothing new.
         fb.write_u64(pt + 8 * 7, pte(BASE + 0x40_0000));
         assert!(poll(&mut fb, &mut NoGpu));
@@ -3451,7 +3681,7 @@ mod tests {
         assert!(poll(&mut fb, &mut NoGpu));
         assert_eq!(replicas(&fb), 0);
         assert_eq!(fb.read_u64(cpt + 8 * 7), Some(pte(BASE + 0x43_0000)));
-        fb.walk_update(None, root, false, 1 << 20);
+        fb.walk_update(None, root, 1 << 20);
         assert_eq!(leaf_at(&fb, root, 0x7000), Some(Target::Fb(BASE + 0x43_0000)));
     }
 
@@ -3481,7 +3711,7 @@ mod tests {
         assert!(sync_untracked(&mut fb));
         assert!(fb.tables_dirty(root));
         assert_eq!(stats(&fb).table_resyncs, 1);
-        fb.walk_update(None, root, false, 1 << 20);
+        fb.walk_update(None, root, 1 << 20);
         assert_eq!(leaf_at(&fb, root, 0x4000), Some(Target::Fb(BASE + 0x41_0000)));
         // The GPU maps the page and the barrier fails: the eviction is refused, the page
         // stays in the pool (consistent), and the sync points keep marking it.
@@ -3519,7 +3749,7 @@ mod tests {
         let before = stats(&fb).table_resyncs;
         assert!(sync_untracked(&mut fb));
         assert_eq!(stats(&fb).table_resyncs, before, "nothing pooled to mark any more");
-        fb.walk_update(None, root, false, 1 << 20);
+        fb.walk_update(None, root, 1 << 20);
         assert_eq!(leaf_at(&fb, root, 0x5000), Some(Target::Fb(BASE + 0x44_0000)));
         // The context goes (no walk reads the page): it moves back into the pool.
         gpu.used.clear();
@@ -3688,6 +3918,40 @@ mod tests {
         assert_eq!((st.devce_blocked.get(), st.devce_blocked_retired.get()), (2, 1));
     }
 
+    /// A transfer of compressed memory sends the retired pages in its way home and waits for
+    /// them; a page the guest maps, or one that may not move, leaves it to the CPU.
+    #[test]
+    fn retired_pages_go_home_for_the_device_ce() {
+        let (mut fb, pt, pool0) = setup();
+        assert!(poll(&mut fb, &mut NoGpu));
+        let (x, y) = (BASE + 0x10_0000, BASE + 0x20_0000);
+        let at = [(x, 0x10000u64)];
+        assert!(!send_home(&fb, &at), "nothing pooled there");
+        fb.write_u64(pt + 8 * 5, pte(x + 0x2000));
+        fb.write_u64(pt + 8 * 6, pte(y));
+        assert!(poll(&mut fb, &mut NoGpu));
+        assert!(!send_home(&fb, &at), "the guest maps it");
+        fb.write_u64(x + 0x2008, 0x7777);
+        fb.write_u64(pt + 8 * 5, 0);
+        fb.write_u64(pt + 8 * 6, 0);
+        assert!(poll(&mut fb, &mut NoGpu));
+        for _ in 0..2 {
+            assert!(!fb.plain_vram(x, 0x10000));
+            assert!(send_home(&fb, &at), "to wait for");
+            assert_eq!((stats(&fb).devce_blocked.get(), stats(&fb).devce_blocked_retired.get()), (0, 0));
+        }
+        assert_eq!(run_parked(&mut fb, &mut NoGpu, Pace::SLICED), Some(true));
+        assert!(fb.plain_vram(x, 0x10000) && !send_home(&fb, &at));
+        assert_eq!((fb.remap(y), stats(&fb).engine_homes), (pool0 + 0x6000, 1), "only the page in the way");
+        let mut w = [0u8; 8];
+        fb.read_raw(x + 0x2008, &mut w);
+        assert_eq!(u64::from_le_bytes(w), 0x7777);
+        // One whose move home was refused.
+        let g = 6 * PAGE;
+        fb.pool_mut().as_mut().unwrap().waiting.insert(g);
+        assert!(!send_home(&fb, &[(y, PAGE)]));
+    }
+
     #[test]
     fn the_remap_table_installs_translates_and_releases() {
         let usable = (BASE, END - 6 * MIB);
@@ -3769,6 +4033,7 @@ mod tests {
         let x = BASE + 0x10_0000;
         fb.write(x, &[1, 2, 3, 4]);
         assert_eq!(fb.watched_dword(x), Some(0x0403_0201));
+        assert_eq!(fb.watched_dwords(&[x + 4, x]), [Some(0), Some(0x0403_0201)]);
         // Nothing mapped yet: the first poll walks every unit and moves nothing.
         assert!(poll(&mut fb, &mut NoGpu));
         assert_eq!(stats(&fb).units_walked, 2);
@@ -3790,6 +4055,7 @@ mod tests {
         fb.read(x, &mut b);
         assert_eq!(b, [9, 9, 9, 9]);
         assert_eq!(fb.watched_dword(x), Some(0x0909_0909));
+        assert_eq!(fb.watched_dwords(&[u64::MAX - 3, x]), [None, Some(0x0909_0909)]);
         // A device write of X (BAR2, PRAMIN, the software executor) lands in the pool page.
         fb.write(x + 8, &[5; 4]);
         fb.read(p + 8, &mut b);
@@ -3835,6 +4101,7 @@ mod tests {
         fb.read(x + 0x10, &mut b);
         assert_eq!(u32::from_le_bytes(b), 0xAABB_CCDD);
         assert_eq!(fb.watched_dword(x), Some(0x0909_0909));
+        assert_eq!(fb.watched_dwords(&[u64::MAX - 3, x]), [None, Some(0x0909_0909)]);
         // Mapped again at another area page: the page moves to that one.
         fb.write_u64(pt + 8 * 9, pte(x));
         assert!(poll(&mut fb, &mut NoGpu));
@@ -4316,7 +4583,7 @@ mod tests {
         assert_eq!(pending(&fb), 1);
     }
 
-    /// The morning matrix's refused barriers (docs/caraxes/bar1-pool.md §9): a page in the
+    /// The morning matrix's refused barriers (llm/design/vfio/bar1-pool.md §9): a page in the
     /// pool that the GPU maps, whose move back meets a busy channel again and again, never
     /// moves while the GPU maps it. The remap stays (the GPU and every device path keep
     /// finding it at its pool page), no shadow is told to re-diff (no region object or PDE
@@ -4374,7 +4641,7 @@ mod tests {
     /// A refused remap whose barrier keeps failing (a busy channel, Sunshine's during the
     /// capture) is retried less and less often: the interval doubles after every retry
     /// that moved nothing, up to RETRY_MAX, and is back at RETRY_EVERY once the page moves
-    /// (docs/caraxes/sottr-stage.md §11).
+    ///.
     #[test]
     fn a_fruitless_retry_backs_off_and_a_move_resets_it() {
         let (mut fb, pt, pool0) = setup();
@@ -4433,7 +4700,7 @@ mod tests {
         assert_eq!(merge_order(&m), vec![0x2000, 0x4000, 0x1000, 0x3000]);
     }
 
-    /// The vm4-615 idle desktop (docs/caraxes/bar1-pool.md §11): a USERD page whose
+    /// The vm4-615 idle desktop (llm/design/vfio/bar1-pool.md §11): a USERD page whose
     /// release is refused, and shadow walks that keep adding and dropping table pages
     /// (Sunshine maps and unmaps its capture buffer every frame). Before, every such walk
     /// re-armed the whole poll, and each poll waited for the shadow worker and scanned
@@ -4470,7 +4737,7 @@ mod tests {
         hold_retry(&fb);
         let (root, _) = context_tree(&mut fb);
         fb.write_u64(BASE + 0x10_3000 + 16, vid(BASE + 0x10_5000));
-        fb.walk_update(None, root, false, 1 << 20);
+        fb.walk_update(None, root, 1 << 20);
         let polls = stats(&fb).polls;
         assert!(!poll(&mut fb, &mut gpu));
         assert_eq!(stats(&fb).polls, polls, "no work");
@@ -4542,14 +4809,93 @@ mod tests {
         // A guest write through the replica's area page.
         fb.write_raw(pool0 + 0x6000 + 16, &0xabcdu64.to_le_bytes());
         assert!(!poll_at(&mut fb, &mut NoGpu, false));
-        assert_eq!(fb.read_u64(x + 16), Some(0));
+        assert_eq!(home_u64(&fb, x + 16), 0);
         let lb = last(&fb);
         assert_eq!((lb.merge, lb.replicas_merged), (false, 0));
         assert!(lb.to_string().contains("merge skipped"), "{lb}");
         assert!(stats(&fb).polls_unmerged >= 1);
         assert!(poll_at(&mut fb, &mut NoGpu, true));
-        assert_eq!(fb.read_u64(x + 16), Some(0xabcd));
+        assert_eq!(home_u64(&fb, x + 16), 0xabcd);
         assert_eq!(last(&fb).replicas_merged, 1);
+    }
+
+    /// The bytes of the page itself, without a replica's area writes.
+    fn home_u64(fb: &FakeFb, pa: u64) -> u64 {
+        let mut b = [0u8; 8];
+        assert!(fb.read_home(pa, &mut b));
+        u64::from_le_bytes(b)
+    }
+
+    /// Between two merges the device reads a page with what the guest wrote through its second
+    /// mapping, and writes it into both, so a later merge never carries an older guest write
+    /// over a newer device write (bar1-pool.md §18).
+    #[test]
+    fn the_device_reads_and_writes_a_page_through_both_its_mappings() {
+        let (mut fb, pt, pool0) = setup();
+        assert!(poll(&mut fb, &mut NoGpu));
+        let x = BASE + 0x40_0000;
+        fb.write_u64(pt + 8 * 5, pte(x));
+        fb.write_u64(pt + 8 * 6, pte(x));
+        assert!(poll(&mut fb, &mut NoGpu));
+        assert_eq!((fb.remap(x), replicas(&fb)), (pool0 + 0x5000, 1));
+        let area = |fb: &FakeFb, o: u64| {
+            let mut b = [0u8; 8];
+            fb.read_raw(pool0 + 0x6000 + o, &mut b);
+            u64::from_le_bytes(b)
+        };
+        // The guest clears a notifier (16) and writes a word (0xff8) through the second mapping.
+        fb.write_u64(x + 16, 7);
+        fb.write_raw(pool0 + 0x6000 + 16, &0u64.to_le_bytes());
+        fb.write_raw(pool0 + 0x6000 + 0xff8, &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!((home_u64(&fb, x + 16), fb.read_u64(x + 16)), (7, Some(0)));
+        // A read of a few bytes over the page's end.
+        let mut b = [0u8; 6];
+        assert!(fb.read(x + 0xffd, &mut b));
+        assert_eq!(b, [0x33, 0x22, 0x11, 0, 0, 0]);
+        // The device signals the notifier, and half of the other word: both mappings have it
+        // now, and the guest's other half stays.
+        fb.write_u64(x + 16, 1);
+        fb.write(x + 0xffc, &[0xaa; 4]);
+        assert_eq!((area(&fb, 16), area(&fb, 0xff8)), (1, 0xaaaa_aaaa_5566_7788));
+        assert_eq!(fb.read_u64(x + 0xff8), Some(0xaaaa_aaaa_5566_7788));
+        sync_untracked(&mut fb);
+        assert_eq!((home_u64(&fb, x + 16), home_u64(&fb, x + 0xff8)), (1, 0xaaaa_aaaa_5566_7788));
+        assert_eq!(stats(&fb).replica_conflicts, 0);
+        assert!(!sync_untracked(&mut fb));
+    }
+
+    /// The paced sync point merges the table replicas every time and the others only when the
+    /// last full merge lies [`MERGE_REST`] of its lengths back.
+    #[test]
+    fn a_paced_sync_point_leaves_the_data_replicas_to_a_later_one() {
+        let (mut fb, pt, pool0) = setup();
+        assert!(poll(&mut fb, &mut NoGpu));
+        let (root, cpt) = context_tree(&mut fb);
+        let x = BASE + 0x40_0000;
+        for (g, to) in [(5, cpt), (7, x), (8, x)] {
+            fb.write_u64(pt + 8 * g, pte(to));
+        }
+        assert!(poll(&mut fb, &mut NoGpu));
+        assert_eq!(replicas(&fb), 2);
+        let last_full = |fb: &FakeFb, v| fb.pool_mut().as_mut().unwrap().last_full = v;
+        let write = |fb: &mut FakeFb, n: u64| {
+            fb.write_raw(pool0 + 0x5000 + 8 * n, &pte(BASE + 0x41_0000).to_le_bytes());
+            fb.write_raw(pool0 + 0x8000 + 8 * n, &n.to_le_bytes());
+        };
+        // Just merged, and that took a second: only the table.
+        last_full(&fb, Some((Instant::now(), Duration::from_secs(1))));
+        write(&mut fb, 4);
+        assert!(sync_untracked_paced(&mut fb));
+        assert_eq!((home_u64(&fb, cpt + 32), home_u64(&fb, x + 32)), (pte(BASE + 0x41_0000), 0));
+        assert!(fb.tables_dirty(root));
+        assert_eq!(stats(&fb).merges_paced, 1);
+        // The pause is over: all of them, and the pause starts again.
+        last_full(&fb, Some((Instant::now(), Duration::ZERO)));
+        write(&mut fb, 6);
+        assert!(sync_untracked_paced(&mut fb));
+        assert_eq!((home_u64(&fb, x + 32), home_u64(&fb, x + 48)), (4, 6));
+        assert_eq!(stats(&fb).merges_paced, 1);
+        assert!(fb.pool_mut().as_ref().unwrap().last_full.unwrap().1 > Duration::ZERO);
     }
 
     /// At an MMU invalidate only the replicas whose home is a page table the device follows
@@ -4575,10 +4921,78 @@ mod tests {
         assert!(sync_untracked_tables(&mut fb));
         assert_eq!(fb.read_u64(cpt + 8 * 4), Some(pte(BASE + 0x41_0000)), "the PTE reached the table");
         assert!(fb.tables_dirty(root));
-        assert_eq!(fb.read_u64(x + 16), Some(0), "the data waits for the engine start");
+        assert_eq!(home_u64(&fb, x + 16), 0, "the data waits for the engine start");
         // The engine start's flush point merges the data replica too.
         assert!(sync_untracked(&mut fb));
-        assert_eq!(fb.read_u64(x + 16), Some(0xabcd));
+        assert_eq!(home_u64(&fb, x + 16), 0xabcd);
+    }
+
+    /// A page reader that hands out its own pages and notes what was asked of it.
+    #[derive(Default)]
+    struct TestReader {
+        pages: HashMap<u64, Vec<u8>>,
+        asked: Vec<Vec<u64>>,
+        refuse: bool,
+    }
+
+    impl crate::pageread::PageReader for TestReader {
+        fn read(&mut self, pas: &[u64], seen: &mut dyn FnMut(usize, &[u8])) -> bool {
+            self.asked.push(pas.to_vec());
+            if self.refuse {
+                return false;
+            }
+            for (i, pa) in pas.iter().enumerate() {
+                seen(i, &self.pages[pa]);
+            }
+            true
+        }
+    }
+
+    /// The merges take what the page reader saw, all pages in one read, and the CPU's own
+    /// read when it refuses (bar1-pool.md §19).
+    #[test]
+    fn a_merge_reads_all_its_pages_in_one_go_and_falls_back_to_the_cpu() {
+        let (mut fb, pt, pool0) = setup();
+        assert!(poll(&mut fb, &mut NoGpu));
+        let (x, y) = (BASE + 0x40_0000, BASE + 0x50_0000);
+        for (g, to) in [(5, x), (6, x), (7, y), (8, y)] {
+            fb.write_u64(pt + 8 * g, pte(to));
+        }
+        assert!(poll(&mut fb, &mut NoGpu));
+        let gs: Vec<u64> = fb.pool_mut().as_ref().unwrap().replica_set().1.iter().map(|(g, _)| *g).collect();
+        assert_eq!(gs, vec![0x6000, 0x8000]);
+        let page = |word: u64| {
+            let mut b = vec![0u8; 4096];
+            b[24..32].copy_from_slice(&word.to_le_bytes());
+            b
+        };
+        let (area6, area8) = (pool0 + 0x6000, pool0 + 0x8000);
+        let (home_x, home_y) = (fb.remap(x), fb.remap(y));
+        let r = std::sync::Arc::new(std::sync::Mutex::new(TestReader::default()));
+        r.lock().unwrap().pages =
+            HashMap::from([(area6, page(0)), (area8, page(0x88)), (home_x, page(0)), (home_y, page(0))]);
+        fb.set_page_reader(Some(r.clone()));
+        // The doorbell's merge: the area pages only.
+        assert!(merge_to_home(&mut fb, &gs));
+        assert_eq!(std::mem::take(&mut r.lock().unwrap().asked), vec![vec![area6, area8]]);
+        assert_eq!((home_u64(&fb, x + 24), home_u64(&fb, y + 24)), (0, 0x88));
+        assert_eq!((stats(&fb).ring_replicas, stats(&fb).ring_to_home), (2, 1));
+        assert!(!merge_to_home(&mut fb, &gs), "the same bytes are the snapshot now");
+        // The full merge: the homes too (they live in the pool). A word new at x goes to the
+        // area, one new in the other area page goes home.
+        r.lock().unwrap().asked.clear();
+        r.lock().unwrap().pages =
+            HashMap::from([(area6, page(0)), (area8, page(0x89)), (home_x, page(0x55)), (home_y, page(0x88))]);
+        assert!(sync_untracked(&mut fb));
+        assert_eq!(r.lock().unwrap().asked, vec![vec![area6, area8, home_x, home_y]]);
+        let mut w = [0u8; 8];
+        fb.read_raw(area6 + 24, &mut w);
+        assert_eq!((u64::from_le_bytes(w), home_u64(&fb, y + 24)), (0x55, 0x89));
+        // Refused: the CPU reads the store.
+        r.lock().unwrap().refuse = true;
+        fb.write_raw(area6 + 32, &7u64.to_le_bytes());
+        assert!(merge_to_home(&mut fb, &gs));
+        assert_eq!(home_u64(&fb, x + 32), 7);
     }
 
     /// The pool's walk reads each table page from the FB once and keeps a write-through
@@ -4636,11 +5050,11 @@ mod tests {
         assert!(sync_untracked(&mut fb));
         assert_eq!(reads(&fb), r0);
         assert_eq!(fb.read_u64(cpt + 8 * 4), Some(pte(BASE + 0x41_0000)));
-        fb.walk_update(None, root, false, 1 << 20);
+        fb.walk_update(None, root, 1 << 20);
         assert_eq!(leaf_at(&fb, root, 0x4000), Some(Target::Fb(BASE + 0x41_0000)));
-        // A device write of the home: read at the next merge, and copied to the area.
+        // A device write of the home: in the area at once, and the next merge reads the home.
         fb.write_u64(cpt + 8 * 6, pte(BASE + 0x42_0000));
-        assert!(sync_untracked(&mut fb));
+        assert!(!sync_untracked(&mut fb));
         assert_eq!(reads(&fb), r0 + 1);
         let mut w = [0u8; 8];
         fb.read_raw(p + 8 * 6, &mut w);
@@ -4672,7 +5086,7 @@ mod tests {
         assert_eq!(stats(&fb).units_walked, w0 + 1);
     }
 
-    /// The BAR2 memfd beside the pool (docs/caraxes/bar2-memfd.md §8): `setup()` plus guest
+    /// The BAR2 memfd beside the pool (llm/design/vfio/bar2-memfd.md §8): `setup()` plus guest
     /// BAR2 tables in the carve-out whose small table maps BAR2 page 1 to the BAR1 small
     /// table `pt`, page 2 to `x` and page 3 to itself; then the memfd on and synced. Returns
     /// the FB, `pt`, the pool base, the BAR2 root and the guest's view of the memfd.
@@ -4721,7 +5135,7 @@ mod tests {
         fb.write_u64(cpd1, vid(cpd0));
         fb.write_u64(cpd0, pte(BASE) | (0x06 << 56));
         let root = Target::Fb(croot);
-        fb.walk_update(None, root, false, 1 << 20);
+        fb.walk_update(None, root, 1 << 20);
         let shadow_sees = |fb: &FakeFb| fb.remap_leaves(fb.with_walk(root, |c| c.unit_leaves(0).to_vec()).unwrap()).len();
         assert_eq!(shadow_sees(&fb), 1);
         // The guest maps area page 5 to x through BAR2 (the memfd page of the BAR1 table),

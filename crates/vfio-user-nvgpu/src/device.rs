@@ -4,15 +4,13 @@
 //! that routes region accesses to the config space, BAR0 and the ROM. DMA
 //! mappings are mapped as guest RAM ([`GuestMemory`]) and, from E5b on, registered
 //! with the host RM, which gives the guest DMA table ([`GuestRam`],
-//! docs/caraxes/memory-model.md §2). Interrupt eventfds are kept for MSI.
+//! llm/design/vfio/memory-model.md §2). Interrupt eventfds are kept for MSI.
 //!
-//! With `CARAXES_DOORBELL_IOEVENTFD=1` the usermode doorbell register is offered to the
-//! client as an ioeventfd sub-region (`VFIO_USER_DEVICE_GET_REGION_IO_FDS`,
-//! patches/README.md, patch 0005): guest writes there signal an eventfd instead of
-//! arriving as `VFIO_USER_REGION_WRITE`, and a reader thread rings the device.
-//! With `CARAXES_DOORBELL_TOKENS=N` the register is offered as N sub-regions with KVM
-//! datamatch instead, one per pool token and eventfd (docs/caraxes/doorbell-token-pool.md),
-//! and one epoll loop rings the channel that holds the token signalled.
+//! The usermode doorbell register is offered to the client as ioeventfd sub-regions
+//! (`VFIO_USER_DEVICE_GET_REGION_IO_FDS`, patches/README.md, patch 0005) with KVM datamatch,
+//! one per pool token and eventfd (llm/design/vfio/doorbell-token-pool.md): guest writes there
+//! signal an eventfd instead of arriving as `VFIO_USER_REGION_WRITE`, and one epoll loop
+//! rings the channel that holds the token signalled.
 
 use std::fs::File;
 use std::mem::size_of;
@@ -76,7 +74,7 @@ pub struct Device {
     guest_ram: GuestRam,
     /// Fixed for this session (with host execution, [`Device::with_guest_dma_gpa`]): the
     /// guest's DMA addresses are its GPAs, registered guest RAM is translated by the host
-    /// shadow maps, and no guest helper (caraxes_dma_range) is loaded.
+    /// shadow maps, and no guest helper (leandro_dma_range) is loaded.
     guest_dma_gpa: bool,
     /// Where the table is published (`<state dir>/dma-ranges`), in the module's format.
     dma_ranges: Option<PathBuf>,
@@ -94,13 +92,11 @@ pub struct Device {
     /// Doorbell ioeventfd: wakeups of the reader thread and guest writes they counted.
     doorbell_wakeups: u64,
     doorbell_writes: u64,
-    /// Guest-token ioeventfds (`CARAXES_DOORBELL_GUEST_TOKENS`): wakeups and guest writes.
+    /// Guest-token ioeventfds (`LVFIO_DOORBELL_GUEST_TOKENS`): wakeups and guest writes.
     guest_token_rings: u64,
     guest_token_writes: u64,
-    /// MSI re-arm ioeventfd (`CARAXES_MSI_REARM_IOEVENTFD=1`): wakeups and guest writes.
+    /// MSI re-arm ioeventfd: wakeups and guest writes.
     rearm_wakeups: u64,
-    /// The display clock takes the kicks of the kick page ([`Device::set_clock_kicks`]).
-    clock_kicks: bool,
     /// Posted doorbells are being rung (`ring_posted`): a guest-signal handler reached from
     /// one of them does not ring the newer ones before the older ones left.
     ringing_posted: bool,
@@ -110,7 +106,7 @@ pub struct Device {
     /// the device longer than [`SLOW_POOL_POLL`].
     mirror_writes_unsynced: u64,
     slow_pool_polls: u64,
-    /// Command-queue head ioeventfd (`CARAXES_RPC_IOEVENTFD=1`): the register's BAR0
+    /// Command-queue head ioeventfd (`LVFIO_RPC_IOEVENTFD=1`): the register's BAR0
     /// offset, and the wakeups that handed writes to [`Device::rpc_ioeventfd`].
     rpc_head: Option<u64>,
     rpc_wakeups: u64,
@@ -119,35 +115,21 @@ pub struct Device {
     reset_error: Option<String>,
     /// Shared with the lock-free VFIO routes; reset failure terminates all access paths.
     terminal_fault: Arc<AtomicBool>,
-    /// Explicitly opted-in, negotiated VMM-owned exact interrupt tree.
-    local_irq_page: Option<Arc<crate::intr_page::IntrPage>>,
-    local_irq_rearm: Option<u64>,
 }
 
-/// A BAR1 pool poll that holds the device longer than this is traced as an event (the
-/// display clock, the doorbell reactor and every trapped access wait for the device lock,
-/// docs/caraxes/sottr-stage.md §11).
 pub const SLOW_POOL_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// The switch for the MSI re-arm ioeventfd (docs/caraxes/intr-page.md §4).
-pub const MSI_REARM_IOEVENTFD_ENV: &str = "CARAXES_MSI_REARM_IOEVENTFD";
-
 /// `NV_XVE_CYA_2` inside the `NV_PCFG` config-space mirror: the RM's MSI re-arm, written
-/// once per interrupt service with the value ignored (docs/caraxes/kernel-rm-hw-surface.md:119,
+/// once per interrupt service with the value ignored (llm/design/vfio/kernel-rm-hw-surface.md:119,
 /// `kernel_bif_gm107.c:136-151`).
 pub const NV_XVE_CYA_2: u64 = 0x704;
 
-/// Whether `CARAXES_MSI_REARM_IOEVENTFD=1` is set.
-pub fn msi_rearm_ioeventfd_requested() -> bool {
-    std::env::var(MSI_REARM_IOEVENTFD_ENV).is_ok_and(|v| v.trim() == "1")
-}
+/// The switch for the command-queue head ioeventfd (llm/design/vfio/gsp-transport-615.md §11).
+pub const RPC_IOEVENTFD_ENV: &str = "LVFIO_RPC_IOEVENTFD";
 
-/// The switch for the command-queue head ioeventfd (docs/caraxes/gsp-transport-615.md §11).
-pub const RPC_IOEVENTFD_ENV: &str = "CARAXES_RPC_IOEVENTFD";
-
-/// Whether `CARAXES_RPC_IOEVENTFD=1` is set.
-pub fn rpc_ioeventfd_requested() -> bool {
-    std::env::var(RPC_IOEVENTFD_ENV).is_ok_and(|v| v.trim() == "1")
+/// `LVFIO_RPC_IOEVENTFD`; `None`: unset, on where the device can.
+pub fn rpc_ioeventfd_requested() -> Result<Option<bool>, String> {
+    crate::settings::switch(RPC_IOEVENTFD_ENV)
 }
 
 /// The command-queue head sub-region at BAR0 `offset` (`NV_PGSP_QUEUE_HEAD(0)`): 4
@@ -189,7 +171,7 @@ pub fn doorbell_sub_region(offset: u64) -> std::io::Result<(IoEventFdSubRegion, 
     Ok((sub_region, reader))
 }
 
-/// The doorbell token pool's sub-regions (docs/caraxes/doorbell-token-pool.md): for each
+/// The doorbell token pool's sub-regions (llm/design/vfio/doorbell-token-pool.md): for each
 /// of the `n` pool tokens one ioeventfd sub-region of the doorbell register `offset`,
 /// size 4, `IOEVENTFD_FLAG_DATAMATCH` with the token as datamatch, and its own eventfd
 /// (vfio-user.rst, "Sub-Region IO FD info format (ioeventfd)": offset, size, flags,
@@ -209,7 +191,7 @@ pub fn doorbell_token_sub_regions(
         .collect()
 }
 
-/// The guest-token sub-regions (tokens.rs `GuestTokens`, docs/caraxes/doorbell-token-pool.md
+/// The guest-token sub-regions (tokens.rs `GuestTokens`, llm/design/vfio/doorbell-token-pool.md
 /// (g)): for each value one ioeventfd sub-region of the doorbell register `offset`, size 4,
 /// `IOEVENTFD_FLAG_DATAMATCH` with the value as datamatch, and its own eventfd, so the
 /// eventfd names the value written (vfio-user.rst, "Sub-Region IO FD info format
@@ -231,7 +213,7 @@ pub fn doorbell_value_sub_regions(
 
 /// Wait on the pool's eventfds with one epoll loop and ring the channel of every token
 /// signalled, for as long as the process runs. `readers[i]` is the eventfd of slot i.
-/// `reactor` says how the loop waits (`CARAXES_DOORBELL_POLL`, poll.rs): blocked in
+/// `reactor` says how the loop waits (`LVFIO_DOORBELL_POLL`, poll.rs): blocked in
 /// `epoll_wait`, spinning, or hybrid. The Device lock is taken once per wakeup, as before.
 pub fn spawn_token_reader(
     device: Arc<Mutex<Device>>,
@@ -254,11 +236,11 @@ pub fn spawn_token_reader(
 
 /// As [`spawn_token_reader`], with a hook the reactor runs on every iteration (the
 /// interrupt page, intr_page.rs). `rearm`: the MSI re-arm eventfd as one more reader after
-/// the tokens' (`CARAXES_MSI_REARM_IOEVENTFD=1`), `(BAR0 offset, eventfd)`; its wakeups go
+/// the tokens', `(BAR0 offset, eventfd)`; its wakeups go
 /// to [`Device::msi_rearm_ioeventfd`], never to a token. `rpc`: the command-queue head
-/// eventfd (`CARAXES_RPC_IOEVENTFD=1`) as one more reader after those, `(BAR0 offset,
+/// eventfd (`LVFIO_RPC_IOEVENTFD=1`) as one more reader after those, `(BAR0 offset,
 /// eventfd)`; its wakeups go to [`Device::rpc_ioeventfd`]. `guest`: the guest-token
-/// eventfds (`CARAXES_DOORBELL_GUEST_TOKENS`) and their values, read right after the pool's;
+/// eventfds (`LVFIO_DOORBELL_GUEST_TOKENS`) and their values, read right after the pool's;
 /// their wakeups go to [`Device::doorbell_guest_tokens`].
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_token_reader_hooked(
@@ -284,16 +266,39 @@ pub fn spawn_token_reader_hooked(
     };
     let rearm_at = extra(rearm);
     let rpc_at = extra(rpc);
+    let mut slots = crate::early::Slots::new(tokens);
+    let mut page: Option<crate::early::Page> = None;
+    let mut rest: Vec<(usize, u64)> = Vec::new();
     reactor.spawn_hooked(
         readers,
         move |rings, seen, st| {
+            use crate::early::GATE;
             if routes.terminal_fault.as_ref().is_some_and(|fault| fault.load(Ordering::Acquire)) {
                 return;
             }
-            // The MSI re-arm with the interrupt page: taken by the page, never waiting for
-            // the device mutex (`Routes`).
+            // The armed pool tokens reach the card first (early.rs); the rest takes the lock.
+            let rings = if let Some(page) = page.as_ref() {
+                rest.clear();
+                for r in rings {
+                    let now = std::time::Instant::now();
+                    if r.0 < tokens && slots.ring(&GATE, r.0, now, || page.clear(), |t| page.write(t)) {
+                        st.ring(seen, Some(now));
+                    } else {
+                        rest.push(*r);
+                    }
+                }
+                if rest.is_empty() {
+                    return;
+                }
+                &rest[..]
+            } else {
+                rings
+            };
+            // The MSI re-arm with the interrupt page: taken by the page, never by the device.
+            // The model has nothing to do at it (intr-page.md §4), and the device lock taken
+            // for nothing would end every early ring's arm (early.rs), 200 times a second.
             let routed_rearm = match (rearm_at, routes.intr_page.as_ref()) {
-                (Some((i, _)), Some(p)) if p.takes_rearm() => {
+                (Some((i, _)), Some(p)) => {
                     rings.iter().find(|r| r.0 == i).map(|r| {
                         p.note_routed();
                         p.rearm_count(r.1);
@@ -305,15 +310,13 @@ pub fn spawn_token_reader_hooked(
             if routed_rearm.is_some() && rings.iter().all(|r| Some(r.0) == routed_rearm) {
                 return;
             }
+            let before = GATE.count();
             let mut d = crate::dlock::lock(&device, "doorbell/re-arm/rpc eventfds");
             st.lock_wait.record(seen.elapsed());
-            crate::launch::mark(crate::launch::Step::Lock);
-            if rearm_at.is_none() && rpc_at.is_none() && values.is_empty() {
-                return d.doorbell_tokens(doorbell, rings, &mut |host| st.ring(seen, host));
-            }
             for r in rings.iter().filter(|r| Some(r.0) != routed_rearm) {
                 match (rearm_at, rpc_at) {
                     _ if r.0 < tokens => {
+                        d.note_early(r.0, slots.take_owed(r.0));
                         d.doorbell_tokens(doorbell, std::slice::from_ref(r), &mut |host| {
                             st.ring(seen, host)
                         })
@@ -327,6 +330,14 @@ pub fn spawn_token_reader_hooked(
                     (_, Some((i, offset))) if r.0 == i => d.rpc_ioeventfd(offset, r.1),
                     _ => {}
                 }
+            }
+            let quiet = d.early_quiet();
+            slots.renew(&GATE, before, quiet);
+            for r in rings.iter().filter(|r| quiet && r.0 < tokens) {
+                slots.arm(r.0, d.early_token(r.0));
+            }
+            if quiet && page.as_ref().is_none_or(|p| !p.alive()) {
+                page = d.early_page();
             }
         },
         hook,
@@ -353,7 +364,6 @@ pub struct SharedDevice {
     doorbell: Option<u64>,
     gate: Arc<crate::ringgate::RingGate>,
     terminal_fault: Arc<AtomicBool>,
-    local_irq_offer: bool,
 }
 
 /// The current display engine, for the paths without the device mutex (`Device::display_slot`).
@@ -406,7 +416,7 @@ impl DisplayRoute {
 }
 
 /// Trapped BAR0 accesses the server serves without the device mutex, each on its own
-/// lock (docs/caraxes/display-own-clock.md §2.4): a device operation that holds the mutex
+/// lock (llm/design/vfio/display-own-clock.md §2.4): a device operation that holds the mutex
 /// (a mirror build, a shadow walk) must not stall the guest's interrupt service.
 #[derive(Clone, Default)]
 pub struct Routes {
@@ -421,9 +431,8 @@ pub struct Routes {
     /// The display engine's status registers (`Engine::handles`: the FE interrupt status,
     /// head state, scan position), served under the display lock only.
     pub display: Option<DisplayRoute>,
-    /// The display page (display/fe_page.rs): a trapped store to it (a VMM that maps it
-    /// read-only) is applied under the page's own lock, as the reactor applies a store to
-    /// the mapping.
+    /// The display page (display/fe_page.rs): a trapped store to it is applied under the
+    /// page's own lock.
     pub fe_page: Option<Arc<crate::display::fe_page::FePage>>,
 }
 
@@ -441,37 +450,27 @@ impl Routes {
 
     /// The display page, when the whole access lies in it.
     fn fe_page_for(&self, region: u32, offset: u64, len: usize) -> Option<&Arc<crate::display::fe_page::FePage>> {
-        self.fe_page.as_ref().filter(|p| {
-            region == VFIO_PCI_BAR0_REGION_INDEX
-                && if p.exact_readonly() {
-                    p.covers_range(offset, len)
-                } else {
-                    p.covers(offset)
-                        && offset.checked_add(len.max(1) as u64 - 1).is_some_and(|end| p.covers(end))
-                }
-        })
+        self.fe_page
+            .as_ref()
+            .filter(|p| region == VFIO_PCI_BAR0_REGION_INDEX && p.covers_range(offset, len))
     }
 
     /// Serve a trapped write without the device mutex; false when it is not routed.
     pub fn write(&self, region: u32, offset: u64, data: &[u8]) -> bool {
+        crate::flight::note("trapped write", u64::from(region) << 32 | offset, data.iter().rev().fold(0, |v, b| v << 8 | u64::from(*b)));
         if let Some(p) = self.fe_page_for(region, offset, data.len()) {
-            if p.exact_readonly() {
-                return self.display.as_ref().is_some_and(|route| {
-                    route.with_current(|engine, _| {
-                        let mut engine = crate::display::engine::lock(engine);
-                        if engine.write_exact_page(p, offset, data) {
-                            p.stats.routed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            true
-                        } else { false }
-                    }).unwrap_or(false)
-                });
-            }
-            p.stats.routed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            p.write(offset, data);
-            return true;
+            return self.display.as_ref().is_some_and(|route| {
+                route.with_current(|engine, _| {
+                    let mut engine = crate::display::engine::lock(engine);
+                    if engine.write_exact_page(p, offset, data) {
+                        p.stats.routed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        true
+                    } else { false }
+                }).unwrap_or(false)
+            });
         }
         if region == VFIO_PCI_BAR0_REGION_INDEX && data.len() == 4 && offset % 4 == 0 {
-            if self.fe_page.as_ref().is_some_and(|p| p.exact_readonly()) {
+            if self.fe_page.is_some() {
                 let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
                 if self.display.as_ref().is_some_and(|route| route.with_current(|engine, mem| {
                     crate::display::core_path::write32(engine, mem, offset, v)
@@ -486,9 +485,7 @@ impl Routes {
         let Some(p) = self.intr_page.as_ref() else {
             return false;
         };
-        // The tagged page's re-arm only with its switch: else it goes to the device model
-        // (`after_write`), as before.
-        if self.is_rearm(region, offset) && p.takes_rearm() {
+        if self.is_rearm(region, offset) {
             p.note_routed();
             p.rearm();
             return true;
@@ -503,27 +500,21 @@ impl Routes {
 
     /// Serve a trapped read without the device mutex; false when it is not routed.
     pub fn read(&self, region: u32, offset: u64, data: &mut [u8]) -> bool {
+        crate::flight::note("trapped read", u64::from(region) << 32 | offset, data.len() as u64);
         if let Some(p) = self.fe_page_for(region, offset, data.len()) {
-            let read = |data: &mut [u8]| {
+            return self.display.as_ref().is_some_and(|route| route.with_current(|engine, _| {
+                let engine = crate::display::engine::lock(engine);
+                if !engine.has_exact_page(p) { return false; }
                 p.stats.routed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for (i, b) in data.iter_mut().enumerate() {
                     let o = offset + i as u64;
                     *b = (p.read32(o & !3) >> ((o & 3) * 8)) as u8;
                 }
-            };
-            if p.exact_readonly() {
-                return self.display.as_ref().is_some_and(|route| route.with_current(|engine, _| {
-                    let engine = crate::display::engine::lock(engine);
-                    if !engine.has_exact_page(p) || !p.covers_range(offset, data.len()) { return false; }
-                    read(data);
-                    true
-                }).unwrap_or(false));
-            }
-            read(data);
-            return true;
+                true
+            }).unwrap_or(false));
         }
         if region == VFIO_PCI_BAR0_REGION_INDEX && data.len() == 4 && offset % 4 == 0 {
-            if self.fe_page.as_ref().is_some_and(|p| p.exact_readonly()) {
+            if self.fe_page.is_some() {
                 let value = self.display.as_ref().and_then(|route| route.with_current(|engine, mem| {
                     crate::display::core_path::read32(engine, mem, offset)
                 }).flatten());
@@ -561,7 +552,6 @@ impl SharedDevice {
         let locked = device.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let doorbell = locked.bar0.boot().map(|b| b.usermode_doorbell());
         let terminal_fault = locked.terminal_fault.clone();
-        let local_irq_offer = locked.local_irq_page.is_some();
         drop(locked);
         Self {
             device,
@@ -569,7 +559,6 @@ impl SharedDevice {
             doorbell,
             gate,
             terminal_fault,
-            local_irq_offer,
         }
     }
 
@@ -579,29 +568,6 @@ impl SharedDevice {
         } else {
             Ok(())
         }
-    }
-
-    fn reject_remote_access(&self, region: u32, offset: u64, len: usize, write: bool) -> std::io::Result<()> {
-        if region != VFIO_PCI_BAR0_REGION_INDEX {
-            return Ok(());
-        }
-        let Some(page) = self.routes.intr_page.as_ref().filter(|page| page.remote_owned()) else {
-            return Ok(());
-        };
-        let end = offset.saturating_add(len.max(1) as u64);
-        let tree = page.tree_base()..page.tree_base() + crate::intr_page::PAGE;
-        let rearm = self.routes.rearm;
-        if (offset < tree.end && end > tree.start)
-            || (write && rearm.is_some_and(|r| offset < r.saturating_add(4) && end > r))
-        {
-            page.remote_violation();
-            self.terminal_fault.store(true, Ordering::Release);
-            let direction = if write { "write" } else { "read" };
-            let error = format!("VMM-owned local IRQ {direction} reached backend: BAR{region} {offset:#x}, {len} bytes");
-            log::error!("{error}");
-            return Err(std::io::Error::other(error));
-        }
-        Ok(())
     }
 
     /// The device lock for a trapped access or another vfio-user message: the posted
@@ -644,17 +610,9 @@ fn access_label(region: u32, write: bool) -> &'static str {
     }
 }
 
-/// The device lock for a trapped access at `offset` of `region`, the posted doorbells rung
-/// first; a long hold keeps the register (dlock.rs).
-fn lock_access<'a>(
-    shared: &'a SharedDevice,
-    region: u32,
-    offset: u64,
-    write: bool,
-) -> crate::dlock::Held<'a, Device> {
-    let mut d = shared.lock(access_label(region, write));
-    d.detail(move || format!("region {region} {} {offset:#x}", if write { "W" } else { "R" }));
-    d
+/// The device lock for a trapped access of `region`, the posted doorbells rung first.
+fn lock_access(shared: &SharedDevice, region: u32, write: bool) -> crate::dlock::Held<'_, Device> {
+    shared.lock(access_label(region, write))
 }
 
 impl SharedDevice {
@@ -671,7 +629,7 @@ impl SharedDevice {
             .boot()
             .map(|b| b.fast())
             .unwrap_or_else(|| std::sync::Arc::new(crate::fastread::FastReads::default()));
-        // The kinds the trace writes a line for keep the locked path (CARAXES_TRACE_ACCESSES
+        // The kinds the trace writes a line for keep the locked path (LVFIO_TRACE_ACCESSES
         // may name a BAR0 range without them).
         let at = |off: Option<u64>| {
             off.is_some_and(|o| d.trace.records_access(VFIO_PCI_BAR0_REGION_INDEX, o))
@@ -716,37 +674,12 @@ impl SharedDevice {
 }
 
 impl ServerBackend for SharedDevice {
-    fn local_irq_offer(&self) -> bool {
-        self.local_irq_offer
-    }
-
-    fn local_irq_prepare(&mut self) -> std::io::Result<vfio_user::local_irq::PreparedServer> {
-        self.lock("local IRQ prepare").local_irq_prepare()
-    }
-
-    fn local_irq_commit(&mut self, token: u64, epoch: u64, ticket: u64) -> std::io::Result<()> {
-        self.lock("local IRQ commit").local_irq_commit(token, epoch, ticket)
-    }
-
-    fn local_irq_abort(&mut self, _token: u64) -> std::io::Result<()> {
-        self.lock("local IRQ abort").local_irq_disconnected();
-        Ok(())
-    }
-
-    fn local_irq_disconnected(&mut self) {
-        crate::dlock::lock(&self.device, "local IRQ disconnected").local_irq_disconnected();
-    }
-
-    fn local_irq_before_reply(&mut self) -> std::io::Result<()> {
-        if !self.local_irq_offer {
-            return Ok(());
-        }
-        self.lock("local IRQ completion").local_irq_before_reply()
+    fn disconnected(&mut self) {
+        crate::dlock::lock(&self.device, "client disconnected").client_disconnected();
     }
 
     fn region_read(&mut self, region: u32, offset: u64, data: &mut [u8]) -> std::io::Result<()> {
         self.require_live()?;
-        self.reject_remote_access(region, offset, data.len(), false)?;
         let t0 = crate::profile::on().then(std::time::Instant::now);
         if self.routes.read(region, offset, data) {
             if let Some(t0) = t0 {
@@ -756,7 +689,7 @@ impl ServerBackend for SharedDevice {
         }
         // The MMU invalidate's TRIGGER and the BAR2 flush page are status reads on the card:
         // answered from the published state, without the device lock (fastread.rs,
-        // docs/caraxes/execution.md §9.10); anything else, and those when the state does not
+        // llm/design/vfio/execution.md §9.10); anything else, and those when the state does not
         // suffice, take the lock below.
         if region == VFIO_PCI_BAR0_REGION_INDEX || region == 3 {
             let t0 = std::time::Instant::now();
@@ -769,12 +702,12 @@ impl ServerBackend for SharedDevice {
             }
         }
         if !crate::profile::on() {
-            return lock_access(self, region, offset, false).region_read(region, offset, data);
+            return lock_access(self, region, false).region_read(region, offset, data);
         }
         // The profile's trapped access: from the message to the answer, the lock wait
         // included (profile.rs).
         let t0 = std::time::Instant::now();
-        let mut d = lock_access(self, region, offset, false);
+        let mut d = lock_access(self, region, false);
         let r = d.region_read(region, offset, data);
         let name = d.register_name(region, offset);
         drop(d);
@@ -784,7 +717,6 @@ impl ServerBackend for SharedDevice {
 
     fn region_write(&mut self, region: u32, offset: u64, data: &[u8]) -> std::io::Result<()> {
         self.require_live()?;
-        self.reject_remote_access(region, offset, data.len(), true)?;
         if self.post_doorbell(region, offset, data) {
             return Ok(());
         }
@@ -804,27 +736,15 @@ impl ServerBackend for SharedDevice {
             }
             return Ok(());
         }
-        let timing = crate::launch::on() && region == VFIO_PCI_BAR0_REGION_INDEX;
-        if !crate::profile::on() && !timing {
-            return lock_access(self, region, offset, true).region_write(region, offset, data);
+        if !crate::profile::on() {
+            return lock_access(self, region, true).region_write(region, offset, data);
         }
         let t0 = std::time::Instant::now();
-        let mut d = lock_access(self, region, offset, true);
-        // A trapped doorbell is a ring of the launch chain too (launch.rs `begin_trapped`).
-        let ring = timing && d.is_usermode_doorbell(offset);
-        if ring {
-            crate::launch::begin_trapped(t0);
-            crate::launch::mark(crate::launch::Step::Lock);
-        }
+        let mut d = lock_access(self, region, true);
         let r = d.region_write(region, offset, data);
-        if ring {
-            crate::launch::end();
-        }
-        if crate::profile::on() {
-            let name = d.register_name(region, offset);
-            drop(d);
-            crate::profile::access(region, true, offset, name, t0);
-        }
+        let name = d.register_name(region, offset);
+        drop(d);
+        crate::profile::access(region, true, offset, name, t0);
         r
     }
 
@@ -878,7 +798,7 @@ pub fn regions(board: &Board) -> Vec<ServerRegion> {
     regions_with(board, None)
 }
 
-/// P21 (docs/caraxes/bar1-passthrough.md §6): guest BAR1 `[0, len)` offered for mmap
+/// P21 (llm/design/vfio/bar1-passthrough.md §6): guest BAR1 `[0, len)` offered for mmap
 /// from the dma-buf `fd` of the reservation piece behind it.
 #[derive(Clone, Copy, Debug)]
 pub struct Bar1Area {
@@ -895,7 +815,7 @@ pub fn regions_with(board: &Board, bar1: Option<Bar1Area>) -> Vec<ServerRegion> 
     regions_with_pages(board, bar1, None, None)
 }
 
-/// The interrupt page (docs/caraxes/intr-page.md §2): region 0 mmap-able from the memfd
+/// The interrupt page (llm/design/vfio/intr-page.md §2): region 0 mmap-able from the memfd
 /// `fd` over the sparse `areas` (offset, size) only.
 #[derive(Clone, Debug)]
 pub struct Bar0Areas {
@@ -904,7 +824,8 @@ pub struct Bar0Areas {
     pub areas: Vec<(u64, u64)>,
     /// The pages the guest may only read: their file, sealed against writable mappings
     /// (`IntrPage::seal_ro`), and their areas, each at its BAR0 offset in that file too. A
-    /// client that takes one file for all areas is not told of them; they stay trapped.
+    /// client that takes one file for all areas, or would map them writable (QEMU 11.2), is
+    /// not told of them; they stay trapped.
     pub read_only: Option<(std::os::fd::RawFd, Vec<(u64, u64)>)>,
 }
 
@@ -939,7 +860,7 @@ pub fn regions_with_pages(
     r
 }
 
-/// `CARAXES_BAR2_MEMFD=1` (docs/caraxes/bar2-memfd.md): region 3 (BAR2) offered for mmap
+/// The BAR2 memfd (llm/design/vfio/bar2-memfd.md): region 3 (BAR2) offered for mmap
 /// from the memfd `fd`, in the sparse areas `(offset, size)` (all of BAR2 but the pages
 /// that stay trapped).
 #[derive(Clone, Debug)]
@@ -1085,7 +1006,6 @@ impl Device {
             guest_token_rings: 0,
             guest_token_writes: 0,
             rearm_wakeups: 0,
-            clock_kicks: false,
             ringing_posted: false,
             rearm_writes: 0,
             mirror_writes_unsynced: 0,
@@ -1094,8 +1014,6 @@ impl Device {
             rpc_wakeups: 0,
             reset_error: None,
             terminal_fault: Arc::new(AtomicBool::new(false)),
-            local_irq_page: None,
-            local_irq_rearm: None,
         }
     }
 
@@ -1118,8 +1036,7 @@ impl Device {
             Err(error) => return Err(self.fail_host_controls(error)),
         }
         self.after_write();
-        self.check_host_controls()?;
-        self.local_irq_before_reply()
+        self.check_host_controls()
     }
 
     pub fn drain_host_controls(&mut self) -> std::io::Result<()> {
@@ -1136,9 +1053,8 @@ impl Device {
             .event(&format!("host control: terminal: {error}"));
         self.reset_error = Some(error.clone());
         self.terminal_fault.store(true, Ordering::Release);
-        // This also drains the worker before retiring the model. A remote IRQ fault
-        // wakes the VMM independently of any subsequent guest access.
-        self.terminate_local_irq_session();
+        // This also drains the worker before retiring the model.
+        self.terminate_session();
         std::io::Error::other(error)
     }
 
@@ -1162,7 +1078,7 @@ impl Device {
     }
 
     /// Guest writes to the command-queue head register (`NV_PGSP_QUEUE_HEAD(0)`) that
-    /// arrived through its ioeventfd (`CARAXES_RPC_IOEVENTFD=1`, gsp-transport-615.md §11):
+    /// arrived through its ioeventfd (`LVFIO_RPC_IOEVENTFD=1`, gsp-transport-615.md §11):
     /// `writes` of them, values unknown. Each is served as the trapped write is
     /// (`region_write` on BAR0: the model's write, which services the queue and writes
     /// the reply, then the steps after every BAR0 write, which raise a pending MSI), with
@@ -1209,13 +1125,13 @@ impl Device {
     }
 
     /// Guest writes to the MSI re-arm register (`NV_XVE_CYA_2`, BAR0 `offset`) that arrived
-    /// through its ioeventfd (`CARAXES_MSI_REARM_IOEVENTFD=1`, intr-page.md §4): `writes` of
+    /// through its ioeventfd (intr-page.md §4): `writes` of
     /// them since the last wakeup. The value is ignored, so this does exactly what one
     /// trapped write does (`region_write` on BAR0): the config mirror write
     /// (no writable bit at `NV_XVE_CYA_2`, as for the trapped one) and the steps after
     /// a BAR0 write that lands in the config mirror (`after_bar0_write` without the sync
     /// point: a pending MSI of the model, the MSI enable; no P21 check and no BAR1 pool
-    /// poll, docs/caraxes/sottr-stage.md §11). Several writes between two wakeups are one
+    /// poll). Several writes between two wakeups are one
     /// re-arm: each would repeat the same idempotent steps.
     pub fn msi_rearm_ioeventfd(&mut self, offset: u64, writes: u64) {
         if self.terminal_fault.load(Ordering::Acquire) {
@@ -1224,6 +1140,7 @@ impl Device {
         self.ring_posted_first();
         self.rearm_wakeups += 1;
         self.rearm_writes += writes;
+        crate::flight::note("msi re-arm", writes, 0);
         crate::profile::window("msi re-arm eventfd: wakeups (units: guest writes)", writes);
         let effect = self.bar0.write(&mut self.cfg, &self.mem, offset, &0u32.to_le_bytes());
         self.trace.event(&format!(
@@ -1279,7 +1196,89 @@ impl Device {
         }
     }
 
-    /// Guest tokens whose ioeventfds fired (`CARAXES_DOORBELL_GUEST_TOKENS`): `(value, guest
+    /// Early rings (early.rs), for the token reader: [`crate::boot::BootModel::early_quiet`]
+    /// and the functions after it.
+    pub fn early_quiet(&self) -> bool {
+        self.bar0.boot().is_some_and(|b| b.early_quiet())
+    }
+
+    pub fn early_token(&mut self, slot: usize) -> Option<crate::early::Armed> {
+        self.bar0.boot_mut()?.early_token(slot)
+    }
+
+    /// [`Self::early_token`] of the channel with a private USERD that rings with `token`.
+    pub fn early_named(&mut self, token: u32) -> Option<(crate::early::Armed, crate::early::Named)> {
+        self.bar0.boot_mut()?.early_named(token)
+    }
+
+    pub fn early_page(&mut self) -> Option<crate::early::Page> {
+        let mem = self.mem.view();
+        self.bar0.boot()?.early_page(mem)
+    }
+
+    /// Whether the card still has entries of slot `slot`'s channel to fetch.
+    pub fn early_unfetched(&mut self, slot: usize) -> Option<bool> {
+        self.bar0.boot_mut()?.early_unfetched(&self.mem, slot)
+    }
+
+    /// The channels in use, other than those of `slots` and `named`, with an unrung doorbell.
+    pub fn early_others_pending(&mut self, slots: &[usize], named: &[u32]) -> Vec<u32> {
+        self.bar0.boot_mut().map_or(Vec::new(), |b| b.early_others_pending(&self.mem, slots, named))
+    }
+
+    /// Ring the channels rung within `age` whose last doorbell was lost.
+    pub fn ring_recent(&mut self, age: std::time::Duration) -> usize {
+        let Some(boot) = self.bar0.boot_mut() else { return 0 };
+        let lost = boot.pending_within(&self.mem, age);
+        if !lost.is_empty() {
+            self.ring_lost(&lost);
+        }
+        lost.len()
+    }
+
+    /// After a ring: doorbells that were written meanwhile and over each other. nvidia-uvm
+    /// rings two or three channels within a few microseconds, and waits for all of them.
+    pub fn ring_beside(&mut self) -> usize {
+        use crate::um_page::{BESIDE, BESIDE_ROUNDS};
+        if !self.bar0.boot().is_some_and(|b| b.ran_within(BESIDE)) {
+            return 0;
+        }
+        let mut rung = 0;
+        for _ in 0..BESIDE_ROUNDS {
+            match self.ring_recent(BESIDE) {
+                0 => break,
+                n => rung += n,
+            }
+        }
+        rung
+    }
+
+    /// Ring the channels `chids`, whose doorbells were lost.
+    pub fn ring_lost(&mut self, chids: &[u32]) {
+        self.ring_posted_first();
+        let Some(boot) = self.bar0.boot_mut() else { return };
+        for n in boot.ring_pending(&self.mem, chids) {
+            self.trace.event(&n);
+        }
+    }
+
+    pub fn early_watch(&mut self) -> Vec<(u32, u64, u32)> {
+        self.bar0.boot_mut().map_or(Vec::new(), |b| b.early_watch())
+    }
+
+    pub fn note_early_of(&mut self, chid: u32, n: u64) {
+        if let Some(b) = self.bar0.boot_mut() {
+            b.note_early_of(chid, n);
+        }
+    }
+
+    pub fn note_early(&mut self, slot: usize, n: u64) {
+        if let Some(b) = self.bar0.boot_mut() {
+            b.note_early(slot, n);
+        }
+    }
+
+    /// Guest tokens whose ioeventfds fired (`LVFIO_DOORBELL_GUEST_TOKENS`): `(value, guest
     /// writes counted)` each. The eventfd names the value, so each is rung exactly as the
     /// trapped write of that value (boot.rs `doorbell_value`, ctrl.rs `doorbell`); writes of
     /// one value coalesced into one wakeup ring once (a doorbell only makes the channel look
@@ -1343,8 +1342,9 @@ impl Device {
             let hm = hm.clone();
             let r = Registrar::new(self.guest_dma_gpa);
             let (h, gpa) = (hm.clone(), self.guest_dma_gpa);
+            let mut prefault = crate::registrar::Prefault::default();
             let register = move |p: &Piece| {
-                crate::registrar::prefault(p);
+                let small = prefault.run(p);
                 let mut h = h.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let va = p.va as *mut u8;
                 let out = if gpa {
@@ -1352,7 +1352,11 @@ impl Device {
                 } else {
                     h.register(p.gpa, p.size, va)
                 };
-                out.map_err(|e| format!("{e:#}"))
+                out.map(|(ranges, mut log)| {
+                    log.extend(small);
+                    (ranges, log)
+                })
+                .map_err(|e| format!("{e:#}"))
             };
             match Registrar::spawn(&r, Box::new(register)) {
                 Ok(t) => {
@@ -1402,28 +1406,6 @@ impl Device {
             r.outstanding() >> 20
         ));
         r.queue(pieces);
-        Ok(())
-    }
-
-    fn reject_local_irq_access(&self, region: u32, offset: u64, len: usize, write: bool) -> std::io::Result<()> {
-        if region != VFIO_PCI_BAR0_REGION_INDEX {
-            return Ok(());
-        }
-        let Some(page) = self.local_irq_page.as_ref().filter(|page| page.remote_owned()) else {
-            return Ok(());
-        };
-        let end = offset.saturating_add(len.max(1) as u64);
-        let tree = page.tree_base()..page.tree_base() + crate::intr_page::PAGE;
-        if (offset < tree.end && end > tree.start)
-            || (write && self.local_irq_rearm.is_some_and(|r| offset < r.saturating_add(4) && end > r))
-        {
-            page.remote_violation();
-            self.terminal_fault.store(true, Ordering::Release);
-            let direction = if write { "write" } else { "read" };
-            let error = format!("VMM-owned local IRQ {direction} reached backend: BAR{region} {offset:#x}, {len} bytes");
-            log::error!("{error}");
-            return Err(std::io::Error::other(error));
-        }
         Ok(())
     }
 
@@ -1499,71 +1481,8 @@ impl Device {
         self
     }
 
-    /// Opt in before serving the first client. The VMM must separately request
-    /// the private extension; generic vfio-user clients keep the old owner.
-    pub fn with_local_irq(
-        mut self,
-        page: Arc<crate::intr_page::IntrPage>,
-        rearm_offset: u64,
-    ) -> Result<Self, String> {
-        if self.bar0.boot().is_none() || !self.bar0.owns_intr_page(&page)
-            || !self.intr.as_ref().is_some_and(|shared| page.shares_intr(shared)) {
-            return Err("local IRQ requires a boot model and shared host interrupt source".into());
-        }
-        let tree_end = page.tree_base() + crate::intr_page::PAGE;
-        let rearm_end = rearm_offset.checked_add(4).ok_or("local IRQ re-arm offset overflows BAR0")?;
-        if rearm_offset % 4 != 0 || rearm_end > crate::bar0::SIZE
-            || rearm_offset < tree_end && rearm_end > page.tree_base() {
-            return Err("local IRQ re-arm offset is invalid".into());
-        }
-        self.local_irq_page = Some(page);
-        self.local_irq_rearm = Some(rearm_offset);
-        Ok(self)
-    }
-
-    fn local_irq_prepare(&mut self) -> std::io::Result<vfio_user::local_irq::PreparedServer> {
-        use vfio_user::local_irq::{Metadata, PreparedServer, QueueProducer};
-        let page = self.local_irq_page.as_ref()
-            .ok_or_else(|| std::io::Error::other("local IRQ not enabled"))?.clone();
-        let rearm = self.local_irq_rearm.ok_or_else(|| std::io::Error::other("local IRQ re-arm missing"))?;
-        let result = (|| {
-            if page.remote_owned() || !self.dma.is_empty() || self.irq_fds.iter().any(|fds| !fds.is_empty()) {
-                return Err(std::io::Error::other("local IRQ PREPARE requires a fresh, unmapped client"));
-            }
-            *self.display_slot.write().unwrap_or_else(PoisonError::into_inner) = None;
-            if let Some(mirror) = self.bar0.boot_mut().and_then(|boot| boot.ctrl.mirror.as_mut()) {
-                for note in mirror.quiesce_for_local_irq().map_err(std::io::Error::other)? {
-                    self.trace.event(&format!("local IRQ PREPARE: {note}"));
-                }
-            }
-            let watchdog_period_us = page.config().retrigger
-                .map(|period| u32::try_from(period.as_micros()).map_err(|_| std::io::Error::other("local IRQ watchdog period exceeds protocol range")))
-                .transpose()?.unwrap_or(0);
-            let metadata = Metadata::fresh(0, page.tree_base(), rearm, page.hint_masks(), watchdog_period_us, self.cfg.msi_enabled())?;
-            let producer = QueueProducer::create(&metadata).map_err(std::io::Error::other)?;
-            page.prepare_remote(producer.clone()).map_err(std::io::Error::other)?;
-            self.bar0.reset().map_err(std::io::Error::other)?;
-            self.load_guest_aliases();
-            self.publish_display();
-            Ok(PreparedServer { metadata, producer })
-        })();
-        if let Err(error) = &result {
-            self.reset_error = Some(error.to_string());
-            self.terminate_local_irq_session();
-        }
-        result
-    }
-
-    fn local_irq_commit(&mut self, token: u64, epoch: u64, ticket: u64) -> std::io::Result<()> {
-        let page = self.local_irq_page.as_ref().ok_or_else(|| std::io::Error::other("local IRQ not enabled"))?;
-        let result = page.commit_remote(token, epoch, ticket).map_err(std::io::Error::other);
-        if result.is_err() { self.terminate_local_irq_session(); }
-        result
-    }
-
-    fn local_irq_disconnected(&mut self) {
-        if !self.local_irq_page.as_ref().is_some_and(|page| page.remote_owned())
-            && !self.terminal_fault.load(Ordering::Acquire) {
+    fn client_disconnected(&mut self) {
+        if !self.terminal_fault.load(Ordering::Acquire) {
             // The server invokes this hook for every socket closure. Retire host
             // results before a disconnected guest's RAM can be released or reused.
             if self.host_control.is_some() {
@@ -1573,51 +1492,22 @@ impl Device {
             }
             return;
         }
-        self.terminate_local_irq_session();
+        self.terminate_session();
     }
 
-    fn terminate_local_irq_session(&mut self) {
+    fn terminate_session(&mut self) {
         if let Err(error) = self.drain_host_controls() {
             self.trace
                 .event(&format!("host control: terminal drain: {error}"));
         }
         self.terminal_fault.store(true, Ordering::Release);
         *self.display_slot.write().unwrap_or_else(PoisonError::into_inner) = None;
-        if let Some(page) = &self.local_irq_page { page.close_remote(); }
         self.stop_terminal_irqs();
         self.bar0.clear_ro_chan_page();
         self.bar0.retire_boot_model();
     }
 
-    pub fn local_irq_session_closed(&self) -> bool {
-        self.local_irq_page.is_some() && (self.terminal_fault.load(Ordering::Acquire)
-            || self.local_irq_page.as_ref().is_some_and(|page| page.remote_owned()))
-    }
-
-    fn local_irq_before_reply(&mut self) -> std::io::Result<()> {
-        self.check_host_controls()?;
-        if let Some(page) = &self.local_irq_page {
-            if !page.remote_owned() {
-                return Ok(());
-            }
-            page.scan();
-            if let Err(error) = page.check_remote_queue() {
-                self.terminate_local_irq_session();
-                return Err(std::io::Error::other(error));
-            }
-        }
-        Ok(())
-    }
-
     fn sync_msi_enabled(&self) {
-        if let Some(page) = &self.local_irq_page {
-            if page.remote_owned() {
-                if page.remote_msi_enabled(self.cfg.msi_enabled()).is_err() {
-                    self.terminal_fault.store(true, Ordering::Release);
-                    page.remote_violation();
-                }
-            }
-        }
         if let Some(s) = &self.intr {
             s.set_msi_enabled(!self.terminal_fault.load(Ordering::Acquire) && self.cfg.msi_enabled());
         }
@@ -1631,13 +1521,6 @@ impl Device {
         for fds in &mut self.irq_fds {
             fds.clear();
         }
-    }
-
-    /// Whether BAR0 `offset` is the usermode doorbell (`NOTIFY_CHANNEL_PENDING`).
-    pub fn is_usermode_doorbell(&self, offset: u64) -> bool {
-        self.bar0
-            .boot()
-            .is_some_and(|b| b.usermode_doorbell() == offset)
     }
 
     /// An event for the trace only.
@@ -1691,10 +1574,10 @@ impl Device {
     }
 
     /// The table the guest installed, as the launcher records it next to the published one
-    /// (`<dma-ranges>.guest`, tools/caraxes-vm.sh `dma_load`, written before the module is
+    /// (`<dma-ranges>.guest`, tools/vfio-vm.sh `dma_load`, written before the module is
     /// loaded and the function is reset). Its swiotlb alias gives some guest RAM a second
     /// DMA address, and its 2 MiB rounding includes ordinary pages: a buffer there reaches
-    /// the device at the alias (docs/caraxes/memory-model.md §2, "The alias in the
+    /// the device at the alias (llm/design/vfio/memory-model.md §2, "The alias in the
     /// device"). Read at every reset, checked against the device's own table
     /// (dmamap.rs `aliases_of`); a missing file means no alias, a table that fails the check
     /// is refused with an ERROR line and the aliases stay off.
@@ -1844,7 +1727,7 @@ impl Device {
             ));
         }
         // Mirror channels first (they may still be scheduled on the physical GPU), then
-        // the descriptors and the reservation (docs/caraxes/memory-model.md §4).
+        // the descriptors and the reservation (llm/design/vfio/memory-model.md §4).
         let mirror_log: Vec<String> = self
             .bar0
             .boot_mut()
@@ -1917,15 +1800,6 @@ impl Device {
 
     /// Signal the MSI eventfd the client registered (index 1), if MSI is enabled.
     fn raise_msi(&mut self) {
-        if let Some(page) = &self.local_irq_page {
-            if page.remote_owned() {
-                // The legacy IntrTree should not have a pending edge after the
-                // typed trigger cause was forwarded to IntrShared.
-                page.remote_violation();
-                self.terminal_fault.store(true, Ordering::Release);
-                return;
-            }
-        }
         use std::io::Write;
         let enabled = self.cfg.msi_enabled();
         match self
@@ -2005,11 +1879,6 @@ impl Device {
         out
     }
 
-    /// Read retained opt-in graphics capture for the local diagnostic control channel.
-    pub fn gr_capture_dump(&mut self, chid: u32) -> Vec<String> {
-        self.bar0.boot_mut().map_or_else(Vec::new, |b| b.gr_capture_lines(&self.mem, chid))
-    }
-
     /// The software channels whose blocked semaphore acquire is satisfied now continue
     /// (channel.rs `AcquireWait`), on the `ce-slices` clock of main.rs.
     pub fn recheck_acquires(&mut self) {
@@ -2036,10 +1905,6 @@ impl Device {
     /// (the full teardown), and the new client sees the connection close.
     pub fn client_gone(&mut self) -> Result<(), String> {
         self.drain_host_controls().map_err(|e| e.to_string())?;
-        if self.local_irq_session_closed() {
-            self.local_irq_disconnected();
-            return Err("local IRQ owner requires a fresh backend process for the next client".into());
-        }
         self.trace.event(&format!(
             "client gone: a new client is waiting; the model resets, then {} memory region(s) and the IRQ eventfds of the old client go",
             self.dma.len()
@@ -2058,21 +1923,14 @@ impl Device {
             }
         }
         // The departing VMM may retain its display mmap after closing the socket. Reusing
-        // the memfd for another client would let it observe that client's display state,
-        // and modify it through the writable kick page. The read-only pages move to a new
-        // file, while nobody writes them; the kick page ends the backend: drain readers,
-        // erase the image and stop the old host producers.
+        // the memfd for another client would let it observe that client's display state. The
+        // read-only pages move to a new file, while nobody writes them.
         let renewed = {
             let mut slot = self.display_slot.write().unwrap_or_else(PoisonError::into_inner);
             *slot = None;
             self.bar0.renew_read_only_pages()
         };
-        let refused = if self.bar0.chan_page().is_some() {
-            Err("writable display kick page requires a new backend/memfd for a new VFIO client".to_string())
-        } else {
-            renewed
-        };
-        if let Err(error) = refused {
+        if let Err(error) = renewed {
             self.terminal_fault.store(true, Ordering::Release);
             self.reset_error = Some(error.clone());
             self.stop_terminal_irqs();
@@ -2080,9 +1938,6 @@ impl Device {
                 let mut slot = self.display_slot.write().unwrap_or_else(PoisonError::into_inner);
                 *slot = None;
                 self.bar0.clear_ro_chan_page();
-                if let Some(page) = self.bar0.chan_page() {
-                    page.reset();
-                }
             }
             self.bar0.retire_boot_model();
             return Err(error);
@@ -2123,10 +1978,6 @@ impl Device {
             return Err("device session terminated".into());
         }
         self.drain_host_controls().map_err(|e| e.to_string())?;
-        let remote = self.local_irq_page.as_ref().filter(|page| page.remote_owned()).cloned();
-        if remote.as_ref().is_some_and(|page| !page.remote_active()) {
-            return Err("local IRQ reset before COMMIT or after close".into());
-        }
         // Exact operations retain the slot reader through publication and raise; this
         // writer drains them before reattaching the shared FE page/resetting pending IRQs.
         // No new exact operation reaches an engine until publish_display below.
@@ -2141,39 +1992,20 @@ impl Device {
         if let Some(b) = self.bar0.boot() {
             b.ctrl.display.eng().pins.clear();
         }
-        if let Some(page) = &remote {
-            if let Some(mirror) = self.bar0.boot_mut().and_then(|boot| boot.ctrl.mirror.as_mut()) {
-                let notes = match mirror.quiesce_for_local_irq() {
-                    Ok(notes) => notes,
-                    Err(error) => {
-                        self.terminate_local_irq_session();
-                        return Err(error);
-                    }
-                };
-                for note in notes {
-                    self.trace.event(&format!("local IRQ reset: {note}"));
-                }
-            }
-            if let Err(error) = page.remote_reset_commit() {
-                self.terminate_local_irq_session();
-                return Err(error);
-            }
-        }
         // A raise the display clock decided on for the old model may still be on its way: its
         // vector would pend in the fresh tree without a cause (C64). It carries the generation
         // it was decided in; the new model's sources start in the next one.
-        if let Some(s) = self.intr.as_ref().filter(|_| remote.is_none()) {
+        if let Some(s) = &self.intr {
             s.advance_producer_generation();
         }
         // The model first (its old interrupt sources stop with it: the mirror's host event
         // thread is joined when the old mirror drops), then what they raised goes.
         if let Err(error) = self.bar0.reset() {
             self.reset_error = Some(error.clone());
-            self.terminate_local_irq_session();
+            self.terminate_session();
             return Err(error);
         }
-        if remote.is_none() {
-          if let Some(s) = &self.intr {
+        if let Some(s) = &self.intr {
             let dropped = s.reset_pending();
             if dropped.iter().any(|&p| p != 0) {
                 self.trace.event(&format!(
@@ -2181,7 +2013,6 @@ impl Device {
                     dropped
                 ));
             }
-          }
         }
         self.load_guest_aliases();
         self.publish_display();
@@ -2239,13 +2070,23 @@ impl Device {
         }
     }
 
+    /// The page faults the card reports for the guest (boot/faults.rs), on the thread that waits
+    /// for them (main.rs). When to come again without a new one.
+    pub fn uvm_service(&mut self) -> Option<std::time::Duration> {
+        let (notes, again) = self.bar0.boot_mut()?.uvm_service(&self.mem, true);
+        for n in notes {
+            self.trace.event(&format!("boot: {n}"));
+        }
+        again
+    }
+
     /// The BAR2 memfd's owed flush (bar2area.rs `DeferredFlush`), for the flush clock.
     pub fn bar2_flush_clock(&self) -> Option<std::sync::Arc<crate::bar2area::DeferredFlush>> {
         self.bar0.boot()?.fb.bar2_area()?.deferred_flush()
     }
 
     /// The flush clock's settle: a deferred flush read whose sync no hand-over ran within
-    /// the bound (docs/caraxes/display-pacing.md).
+    /// the bound (llm/design/vfio/display-pacing.md).
     pub fn settle_bar2_flush(&mut self) {
         if let Some(b) = self.bar0.boot_mut() {
             b.settle_deferred_flush(&self.mem, crate::bar2area::Settle::Clock);
@@ -2265,8 +2106,7 @@ impl Device {
     /// Ring the doorbell writes posted in `gate` (execution.md §9.9), in the guest's order,
     /// each exactly as its trapped write would have been handled (`region_write` on BAR0:
     /// the trace, the ring, the steps after a BAR0 write). `by_access`: a guest access
-    /// rings them before its own work (its launch chain, if timed, stays its own), else the
-    /// completer (each ring timed as a trapped ring of the launch chain from its post).
+    /// rings them before its own work, else the completer.
     pub fn ring_posted(&mut self, gate: &crate::ringgate::RingGate, by_access: bool) {
         if self.terminal_fault.load(Ordering::Acquire) {
             // Drop queued writes from the old client; no producer may reach the model.
@@ -2292,19 +2132,12 @@ impl Device {
                     None,
                     "",
                 );
-                if !by_access {
-                    crate::launch::begin_trapped(p.at);
-                    crate::launch::mark(crate::launch::Step::Lock);
-                }
                 let r = ServerBackend::region_write(
                     self,
                     VFIO_PCI_BAR0_REGION_INDEX,
                     offset,
                     &p.token.to_le_bytes(),
                 );
-                if !by_access {
-                    crate::launch::end();
-                }
                 // The trapped access row keeps the posting (one BAR0 exit); the ring's device
                 // time is its own row.
                 crate::profile::record(
@@ -2341,7 +2174,7 @@ impl Device {
         }
     }
 
-    /// The invalidate page's trigger (inv_page.rs, docs/caraxes/intr-page.md §11.3): run
+    /// The invalidate page's trigger (inv_page.rs, llm/design/vfio/intr-page.md §11.3): run
     /// the invalidate as the trapped trigger write does and trace its notes.
     pub fn invalidate_from_page(
         &mut self,
@@ -2372,63 +2205,11 @@ impl Device {
         hold
     }
 
-    /// The caller retains the Device mutex from before sampling PUT until all
-    /// resulting GET stores complete. Reset and channel replacement use that
-    /// same mutex. This does not order an unobserved guest PUT ahead of a later
-    /// control request; the legacy coalescing assumptions remain unchanged.
-    pub fn poll_display_kicks(&mut self) -> bool {
-        if self.terminal_fault.load(Ordering::Acquire) || self.reset_error.is_some() {
-            return false;
-        }
-        let Some(page) = self.bar0.chan_page() else {
-            return false;
-        };
-        // Settle earlier posted work before taking any channel snapshot. Do not
-        // dispatch unrelated work between that snapshot and the private kick.
-        self.ring_posted_first();
-        if self.terminal_fault.load(Ordering::Acquire) || self.reset_error.is_some() {
-            return false;
-        }
-        crate::display::chan_page::poll(&page, |base, put| self.display_kick_from_page(base, put))
-    }
-
-    /// The display clock takes the kicks from now on (engine.rs `KICKS_ENV`).
-    pub fn set_clock_kicks(&mut self) {
-        self.clock_kicks = true;
-    }
-
-    /// Before a trapped BAR0 write: the flips the guest wrote to memory before it. With the
-    /// reactor they waited at most a millisecond, with the display clock up to a frame, and
-    /// a core UPDATE or a control request must find them done.
-    fn take_display_kicks(&mut self) {
-        if self.clock_kicks && self.bar0.chan_page().is_some_and(|p| p.waiting()) {
-            self.poll_display_kicks();
-        }
-    }
-
-    /// The display kick page's reactor found a `PUT` change (display/chan_page.rs,
-    /// docs/caraxes/intr-page.md §12.3): run the kick as the trapped write did, then the
-    /// steps after a BAR0 write. Returns the channel's `GET`.
-    fn display_kick_from_page(&mut self, base: u64, put: u32) -> Option<u32> {
-        let mem = &self.mem;
-        let (get, notes) = match self.bar0.boot_mut() {
-            Some(b) => b.display_kick_from_page(mem, base, put),
-            None => return None,
-        };
-        self.trace.event(&format!(
-            "display kick page: PUT {put:#x} at BAR0 {base:#x} (reactor)"
-        ));
-        for n in notes {
-            self.trace.event(&format!("boot: {n}"));
-        }
-        self.after_bar0_write(true, base);
-        get
-    }
-
     /// The usermode page's reactor took a doorbell (`hint`, its value) or runs its
     /// watchdog (`None`): scan the channels and ring the pending ones (um_page.rs,
-    /// docs/caraxes/intr-page.md §12.2). Returns the channels rung.
+    /// llm/design/vfio/intr-page.md §12.2). Returns the channels rung.
     pub fn doorbell_from_page(&mut self, hint: Option<u32>) -> usize {
+        crate::flight::note("doorbell taken", hint.map_or(u64::MAX, u64::from), 0);
         self.ring_posted_first();
         let mem = &self.mem;
         let Some(boot) = self.bar0.boot_mut() else {
@@ -2438,7 +2219,7 @@ impl Device {
         if let Some(v) = hint {
             self.doorbell_wakeups += 1;
             self.doorbell_writes += 1;
-            self.trace.event(&format!("usermode page: doorbell {v:#x} taken by the reactor"));
+            self.trace.event(&crate::note!("usermode page: doorbell {v:#x} taken by the reactor"));
         } else if rung > 0 {
             self.trace.event("usermode page: watchdog found pending channel(s)");
         }
@@ -2475,7 +2256,7 @@ impl Device {
         }
         if self.mirror_writes_unsynced > 0 || self.slow_pool_polls > 0 {
             s.push_str(&format!(
-                "bar0 config-mirror writes: {} (the MSI re-arm among them), no BAR1 pool poll after them; {} pool poll(s) held the device over {} ms (docs/caraxes/sottr-stage.md §11)\n",
+                "bar0 config-mirror writes: {} (the MSI re-arm among them), no BAR1 pool poll after them; {} pool poll(s) held the device over {} ms\n",
                 self.mirror_writes_unsynced,
                 self.slow_pool_polls,
                 SLOW_POOL_POLL.as_millis()
@@ -2565,7 +2346,8 @@ impl Device {
                 // (compression.rs).
                 let view = crate::compression::GuestView::of(b.layout(), b.chip().data());
                 s.push_str(&format!(
-                    "vidmem PTE kinds walked (kind:comptagline x count): {}{}\n",
+                    "vidmem PTEs walked per kind: {}\nvidmem PTE kinds walked (kind:comptagline x count, the first 64): {}{}\n",
+                    b.fb.pte_kind_totals().iter().map(|(k, n)| format!("{k:#04x} x{n}")).collect::<Vec<_>>().join(", "),
                     kinds
                         .iter()
                         .map(|(k, c, n)| format!("{k:#04x}:{c:#x}x{n}"))
@@ -2573,6 +2355,17 @@ impl Device {
                         .join(" "),
                     crate::compression::pte_kinds_verdict(view.as_ref(), &kinds)
                 ));
+                s.push_str(&format!(
+                    "software copies in several pushes of the device CE: {}; small ones in a row: {} in {} pushes\ncompressed memory seen raw: {} software copies by the CPU, {} page lookups of the guest's CPU through a BAR\n",
+                    crate::channel::DEVCE_IN_PARTS.load(Ordering::Relaxed),
+                    crate::channel::CE_BATCHED.load(Ordering::Relaxed),
+                    crate::channel::CE_BATCHES.load(Ordering::Relaxed),
+                    crate::channel::CE_RAW_PACKED.load(Ordering::Relaxed),
+                    b.fb.bar_packed()
+                ));
+                for t in crate::channel::CE_RAW_FIRST.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    s.push_str(&format!("  copied raw: {t}\n"));
+                }
             }
         }
         s
@@ -2593,9 +2386,6 @@ impl ServerBackend for Device {
         if self.terminal_fault.load(Ordering::Acquire) {
             return Err(std::io::Error::other("device session terminated"));
         }
-        // CYA2 reads retain their config-mirror value; only its rearm writes
-        // belong to the VMM. Tree reads and writes are always locally owned.
-        self.reject_local_irq_access(region, offset, data.len(), false)?;
         if let Some(error) = &self.reset_error {
             return Err(std::io::Error::other(error.clone()));
         }
@@ -2662,7 +2452,6 @@ impl ServerBackend for Device {
         if self.terminal_fault.load(Ordering::Acquire) {
             return Err(std::io::Error::other("device session terminated"));
         }
-        self.reject_local_irq_access(region, offset, data.len(), true)?;
         if let Some(error) = &self.reset_error {
             return Err(std::io::Error::other(error.clone()));
         }
@@ -2681,7 +2470,6 @@ impl ServerBackend for Device {
                 None
             }
             VFIO_PCI_BAR0_REGION_INDEX => {
-                self.take_display_kicks();
                 self.poll_rpc_ioeventfd(offset);
                 match self.bar0.write(&mut self.cfg, &self.mem, offset, data) {
                     WriteEffect::Mirror => {
@@ -2719,7 +2507,7 @@ impl ServerBackend for Device {
         if region == VFIO_PCI_BAR0_REGION_INDEX {
             // A trapped write of the MMU invalidate registers: the guest polls the trigger
             // before it uses a new BAR1 mapping, so the pool's moves may run in slices
-            // behind it (docs/caraxes/bar1-pool.md §14).
+            // behind it (llm/design/vfio/bar1-pool.md §14).
             let pace = if self.bar0.boot().is_some_and(|b| b.is_mmu_invalidate_register(offset)) {
                 crate::bar1pool::Pace::SLICED
             } else {
@@ -2896,9 +2684,9 @@ impl Device {
     /// and the MMU invalidate, which stay sync points), so it skips both. The pool's poll
     /// runs under the device lock, which the display clock (vblank, flip latch), the
     /// doorbell reactor and every other trapped access wait for; after the re-arms it held
-    /// the lock for 2 to 50 ms at a time (docs/caraxes/sottr-stage.md §11). The poll is
+    /// the lock for 2 to 50 ms at a time. The poll is
     /// incremental and merges the replicas only after a flush point
-    /// (`BootModel::pool_merge_after`, docs/caraxes/bar1-pool.md §11); a poll over
+    /// (`BootModel::pool_merge_after`, llm/design/vfio/bar1-pool.md §11); a poll over
     /// [`SLOW_POOL_POLL`] is traced with its breakdown.
     fn after_bar0_write(&mut self, sync_point: bool, offset: u64) {
         self.after_bar0_write_in(sync_point, offset, crate::bar1pool::Pace::NO_WAIT);
@@ -2914,10 +2702,10 @@ impl Device {
             // and out of the BAR1 pool.
             if let Some(b) = self.bar0.boot_mut() {
                 if b.fb.bar1_pool().is_some() {
-                    let merge = b.pool_merge_after(offset);
-                    // Nothing due and no merge point: the poll would only find that out
-                    // (docs/caraxes/bar1-pool.md §16; SotTR run E: 889501 polls, 87 us each).
                     let now = std::time::Instant::now();
+                    // The display reads the area's writes itself (bar1-pool.md §18).
+                    let merge = b.pool_merge_after(offset)
+                        && b.fb.pool_mut().as_ref().is_some_and(|p| p.has_replicas() && p.full_merge_due(now));
                     let skip = !merge && {
                         let mut g = b.fb.pool_mut();
                         match g.as_mut() {
@@ -2964,7 +2752,7 @@ impl Device {
         b.fast().set_pool_busy(parked);
         crate::ringgate::global_ref().set_pool_parked(parked);
         // The guest's BAR1 mapping churn, once per second with activity
-        // (docs/caraxes/bar1-pool.md §13).
+        // (llm/design/vfio/bar1-pool.md §13).
         let churn = b.fb.pool_mut().as_mut().and_then(|p| p.take_churn());
         if let Some(line) = churn {
             self.trace.event(&line);
@@ -2978,7 +2766,7 @@ impl Device {
                 .map(|p| p.last.to_string())
                 .unwrap_or_default();
             self.trace.event(&format!(
-                "bar1 pool: the poll after a BAR0 {what} at {offset:#x} held the device {} us: {bd} (sottr-stage.md §11, bar1-pool.md §11)",
+                "bar1 pool: the poll after a BAR0 {what} at {offset:#x} held the device {} us: {bd} (bar1-pool.md §11)",
                 held.as_micros()
             ));
         }
@@ -2990,7 +2778,7 @@ impl Device {
     /// The notes go out with one flush: a boot-model write drains the host event thread's
     /// queued lines (`IntrShared::notes`, up to about 190 in one 60 Hz window of vkmark),
     /// and one flush per line was one write syscall per line on the guest's trap
-    /// (docs/research/vkmark-frame-2026-09-28.md, trace artefact).
+    /// (llm/research/vkmark-frame-2026-09-28.md, trace artefact).
     fn after_write(&mut self) {
         let notes = self.bar0.take_notes();
         if self.trace.records_events() {
@@ -3016,291 +2804,8 @@ impl Device {
 mod tests {
     use super::*;
 
-    struct LegacyKickFixture {
-        client: vfio_user::Client,
-        device: Arc<Mutex<Device>>,
-        intr: Arc<crate::intr_page::IntrPage>,
-        page: Arc<crate::display::chan_page::ChanPage>,
-        server: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl LegacyKickFixture {
-        fn new(name: &str) -> Self {
-            let f = crate::fixture::rtx2070();
-            let intr = crate::intr_page::IntrPage::create(
-                16 << 20,
-                0xb8_1000,
-                f.chip.data().identity,
-                IntrShared::new(),
-                crate::intr_page::Config::default(),
-            )
-            .unwrap();
-            let page = crate::display::chan_page::ChanPage::create(&intr).unwrap();
-            let boot = crate::boot::BootModel::new(
-                f.chip,
-                crate::fb::FbLayout::plain(4 << 30),
-                f.identity(4 << 30),
-            );
-            let mut device = rtx2070_device();
-            device.bar0 = Bar0::new(f.chip, Vec::new(), None)
-                .with_boot_model(boot)
-                .with_intr_page(intr.clone())
-                .with_chan_page(page.clone())
-                .unwrap();
-            // Only fixture RAM is mapped; no host GPU, global display setup or
-            // global legacy page is installed by this fixture.
-            let raw =
-                unsafe { libc::memfd_create(c"legacy-kick-test".as_ptr(), libc::MFD_CLOEXEC) };
-            assert!(raw >= 0);
-            let ram = unsafe { File::from_raw_fd(raw) };
-            ram.set_len(0x1000).unwrap();
-            device.mem.map(0x10_0000, 0x1000, 0, &ram).unwrap();
-            let device = Arc::new(Mutex::new(device));
-            let mut backend = SharedDevice::with_gate(
-                device.clone(),
-                Routes::default(),
-                Arc::new(crate::ringgate::RingGate::default()),
-            );
-            let board = Board::load("rtx2070").unwrap();
-            let path = std::env::temp_dir().join(format!(
-                "caraxes-legacy-kick-{}-{name}.sock",
-                std::process::id()
-            ));
-            let server = vfio_user::Server::new(&path, true, irqs(), regions(&board)).unwrap();
-            let server = std::thread::spawn(move || {
-                server.run(&mut backend).unwrap();
-            });
-            let client = vfio_user::Client::new(&path).unwrap();
-            let fixture = Self {
-                client,
-                device,
-                intr,
-                page,
-                server: Some(server),
-            };
-            fixture.replace_pushbuffer(0);
-            fixture
-        }
-
-        fn replace_pushbuffer(&self, initial: u32) {
-            use crate::display::WIN_USERD;
-            use crate::ver::common::display as d;
-            let put32 = |bytes: &mut [u8], off: usize, value: u32| {
-                bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
-            };
-            let mut device = self.device.lock().unwrap();
-            let display = &mut device.bar0.boot_mut().unwrap().ctrl.display;
-            if !display.enabled {
-                let board = Board::load("rtx2070").unwrap();
-                let enabled = crate::display::Display::from_setup(&crate::display::Setup {
-                    enabled: true,
-                    chip: "tu106".into(),
-                    board: board.display,
-                })
-                .unwrap();
-                // Enable this fixture without replacing the instance or its
-                // private attachment, which Bar0 must establish after reset.
-                display.enabled = enabled.enabled;
-                display.chip = enabled.chip;
-                display.board_label = enabled.board_label;
-                display.connectors = enabled.connectors;
-                display.engine = enabled.engine;
-            }
-            let mut params = vec![0; d::PUSHBUFFER_SIZE];
-            put32(
-                &mut params,
-                d::PUSHBUFFER_HCLASS,
-                d::NVC57E_WINDOW_CHANNEL_DMA,
-            );
-            put32(&mut params, d::PUSHBUFFER_ADDRESS_SPACE, 1);
-            params[d::PUSHBUFFER_PHYSICAL_ADDR..d::PUSHBUFFER_PHYSICAL_ADDR + 8]
-                .copy_from_slice(&0x10_0000u64.to_le_bytes());
-            params[d::PUSHBUFFER_LIMIT..d::PUSHBUFFER_LIMIT + 8]
-                .copy_from_slice(&0xfffu64.to_le_bytes());
-            params[d::PUSHBUFFER_VALID] = 1;
-            assert_eq!(
-                display
-                    .control(d::CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER, &params)
-                    .unwrap()
-                    .status,
-                0
-            );
-            let mut alloc = vec![0; d::CHANNELDMA_ALLOC_SIZE];
-            put32(&mut alloc, d::CHANNELDMA_ALLOC_OFFSET, initial);
-            assert_eq!(
-                display
-                    .alloc(d::NVC57E_WINDOW_CHANNEL_DMA, &alloc)
-                    .unwrap()
-                    .status,
-                0
-            );
-            assert_eq!(display.channels[&WIN_USERD].get, initial);
-            // A valid two-method stream makes an incorrectly replayed kick
-            // observable in both the canonical and mapped ARMED word.
-            for (i, value) in [1u32 << 18 | 0x22c, 0xcf, 1 << 18 | 0x200, 0]
-                .iter()
-                .enumerate()
-            {
-                assert!(device.mem.write(
-                    0x10_0000 + initial as u64 + i as u64 * 4,
-                    &value.to_le_bytes()
-                ));
-            }
-        }
-
-        fn close_client(&mut self) {
-            self.client.shutdown().unwrap();
-            if let Some(server) = self.server.take() {
-                server.join().unwrap();
-            }
-        }
-    }
-
-    impl Drop for LegacyKickFixture {
-        fn drop(&mut self) {
-            let _ = self.client.shutdown();
-            if let Some(server) = self.server.take() {
-                let _ = server.join();
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_kick_poll_samples_after_socket_reset_and_pushbuffer_replacement() {
-        use crate::display::WIN_USERD;
-        use crate::poll::Hook;
-        use std::sync::mpsc;
-        for reset in [false, true] {
-            let mut f = LegacyKickFixture::new(if reset { "reset" } else { "replace" });
-            f.page.write(WIN_USERD, &16u32.to_le_bytes());
-            let (entered_tx, entered_rx) = mpsc::channel();
-            let (resume_tx, resume_rx) = mpsc::channel();
-            let resume_rx = Mutex::new(resume_rx);
-            let device = f.device.clone();
-            let ran = Arc::new(AtomicBool::new(false));
-            let observed = ran.clone();
-            let (hook, _wake) = crate::intr_page::PageHook::new(f.intr.clone()).unwrap();
-            let mut hook = hook.with_kicks(
-                f.page.clone(),
-                Arc::new(move || {
-                    entered_tx.send(()).unwrap();
-                    resume_rx.lock().unwrap().recv().unwrap();
-                    let work = device.lock().unwrap().poll_display_kicks();
-                    observed.store(work, Ordering::Release);
-                    work
-                }),
-            );
-            let poller = std::thread::spawn(move || {
-                hook.poll(false);
-            });
-            entered_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
-            if reset {
-                f.page.publish(WIN_USERD, 0xa2c, 0xdead);
-                f.client.reset().unwrap();
-                assert_eq!(f.page.read32(WIN_USERD + 0xa2c), 0);
-            }
-            f.replace_pushbuffer(0x80);
-            resume_tx.send(()).unwrap();
-            poller.join().unwrap();
-            assert!(
-                !ran.load(Ordering::Acquire),
-                "PUT must be sampled after the lifecycle transition"
-            );
-            assert_eq!(f.page.read32(WIN_USERD + 4), 0x80);
-            let mut d = f.device.lock().unwrap();
-            assert_eq!(
-                d.bar0.boot().unwrap().ctrl.display.channels[&WIN_USERD].kicks,
-                0
-            );
-            f.page.write(WIN_USERD, &0x90u32.to_le_bytes());
-            assert!(d.poll_display_kicks());
-            assert_eq!(
-                f.page.read32(WIN_USERD + 4),
-                0x90,
-                "GET completes before Device is unlocked"
-            );
-            assert_eq!(f.page.read32(WIN_USERD + 0xa2c), 0xcf);
-            assert_eq!(
-                d.bar0
-                    .boot_mut()
-                    .unwrap()
-                    .ctrl
-                    .display
-                    .read32(WIN_USERD + 0xa2c),
-                Some(0xcf)
-            );
-        }
-    }
-
-    /// With the display clock taking the kicks, a trapped BAR0 write finds the flips the
-    /// guest wrote before it done; without, they wait for the reactor as before.
-    #[test]
-    fn a_trapped_write_takes_the_flips_before_it() {
-        use crate::display::WIN_USERD;
-        let f = LegacyKickFixture::new("ordered");
-        f.page.write(WIN_USERD, &8u32.to_le_bytes());
-        let mut d = f.device.lock().unwrap();
-        d.region_write(VFIO_PCI_BAR0_REGION_INDEX, 0x70_0000, &[0; 4]).unwrap();
-        assert_eq!(f.page.read32(WIN_USERD + 4), 0, "the reactor's");
-        d.set_clock_kicks();
-        d.region_write(VFIO_PCI_BAR0_REGION_INDEX, 0x70_0000, &[0; 4]).unwrap();
-        assert_eq!(f.page.read32(WIN_USERD + 4), 8);
-        assert!(!f.page.waiting());
-        d.region_write(VFIO_PCI_BAR0_REGION_INDEX, 0x70_0000, &[0; 4]).unwrap();
-        assert_eq!(d.bar0.boot().unwrap().ctrl.display.channels[&WIN_USERD].kicks, 1, "once");
-        drop(d);
-    }
-
-    #[test]
-    fn legacy_kick_disconnect_refuses_reuse_of_a_retained_writable_mapping() {
-        use crate::display::WIN_USERD;
-        let mut f = LegacyKickFixture::new("disconnect");
-        let retained = f.intr.map_page(WIN_USERD).unwrap();
-        retained.word(0).store(16, Ordering::Release);
-        assert!(f.device.lock().unwrap().poll_display_kicks());
-        assert_eq!(retained.word(0xa2c).load(Ordering::Acquire), 0xcf);
-        f.close_client();
-        let mut device = f.device.lock().unwrap();
-        assert!(device
-            .client_gone()
-            .unwrap_err()
-            .contains("writable display kick page requires a new backend/memfd"));
-        for off in (0..crate::intr_page::PAGE).step_by(4) {
-            assert_eq!(retained.word(off).load(Ordering::Acquire), 0);
-        }
-        assert!(device.bar0.boot().is_none());
-        retained.word(0).store(32, Ordering::Release);
-        assert!(
-            !device.poll_display_kicks(),
-            "a retired client cannot reach a model"
-        );
-        assert!(device
-            .region_write(0, WIN_USERD, &48u32.to_le_bytes())
-            .is_err());
-    }
-
-    #[test]
-    fn legacy_kick_publication_belongs_to_its_device() {
-        use crate::display::WIN_USERD;
-        let a = LegacyKickFixture::new("owner-a");
-        let b = LegacyKickFixture::new("owner-b");
-        a.replace_pushbuffer(0x80);
-        assert_eq!(a.page.read32(WIN_USERD + 4), 0x80);
-        assert_eq!(b.page.read32(WIN_USERD + 4), 0);
-        a.page.write(WIN_USERD, &0x90u32.to_le_bytes());
-        assert!(a.device.lock().unwrap().poll_display_kicks());
-        assert_eq!(a.page.read32(WIN_USERD + 0xa2c), 0xcf);
-        assert_eq!(b.page.read32(WIN_USERD + 0xa2c), 0);
-    }
-
     struct BarShmemFixture {
         client: vfio_user::Client,
-        device: Arc<Mutex<Device>>,
-        source: Arc<IntrShared>,
-        page: Arc<crate::intr_page::IntrPage>,
-        consumer: vfio_user::local_irq::QueueConsumer,
         _hook: crate::intr_page::PageHook,
         server: Option<std::thread::JoinHandle<()>>,
     }
@@ -3323,33 +2828,23 @@ mod tests {
             device.bar0 = Bar0::new(f.chip, Vec::new(), None)
                 .with_boot_model(boot).with_intr_page(page.clone());
             device.intr = Some(source.clone());
-            let device = device.with_local_irq(page.clone(), rearm).unwrap();
             let routes = Routes {
                 terminal_fault: Some(device.terminal_fault_handle()),
                 intr_page: Some(page.clone()), rearm: Some(rearm), ..Routes::default()
             };
-            let device = Arc::new(Mutex::new(device));
             let mut backend = SharedDevice::with_gate(
-                device.clone(), routes, Arc::new(crate::ringgate::RingGate::default()),
+                Arc::new(Mutex::new(device)), routes, Arc::new(crate::ringgate::RingGate::default()),
             );
             let board = Board::load("rtx2070").unwrap();
-            let path = std::env::temp_dir().join(format!("caraxes-bar-shmem-{}-{name}.sock", std::process::id()));
+            let path = std::env::temp_dir().join(format!("lvfio-bar-shmem-{}-{name}.sock", std::process::id()));
             let mut server = vfio_user::Server::new(&path, true, irqs(), regions(&board)).unwrap();
             server.enable_region_shmem(std::time::Duration::from_micros(200));
             let server = std::thread::spawn(move || { let _ = server.run(&mut backend); });
-            let mut client = vfio_user::Client::new_with_options(&path, vfio_user::ClientOptions {
-                local_irq_required: true, region_shmem: shared,
+            let client = vfio_user::Client::new_with_options(&path, vfio_user::ClientOptions {
+                region_shmem: shared,
             }).unwrap();
-            let prepared = client.local_irq_prepare().unwrap();
-            let consumer = vfio_user::local_irq::QueueConsumer::map(&prepared).unwrap();
-            client.local_irq_commit(prepared.metadata.token, prepared.metadata.epoch, 0).unwrap();
             assert_eq!(client.region_shmem(), shared);
-            Self { client, device, source, page, consumer, _hook: hook, server: Some(server) }
-        }
-
-        fn drain(&mut self) -> Vec<vfio_user::local_irq::Record> {
-            let tail = self.consumer.published_tail().unwrap();
-            self.consumer.drain_through(tail).unwrap()
+            Self { client, _hook: hook, server: Some(server) }
         }
     }
 
@@ -3387,110 +2882,18 @@ mod tests {
     }
 
     #[test]
-    fn bar_shmem_replies_publish_irq_prefix_and_socket_reset_preserves_order() {
-        use vfio_user::local_irq::RecordKind;
-        let mut f = BarShmemFixture::new("reply-reset-order", true);
-        f.source.raise(4);
+    fn bar_shmem_keeps_its_order_with_a_socket_reset_and_an_flr() {
+        let mut f = BarShmemFixture::new("reset-order", true);
         f.client.region_write(0, 0x88740, &0x1234_5678u32.to_le_bytes()).unwrap();
-        let first = f.drain();
-        assert_eq!(first.len(), 1, "the shared write reply must fence pending causes");
-        assert_eq!(first[0].epoch, 1);
-        assert_eq!(first[0].kind, RecordKind::Fold([1 << 4, 0, 0, 0, 0, 0, 0, 0]));
         f.client.reset().unwrap();
-        let reset = f.drain();
-        assert_eq!(reset.len(), 1);
-        assert!(matches!(reset[0].kind, RecordKind::ResetCommit { new_epoch: 2, .. }));
-        assert_eq!(reset[0].seq, first[0].seq + 1);
-        f.source.raise(5);
         let mut value = [0; 4];
         f.client.region_read(0, 0x88740, &mut value).unwrap();
         assert_eq!(u32::from_le_bytes(value), 0x1234_5678, "DEVICE_RESET retains PCI config mirror state");
-        let after = f.drain();
-        assert_eq!(after.len(), 1, "the shared read reply must fence new-epoch causes");
-        assert_eq!((after[0].epoch, after[0].seq), (2, 1));
-        assert_eq!(after[0].kind, RecordKind::Fold([1 << 5, 0, 0, 0, 0, 0, 0, 0]));
-        // FLR through the BAR0 PCI configuration mirror takes the ordinary
-        // after_write path, discarding old causes before its ordered reset.
-        f.source.raise(6);
+        // FLR through the BAR0 PCI configuration mirror takes the ordinary after_write path.
         f.client.region_write(0, 0x88080, &0x8000u16.to_le_bytes()).unwrap();
-        let flr = f.drain();
-        assert_eq!(flr.len(), 1);
-        assert_eq!((flr[0].epoch, flr[0].seq), (2, 2));
-        assert!(matches!(flr[0].kind, RecordKind::ResetCommit { new_epoch: 3, .. }));
         let mut control = [0; 2];
         f.client.region_read(0, 0x88080, &mut control).unwrap();
         assert_eq!(u16::from_le_bytes(control) & 0x8000, 0, "FLR bit reads clear");
-        assert!(f.drain().is_empty(), "pre-FLR causes cannot leak into the new epoch");
-    }
-
-    #[test]
-    fn bar_shmem_accepted_irq_fence_failure_is_terminal_after_the_side_effect() {
-        let mut f = BarShmemFixture::new("reply-fault", true);
-        // Fill the queue without failing it, ending with the unchanged disabled
-        // MSI state. A pending cause then needs one more slot at the reply fence.
-        for i in 0..vfio_user::local_irq::CAPACITY {
-            f.page.remote_msi_enabled(i % 2 == 0).unwrap();
-        }
-        assert_eq!(f.consumer.published_tail().unwrap(), vfio_user::local_irq::CAPACITY);
-        f.source.raise(4);
-        // The write itself latches normally, then the mandatory IRQ completion
-        // fence discovers the full cause channel. It must never reply success
-        // or retry this accepted request through the socket path.
-        assert!(f.client.region_write(0, 0x88740, &0xaabb_ccddu32.to_le_bytes()).is_err());
-        assert_eq!(f.device.lock().unwrap().cfg.dword(0x740), 0xaabb_ccdd);
-        assert!(f.device.lock().unwrap().terminal_fault.load(Ordering::Acquire));
-        assert!(f.client.region_read(0, 0, &mut [0; 4]).is_err());
-    }
-
-    #[test]
-    fn local_irq_backend_prepare_commit_fold_reset_and_disconnect() {
-        use vfio_user::local_irq::{Prepared, QueueConsumer, RecordKind};
-        let f = crate::fixture::rtx2070();
-        let source = IntrShared::new();
-        let page = crate::intr_page::IntrPage::create(
-            16 << 20, 0xb8_1000, f.chip.data().identity, source.clone(),
-            crate::intr_page::Config::default(),
-        ).unwrap();
-        let (_hook, wake) = crate::intr_page::PageHook::new(page.clone()).unwrap();
-        source.attach_page(wake);
-        let boot = crate::boot::BootModel::new(
-            f.chip, crate::fb::FbLayout::plain(4 << 30), f.identity(4 << 30),
-        );
-        let rearm = f.chip.data().bar0.pcfg + NV_XVE_CYA_2;
-        let mut device = rtx2070_device();
-        device.bar0 = Bar0::new(f.chip, Vec::new(), None)
-            .with_boot_model(boot).with_intr_page(page.clone());
-        device.intr = Some(source.clone());
-        let device = Arc::new(Mutex::new(device.with_local_irq(page.clone(), rearm).unwrap()));
-        let routes = Routes { intr_page: Some(page.clone()), rearm: Some(rearm), ..Routes::default() };
-        let mut backend = SharedDevice::new(device.clone(), routes);
-        assert!(ServerBackend::local_irq_offer(&backend));
-        let prepared = ServerBackend::local_irq_prepare(&mut backend).unwrap();
-        assert_eq!(prepared.metadata.watchdog_period_us, 10_000);
-        assert_eq!(prepared.producer.published_tail(), 0);
-        let consumer_view = Prepared {
-            metadata: prepared.metadata.clone(),
-            queue_fd: prepared.producer.queue_fd().unwrap(),
-            event_fd: prepared.producer.event_fd().unwrap(),
-        };
-        let mut consumer = QueueConsumer::map(&consumer_view).unwrap();
-        source.raise(4);
-        ServerBackend::local_irq_before_reply(&mut backend).unwrap();
-        assert_eq!(prepared.producer.published_tail(), 0, "prepared bitmap remains pending");
-        ServerBackend::local_irq_commit(&mut backend, prepared.metadata.token,
-            prepared.metadata.epoch, 0).unwrap();
-        ServerBackend::local_irq_before_reply(&mut backend).unwrap();
-        let records = consumer.drain_through(prepared.producer.published_tail()).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].kind, RecordKind::Fold([1 << 4, 0, 0, 0, 0, 0, 0, 0]));
-
-        ServerBackend::reset(&mut backend).unwrap();
-        let records = consumer.drain_through(prepared.producer.published_tail()).unwrap();
-        assert_eq!(records.len(), 1);
-        assert!(matches!(records[0].kind, RecordKind::ResetCommit { new_epoch: 2, .. }));
-        ServerBackend::local_irq_disconnected(&mut backend);
-        assert!(prepared.producer.is_terminal());
-        assert!(device.lock().unwrap().bar0.boot().is_none());
     }
 
     /// A device with the read-only display pages of every window, a word the old guest left
@@ -3608,7 +3011,7 @@ mod tests {
     }
 
     fn guest_ram_file() -> File {
-        let name = std::ffi::CString::new("caraxes-gpa-test").unwrap();
+        let name = std::ffi::CString::new("lvfio-gpa-test").unwrap();
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0);
         let f = unsafe { File::from_raw_fd(fd) };
@@ -3788,7 +3191,7 @@ mod tests {
     }
 
     pub(super) fn rtx2070_device() -> Device {
-        let dump = include_str!("../../../caraxes/reference/rtx2070/config-space.txt");
+        let dump = include_str!("../../../vfio/reference/rtx2070/config-space.txt");
         let board = crate::board::Board::load("rtx2070").unwrap();
         let chip = crate::chip::by_name(&board.chip).unwrap();
         let cfg = ConfigSpace::from_dump(
@@ -3806,7 +3209,7 @@ mod tests {
     fn rpc_diagnostics_follow_the_event_sink_when_the_device_is_created() {
         let f = crate::fixture::rtx2070();
         let path = std::env::temp_dir().join(format!(
-            "caraxes-device-rpc-trace-{}",
+            "lvfio-device-rpc-trace-{}",
             std::process::id()
         ));
         for events in [false, true] {
@@ -3830,7 +3233,7 @@ mod tests {
         let f = crate::fixture::rtx2070();
         let base = f.chip.data().registers.intr_tree;
         let path = std::env::temp_dir().join(format!(
-            "caraxes-device-after-write-{}", std::process::id()
+            "lvfio-device-after-write-{}", std::process::id()
         ));
         for events in [false, true] {
             for reset in [false, true] {
@@ -3896,7 +3299,7 @@ mod tests {
         std::fs::remove_file(path).ok();
     }
 
-    /// The MSI re-arm is not a BAR1 pool sync point (sottr-stage.md §11): neither the
+    /// The MSI re-arm is not a BAR1 pool sync point: neither the
     /// trapped write nor the ioeventfd path runs the pool's poll, a BAR0 write the model
     /// takes does, and the exit summary counts the writes that skipped it.
     #[test]
@@ -3908,7 +3311,7 @@ mod tests {
             .with_pool(4 * MIB)
             .unwrap();
         let f = crate::fixture::rtx2070();
-        let dump = include_str!("../../../caraxes/reference/rtx2070/config-space.txt");
+        let dump = include_str!("../../../vfio/reference/rtx2070/config-space.txt");
         let board = crate::board::Board::load("rtx2070").unwrap();
         let cfg = ConfigSpace::from_dump(
             crate::config::parse_dump(dump).unwrap(),
@@ -4055,7 +3458,7 @@ mod tests {
             server.add_ioeventfd(VFIO_PCI_BAR0_REGION_INDEX, s).unwrap();
         }
         server.add_ioeventfd(VFIO_PCI_BAR0_REGION_INDEX, rearm).unwrap();
-        // The command-queue head (CARAXES_RPC_IOEVENTFD=1) the same way: one more entry
+        // The command-queue head (LVFIO_RPC_IOEVENTFD=1) the same way: one more entry
         // without datamatch, one more reader.
         let (rpc, rpc_reader) = rpc_head_sub_region(0x11_0C00).unwrap();
         assert_eq!((rpc.offset, rpc.size, rpc.flags, rpc.datamatch), (0x11_0C00, 4, 0, 0));
@@ -4105,13 +3508,13 @@ mod tests {
         assert!(d.summary().contains("msi re-arm ioeventfd: 2 guest write(s) in 1 wakeup(s)"));
     }
 
-    /// The guest-token sub-regions (CARAXES_DOORBELL_GUEST_TOKENS): one datamatch entry and
+    /// The guest-token sub-regions (LVFIO_DOORBELL_GUEST_TOKENS): one datamatch entry and
     /// one eventfd per value, in the order given; the reactor hands a wakeup of one to
     /// `doorbell_guest_tokens` with its value, beside the pool's slots.
     /// Trapped accesses of the interrupt page and the MSI re-arm are served while the
     /// device mutex is held elsewhere (display-own-clock.md §2.4): the tree's stores apply
     /// (exact mode), reads come from the page, the re-arm resends the MSI of a pending
-    /// vector; other offsets and the tagged page's re-arm still go to the device.
+    /// vector; other offsets still go to the device.
     #[test]
     fn routed_intr_page_accesses_do_not_need_the_device_mutex() {
         use std::io::Read;
@@ -4141,9 +3544,6 @@ mod tests {
         let rearm = 0x88704;
         let routes = Routes { intr_page: Some(page.clone()), rearm: Some(rearm), ..Routes::default() };
         let held = lock(&device);
-        // Tagged page: the re-arm is not routed.
-        assert!(!routes.write(0, rearm, &0u32.to_le_bytes()));
-        assert!(!routes.write(VFIO_PCI_CONFIG_REGION_INDEX, NV_XVE_CYA_2, &0u32.to_le_bytes()));
         // A tree store: exact mode, applied.
         assert!(routes.write(0, tree + 0x200, &0x10u32.to_le_bytes()));
         assert!(routes.write(0, tree + 0x608, &1u32.to_le_bytes()));
@@ -4238,7 +3638,7 @@ mod tests {
         drop(held);
     }
 
-    /// The tagged page's re-arm with `CARAXES_INTR_TAGGED_REARM=1` is the page's on both of
+    /// The tagged page's re-arm is the page's on both of
     /// its ways, the trapped write and the ioeventfd, while the device mutex is held
     /// elsewhere: the MSI of the vector the guest left pending goes out again.
     #[test]
@@ -4258,7 +3658,7 @@ mod tests {
             0x00B8_1000,
             crate::fixture::rtx2070().chip.data().identity,
             shared.clone(),
-            crate::intr_page::Config { tagged_rearm: true, ..Default::default() },
+            crate::intr_page::Config::default(),
         )
         .unwrap();
         page.enable_vectors(&[4, 5]);
@@ -4350,12 +3750,12 @@ mod tests {
     #[test]
     fn exact_ro_routes_keep_non_fe_status_trapped_and_reject_stale_engine_or_ranges() {
         use crate::display::engine::{self, Engine, FE_RM_INTR_DISPATCH, FE_RM_INTR_EN_HEAD_TIMING};
-        use crate::display::fe_page::{FePage, Mode, FE_PAGE};
+        use crate::display::fe_page::{FePage, FE_PAGE};
         let intr = crate::intr_page::IntrPage::create(
             16 << 20, 0xb8_1000, crate::fixture::rtx2070().chip.data().identity,
             crate::intr::IntrShared::new(), crate::intr_page::Config::default(),
         ).unwrap();
-        let page = FePage::create_with_mode(&intr, Mode::ExactReadOnly, Box::new(|| {})).unwrap();
+        let page = FePage::create_with(&intr, Box::new(|| {})).unwrap();
         let device = Arc::new(Mutex::new(rtx2070_device()));
         let e = Arc::new(Mutex::new(Engine::new(4, 8)));
         engine::lock(&e).attach_page(page.clone());
@@ -4581,13 +3981,13 @@ mod tests {
     /// their own that maps read-only only, the writable pages with the interrupt page's.
     #[test]
     fn read_only_pages_reach_the_client_in_a_file_it_cannot_map_writable() {
-        use crate::display::fe_page::{FePage, Mode, FE_PAGE};
+        use crate::display::fe_page::{FePage, FE_PAGE};
         use crate::display::ro_chan_page::RoChanPage;
         let intr = crate::intr_page::IntrPage::create(
             16 << 20, 0xb8_1000, crate::fixture::rtx2070().chip.data().identity,
             crate::intr::IntrShared::new(), crate::intr_page::Config::default(),
         ).unwrap();
-        let fe = FePage::create_with_mode(&intr, Mode::ReadOnlyDisplay, Box::new(|| {})).unwrap();
+        let fe = FePage::create_with(&intr, Box::new(|| {})).unwrap();
         let windows = RoChanPage::create_all(&intr).unwrap();
         let board = crate::board::Board::load("rtx2070").unwrap();
         let path = std::env::temp_dir().join(format!("nvgpu-ropages-{}.sock", std::process::id()));

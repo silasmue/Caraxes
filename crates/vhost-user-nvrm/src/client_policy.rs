@@ -10,6 +10,52 @@ use nvrm_abi::{
 use nvrm_sys::RmAbi;
 use std::mem::offset_of;
 
+use crate::host_pool::Reference;
+
+/// NV_MEMORY_EXPORT and NV_SEMAPHORE_SURFACE: objects that hold other memory of their client.
+const HOLDING_CLASSES: [u32; 2] = [0xe0, 0xda];
+
+/// Which memory a request makes something else hold (`PoolState::note_reference`). The other
+/// two requests that export memory, by file or DMA-BUF, are not forwarded at all.
+pub(crate) fn reference(dev: Dev, nr: u32, inline: &[u8]) -> Option<Reference> {
+    let word = |offset: usize| {
+        let bytes = inline.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+    };
+    if dev.is_uvm() {
+        type Map = sys::UVM_MAP_EXTERNAL_ALLOCATION_PARAMS;
+        return (nr == uvm::MAP_EXTERNAL_ALLOCATION)
+            .then(|| {
+                let base = inline.get(..8)?;
+                Some(Reference::UvmMap {
+                    memory: (
+                        word(offset_of!(Map, hClient))?,
+                        word(offset_of!(Map, hMemory))?,
+                    ),
+                    base: u64::from_le_bytes(base.try_into().unwrap()),
+                })
+            })
+            .flatten();
+    }
+    match nr {
+        sys::NV_ESC_RM_DUP_OBJECT => Some(Reference::Dup {
+            memory: (
+                word(offset_of!(sys::NVOS55_PARAMETERS, hClientSrc))?,
+                word(offset_of!(sys::NVOS55_PARAMETERS, hObjectSrc))?,
+            ),
+        }),
+        // EXPORT_OBJECT_TO_FD and EXPORT_OBJECTS_TO_FD; NVOS54: hClient @0, cmd @8.
+        sys::NV_ESC_RM_CONTROL if matches!(word(8)?, 0x3d05 | 0x3d0b) => {
+            Some(Reference::Export { client: word(0)? })
+        }
+        // NVOS64: hRoot @0, hClass @12.
+        sys::NV_ESC_RM_ALLOC if HOLDING_CLASSES.contains(&word(12)?) => {
+            Some(Reference::Export { client: word(0)? })
+        }
+        _ => None,
+    }
+}
+
 /// Return a private client named by a supported copy/import or control request.
 /// Request-shape validation must reject truncated and unknown layouts separately.
 pub(crate) fn private_client<A: RmAbi>(
@@ -97,6 +143,54 @@ pub(crate) fn private_client<A: RmAbi>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_that_hold_memory_are_recognised() {
+        const _: () = assert!(offset_of!(sys::UVM_MAP_EXTERNAL_ALLOCATION_PARAMS, base) == 0);
+        let words = |values: &[(usize, u32)]| {
+            let mut inline = vec![0; 9264];
+            for (offset, value) in values {
+                inline[*offset..*offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            inline
+        };
+        let map = words(&[(0, 0x5000), (4, 1), (9252, 1), (9256, 10)]);
+        assert_eq!(
+            reference(Dev::Uvm, uvm::MAP_EXTERNAL_ALLOCATION, &map),
+            Some(Reference::UvmMap {
+                memory: (1, 10),
+                base: 0x1_0000_5000
+            })
+        );
+        assert_eq!(reference(Dev::Uvm, uvm::FREE, &map), None);
+        let dup = words(&[(0, 2), (12, 1), (16, 10)]);
+        assert_eq!(
+            reference(Dev::Ctl, sys::NV_ESC_RM_DUP_OBJECT, &dup),
+            Some(Reference::Dup { memory: (1, 10) })
+        );
+        for (nr, offset, value, holds) in [
+            (sys::NV_ESC_RM_CONTROL, 8, 0x3d05, true),
+            (sys::NV_ESC_RM_CONTROL, 8, 0x3d0b, true),
+            (sys::NV_ESC_RM_CONTROL, 8, 0x3d06, false),
+            (sys::NV_ESC_RM_ALLOC, 12, 0xda, true),
+            (sys::NV_ESC_RM_ALLOC, 12, 0xe0, true),
+            (sys::NV_ESC_RM_ALLOC, 12, 0x3e, false),
+        ] {
+            assert_eq!(
+                reference(Dev::Ctl, nr, &words(&[(0, 1), (offset, value)])),
+                holds.then_some(Reference::Export { client: 1 }),
+                "{nr:#x} {value:#x}"
+            );
+        }
+        // Too short to name anything.
+        assert_eq!(reference(Dev::Ctl, sys::NV_ESC_RM_ALLOC, &[0; 12]), None);
+        for nr in [
+            sys::NV_ESC_RM_EXPORT_OBJECT_TO_FD,
+            sys::NV_ESC_EXPORT_TO_DMABUF_FD,
+        ] {
+            assert!(nvrm_abi::xlate::frontend_size(nr).is_none());
+        }
+    }
 
     #[test]
     fn source_and_destination_clients_are_checked_independently() {
