@@ -42,9 +42,6 @@ route (decision D17) and the isolation boundary (decisions D16 and D18).
    to 64, and taken back for the same pages in the same order.
 5. A worker applies plans in order. A channel build waits for every earlier plan; a doorbell or
    a trapped GPPut store waits only for its own root's plans.
-   `CARAXES_ALLOC_LAZY=1` (opt-in, Linux B) defers an invalidate's plan to the next doorbell,
-   channel creation or a 20 ms deadline, so an allocation freed before then never reaches
-   the host RM.
 6. At most 32768 live mappings; a run past that is refused.
 
 - Shadowing costs no VRAM beyond the guest's own tables: 8 bytes per PTE, 2 MiB per GiB at
@@ -52,17 +49,17 @@ route (decision D17) and the isolation boundary (decisions D16 and D18).
 - GR and CE channels run on host-managed shadow VA spaces; the GR context buffers the host RM
   builds are mapped there, never into the guest's root ([execution-mirror](execution-mirror.md)).
 - A VA space shared by DUP keeps its root when its owner client is freed first: the records
-  move to the first surviving alias ([research: va-alloc-bursts-2026-09-26](../research/va-alloc-bursts-2026-09-26.md)).
+  move to the first surviving alias ([research: va-alloc-bursts-2026-09-26](../../llm/research/va-alloc-bursts-2026-09-26.md)).
 
 ## Invalidates
 
 - A register invalidate plans the roots it names and arms a gate; `TRIGGER` reads busy until
   the worker applied those plans, and the device lock is free between reads. After 1 s a read
   waits to the end, so the guest's 4 s timeout never lets it pass early
-  ([vfio/execution.md](../vfio/execution.md) §8).
+  ([vfio/execution.md](../../llm/design/vfio/execution.md) §8).
 - A software `MEM_OP` TLB invalidate that names a shadow root stops its push right after the
   method until the worker applied the plans; UVM's semaphore release comes after
-  ([research: shadow-fault-race-2026-09-28](../research/shadow-fault-race-2026-09-28.md)).
+  ([research: shadow-fault-race-2026-09-28](../../llm/research/shadow-fault-race-2026-09-28.md)).
 - Any guest store that reaches the GPU without a trap needs a barrier at the last trapped
   point before it: an invalidate of a root whose mirrored channel has its USERD in the BAR1
   pool or in guest RAM is applied before the guest continues (`untrapped.rs`), because the
@@ -70,24 +67,24 @@ route (decision D17) and the isolation boundary (decisions D16 and D18).
 
 ## Kinds, compression, managed memory
 
-- `CARAXES_COMPRESSION=off` (the default, D16): the guest is told there is no compression and
+- `LVFIO_COMPRESSION=off` (D16): the guest is told there is no compression and
   compressible leaves are mapped with their uncompressed twin. The Windows KMD still maps such
   surfaces: kind 0x09 for the desktop, 0x08 and 0x0B for DirectX 12 render targets. They were
   refused until 2026-12-22. The desktop never touched its own, but the first draw of 3DMark Time
   Spy into one ended in a host Xid 31.
-- `CARAXES_COMPRESSION=slice` (Linux B and nouveau): the reservation is compressible, kinds
+- Compression per VM slice (D16b, the default): the reservation is compressible, kinds
   0x08 to 0x0E pass on slice pages, and the host RM writes each comptag line as
   `1 + SPA[35:16]` of the page, so a VM's lines are its own pages'
-  ([research: compression-isolation](../research/compression-isolation-2026-09-28.md),
-  [research: compression-guest-view](../research/compression-guest-view-2026-09-28.md)).
+  ([research: compression-isolation](../../llm/research/compression-isolation-2026-09-28.md),
+  [research: compression-guest-view](../../llm/research/compression-guest-view-2026-09-28.md)).
   Guest ZBC entries go to the host's shared table, at most 4 new ones per table and VM
-  ([research: zbc-host-table](../research/zbc-host-table-2026-09-28.md)).
+  ([research: zbc-host-table](../../llm/research/zbc-host-table-2026-09-28.md)).
 - A shadow VA space cannot fault: an unmodified host gives the device no GPU fault it can
   hand to the guest. A GPU touch of a managed page that UVM has not mapped ends in a host
   Xid 31 and an RC of that channel. The device therefore answers `GSP_GET_FEATURES`
   `UVM_ENABLED` 0 to a Linux guest (managed allocations fail with 801) and 1 to Windows
-  (`ctrl.rs`; [research: uvm-faults](../research/uvm-faults-2026-09-28.md),
-  [research: uvm-guest-ram](../research/uvm-guest-ram-2026-09-28.md)).
+  (`ctrl.rs`; [research: uvm-faults](../../llm/research/uvm-faults-2026-09-28.md),
+  [research: uvm-guest-ram](../../llm/research/uvm-guest-ram-2026-09-28.md)).
 
 ## Measured
 
@@ -97,14 +94,14 @@ route (decision D17) and the isolation boundary (decisions D16 and D18).
 | a context's first plan | 15876 leaves in 35 RM calls, 97.8 ms, 91.3 ms of it 30 gathers | - |
 | cuMemAlloc / cuMemFree 64 MiB | 29 map calls, 1.5 ms / 32 unmaps, 1.8 ms | - |
 
-Source: [research: ctxcreate-2026-09-29](../research/ctxcreate-2026-09-29.md) (the first-plan
+Source: [research: ctxcreate-2026-09-29](../../llm/research/ctxcreate-2026-09-29.md) (the first-plan
 and 64 MiB rows are from the 2026-09-29 base binary).
 
 ## Depth
 
-- [research: memory-model](../research/memory-model.md): the rules with their lines.
-- [vfio/mapping.md](../vfio/mapping.md): the walk cache, coalescing, the worker.
-- [vfio/memory-model.md](../vfio/memory-model.md) §7: gathers, region pools, the
+- [research: memory-model](../../llm/research/memory-model.md): the rules with their lines.
+- [vfio/mapping.md](../../llm/design/vfio/mapping.md): the walk cache, coalescing, the worker.
+- [vfio/memory-model.md](../../llm/design/vfio/memory-model.md) §7: gathers, region pools, the
   fail-closed argument.
-- [vfio/exec-formats.md](../vfio/exec-formats.md): the GMMU v2 entry layouts and the
+- [vfio/exec-formats.md](../../llm/design/vfio/exec-formats.md): the GMMU v2 entry layouts and the
   RM's flush and invalidate sequence.

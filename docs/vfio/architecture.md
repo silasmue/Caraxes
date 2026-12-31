@@ -11,7 +11,7 @@ is the source map.
 
 ## Data path
 
-![The data path: what traps and what is memory](figures/v2-data-path.svg)
+![The data path: what traps and what is memory](figures/data-path.svg)
 
 - The guest's kernel RM runs in GSP-client mode and believes it talks to firmware through
   BAR0 registers and two message queues in guest RAM.
@@ -75,7 +75,7 @@ One process per VM. The modules by role (`crates/vfio-user-nvgpu/src`):
 
 Data: `chips/<chip>/` (boot model, registers, engine and class tables, families,
 `controls.toml`), `boards/*.toml` (PCI ids, BAR sizes, name, display connector), the
-generated per-version tables under `ver/`, and `caraxes/abi/` (the GSP ABI snapshots the
+generated per-version tables under `ver/`, and `vfio/abi/` (the GSP ABI snapshots the
 tables are checked against).
 
 ## Ownership
@@ -103,29 +103,29 @@ tables are checked against).
 | the PCI identity, BAR layout and config space | | |
 
 One binary carries every version table and reads the guest's ABI at the GSP boot
-([research: one-abi-binary](../research/one-abi-binary-2026-09-28.md)); a new driver version
+([research: one-abi-binary](../../llm/research/one-abi-binary-2026-09-28.md)); a new driver version
 is a snapshot, a diff against the 615 baseline and regenerated tables
-([gsp-abi-615.md](gsp-abi-615.md)); a new chip is a `Chip` implementation with data files
-([versatility.md](versatility.md)).
+([gsp-abi-615.md](../../llm/design/vfio/gsp-abi-615.md)); a new chip is a `Chip` implementation with data files
+([versatility.md](../../llm/design/vfio/versatility.md)).
 
 ## Differences from Leandro VirtIO
 
-| | Leandro VirtIO (v1) | Leandro VFIO (v2) |
+| | Leandro VirtIO | Leandro VFIO |
 |---|---|---|
 | Guest driver | patched (`virtio_nvrm.ko`) | stock, unmodified |
 | Guest-side transport | a virtio device plus vhost-user | none: PCI, BARs and guest RAM |
 | Where the frontend lives | a guest module in the VM, `vhost-user-nvrm` on the host | one host process, `vfio-user-nvgpu` |
 | Identity | rewritten in RM replies after allocation | native at the device level: the profile feeds `GSP_INIT` and BAR0 before any guest software runs (D6); no reply is rewritten |
 | RM vocabulary at the boundary | about 290 ioctl shapes | 14 RPC functions carrying the same alloc and control vocabulary inline |
-| Reused from v1 | is v1 | the translation tables and the naming model (`nvrm-abi`), the bindings (`nvrm-sys`), the host RM client (`nvrm-client`), the gates and their verdict rules |
+| Reused from VirtIO | - | the translation tables and the naming model (`nvrm-abi`), the bindings (`nvrm-sys`), the host RM client (`nvrm-client`), the gates and their verdict rules |
 
 ## Repository and validation boundaries
 
-- The device crate, its data files and `crates/dp-sink` are v2; `crates/vhost-user-nvrm` and
-  the guest modules are v1; the `nvrm-*` crates are shared and must keep v1 building.
+- The device crate, its data files and `crates/dp-sink` belong to Leandro VFIO; `crates/vhost-user-nvrm` and
+  the guest modules belong to Leandro VirtIO; the `nvrm-*` crates are shared.
 - `tools/check.sh` runs the unit tests (about 850 in the device crate), clippy, the licence
-  headers and the GSP ABI drift check; `CARAXES_CHECK_EMU_BOOT=1` boots the synthetic GPU
+  headers and the GSP ABI drift check; `LVFIO_CHECK_EMU_BOOT=1` boots the synthetic GPU
   without a host RM or a GPU.
-- Hardware evidence is a run folder under `caraxes/runs/` with the commit, the settings, the
+- Hardware evidence is a run folder under `llm/runs/` with the commit, the settings, the
   guest and device logs, and 0 host Xid on the device's pid; the gates and the four-guest
-  gate are described in [testing.md](testing.md) and the [verification methods](../wiki/verification-methods.md).
+  gate are described in [testing.md](../../llm/design/vfio/testing.md) and the [verification methods](../wiki/verification-methods.md).

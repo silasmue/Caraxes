@@ -89,7 +89,7 @@ a numeric address alone establishes neither ownership nor permission.
 - A private pool owner retains its arena, charge, UVM FD and RM client. Setup records each acquired resource; rollback frees only those resources.
 - Cleanup order is UVM range, RM source object, then arena and charge. Failed cleanup retains the complete owner for retry; a failed final retry logs exceptional retention until backend exit.
 - Pool ranges are keyed by UVM token and address. Duplicate or overlapping registrations on the same token are refused before allocation.
-- Forwarded OS descriptors remain charged after source release because DUP/export/import aliases are not tracked. Retaining the host arena does not prevent the guest from reusing its pages.
+- `client_policy::reference` recognises the requests that let something else hold an OS descriptor. Mapped by UVM of the same process: charged until UVM_FREE, the end of the UVM file or of the process. Duplicated, exported or mapped elsewhere: charged until the backend ends. Retaining the host arena does not prevent the guest from reusing its pages.
 - Guest contexts, requests and mappings retain device storage. Submitted allocations with uncertain outcomes retain guest backing, quota and module references in quarantine.
 - Successful source teardown is not a final native-reference fence. A backing reference ledger and release protocol remain necessary; live SHMEM/NVKMS unbind is unsupported.
 
@@ -130,9 +130,9 @@ a numeric address alone establishes neither ownership nor permission.
 ## Repository and validation boundaries
 
 - Core owns production Rust/C, wire/ABI definitions, `tools/build.sh`, `tools/check.sh` and canonical EDID/frame tools under `tests/tools/`.
-- Leandro-Test is an optional, separately versioned harness for VM setup, probes, hardware gates and measurements. It consumes a selected core checkout or pinned input. Core builds and the [manual quickstart](quickstart.md) require no Test files.
+- acceptance-tests is an optional, separately versioned harness for VM setup, probes, hardware gates and measurements. It consumes a selected core checkout or pinned input. Core builds and the [manual quickstart](quickstart.md) require no Test files.
 - Record core and harness revisions with automated hardware results.
 - ABI generation, Rust/C layout agreement, C table decoding, rejection cases, and accounting rules have automated tests.
 - Kernel builds check compilation against Linux 6.8 and 6.12; runtime gates remain separate.
 - Deterministic tests cover cancellation/rearm, rollback failures, aggregate admission and malformed requests without NVIDIA calls.
-- [testing.md](testing.md) defines the checks and their limits.
+- [testing.md](../../llm/design/virtio/testing.md) defines the checks and their limits.

@@ -7,14 +7,14 @@ differently, so its timing is fixed by what all three accept. This page covers t
 the latch point, the cost of a vblank, the modeset and reset cases, and the VRAM reserve a
 Linux guest needs so that NVKMS can always allocate a scanout buffer. The overview is
 [display-and-kms](display-and-kms.md). Step numbers and run names (C78) refer to
-[research: windows-findings](../research/windows-findings.md).
+[research: windows-findings](../../llm/research/windows-findings.md).
 
 ## The flip notifier
 
 - A window `UPDATE` latches at a tick once its acquire semaphore holds, `MIN_PRESENT_INTERVAL`
   ticks have passed since the window's last latch, and any `SET_UPDATE_TIMESTAMP` time has
   come (`crates/vfio-user-nvgpu/src/display/engine.rs` `window_update`;
-  [vfio/display-connector.md](../vfio/display-connector.md)).
+  [vfio/display-connector.md](../../llm/design/vfio/display-connector.md)).
 - The notifier states:
   - NOT_BEGUN, as the guest left it, until the latch;
   - BEGUN with the latch's PTIMER time at the latch;
@@ -46,7 +46,7 @@ Linux guest needs so that NVKMS can always allocate a scanout buffer. The overvi
   otherwise (ed82e0db, step 4).
 - The engine has its own lock: the ticker, the FE interrupt status registers and the scan
   position never wait for the device lock; FB records go through record windows
-  ([vfio/display-own-clock.md](../vfio/display-own-clock.md) §7). The clock's driver:
+  ([vfio/display-own-clock.md](../../llm/design/vfio/display-own-clock.md) §7). The clock's driver:
   p99 at most 4 ms, max 6.5 ms (C67), against p99 524 ms, max 757 to 801 ms (C64, C65;
   step 13). Channel kicks (`PUT` writes) still take the device lock.
 
@@ -55,10 +55,10 @@ Linux guest needs so that NVKMS can always allocate a scanout buffer. The overvi
 - The display page: the FE interrupt status page at BAR0 0x611000 is mapped read-only
   (Cloud Hypervisor patch 0007, [patches](../../patches/README.md)), reads are memory,
   writes trap into `display/fe_page.rs` `FePage::write`. The kick page makes the window
-  channels' `PUT` memory; the reactor runs the kick. `CARAXES_DISPLAY_PAGE=1` is an open
-  switch, set by Linux B's launcher only ([flags](../../caraxes/runs/flags-2026-09-30/NOTE.md)).
-- Costs in the traced vkmark run of 2026-09-28 ([research: vblank-path](../research/vblank-path-2026-09-29.md),
-  [research: vkmark-frame](../research/vkmark-frame-2026-09-28.md)):
+  channels' `PUT` memory; the reactor runs the kick. Both
+  are always on with a display.
+- Costs in the traced vkmark run of 2026-09-28 ([research: vblank-path](../../llm/research/vblank-path-2026-09-29.md),
+  [research: vkmark-frame](../../llm/research/vkmark-frame-2026-09-28.md)):
 
 | Step | p50, cube / clear |
 |---|---|
@@ -66,11 +66,6 @@ Linux guest needs so that NVKMS can always allocate a scanout buffer. The overvi
 | one display-page write, of it a BAR1 pool replica merge about 110 to 160 us | 147 to 180 us |
 | six `TIME` reads per vblank | about 30 us each |
 | window kick (each context DMA resolve reads the whole 8 KiB RAMHT, inferred from the code) | 229 to 237 us |
-
-- Since the 2026-09-30 train, display-page writes are served before the device lock and are
-  no sync point (f294c275); before, Linux SotTR spent 42.6 s in 41k trapped acks under the
-  lock (step 13). Expected: completions held per latched vblank from 0.6 to 0.75 ms down to
-  0.3 to 0.45 ms; an estimate, the A/B was never run.
 
 ## Modeset and reset
 
@@ -82,7 +77,7 @@ Linux guest needs so that NVKMS can always allocate a scanout buffer. The overvi
   with REPEAT only from DISABLE, and freeing an event does not disarm it, so the new
   mirror's REPEAT was refused with 0x40 and no completion reached the guest. The mirror now
   sets DISABLE before it frees an event and re-arms DISABLE then REPEAT (flrdisp1;
-  [research: flr-host-events](../research/flr-host-events-2026-09-29.md)). It applies to a
+  [research: flr-host-events](../../llm/research/flr-host-events-2026-09-29.md)). It applies to a
   VM reboot and a Linux reset too.
 - Host non-stall events fire for every client of the host GPU. In the KMD's reset and
   shutdown paths its handler re-arms the MSI without acknowledging, and level semantics sent
@@ -94,19 +89,6 @@ Linux guest needs so that NVKMS can always allocate a scanout buffer. The overvi
   Open: the `NV_PCFG` mirror answers the BARs with their sizing masks (step 17).
 
 ## The display reserve for NVKMS (Linux)
-
-- A game fills the free VRAM, then NVKMS's SCANOUT allocation (LOCAL_USER, contiguous, ISO,
-  five adjacent 2 MiB pages at 1080p) is refused: "Failed to allocate NVKMS memory for GEM
-  object", and the compositor stays wedged. The driver keeps no display reserve natively.
-  WDDM's VidMm evicts application allocations for display surfaces, so Windows should need
-  none (not measured) ([research: display-balloon](../research/display-balloon-2026-09-29.md)).
-
-| Remedy | Result |
-|---|---|
-| v1's balloon in `virtio_nvrm.ko` (R = 5 S plus cursors, released on a refused kernel ISO request and retried in the call) | 0 NVKMS failures, against 7 of 9 SotTR runs frozen |
-| more VRAM (5 GiB, no cap) | the game takes 94 to 97 % of the free VRAM at every size; the same refusal, later; no leak ([dmem-cap](../research/dmem-cap-2026-09-29.md)) |
-| dmem cap on `app.slice` | the cap held, but 175 MiB grew outside it against R = 84 MiB; parked ([dmem-cap](../research/dmem-cap-2026-09-29.md)) |
-| the 615 RM patch, v3 | SotTR 1080p at 4 GiB: 11 refused scanout allocations served and taken back, peak 2 runs out, no NVKMS failure, no Xid ([display-reserve](../research/display-reserve-2026-09-29.md)); the benchmark ran with it ([sottr-invgate](../research/sottr-invgate-2026-09-29.md)) |
 
 - [The patch](../../patches/nvidia/0001-nvidia-nvidia-modeset-hold-a-video-memory-reserve-fo.patch):
   NVKMS declares the need from the committed modes (`nvRmUpdateDisplayReserve`, called from

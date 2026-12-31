@@ -17,28 +17,30 @@ hands the bottom of guest BAR1 to the guest as plain memory: the BAR1 pool.
 - Vulkan host-visible device-local memory, the framebuffer console and display imports are
   the other Linux users; CUDA's steady state has no BAR1 access beyond submission.
 - The Windows KMD maps and unmaps 64 KiB CPU-visible allocations hundreds of times per second
-  and maps some of its page tables through BAR1 ([vfio/bar1-pool.md](../vfio/bar1-pool.md) §13).
+  and maps some of its page tables through BAR1 ([vfio/bar1-pool.md](../../llm/design/vfio/bar1-pool.md) §13).
 
 ## The host side
 
 - Host BAR1 is one resource with no per-client quota; the desktop's own mappings live there.
-- Each device reaches its VRAM slice through two 16 MiB BAR1 windows of its own
-  ([run: flags-2026-09-30](../../caraxes/runs/flags-2026-09-30/NOTE.md)), at 1.6 us per
+- Each device reaches its VRAM slice through BAR1 windows of its own (two of 4 MiB for up to 512 MiB of
+  VRAM, eight from 2 GiB on, and two to four of 2 MiB for page tables), at 1.6 us per
   uncached read and about 2.5 ms per window map
-  ([research: performance-facts](../research/performance-facts.md)).
+  ([research: performance-facts](../../llm/research/performance-facts.md)).
 - The device's own writes through a window are write-combined: it flushes (`sfence` and a
   read-back) before every host doorbell and TLB invalidate, or the PBDMA fetches stale VRAM
-  ([vfio/execution.md](../vfio/execution.md) §2).
+  ([vfio/execution.md](../../llm/design/vfio/execution.md) §2).
 - At start the device reads the host's free BAR1 (`nvidia-smi`, read-only) and refuses a pool
-  that, with its windows, would leave less than `CARAXES_HOST_BAR1_FLOOR_MIB` (96 MiB unless
-  set; the Linux wrappers set 64, an open A/B). Beside a Windows VM with its pool, a second VM's pool
-  breaks the floor ([research: ctxcreate-2026-09-29](../research/ctxcreate-2026-09-29.md)).
+  that, with its windows, would leave less than 64 MiB.
+- Devices that start together do so one after another (`hostfloor::start_lock`), and each maps all its windows at once
+  (`FbStore::hold_windows`): the free BAR1 the next one reads is what is really left. A window that replaces another
+  one passes the floor.
 - A leak is silent: 732088 refused host BAR1 mappings came without any Xid
-  ([research: isolation-and-xids](../research/isolation-and-xids.md)).
+  ([research: isolation-and-xids](../../llm/research/isolation-and-xids.md)).
 
 ## The BAR1 pool
 
-On by default with `--host-exec`. `CARAXES_BAR1_POOL_MIB` sizes it: 32 MiB by default, 0 for
+On by default with `--host-exec`: a 64th of the VM's VRAM, from 8 to 32 MiB, so that small VMs leave
+room for more of them. `LVFIO_BAR1_POOL_MIB` sets another size: 0 for
 none, otherwise an even number from 2 to 128, at most half of guest BAR1 and a quarter of the
 usable FB. Code: `crates/vfio-user-nvgpu/src/bar1pool.rs`, `fb.rs` `FakeFb::remap`.
 
@@ -70,7 +72,7 @@ usable FB. Code: `crates/vfio-user-nvgpu/src/bar1pool.rs`, `fb.rs` `FakeFb::rema
 - Isolation: the pool is part of the VM's slice and stops below the carve-out; a trapped BAR1
   access that touches the device's private pages is refused.
 - Cost: 13 ms for the 1024 page moves at a CUDA process's start and end
-  ([research: ctxcreate-2026-09-29](../research/ctxcreate-2026-09-29.md)). Under Windows the
+  ([research: ctxcreate-2026-09-29](../../llm/research/ctxcreate-2026-09-29.md)). Under Windows the
   pool took a session's trapped BAR1 accesses from 5.64 M to 148 (windows-findings, Cloud
   Hypervisor step 5).
 
@@ -83,8 +85,8 @@ usable FB. Code: `crates/vfio-user-nvgpu/src/bar1pool.rs`, `fb.rs` `FakeFb::rema
 
 ## Depth
 
-- [vfio/bar1-pool.md](../vfio/bar1-pool.md): the design, the barrier, the lazy move back,
+- [vfio/bar1-pool.md](../../llm/design/vfio/bar1-pool.md): the design, the barrier, the lazy move back,
   the merge points, the measurements.
-- [vfio/bar1-passthrough.md](../vfio/bar1-passthrough.md): the traced guest layout, the
+- [vfio/bar1-passthrough.md](../../llm/design/vfio/bar1-passthrough.md): the traced guest layout, the
   sparse-area mechanics, the NVIDIA mmap rule.
-- [vfio/optimization-backlog.md](../vfio/optimization-backlog.md) §5: ReBAR.
+- [vfio/optimization-backlog.md](../../llm/design/vfio/optimization-backlog.md) §5: ReBAR.

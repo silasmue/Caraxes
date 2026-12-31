@@ -16,7 +16,7 @@ function. On TU106 it uses 14:
 
 | Function | When | Device answer |
 |---|---|---|
-| `GSP_RM_CONTROL` (76) | every boot, every client | per control ([gsp-control-categories](gsp-control-categories.md)); GSS-legacy replies keep `rmctrlFlags` 0 unless `CARAXES_LEGACY_CACHEABLE=1` |
+| `GSP_RM_CONTROL` (76) | every boot, every client | per control ([gsp-control-categories](gsp-control-categories.md)); GSS-legacy replies keep `rmctrlFlags` 0 |
 | `GSP_RM_ALLOC` (103) | every boot, every client | constructs under the guest's handles; foreign classes refused with GSP-RM's codes |
 | `FREE` (10) | every boot | status 0, drops registered memory and mirror objects |
 | `CONTINUATION_RECORD` (71) | any RPC above 65512 bytes | reassembled for control, alloc and `ALLOC_MEMORY`; emitted for large replies |
@@ -51,7 +51,7 @@ function. On TU106 it uses 14:
   570 or 610 guest still waits for it, a 570 guest after `GSP_RUN_CPU_SEQUENCER`.
 - Payloads differ per guest ABI: `RC_TRIGGERED` is 48 bytes in 570 and 610 and 64 in 615;
   `OS_ERROR_LOG` has `runlistId`, `chid` and `errString` at 4, 8, 12 in 570 and at 8, 12, 16
-  in 610 ([research: open-render](../research/open-render-2026-09-29.md)).
+  in 610 ([research: open-render](../../llm/research/open-render-2026-09-29.md)).
 
 | Need on TU106 Linux | Events | Device |
 |---|---|---|
@@ -68,7 +68,7 @@ function. On TU106 it uses 14:
   (`src/nvidia/src/kernel/gpu/rc/kernel_rc_notification.c`).
 - MMU faults: GMCAPI `MMU_FAULT_QUEUED` (0x40001) is not raised; a mirror fault is an RC of
   a non-UVM channel ([execution-mirror](execution-mirror.md)). Replayable UVM faults have no
-  host producer ([research: uvm-faults](../research/uvm-faults-2026-09-28.md)).
+  host producer ([research: uvm-faults](../../llm/research/uvm-faults-2026-09-28.md)).
 
 ## Classes on the wire
 
@@ -88,7 +88,7 @@ function. On TU106 it uses 14:
 
 ## Depth
 
-- [research/gsp-rpc-events-classes.md](../research/gsp-rpc-events-classes.md): the cited lines.
-- [vfio/gsp-plan/rpc-functions.md](../vfio/gsp-plan/rpc-functions.md),
-  [vfio/gsp-plan/events.md](../vfio/gsp-plan/events.md),
-  [vfio/gsp-plan/classes.md](../vfio/gsp-plan/classes.md): every function, event and class.
+- [research/gsp-rpc-events-classes.md](../../llm/research/gsp-rpc-events-classes.md): the cited lines.
+- [vfio/gsp-plan/rpc-functions.md](../../llm/design/vfio/gsp-plan/rpc-functions.md),
+  [vfio/gsp-plan/events.md](../../llm/design/vfio/gsp-plan/events.md),
+  [vfio/gsp-plan/classes.md](../../llm/design/vfio/gsp-plan/classes.md): every function, event and class.

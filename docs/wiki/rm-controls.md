@@ -25,14 +25,14 @@ them, which is what a virtual GPU has to know first.
 
 - A routed control with neither privilege flag (the GR preemption pool controls) needs
   kernel privilege; `CAP_SYS_ADMIN` gives a user process only `USER_ROOT`
-  ([research: windows-deferred-context](../research/windows-deferred-context-2026-09-28.md), P12).
+  ([research: windows-deferred-context](../../llm/research/windows-deferred-context-2026-09-28.md), P12).
 - The size is checked before anything is read (615: `control.c:446-461`), so a control of the
   wrong version is refused, never misread.
 - A routed control returns two statuses, the RPC's and the handler's
   (`rpcRmApiControl_GSP` in `src/nvidia/src/kernel/vgpu/rpc.c`): an RPC status of 0 with an
   inner `NV_ERR_NOT_SUPPORTED` is a normal refusal. On an error the parameters are copied
   out only for controls flagged to do so
-  ([research: astra-review](../research/astra-review-2026-09-26.md)).
+  (research: astra-review).
 - The kernel skips its error message for a list of controls expected to fail on virtual
   GPUs (615: `src/nvidia/src/kernel/rmapi/rmapi_utils.c:198`).
 
@@ -42,8 +42,8 @@ them, which is what a virtual GPU has to know first.
 |---|---|---|
 | the kernel RM itself | `GPU_GET_NAME_STRING`, `FB_GET_INFO_V2`, `GET_WORK_SUBMIT_TOKEN`, `GET_PIDS` | never reaches the device; the answers come from the static configuration the device sent at boot ([identity-and-costume](identity-and-costume.md)) |
 | GSP-RM (routed) | `GPU_GET_INFO_V2`, `CE_GET_CAPS`, `GR_GET_INFO`, the display NV0073 controls, `GPFIFO_SCHEDULE` | the device answers per category ([gsp-control-categories](gsp-control-categories.md)) |
-| GSS legacy, BINAPI | ids outside the export tables that `nvidia-smi` sends (perf, clocks, thermal) | forwarded to the host with rewritten identity; the reply's `rmctrlFlags` stay 0 unless the open switch `CARAXES_LEGACY_CACHEABLE=1` marks ten static ones cacheable ([vfio/gsp-transport-615.md](../vfio/gsp-transport-615.md) §11.1) |
-| the Windows build only | ids the 615 export tables lack, for example FIFO control 0x20801111 | acknowledged or answered per id ([guest-drivers-and-abis](guest-drivers-and-abis.md)); the ABI snapshot cannot see them |
+| GSS legacy, BINAPI | ids outside the export tables that `nvidia-smi` sends (perf, clocks, thermal) | forwarded to the host with rewritten identity; the reply's `rmctrlFlags` stay 0 ([vfio/gsp-transport-615.md](../../llm/design/vfio/gsp-transport-615.md) §11.1) |
+| the Windows build only | ids the 615 export tables lack, for example control 0x20801111 | acknowledged or answered per id ([guest-drivers-and-abis](guest-drivers-and-abis.md)); the ABI snapshot cannot see them |
 
 - Leandro VirtIO sees every control at the ioctl layer and blocks 34 of them whose embedded
   pointers or file descriptors it does not translate (`blocked_ctrls()` in
@@ -53,7 +53,7 @@ them, which is what a virtual GPU has to know first.
 
 ## Depth
 
-- [research/gsp-surface.md](../research/gsp-surface.md): the counts of 615.71.09.
-- [vfio/gsp-transport-classes.md](../vfio/gsp-transport-classes.md): every routed control
+- [research/gsp-surface.md](../../llm/research/gsp-surface.md): the counts of 615.71.09.
+- [vfio/gsp-transport-classes.md](../../llm/design/vfio/gsp-transport-classes.md): every routed control
   by its structure and its transport class.
-- [vfio/nvml.md](../vfio/nvml.md): the controls `nvidia-smi` sends.
+- [vfio/nvml.md](../../llm/design/vfio/nvml.md): the controls `nvidia-smi` sends.

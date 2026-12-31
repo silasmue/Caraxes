@@ -47,7 +47,7 @@ offsets at fixed positions that a costume must not move.
 ## In the device
 
 - `crates/vfio-user-nvgpu/src/config.rs` seeds the space from the captured `lspci -xxxx` dump
-  (`caraxes/reference/rtx2070/config-space.txt`), so ids, class and the capability chain match
+  (`vfio/reference/rtx2070/config-space.txt`), so ids, class and the capability chain match
   the card byte for byte; the BAR layout and the ROM BAR size come from the board file. BARs,
   the ROM BAR, the command register, MSI and the usual control words are writable per PCI
   rules; the rest of the header is read-only.
@@ -56,13 +56,12 @@ offsets at fixed positions that a costume must not move.
   status words are write-1-to-clear. The mirror and the vfio-user config region serve
   the same bytes, because Cloud Hypervisor since v55.0 answers the mirror from the config
   region. Only the head of the extended capability chain (0x100) reads 0 in the config region,
-  so the guest OS finds no extended capability; `CARAXES_EXT_CONFIG=1` shows it (opt-in, no
-  A/B yet).
+  so the guest OS finds no extended capability.
 - No synthetic board offers MSI-X; the device offers MSI and INTx
-  ([research: trap-census-2026-09-30](../research/trap-census-2026-09-30.md)).
+  ([research: trap-census-2026-09-30](../../llm/research/trap-census-2026-09-30.md)).
 - The mirror answers the BARs with their sizing masks, not the programmed addresses. After an
   FLR the Windows KMD wrote those back, and Cloud Hypervisor then failed to move BAR0 (open;
-  [research: windows-findings](../research/windows-findings.md), Cloud Hypervisor step 17).
+  [research: windows-findings](../../llm/research/windows-findings.md), Cloud Hypervisor step 17).
 - Cloud Hypervisor's vfio-user client reads the space over the socket; it is not mappable,
   so a cache of read-only dwords in the VMM would need a patch.
 
@@ -74,6 +73,6 @@ offsets at fixed positions that a costume must not move.
 
 ## Depth
 
-- [research/driver-structure.md](../research/driver-structure.md), [research/identity-and-costume.md](../research/identity-and-costume.md).
-- [vfio/kernel-rm-hw-surface.md](../vfio/kernel-rm-hw-surface.md) §E, [vfio/costume-5060.md](../vfio/costume-5060.md),
-  [vfio/blackwell-gb206.md](../vfio/blackwell-gb206.md) §1.
+- [research/driver-structure.md](../../llm/research/driver-structure.md), [research/identity-and-costume.md](../../llm/research/identity-and-costume.md).
+- [vfio/kernel-rm-hw-surface.md](../../llm/design/vfio/kernel-rm-hw-surface.md) §E, [vfio/costume-5060.md](../../llm/design/vfio/costume-5060.md),
+  [vfio/blackwell-gb206.md](../../llm/design/vfio/blackwell-gb206.md) §1.

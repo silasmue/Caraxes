@@ -17,6 +17,8 @@
 | 595.99.02 | `v595` |
 | 610.57.04 | `v610` |
 | 615.71.09 | `v615` |
+| 620.85.02 | `v620` (default) |
+| 621.73.07 | `v621` |
 
 - The normal default is the version in [`DRIVER_VERSION`](../../DRIVER_VERSION).
 - Features are additive. `--all-features` includes all configured versions;
@@ -74,7 +76,7 @@ Recorded descriptor streams:
 cargo run --all-features --bin nvrm-genhdr -- --abi <version> --dump-tables <file>
 ```
 
-- Related investigations: [OPEN-QUESTIONS](open-questions.md), issues 72 and 74.
+- Related investigations: [OPEN-QUESTIONS](../../llm/design/virtio/open-questions.md), issues 72 and 74.
 - Workspace tools using `DefaultAbi` still depend on the default feature. The
   per-feature matrix checks `nvrm-sys`; it does not prove every workspace tool
   builds with every individual feature alone.
@@ -105,9 +107,9 @@ LEA_DRIVER=<version> ./tools/build.sh vendor
 ./tools/check.sh
 ```
 
-- Run the relevant [hardware checks](testing.md) with matching guest userspace.
+- Run the relevant [hardware checks](../../llm/design/virtio/testing.md) with matching guest userspace.
 - Record core revision, driver, GPU, guest kernel, workload and result.
-- The optional Leandro-Test harness provides `abi-verify.sh` for software checks,
+- The optional acceptance-tests harness provides `abi-verify.sh` for software checks,
   compute and ioctl-matrix runs. Its `table` command updates the generated block
   above; record the harness revision too.
 - `LEA_DRIVER` selects the vendor checkout; it does not rewrite `DRIVER_VERSION`.

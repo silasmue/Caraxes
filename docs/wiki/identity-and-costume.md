@@ -10,16 +10,15 @@ that differs from the executing chip; the ladder measured how far it can go.
 
 ## The naming model
 
-- `Leandro <Transport> <Personality>-<Profile>`: `Leandro VFIO RTX 2070-4G` from v2,
-  `Leandro VirtIO RTX 2070-4G` from v1; the legacy form `Leandro RTX 2070-4G` is an opt-in.
+- `Leandro <Transport> <Personality>-<Profile>`: `Leandro VFIO RTX 2070-4G` from VFIO,
+  `Leandro VirtIO RTX 2070-4G` from VirtIO.
   One module builds it (`nvrm_abi::naming`, `crates/nvrm-abi/src/naming.rs`); the backend
-  never appears in the name ([naming.md](../naming.md)).
-- The profile is the guest framebuffer size, from a plain size or v1's vGPU-style catalogue
+  never appears in the name ([naming.md](../../llm/design/naming.md)).
+- The profile is the guest framebuffer size, from a plain size or VirtIO's vGPU-style catalogue
   (`RTX2070-4Q` resolves through the card's VMMU segment size to a whole-segment size). The
-  device takes `--profile` or `--fb-mib`, else `LEA_VRAM_PROFILE_MIB`, default 4096 MiB
+  device takes `--profile` or `--fb-mib`, default 4096 MiB
   ([device-configuration](device-configuration.md)).
-- `LEA_GPU_NAME_FORMAT` (`transport` or `legacy`) picks the form; v1 and v2 share it.
-- The GID is the device's own, seeded by the legacy name and the size; a capture's UUID
+- The GID is the device's own, seeded by the name without the transport and the size; a capture's UUID
   never enters a board file.
 - The driver-version axis is the guest ABI, chosen from the guest's GSP boot: 570 for nova-core
   and nouveau, 615 for the Linux 615.71.09 driver and for Windows 617.14 (the 615 model)
@@ -35,11 +34,11 @@ that differs from the executing chip; the ladder measured how far it can go.
 | Windows 617.14 | `nvidia-smi`, deviceQuery, `Win32_VideoController.VideoProcessor` and the registry AdapterString: the Leandro name; GSP firmware version 615.71.09 |
 | Windows Device Manager | `NVIDIA GeForce RTX 2070`: the INF DriverDesc for 10de:1f02, subsystem 1458:4011; a FriendlyName override would be a guest change |
 
-- Evidence: `caraxes/runs/openrender-2026-09-29/vm10-gate/RESULT.md`,
-  [research: open-render-2026-09-29](../research/open-render-2026-09-29.md),
-  [research: windows-findings](../research/windows-findings.md) ("Names"),
-  [research: linux-graphics-optimization-2026-09-27](../research/linux-graphics-optimization-2026-09-27.md),
-  `caraxes/runs/win11-2026-09-25/README.md`.
+- Evidence: `llm/runs/openrender-2026-09-29/vm10-gate/RESULT.md`,
+  [research: open-render-2026-09-29](../../llm/research/open-render-2026-09-29.md),
+  [research: windows-findings](../../llm/research/windows-findings.md) ("Names"),
+  [research: linux-graphics-optimization-2026-09-27](../../llm/research/linux-graphics-optimization-2026-09-27.md),
+  `llm/runs/win11-2026-09-25/README.md`.
 
 ## Where each guest-visible fact comes from (615)
 
@@ -60,7 +59,7 @@ that differs from the executing chip; the ladder measured how far it can go.
 | GPU part number | SKU plus PCI device id | host SKU plus board id |
 | virtualisation mode | `bIsVgx`, `hypervisorType` | "not virtual" by default |
 
-- In v1 the same numbers were produced by rewriting selected replies after the fact
+- In VirtIO the same numbers were produced by rewriting selected replies after the fact
   (`rewrite_fb_info`, `rewrite_gpu_name` in `vram.rs`); under the GSP role nothing is
   rewritten.
 
@@ -79,7 +78,7 @@ that differs from the executing chip; the ladder measured how far it can go.
 
 ## The ladder
 
-| Rung (`CARAXES_COSTUME`) | Lie | Pure emulation | With host execution | Broke at |
+| Rung (`LVFIO_COSTUME`) | Lie | Pure emulation | With host execution | Broke at |
 |---|---|---|---|---|
 | `rtx2080` (TU104) | BOOT_0 0x164000a1, 10de:1e82 | 7.5, boots | nvml gate, cuda 10 of 12, 0 Xid | nothing |
 | `rtx5060ti` (ids only) | 10de:2d04, sub 1043:8a08, BAR0 64 MiB, the name | boots | 7.5, Turing, nvml and cuda as on the 2070, 0 Xid | the whole GB206 config space (XVE offsets) |
@@ -99,11 +98,11 @@ that differs from the executing chip; the ladder measured how far it can go.
   reports `N/A` on every rung.
 - Windows tried one costume during the Code 43 hunt: a Tesla T4 (`tesla-t4-on-tu106`, TU104,
   data-centre driver 616.92), with the same start sequence as the GeForce driver
-  (`caraxes/runs/win11-2026-09-25/README.md`, [research: windows-driver-code43](../research/windows-driver-code43.md)).
+  (`llm/runs/win11-2026-09-25/README.md`).
 
 ## Depth
 
-- [research/identity-and-costume.md](../research/identity-and-costume.md): the cited lines and runs.
-- [vfio/identity-profile.md](../vfio/identity-profile.md): the profile policy and the naming model.
-- [vfio/costume-5060.md](../vfio/costume-5060.md), [vfio/costume-ladder.md](../vfio/costume-ladder.md),
-  [vfio/versatility.md](../vfio/versatility.md): the ladder and the three axes.
+- [research/identity-and-costume.md](../../llm/research/identity-and-costume.md): the cited lines and runs.
+- [vfio/identity-profile.md](../../llm/design/vfio/identity-profile.md): the profile policy and the naming model.
+- [vfio/costume-5060.md](../../llm/design/vfio/costume-5060.md), [vfio/costume-ladder.md](../../llm/design/vfio/costume-ladder.md),
+  [vfio/versatility.md](../../llm/design/vfio/versatility.md): the ladder and the three axes.

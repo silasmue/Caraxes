@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 <svg width="940" height="560" viewBox="0 0 940 560" xmlns="http://www.w3.org/2000/svg" role="img">
 <title>Leandro: two architectures</title>
-<desc>VirtIO Leandro (v1) replaces the guest kernel driver with a module that forwards RM ioctls over vhost-user to a per-VM host backend. VFIO Leandro (v2) keeps the stock guest driver and presents a synthetic NVIDIA PCI device over vfio-user; the per-VM device process plays GSP-RM, models the BARs, shadows the page tables and runs the guest's channels on host channels.</desc>
+<desc>Leandro VirtIO replaces the guest kernel driver with a module that forwards RM ioctls over vhost-user to a per-VM host backend. Leandro VFIO keeps the stock guest driver and presents a synthetic NVIDIA PCI device over vfio-user; the per-VM device process plays GSP-RM, models the BARs, shadows the page tables and runs the guest's channels on host channels.</desc>
 
 <rect x="0" y="0" width="940" height="560" fill="#FFFFFF"/>
 
@@ -16,7 +16,7 @@
 
 <!-- Panel v1 -->
 <rect x="20" y="48" width="440" height="496" rx="16" fill="#FAFAF7" stroke="#B4B2A9"/>
-<text x="240" y="72" text-anchor="middle" font-size="14" font-weight="500" fill="#2C2C2A">VirtIO Leandro (v1): API forwarding</text>
+<text x="240" y="72" text-anchor="middle" font-size="14" font-weight="500" fill="#2C2C2A">Leandro VirtIO: API forwarding</text>
 
 <rect x="36" y="86" width="408" height="216" rx="12" fill="#EEEDFE" stroke="#534AB7"/>
 <text x="52" y="106" font-size="13" font-weight="500" fill="#3C3489">Guest VM (no GPU)</text>
@@ -57,7 +57,7 @@
 
 <!-- Panel v2 -->
 <rect x="480" y="48" width="440" height="496" rx="16" fill="#FAFAF7" stroke="#B4B2A9"/>
-<text x="700" y="72" text-anchor="middle" font-size="14" font-weight="500" fill="#2C2C2A">VFIO Leandro (v2, Caraxes): a synthetic GPU</text>
+<text x="700" y="72" text-anchor="middle" font-size="14" font-weight="500" fill="#2C2C2A">Leandro VFIO: a synthetic GPU</text>
 
 <rect x="496" y="86" width="408" height="216" rx="12" fill="#EEEDFE" stroke="#534AB7"/>
 <text x="512" y="106" font-size="13" font-weight="500" fill="#3C3489">Guest VM (sees an RTX 2070)</text>

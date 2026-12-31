@@ -46,26 +46,24 @@ has works on Linux and Windows, and NVDEC's output is bit-exact.
   the software executor (fail closed).
 - The Windows KMD's own video channels are PRIVILEGED, like every kernel client's; they are
   mirrored unprivileged (bac4f5fa), and their 0x5080 object stays an inert host object
-  ([research: windows-findings](../research/windows-findings.md), P29b, P31).
+  ([research: windows-findings](../../llm/research/windows-findings.md), P29b, P31).
 - Completion: vectors NVDEC0 8 and NVENC0 9 on TU106, raised from host OS events.
 - Host clocks: without a boost the card ran the guest's video at P8 (ENC 90 to 98 fps
   against 165 native). The device holds `PERF_BOOST` {BOOST_TO_MAX, 3 s}, renewed at most
   once a second while the VM is active; on with `--host-exec`
-  ([research: host-boost](../research/host-boost-2026-09-28.md)).
+  ([research: host-boost](../../llm/research/host-boost-2026-09-28.md)).
 - Doorbells: the video libraries ring their own guest token and never read the pool token
-  ([research: video-path](../research/video-path-2026-09-28.md)); the automatic guest-token
+  ([research: video-path](../../llm/research/video-path-2026-09-28.md)); the automatic guest-token
   ioeventfds include NVENC's runlist 7 on TU106
-  ([vfio/doorbell-token-pool.md](../vfio/doorbell-token-pool.md) (g)).
-- Two designs failed and were removed:
-  - Reserving free VA to steer the host's context: an RM allocation storm that froze the host.
-  - Holding the first doorbell until the object: a deadlock, because the guest waits for
-    that push.
+  ([vfio/doorbell-token-pool.md](../../llm/design/vfio/doorbell-token-pool.md) (g)).
+- Holding the first doorbell until the object exists does not work: the guest waits for that
+  push before it allocates the object.
 
 ## Measured (codec matrix, 2026-09-30)
 
 One binary, BtbN ffmpeg on both guests, 30 s 1080p60 clips; bit-exact means `framemd5` of
 all 1800 frames against the host's software decode
-([codec matrix](../../caraxes/runs/codec-2026-09-30/matrix.md)).
+([codec matrix](../../llm/runs/codec-2026-09-30/matrix.md)).
 
 | Test, fps | Linux B (615) | Windows (617.14) |
 |---|---|---|
@@ -90,8 +88,7 @@ all 1800 frames against the host's software decode
 
 - Windows: Sunshine `encoder = nvenc` streams, and the async completion event works (wait
   median 3.76 ms, none over 100 ms in 300 frames). On a static desktop at 21 fps its host latency
-  was 70.2 ms mean against 12.3 ms for x264 (w4): open. The KMD sends the Windows-only FIFO
-  control 0x20801111 twice per frame in NVENC mode; the device only acknowledges it.
+  was 70.2 ms mean against 12.3 ms for x264 (w4): open. Windows sends 0x20801111, which the device only acknowledges.
 
 ## Limits
 
@@ -102,8 +99,8 @@ all 1800 frames against the host's software decode
 
 ## Depth
 
-- [vfio/video-engines.md](../vfio/video-engines.md): what the guest sends, the layout,
+- [vfio/video-engines.md](../../llm/design/vfio/video-engines.md): what the guest sends, the layout,
   the failure modes.
-- [research/video-path-2026-09-28.md](../research/video-path-2026-09-28.md): one frame's time.
+- [research/video-path-2026-09-28.md](../../llm/research/video-path-2026-09-28.md): one frame's time.
 - [display-and-kms.md](display-and-kms.md): capture and streaming.
 - [execution-mirror.md](execution-mirror.md): mirror channels and shadow VA spaces.

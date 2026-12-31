@@ -20,7 +20,8 @@
 - Failed RM frees retain bookkeeping; failed VMM unmaps retain window slots and FDs.
 - A shared VM pin budget charges page-rounded pending, active, retained and quarantined registrations. The provisional default is 1 GiB (`LEA_MAX_PIN_TOTAL_MIB`); the per-arena limit remains 256 MiB (`LEA_MAX_PIN_MIB`). This is not a count of unique physical pages.
 - Pool owners release UVM mappings before RM allocations. Failed cleanup retains the owner and its budget charge for retry.
-- Forwarded OS-descriptor arenas remain charged after source-object release because duplicate/exported references may survive.
+- A forwarded OS-descriptor arena is refunded when its source object is gone and UVM no longer maps it, at the latest with the guest process.
+  It stays charged for good if a request named it for a duplicate, an export, a semaphore surface or another process's UVM: nothing reports the end of those.
 - Private pool clients are excluded from supported guest copy/import and client operations.
 - Poll snapshots own their FDs. Cancellation waits for the worker to retire snapshots before event slots can be reused.
 - Guest process IDs do not repeat during one module lifetime. Uncertain submitted requests retain their backing pages and module references.
@@ -72,6 +73,6 @@
 - Repeated allocation/free workloads to measure retained-budget growth and confirm acceptable limits.
 - Workloads using refused controls; event/frame latency and FD counts after waiter installation/cancellation.
 - Sustained multi-VM stress with driver logs, accounting, and host/guest memory diagnostics.
-- Software checks stay in core. Leandro-Test provides optional automated hardware gates.
+- Software checks stay in core. acceptance-tests provides optional automated hardware gates.
 - Recorded compute, virtual-display and desktop passes establish functionality for those runs, not isolation.
-- Test commands and coverage: [testing.md](testing.md).
+- Test commands and coverage: [testing.md](../../llm/design/virtio/testing.md).

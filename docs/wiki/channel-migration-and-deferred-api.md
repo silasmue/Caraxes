@@ -34,9 +34,8 @@ channel's own stream through the host RM's 0x5080 object, or in the software exe
 - The KMD allocates an application's GR channel with `NVOS04_FLAGS_SKIP_CTXBUFFER_ALLOC`
   and sends `GPU_INITIALIZE_CTX`, `GPU_PROMOTE_CTX` and `GPU_EVICT_CTX` for it as deferred
   APIs on its management channel (chid 4 in the runs)
-  ([research: windows-deferred-context](../research/windows-deferred-context-2026-09-28.md)).
-- The device (`crates/vfio-user-nvgpu/src/ctrl/deferred_context.rs`, Windows launcher
-  switch `CARAXES_DEFERRED_CONTEXT=1` with `CARAXES_SHADOW_USERD=1`):
+  ([research: windows-deferred-context](../../llm/research/windows-deferred-context-2026-09-28.md)).
+- The device (`crates/vfio-user-nvgpu/src/ctrl/deferred_context.rs`):
   - A registration keeps client, engine object, API handle, channel generation, target
     TSG and shadow root; each API runs once.
   - INITIALIZE builds the target's host mirror with a host-owned GR context and an empty
@@ -47,10 +46,10 @@ channel's own stream through the host RM's 0x5080 object, or in the software exe
     the host TSG.
 - The context belongs to its TSG: it moves to a live member when its channel is freed
   (c5deec2a), and an eviction whose host context is gone frees the host TSG (6c566092)
-  ([research: windows-findings](../research/windows-findings.md), P29b, P30).
+  ([research: windows-findings](../../llm/research/windows-findings.md), P29b, P30).
 - The preparation runs on the shadow worker. The deferred method stays pending, the
   management channel is held and replayed by the slice clock until the build is committed
-  ([vfio/execution.md](../vfio/execution.md) §9.12). Before, 57 preparations of
+  ([vfio/execution.md](../../llm/design/vfio/execution.md) §9.12). Before, 57 preparations of
   390 to 432 ms each held the device lock for about 23 s (C83).
 - A video channel's 0x5080 object stays an inert host object (1dc497c5, P29b).
 
@@ -63,7 +62,7 @@ channel's own stream through the host RM's 0x5080 object, or in the software exe
 - WDDM grows a busy channel's ring this way under contention, with the deferred call as the
   old ring's last entry. Example: chid 22, an application's GR channel, moved to a
   65536-entry GPFIFO at 0x2_2538_0000 and a new USERD
-  ([research: windows-findings](../research/windows-findings.md), step 23).
+  ([research: windows-findings](../../llm/research/windows-findings.md), step 23).
 - The device (`register_channel_migration`, `update_channel_info` in
   `ctrl/deferred_context.rs`):
   - V2 and INTERNAL register into the same table as the legacy layout.
@@ -82,11 +81,11 @@ channel's own stream through the host RM's 0x5080 object, or in the software exe
 - Every migration in C116 to C118 went from 8192 to 65536 entries, 16 to 106 ms after its
   registration. The switch is exact: in C118 both switched at the old ring's end (GPGet 8017
   = the last published GPPut 8017; 3334 = 3334)
-  ([research: windows-findings](../research/windows-findings.md), step 23).
+  ([research: windows-findings](../../llm/research/windows-findings.md), step 23).
 
 ## The bug it fixed (KNOWN BUG #1)
 
-Evidence: [research: windows-findings](../research/windows-findings.md), step 23.
+Evidence: [research: windows-findings](../../llm/research/windows-findings.md), step 23.
 
 - Symptom: Heaven or Superposition beside a second GPU client (Steam, Edge) crashed 90 to
   250 s into a run (0xC0000005 in `d3d11.dll`, or 0xC0000409) with a burst of
@@ -109,12 +108,12 @@ Evidence: [research: windows-findings](../research/windows-findings.md), step 23
 - 0 deferred refusals, 0 hangs, 0 crashes, 0 host Xid, 0 FLR in all three.
 - Open: KNOWN BUG #2, a 3DMark DX12 constant-cache fault at VA 0 whose first instance came
   1.3 s after an exact migration; the second had none near it
-  ([research: windows-findings](../research/windows-findings.md), step 23).
+  ([research: windows-findings](../../llm/research/windows-findings.md), step 23).
 
 ## Depth
 
-- [research/windows-findings.md](../research/windows-findings.md): P29b to P31, steps 12, 19, 23.
-- [research/windows-deferred-context-2026-09-28.md](../research/windows-deferred-context-2026-09-28.md):
+- [research/windows-findings.md](../../llm/research/windows-findings.md): P29b to P31, steps 12, 19, 23.
+- [research/windows-deferred-context-2026-09-28.md](../../llm/research/windows-deferred-context-2026-09-28.md):
   the context lifecycle contract and its runs.
 - [channels-and-submission.md](channels-and-submission.md), [software-executor.md](software-executor.md),
   [execution-mirror.md](execution-mirror.md).

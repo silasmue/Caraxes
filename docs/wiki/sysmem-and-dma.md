@@ -9,17 +9,6 @@ device translates them to IOVAs of registered guest RAM when it builds the shado
 Leandro VirtIO never has the problem, because the host backend registers memory on the
 guest's behalf.
 
-## How the host RM registers memory
-
-- Each descriptor is one `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` over a host virtual range, pinned
-  with `FOLL_LONGTERM` (`kernel-open/nvidia/os-mlock.c`) and mapped for the device with one
-  `dma_map_sg` call, which gives one contiguous IOVA range aligned to the descriptor's
-  power-of-two size, allocated top-down ([vfio/sysmem-iova.md](../vfio/sysmem-iova.md)).
-- A descriptor is at most 4 GiB minus 4 KiB. The first one that does not fit below 4 GiB
-  switches the host GPU to 64-bit IOVAs until the host reboots; chunks then lie near 2^47.
-- The RM holds the pages by page array, so the window the descriptor was made over can be
-  unmapped afterwards (`os-mlock.c`), which the gather descriptors use.
-
 ## The two architectures
 
 | | Leandro VirtIO | Leandro VFIO |
@@ -33,13 +22,13 @@ guest's behalf.
 
 - With `--host-exec` the guest's DMA addresses are its GPAs and no guest module is loaded
   (`crates/vfio-user-nvgpu/src/device.rs` `with_guest_dma_gpa`; the default since
-  2026-09-30, [run: flags-2026-09-30](../../caraxes/runs/flags-2026-09-30/NOTE.md)).
+  2026-09-30, [run: flags-2026-09-30](../../llm/runs/flags-2026-09-30/NOTE.md)).
 - The device answers a `DMA_MAP` once the region is mapped and queues it; a worker
   (`registrar.rs`) registers it in 1 GiB pieces, each faulted in first (`MADV_POPULATE_WRITE`),
   so the vfio-user loop's RM calls wait at most for one pin. Until a piece is registered the
   device's own accesses go through and the shadow's descriptor snapshot waits for the worker; a
   `DMA_UNMAP` cancels the queued pieces of its region
-  ([research: windows-findings](../research/windows-findings.md), "Guest RAM registration off
+  ([research: windows-findings](../../llm/research/windows-findings.md), "Guest RAM registration off
   the loop").
 - The IOVA layout is linear, IOVA = GPA + one offset: 1 GiB chunks from the highest GPA down
   plus a filler over the [3, 4) GiB hole, restarting below any host allocation in the way. It
@@ -59,7 +48,7 @@ guest's behalf.
 ## The helper route
 
 - Decision D13 made the guest's DMA addresses equal to the host IOVAs with a guest module,
-  `caraxes_dma_range`, and aliased the guest's swiotlb pool below 2^40 once the host used
+  `leandro_dma_range`, and aliased the guest's swiotlb pool below 2^40 once the host used
   64-bit IOVAs. With `--host-exec` the device no longer uses it; the module and its README
   remain in `guest-module/`.
 
@@ -73,10 +62,10 @@ guest's behalf.
 - Why not the alternatives: an ACPI `_DMA` method needs a Cloud Hypervisor patch and an
   x86 Linux change ([patches/ACPI-DMA.md](../../patches/ACPI-DMA.md)); a vIOMMU cannot line
   up two allocators; host-side tricks cannot see the guest's tables
-  ([vfio/dma-routes.md](../vfio/dma-routes.md)).
+  ([vfio/dma-routes.md](../../llm/design/vfio/dma-routes.md)).
 
 ## Depth
 
-- [research: memory-model](../research/memory-model.md): the cited lines and the rules.
-- [vfio/memory-model.md](../vfio/memory-model.md) §2, [vfio/sysmem-iova.md](../vfio/sysmem-iova.md),
-  [guest-module/caraxes_dma_range/README.md](../../guest-module/caraxes_dma_range/README.md).
+- [research: memory-model](../../llm/research/memory-model.md): the cited lines and the rules.
+- [vfio/memory-model.md](../../llm/design/vfio/memory-model.md) §2, [vfio/sysmem-iova.md](../../llm/design/vfio/sysmem-iova.md),
+  [guest-module/leandro_dma_range/README.md](../../guest-module/leandro_dma_range/README.md).

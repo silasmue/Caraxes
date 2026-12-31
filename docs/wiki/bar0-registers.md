@@ -37,7 +37,7 @@ comes.
   registers; those are GSP-RM's. UVM writes the replayable fault buffer's `GET`.
 - The interrupt self-test at boot triggers a vector through `LEAF_TRIGGER`.
 - The kernel RM's own timeouts use the OS timer in GSP-client mode, not PTIMER
-  ([vfio/kernel-rm-hw-surface.md](../vfio/kernel-rm-hw-surface.md)).
+  ([vfio/kernel-rm-hw-surface.md](../../llm/design/vfio/kernel-rm-hw-surface.md)).
 
 ## In the device
 
@@ -46,24 +46,22 @@ comes.
   and reads zero, so a new register shows up as a trace line, never as a silent gap.
   `chips/tu106/regmap.toml` and `boot.toml` hold the per-chip map.
 - Memory: page 0 and page 0xb81000 with `--host-exec` (the interrupt page); 0x611000 and the
-  window USERD pages with `CARAXES_DISPLAY_PAGE=1`. Opt-in and not GPU-validated: page 0xb83000
-  (`CARAXES_INVALIDATE_PAGE=1`) and page 0xbb0000 (`CARAXES_USERMODE_PAGE=1`, or `=gpu`: the
-  card's own page read-only, which also answers PTIMER).
+  window USERD pages with a display, read-only; the invalidate page 0xb83000 and the usermode page 0xbb0000.
 - ioeventfds: the doorbell at 0xbb0090 (guest tokens with `--boot-model`, the token pool with
-  `CARAXES_DOORBELL_TOKENS=N`), the re-arm at 0x88704 (`CARAXES_MSI_REARM_IOEVENTFD=1`), the
-  GSP queue head (`CARAXES_RPC_IOEVENTFD=1`).
+  64 entries), the re-arm at 0x88704, the
+  GSP queue head (`LVFIO_RPC_IOEVENTFD`, on by default, not on Windows).
 - Answered before the device lock: `TRIGGER`, PTIMER and usermode `TIME` reads (`fastread.rs`)
   and the trapped doorbell, which is posted and rung by a completer thread.
 - The device clock is one per process and survives an FLR: the RM sets PTIMER forward before
   every GSP boot (`kernel_gsp.c`), and display timestamps come from the same clock
-  ([research: windows-findings](../research/windows-findings.md), Cloud Hypervisor step 5).
+  ([research: windows-findings](../../llm/research/windows-findings.md), Cloud Hypervisor step 5).
 - A PRAMIN access to the device's private pages at the top of the slice is refused: the write
   is dropped, the read returns zeros (windows-findings, "Security fix").
 
 ## Depth
 
-- [vfio/registers-turing.md](../vfio/registers-turing.md): the consolidated map by phase.
-- [vfio/kernel-rm-hw-surface.md](../vfio/kernel-rm-hw-surface.md): what the kernel RM
+- [vfio/registers-turing.md](../../llm/design/vfio/registers-turing.md): the consolidated map by phase.
+- [vfio/kernel-rm-hw-surface.md](../../llm/design/vfio/kernel-rm-hw-surface.md): what the kernel RM
   touches per engine.
-- [research: trap-census-2026-09-30](../research/trap-census-2026-09-30.md): what still traps
+- [research: trap-census-2026-09-30](../../llm/research/trap-census-2026-09-30.md): what still traps
   per workload, by register.

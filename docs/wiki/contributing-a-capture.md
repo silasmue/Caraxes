@@ -12,8 +12,8 @@ module, resets the card, writes a register, changes a mode or calls the network.
 - A Linux machine with the NVIDIA driver up, bash, python3, pciutils and `nvidia-smi`;
   glibc 2.34 or later for the traced probes (Ubuntu 22.04, Debian 12, RHEL 9 or later),
   otherwise the preflight sets the probes aside and the other steps run.
-- The pack for your driver version: `caraxes-lab-kit-<driver>.tar.gz` and its `.sha256`,
-  built by the maintainers with `caraxes/tools/lab-kit.sh pack --ogkm <open-gpu-kernel-modules
+- The pack for your driver version: `leandro-lab-kit-<driver>.tar.gz` and its `.sha256`,
+  built by the maintainers with `vfio/tools/lab-kit.sh pack --ogkm <open-gpu-kernel-modules
   tree of that version>`. Ask for the pack of the version `cat /proc/driver/nvidia/version`
   prints; a pack of another version loses some sweep rows and gives no wrong answer, because
   the RM refuses a parameter size that does not match.
@@ -21,9 +21,9 @@ module, resets the card, writes a register, changes a mode or calls the network.
 ## Run
 
 ```sh
-sha256sum -c caraxes-lab-kit-615.71.09.tar.gz.sha256
-tar -xzf caraxes-lab-kit-615.71.09.tar.gz
-cd caraxes-lab-kit-615.71.09
+sha256sum -c leandro-lab-kit-615.71.09.tar.gz.sha256
+tar -xzf leandro-lab-kit-615.71.09.tar.gz
+cd leandro-lab-kit-615.71.09
 cat /proc/driver/nvidia/version; nvidia-smi -L
 
 ./lab-kit.sh run ~/lab-kit-out                 # as a normal user, everything read-only
@@ -88,11 +88,11 @@ the machine is needed.
 
 ## What happens at home
 
-- `lab-kit.sh verify` checks the sums; `caraxes/tools/lab-ingest.py` repeats an identifier
+- `lab-kit.sh verify` checks the sums; `vfio/tools/lab-ingest.py` repeats an identifier
   check (it refuses to file on a hit), compares the sweep with the chip file's feature
   families (a family named absent that the card answers `NV_OK` is marked `CHECK`) and lists
   every category-A getter the card answers, with its bytes.
-- `--file` copies the result to `caraxes/reference/<chip>/lab-kit-<stamp>/` and the traces
+- `--file` copies the result to `vfio/reference/<chip>/lab-kit-<stamp>/` and the traces
   to `matrix/traces/<driver>/<chip>/`.
 - The parts feed, by hand: `chips/<chip>/chip.toml` and `boards/<board>.toml` from the
   capture; `device-info.toml` and `interrupts.toml` from the RM tools; `[features]`,
@@ -110,6 +110,6 @@ the machine is needed.
 
 ## Depth
 
-- [vfio/gsp-plan/lab-kit.md](../vfio/gsp-plan/lab-kit.md): the kit in full, the
+- [vfio/gsp-plan/lab-kit.md](../../llm/design/vfio/gsp-plan/lab-kit.md): the kit in full, the
   operator-only steps on a rented VM, which cloud part covers which chip.
-- [vfio/lab-blackwell.md](../vfio/lab-blackwell.md): the checklist of the first capture.
+- [vfio/lab-blackwell.md](../../llm/design/vfio/lab-blackwell.md): the checklist of the first capture.

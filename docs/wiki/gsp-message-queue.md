@@ -68,7 +68,7 @@ the command queue on each trapped pointer write and fills the status queue itsel
 - The kernel spins for the reply (`kgspRecvPoll`), reads `MSGQ_HEAD`, writes `MSGQ_TAIL`
   and reads the falcon's `DEBUGINFO` (0x110094) as a health check: four trapped accesses per
   RPC, 108 us median from the head write to the fourth, against 3 us of device work
-  (2026-09-25, [vfio/gsp-transport-classes.md](../vfio/gsp-transport-classes.md)).
+  (2026-09-25, [vfio/gsp-transport-classes.md](../../llm/design/vfio/gsp-transport-classes.md)).
 
 ## GMCAPI
 
@@ -82,22 +82,22 @@ the command queue on each trapped pointer write and fills the status queue itsel
 
 ## The head as an ioeventfd
 
-- `CARAXES_RPC_IOEVENTFD=1` registers `QUEUE_HEAD` as a KVM ioeventfd without datamatch; the
+- `LVFIO_RPC_IOEVENTFD` (on by default, not on Windows) registers `QUEUE_HEAD` as a KVM ioeventfd without datamatch; the
   token pool's reactor reads its count (`Device::rpc_ioeventfd`). The value is lost, the count
   is exact: the CPU writes the register once per element, and `msgqTxCreate`'s 0 is the only
-  other write ([vfio/gsp-transport-615.md](../vfio/gsp-transport-615.md) §11.2).
+  other write ([vfio/gsp-transport-615.md](../../llm/design/vfio/gsp-transport-615.md) §11.2).
 - Per counted write the device checks the element at its own read pointer: "MCTP" and a
   sequence after the last one mean an element, which the trapped path then serves with every
   framing check; "SEEN", 0 or an old sequence mean none.
 - The switch is open: off by default, no A/B verdict yet (`settings.rs`). The census plan pairs
   it with the falcon status words served from memory, four traps fewer per RPC
-  ([research: trap-census](../research/trap-census-2026-09-30.md)).
+  ([research: trap-census](../../llm/research/trap-census-2026-09-30.md)).
 - The full polled queue maps BAR0 page 0x110000 read-only and adds an ioeventfd on
   `MSGQ_TAIL`; it would save about 130 us per RPC ([gsp-transport-classes](gsp-transport-classes.md)).
 
 ## Depth
 
-- [research/gsp-transport.md](../research/gsp-transport.md): the cited lines.
-- [vfio/gsp-transport-615.md](../vfio/gsp-transport-615.md): the transport key by key,
+- [research/gsp-transport.md](../../llm/research/gsp-transport.md): the cited lines.
+- [vfio/gsp-transport-615.md](../../llm/design/vfio/gsp-transport-615.md): the transport key by key,
   610 against 615, the device's `msgq::v2` and `gmcapi` modules.
-- [history/caraxes-gsp-rpc-protocol-610.md](../history/caraxes-gsp-rpc-protocol-610.md): the 610 layout.
+- [history/Leandro-gsp-rpc-protocol-610.md](../../llm/history/gsp-rpc-protocol-610.md): the 610 layout.

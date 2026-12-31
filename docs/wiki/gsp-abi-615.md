@@ -27,7 +27,7 @@ against it (decision D20).
 
 ## The snapshot
 
-`caraxes/abi/gsp-615.71.09/`, made by `caraxes/tools/gsp-abi.py snapshot`, nine sorted TSVs
+`vfio/abi/gsp-615.71.09/`, made by `vfio/tools/gsp-abi.py snapshot`, nine sorted TSVs
 with SPDX headers and a MANIFEST (driver, `version.mk` hash, commit, compilers, rows and
 sha256 per file):
 
@@ -40,7 +40,7 @@ sha256 per file):
 | `boot.tsv` | stable or boot type the device implements: size, hash, version constants | 41 |
 | `layouts.tsv`, `constants.tsv`, `enums.tsv`, `bitfields.tsv` | field offsets, transport constants, stable enumerators, DRF bit ranges | 666, 242, 58, 924 |
 
-- Snapshots of 610.57.04 and 570.144 sit beside it in `caraxes/abi/`, with the deltas
+- Snapshots of 610.57.04 and 570.144 sit beside it in `vfio/abi/`, with the deltas
   `delta-610.57.04-615.71.09.md` and `delta-615.71.09-570.144.md`.
 - Sizes are compiler `sizeof`; the layout hash covers clang's record layout, so a field
   moved at equal size changes it. Driver-side columns depend only on the tree; the device
@@ -49,8 +49,8 @@ sha256 per file):
 
 ## Workflow for driver N
 
-1. `gsp-abi.py snapshot --ogkm <tree-N> --out caraxes/abi/gsp-N/`, committed on its own.
-2. `gsp-abi.py diff caraxes/abi/gsp-615.71.09 caraxes/abi/gsp-N`; exit 1 means a struct
+1. `gsp-abi.py snapshot --ogkm <tree-N> --out vfio/abi/gsp-N/`, committed on its own.
+2. `gsp-abi.py diff vfio/abi/gsp-615.71.09 vfio/abi/gsp-N`; exit 1 means a struct
    the device implements changed size or offsets; `--strict` fails on any driver-side change.
 3. Classify each change. A change in the stable layer (a stable struct, the element
    framing, the boot arguments, the GMCAPI header, a promoted key, the opt-in) is a baseline
@@ -60,7 +60,7 @@ sha256 per file):
    what moved. For the one binary add a `ver::GuestAbi` variant, a `guest_layouts!` table,
    the private stand-ins in `src/ver/common.rs` and, for a new transport or element frame, a
    rule in `BootModel::detect_guest`
-   ([research: one-abi-binary](../research/one-abi-binary-2026-09-28.md),
+   ([research: one-abi-binary](../../llm/research/one-abi-binary-2026-09-28.md),
    [guest-drivers-and-abis](guest-drivers-and-abis.md)).
 5. If the host moves to N, add a `hostabi.rs` row per changed host call, GSS-legacy sizes
    from an `nvidia-smi -q` trace included.
@@ -72,25 +72,25 @@ sha256 per file):
   152 to 184, `rpc_rc_triggered` 48 to 64, seven control structs, one reused id 0x20800A36).
 - What the diff cannot see: GSS-legacy sizes (no open header), the new meaning of the
   channel and TSG `internalFlags`, the register-held queue pointers, and which RPCs a client
-  stopped sending; those are the hand-kept survey column. Controls compiled only into the
-  Windows build (0x20801111) are in no export table and in no snapshot.
+  stopped sending; those are the hand-kept survey column. Windows can send other ids,
+  including 0x20801111.
 - The 610-to-570 diff lists 57 changes that affect the device. nouveau reaches six: the
   control frame, two allocation structs, the OS error log and the kernel interrupt table, all
   translated, and `GPFIFO_SCHEDULE`, echoed at the guest's size
-  ([research: open-render](../research/open-render-2026-09-29.md)).
+  ([research: open-render](../../llm/research/open-render-2026-09-29.md)).
 
 ## The drift check
 
 - `tools/check.sh` step `gsp-abi` renders the snapshot against
-  `docs/vfio/gsp-abi-615-tables.md` and runs `diff --strict` against a found 615 tree
-  (`CARAXES_OGKM_615`, the Leandro checkout beside the repository, or a NAS path); without a
+  `llm/design/vfio/gsp-abi-615-tables.md` and runs `diff --strict` against a found 615 tree
+  (`LVFIO_OGKM_615`, the Leandro checkout beside the repository, or a NAS path); without a
   tree the drift half is skipped with a note. On 2026-09-25: 0 driver-side and 0 device-side
   changes.
 
 ## Depth
 
-- [research/abi-baseline.md](../research/abi-baseline.md): the cited lines and the delta table.
-- [vfio/gsp-abi-615.md](../vfio/gsp-abi-615.md): the baseline document;
-  [vfio/gsp-abi-615-tables.md](../vfio/gsp-abi-615-tables.md): the rendered snapshot.
-- [vfio/guest-driver-versions.md](../vfio/guest-driver-versions.md): 595, 610 and 615
+- [research/abi-baseline.md](../../llm/research/abi-baseline.md): the cited lines and the delta table.
+- [vfio/gsp-abi-615.md](../../llm/design/vfio/gsp-abi-615.md): the baseline document;
+  [vfio/gsp-abi-615-tables.md](../../llm/design/vfio/gsp-abi-615-tables.md): the rendered snapshot.
+- [vfio/guest-driver-versions.md](../../llm/design/vfio/guest-driver-versions.md): 595, 610 and 615
   guests against a 610 device.

@@ -20,11 +20,11 @@ native (above 1 slower for times, below 1 slower for rates). Each row carries it
 | one blocking synchronisation | 100 ms (a poll fallback) | mostly native; a launch after 30 ms idle 680 us against 155 to 177 us (2026-09-25) |
 | startup, boot | 0.19 s to the first cuInit | Linux about 75k traps (about 2 s) per boot, Windows about 1 M (about 27 s of vCPU) |
 
-- VFIO rows: the train binary, 2026-09-30 ([research: trap-census-2026-09-30](../research/trap-census-2026-09-30.md)); VirtIO: [vfio/benchmark.md](../vfio/benchmark.md) §5.
+- VFIO rows: the train binary, 2026-09-30 ([research: trap-census-2026-09-30](../../llm/research/trap-census-2026-09-30.md)); VirtIO: [vfio/benchmark.md](../../llm/design/vfio/benchmark.md) §5.
 
 ## CUDA per operation (615 guest)
 
-| Metric | native | v2 | ratio | Date |
+| Metric | native | VFIO | ratio | Date |
 |---|---|---|---|---|
 | short kernel, ms per launch | 0.006 | 0.015 | 2.5 | 2026-09-25 |
 | 30M-cycle kernel, ms | 16.3 | 17.3 | 1.06 | 2026-09-25 |
@@ -39,14 +39,14 @@ native (above 1 slower for times, below 1 slower for rates). Each row carries it
 | cuMemHostRegister 1 MiB, us | 348 | 3441 | 9.9 | 2026-09-29 |
 | root h2d / d2h 16 MiB, ms | 1.31 | 1.41 to 1.51 | 1.1 | 2026-09-30 |
 
-- 2026-09-25: vm5-615, 1 GiB, fast paths on ([research: performance-facts](../research/performance-facts.md)); 2026-09-29: vm2-615,
-  2 GiB, trace off ([research: ctxcreate-2026-09-29](../research/ctxcreate-2026-09-29.md)); 2026-09-30: vm2-615, 1 GiB, the gather cache,
-  beside another VM, no pool (`caraxes/runs/train-2026-09-30/NOTE.md`).
+- 2026-09-25: vm5-615, 1 GiB, fast paths on ([research: performance-facts](../../llm/research/performance-facts.md)); 2026-09-29: vm2-615,
+  2 GiB, trace off ([research: ctxcreate-2026-09-29](../../llm/research/ctxcreate-2026-09-29.md)); 2026-09-30: vm2-615, 1 GiB, the gather cache,
+  beside another VM, no pool (`llm/runs/train-2026-09-30/NOTE.md`).
 - Pinned copies follow the PCIe link state (6.5 or 12.9 GB/s); allocations spread up to 2x between sessions.
 
 ## Compute workloads (615 guest, 2 GiB, 2026-09-25)
 
-| Workload | native | v2 | ratio |
+| Workload | native | VFIO | ratio |
 |---|---|---|---|
 | PPO CartPole 420 s, steps/s (submission-bound: 407 s of device CPU in 424 s) | 116313 | 74714 | 0.64 |
 | llama.cpp pp512 / tg128, tokens/s | 8475 / 295 | 8150 / 272 | 0.96 / 0.92 |
@@ -58,15 +58,11 @@ native (above 1 slower for times, below 1 slower for rates). Each row carries it
 | Workload | Guest | Result | Record |
 |---|---|---|---|
 | glmark2 / vkmark, 1280x720 | Linux 615, train, beside two VMs | 4410 / 3922 | trap-census L0 |
-| glmark2 / vkmark on weston | nouveau + NVK, quiet card, BAR2 memfd | 4383 / 5632; `vkCreateDevice` 48 ms (13385 ms without the memfd) | [research: open-render-2026-09-29](../research/open-render-2026-09-29.md) |
-| SotTR 1080p benchmark | Linux 615, 4 GiB, display reserve | average 15.4 FPS, max 106.7 (native 91.7), 2026-09-29 | [research: sottr-invgate-2026-09-29](../research/sottr-invgate-2026-09-29.md) |
-| Heaven 4.0 DX11 1920x1080 High | Windows 617.14 | 152.5 to 158.3 fps (C116 to C118) | [research: windows-findings](../research/windows-findings.md) step 23 |
+| glmark2 / vkmark on weston | nouveau + NVK, quiet card, BAR2 memfd | 4383 / 5632; `vkCreateDevice` 48 ms (13385 ms without the memfd) | [research: open-render-2026-09-29](../../llm/research/open-render-2026-09-29.md) |
+| Heaven 4.0 DX11 1920x1080 High | Windows 617.14 | 152.5 to 158.3 fps (C116 to C118) | [research: windows-findings](../../llm/research/windows-findings.md) step 23 |
 | Superposition 1.1 1080p Medium | Windows 617.14 | 12160 to 12247 (C117, C118); min fps 52 to 59 in C117 | same |
 | Heaven / Superposition, same settings | Windows 620.85.02, 2026-12-22, switches of [device-configuration](device-configuration.md) | 163.1, 160.3 fps / 12103, 11958 (90.5, 89.4 fps; min 40.8, 31.6); GPU 97 % busy | - |
 | Heaven / Superposition, same settings | same day and host, switches off | 130.3, 129.7 fps / 10461, 10710 (78.2, 80.1 fps; min 36.3, 33.5); GPU 83 to 84 % busy | - |
-
-- No native Heaven or Superposition run on this card is recorded; the note gives about 12k to
-  13k for Superposition on a desktop RTX 2070. SotTR has not run on the train binary.
 
 ## Video (2026-09-30, one binary, 1080p60 clips of 1800 frames)
 
@@ -78,7 +74,7 @@ native (above 1 slower for times, below 1 slower for rates). Each row carries it
 
 - Every decode is bit-exact against the host's software decode; AV1 fails cleanly on both (TU106
   has none). The Windows NVDEC-CUDA-NVENC rows ran 1800 frames, but their count check had a
-  script bug. No native codec run is recorded (`caraxes/runs/codec-2026-09-30/matrix.md`).
+  script bug. No native codec run is recorded (`llm/runs/codec-2026-09-30/matrix.md`).
 - Sunshine on Linux 615, card alone, 60 fps: nvenc against x264 host latency 5.9 against 18.3 ms,
   guest Sunshine CPU 23.7 against 142.3 % of a core, Cloud Hypervisor 56.1 against 175.4 %.
 - Sunshine on Windows (static desktop, 21 fps): nvenc latency 31 to 70 ms against x264's 12 to 14 ms; open.
@@ -94,22 +90,9 @@ native (above 1 slower for times, below 1 slower for rates). Each row carries it
 
 - Every workload, the host CPU and the cost model: [traps-and-fast-paths](traps-and-fast-paths.md).
 
-## Where the remaining time goes (v2)
+## VirtIO against VFIO (610 closing series, 2026-09-24, quiet host, n=5)
 
-- Windows: exact-mode tree stores (12 to 14 % of a vCPU in 3D) and BAR2 writes without the memfd
-  (58 % of a vCPU at desktop start). Linux: the invalidate, flush-read and clock traps. The
-  census plan expects Heaven at about 250 traps/s and glmark2 at about 190.
-- cuCtxCreate (2026-09-29): the first channel build waits for the context's first plan; 30 gathers
-  of libcuda's scattered sysmem took 91.3 ms; per process 129 ms of gathers, 67 ms of RPCs, 64 ms
-  of memfd syncs. The gather cache took 52 to 60 ms off.
-- SotTR (2026-09-29): 624 invalidates/s at 889 us of device time and 648 BAR2 full syncs/s at 452 us.
-- The software executor: about 1.1 ms of device time per push of a guest kernel channel.
-- TU106's BAR1 (256 MiB, resizable only to 64, 128, 256 MiB) makes the pool copy and the device
-  window its slice; a BAR1 that covers VRAM would not ([bar1-vram-window](bar1-vram-window.md)).
-
-## v1 against v2 (610 closing series, 2026-09-24, quiet host, n=5)
-
-| Metric | native | v1 | v2 |
+| Metric | native | VirtIO | VFIO |
 |---|---|---|---|
 | short kernel, ms per launch | 0.006 | 0.009 | 0.015 |
 | cuCtxCreate, ms | 195 | 165 | 3770 |
@@ -117,6 +100,6 @@ native (above 1 slower for times, below 1 slower for rates). Each row carries it
 | h2d pinned 1 MiB, GB/s | 12.1 | 12.2 | 6.06 |
 | matmul N=2048, GFLOP/s | 5494 | 5569 | 2248 |
 
-- The only interleaved series of both ([vfio/benchmark.md](../vfio/benchmark.md), closing
-  series). v1 is native on GPU-bound work and pays per RM call and per blocking sync; v2's gap
+- The only interleaved series of both ([vfio/benchmark.md](../../llm/design/vfio/benchmark.md), closing
+  series). VirtIO is native on GPU-bound work and pays per RM call and per blocking sync; VFIO's gap
   sits in mapping changes and per-ring work.

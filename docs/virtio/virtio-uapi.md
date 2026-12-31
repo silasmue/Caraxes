@@ -37,7 +37,7 @@ No second driver has validated the proposed generalization.
   17.64 µs with the previous carrier, at 90 ioctls per `cuInit`. This is one rig's
   measurement, not a general comparison of transports.
 - Ordinary mapped loads/stores have no ABI flush point for a copy fallback.
-  The [archived rationale](../history/llm-2026-09-18.md#why-there-is-no-copy-based-fallback-for-the-window)
+  The [archived rationale](../../llm/history/llm-2026-09-18.md#why-there-is-no-copy-based-fallback-for-the-window)
   records the coherence problem and unverified cost estimate.
 
 ## Open design work

@@ -50,18 +50,14 @@ GB206 needs beyond Turing.
 ## What the Windows guest adds
 
 - The Windows 617.14 KMD sends controls the Linux guests do not. The device answers them behind
-  open switches only the Windows wrapper sets: `CARAXES_WIN_ACKS` (four controls the KMD needs
-  acknowledged), `CARAXES_WIN_DISPLAY_QUERIES` and `CARAXES_LPWR_2806_OK` (LPWR 0x2806 answered
-  `NV_OK`); `CARAXES_RUSD` keeps the RM user shared data page as GSP-RM keeps it
+  open switches only the Windows wrapper sets: `LVFIO_WIN_ACKS` (four controls the KMD needs
+  acknowledged), `LVFIO_WIN_DISPLAY_QUERIES` and `LVFIO_LPWR_2806_OK` (LPWR 0x2806 answered
+  `NV_OK`); `LVFIO_RUSD` keeps the RM user shared data page as GSP-RM keeps it
   ([device-configuration](device-configuration.md)).
 - The card answers every OS alike, so each needs an A/B on Linux before it becomes a default
-  (`caraxes/runs/flags-2026-09-30/NOTE.md`).
-- `0x20801111`, a FIFO control without a public header, comes with one handle of the KMD's class
-  0xB297 objects, a number and a memory handle, twice per frame in NVENC mode. The KMD unloads
-  GSP-RM when it is refused, so the device acknowledges it and executes nothing
-  (`crates/vfio-user-nvgpu/src/recorded.rs` `FIFO_WINDOWS_1111`). It is the KMD's runlist update
-  for one engine ([research: silent-acknowledgements](../research/silent-acknowledgements-2026-10-13.md);
-  `caraxes/runs/codec-2026-09-30/matrix.md`).
+  (`llm/runs/flags-2026-09-30/NOTE.md`).
+- Windows sends control `0x20801111` with 40 bytes. The device acknowledges it without
+  applying it (`crates/vfio-user-nvgpu/src/recorded.rs`, `FIFO_WINDOWS_1111`).
 
 ## What a second chip needs (GB206 from the lab capture)
 
@@ -80,9 +76,9 @@ GB206 needs beyond Turing.
   `device-info.toml`, `interrupts.toml`, `regmap.toml`); four physical-RM answers come from the
   capture (device-info table, CE physical caps, PCE masks, GR info).
 - From open sources, without a card: the class database (128 classes, `[classes]`) and the
-  control table of its GSP-RM image (`gsp/ga10x-controls-615.71.09.tsv`, 1996 controls).
+  open driver's exports (`gsp/controls-615.71.09.tsv`, 1381 controls).
 - GB206 has no recorded control answers. It refuses a control the device has no model for
-  and never gets the RTX 2070's answer ([vfio/versatility.md](../vfio/versatility.md),
+  and never gets the RTX 2070's answer ([vfio/versatility.md](../../llm/design/vfio/versatility.md),
   "Recorded answers").
 - The N gate in pure emulation passes N0 to N4 (device, PCI identity, driver load,
   `nvidia-smi` with Architecture Blackwell, the first `BLACKWELL_CHANNEL_GPFIFO_B` channel)
@@ -93,7 +89,7 @@ GB206 needs beyond Turing.
 
 ## Depth
 
-- [research/feature-families.md](../research/feature-families.md): all 28 families with lines.
-- [research/blackwell-and-hopper.md](../research/blackwell-and-hopper.md): GB206, FSP, GMMU v3, the N gate.
-- [vfio/gsp-plan/e-families.md](../vfio/gsp-plan/e-families.md), [vfio/blackwell-gb206.md](../vfio/blackwell-gb206.md),
-  [vfio/blackwell-gate.md](../vfio/blackwell-gate.md).
+- [research/feature-families.md](../../llm/research/feature-families.md): all 28 families with lines.
+- [research/blackwell-and-hopper.md](../../llm/research/blackwell-and-hopper.md): GB206, FSP, GMMU v3, the N gate.
+- [vfio/gsp-plan/e-families.md](../../llm/design/vfio/gsp-plan/e-families.md), [vfio/blackwell-gb206.md](../../llm/design/vfio/blackwell-gb206.md),
+  [vfio/blackwell-gate.md](../../llm/design/vfio/blackwell-gate.md).

@@ -1,12 +1,10 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Device configuration
 
-Since 2026-09-30 one configuration of `vfio-user-nvgpu` serves every guest OS. `--host-exec`
-is a mode, not an OS: it switches on everything host execution needs, and pure emulation (nova,
-emu-boot) keeps its trapped paths. Five knobs tune the device; 25 open switches wait for an A/B,
-24 diagnostics and 3 inputs complete the list. The table is `VARS` and `REMOVED` in
-`crates/vfio-user-nvgpu/src/settings.rs`, and the test `the_table_is_the_sources_list` keeps it
-equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-30/NOTE.md`.
+One configuration of `vfio-user-nvgpu` serves every guest and both hypervisors. `--host-exec` switches on
+everything host execution needs; pure emulation (nova, emu-boot) keeps its trapped paths. The 28 variables are
+`VARS` in `crates/vfio-user-nvgpu/src/settings.rs`, the test `the_table_is_the_sources_list` keeps the table
+equal to what the sources read. For users: [configuration](../configuration.md#variables).
 
 ## What --host-exec implies
 
@@ -18,38 +16,45 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
   - every host channel on a shadow VA space (`MIRROR_CHANNELS`, `MIRROR_GR_SHADOW`, `MIRROR_BARE_CE`);
   - guest DMA addresses are GPAs, registered RAM at one linear IOVA offset (`GUEST_DMA_GPA`);
   - the interrupt page (`INTR_PAGE`) and the hybrid doorbell reactor;
-  - the BAR1 pool of 32 MiB (`BAR1_PASSTHROUGH=pool`) and the host boost (`HOST_BOOST`).
+  - the BAR1 pool, 8 to 32 MiB by the VRAM, and the host boost (`HOST_BOOST`);
+  - since 2026-12-30: 64 doorbell tokens, the BAR2 memfd, the re-arm ioeventfd and its immediate answer, the
+    usermode and invalidate pages, private USERD for channels with USERD in guest RAM, deferred contexts, the
+    guest's framebuffer at 0, the fence over the Windows kernel range, a host BAR1 floor of 64 MiB, and with a
+    display its status page, read-only.
 - Always on: the CE shadow, the posted doorbell, the reads before the device lock, the shadow's
   coalescing, bulk free, region pool, gathers and worker, the untrapped-GPPut hold, the held
   invalidate, `MEM_OP` invalidates, the video object mirror, the BAR TLB, the forward cache,
   the linear IOVA, the compression clear, the pool pin, the deferred BAR2 memfd flush.
-- Fixed values: BAR1 windows 2 x 16 MiB, host VRAM floor 1024 MiB, `LAUNCH_FAST` 2, map budget
+- Fixed values: BAR1 windows 8 x 4 MiB, host VRAM floor 1024 MiB, `LAUNCH_FAST` 2, map budget
   32768, ZBC entries 4, interrupt page sleep 1 ms and re-trigger 10 ms, reactor idle 200 us.
 - Chosen by the device: the guest tokens (automatic with `--boot-model`), the reactor's core,
   the guest ABI (the guest's GSP boot decides, `--guest-abi` pins,
-  [research: one-abi-binary-2026-09-28](../research/one-abi-binary-2026-09-28.md)).
+  [research: one-abi-binary-2026-09-28](../../llm/research/one-abi-binary-2026-09-28.md)).
 
 ## The five knobs
 
 | Knob | Default | Values |
 |---|---|---|
-| VRAM: `--profile` / `--fb-mib`, else `LEA_VRAM_PROFILE_MIB` | 4096 MiB | a size |
+| VRAM: `--profile` / `--fb-mib` | 4096 MiB | a size |
+| `--fb-slice /dev/nova-slice` | off | takes that VRAM from a slice of the host's nova driver; `--boot-model` only ([nova-host.md](../../llm/design/vfio/nova-host.md)) |
 | Display: `--display` | off | flag |
-| `CARAXES_COMPRESSION` | off | `off`, `slice` (real compression per VM slice, D16b; needs `--host-exec`) |
-| `CARAXES_DOORBELL_POLL` | `hybrid` with `--host-exec`, else `off` | `off`, `hybrid`, `spin`; `off` is refused while the interrupt page runs |
-| `CARAXES_BAR1_POOL_MIB` | 32 with `--host-exec` | 0 (none) or an even 2 to 128; refused without host execution |
+| `LVFIO_COMPRESSION` | on where the host grants it (since 2026-12-25) | `off`, `slice` (real compression per VM slice, D16b; refuses to start without `--host-exec` and the host's grant). A Linux guest with `RMDisableScrubOnFree=1` runs without it |
+| `LVFIO_DOORBELL_POLL` | `hybrid` with `--host-exec`, else `off` | `off`, `hybrid`, `spin`; `off` is refused while the interrupt page runs |
+| `LVFIO_BAR1_POOL_MIB` | 8 to 32 with `--host-exec`, by the VRAM | 0 (none) or an even 2 to 128; refused without host execution |
 
 ## Removed variables
 
-- 54 removed: 42 became defaults, 11 were deleted with their code, and `CARAXES_WIN_COMPBIT`
-  was retired by D16 (without compression the compbit store is refused, with `slice` it is answered).
+- 2026-12-30: 66 more, 28 are left. What was proven is always on: a pool token's doorbell without the
+  device lock, the falcon's page and the BAR2 flush page as memory, the traps through shared memory, the
+  direct interrupts, the shadow's 2 MiB blocks, the cached gathers, the slice clear, Landlock, the limits
+  on time slices, preemption waits and host time. The experiments that were off and the finished
+  diagnostics went with their code. `LEA_` names are not checked: a removed one has no effect.
+- 2026-09-30: 54 removed: 42 became defaults, 11 were deleted with their code, and `LVFIO_WIN_COMPBIT`
+  was retired by D16 (without compression the compbit store is refused, with it it is answered).
 - Deleted: the fixed-layout BAR1 passthrough (design G, four variables), the token-less doorbell
   ioeventfd, the c2 GR experiment (`MIRROR_GR`, `MIRROR_CE=0`), `BAR1_POOL_WARM`,
   `DOORBELL_POLL_ADAPT_US`, `INTR_PAGE_VBLANK_SPIN_US`, `BAR2_MEMFD_SYNC_DOORBELL`, `GSP_FW_VERSION`.
-- A removed variable that is still set is ignored and named once at start:
-  `vfio-user-nvgpu: config: WARNING <VAR>=<value> is no longer read (removed 2026-09-30: <what now>); ignored`
-  (`settings::removed_warnings`). The Windows kit (`caraxes/runs/win11-2026-09-25/run44.py`,
-  `DEV`) still sets some of them.
+- An unknown `LVFIO_` name ends the start with an error (`settings::unread`).
 
 ## The config block
 
@@ -61,56 +66,37 @@ equal to the variables the sources read. Evidence: `caraxes/runs/flags-2026-09-3
     and guest tokens, the MSI re-arm and GSP queue-head ioeventfds, the display, kick, usermode and
     invalidate pages, the BAR2 memfd, a zero-based FB;
   - `chip data:` the chip's recorded answers (their count, or `none for <chip>`: its
-    unmodelled controls are refused) and the control table of its GSP-RM image;
+    unmodelled controls are refused) and the open RM export counts by driver version;
   - `open switches:` and `diagnostics:` the set members, or `none`;
   - `inputs:`, and `not read by the device (launcher settings or misspelled):`, only when non-empty.
 
-## Open switches per guest (production wrappers, 2026-09-30)
+## What still differs per guest
 
-| Switch (default off) | Linux 615 | nouveau + NVK | Windows | A/B owed |
-|---|---|---|---|---|
-| `DOORBELL_TOKENS=64` | set | set | not set | pool tokens beside the guest tokens |
-| `BAR2_MEMFD=1` | set | set | not set | none: slower on Windows (below) |
-| `MSI_REARM_IOEVENTFD=1` | set | set | not set | Windows |
-| `DISPLAY_PAGE=1` | set | not set | not set | Windows |
-| `ALLOC_LAZY=1` | set | not set | not set | nouveau, Windows |
-| `HOST_BAR1_FLOOR_MIB` (96) | 64 | 64 | 96 | host Vulkan with 64 MiB free |
-| `SHADOW_USERD`, `DEFERRED_CONTEXT`, `FB_ZERO_BASED`, `SHADOW_FENCE` | not set | not set | set | Linux 615, nouveau |
-| `WIN_ACKS`, `WIN_DISPLAY_QUERIES`, `RUSD`, `LPWR_2806_OK` | not set | not set | set | Linux (the card answers every OS alike) |
-| knob `COMPRESSION` | `slice` | `slice` | `off` | Windows (D16) |
+`leandro-vm` passes the VM's file, and the device derives these itself:
 
-- Windows, measured on 2026-12-22 with driver 620.85.02 on a quiet host: `DISPLAY_PAGE=ro`, `USERMODE_PAGE=gpu`,
-  `INTR_TAGGED_REARM=1`, `MSI_REARM_IOEVENTFD=1`, `SYSMEM_GPU_CACHE=1`, the tree page read-write (no
-  `x_readonly_mmap_areas`) and `core_scheduling=off` for the vCPUs. Heaven 163.1 and 160.3 fps against 130.3 and
-  129.7 with the tree page read-only and these switches off, Superposition 90.5 and 89.4 against 78.2 and 80.1.
-  `BAR2_MEMFD=1` together with `COMPRESSION=slice` made each doorbell slower there (p50 313 to 322 us against 42 us).
-  `BAR2_MEMFD=1` without compression is slow there too: 3DMark Time Spy graphics 1937 against 5260 with BAR2 trapped,
-  a doorbell reached the card after 308 us on average (one run, other work on the host). It stays off on Windows.
-- Linux keeps `DISPLAY_PAGE=1`: `ro` has no kick page, and vkmark with immediate present fell from 6520 to 1651.
-- `EMU_GR` and `PREFER_RECORDED` act only in pure emulation (Windows bring-up); `EMU_GR` breaks
-  the Linux emu-boot. Both, `WIN_ACKS` and `LPWR_2806_OK` answer from the chip's recorded
-  data, so they act only on TU106 and the ladder chips on top of it.
-- Built, off, set by no wrapper: `USERMODE_PAGE`, `SYSMEM_GPU_CACHE`, `INVALIDATE_PAGE`, `BAR2_FLUSH_PAGE=memory`,
-  `CLOCK_KICKS`, `CLOCK_SLICE_US`, `INTR_GATE_MS`, `INTR_TAGGED_REARM`, `DISPLAY_SINGLE_ACK`,
-  `RPC_IOEVENTFD`, `LEGACY_CACHEABLE`, `EXT_CONFIG`.
-- `INTR_DIRECT` is on with the interrupt page (host execution); `0` gives the interrupts back to
-  the reactor.
-- Interrupt tree mode is a launcher choice: the Windows wrappers map the tree page read-only in Cloud
-  Hypervisor (exact mode), Linux keeps it read-write (tagged mode).
+| Guest | Set | Why |
+|---|---|---|
+| Windows | `WIN_ACKS`, `WIN_DISPLAY_QUERIES`, `RUSD`, `LPWR_2806_OK`, `ACK_UNANSWERED` with `WIN_EXCEPT` | its driver asks controls that a Linux driver never asks; without the answers it stops with Code 43 |
+| Windows | `HOST_CONTROL_OFFLOCK` | two frequent power queries without the device lock; it excludes `RPC_IOEVENTFD` |
+| Windows under QEMU | `BAR1_POOL_MIB=16` | the tested value |
+| Linux with `leandro_uvm` loaded | `LEA_UVM`, `LEA_OWN_TABLES` | managed memory on demand |
+
+- `ACK_UNANSWERED` for every guest would make a Linux `nvidia-smi` show 0 instead of N/A for temperatures. Fifteen
+  controls are what Windows really needs (2026-12-30); a fixed list of them is to replace the switch.
+- A display flip costs one exit, because the display's status page is read-only: vkcube without a frame limit 2,562
+  against 3,787 fps with a writable page; no difference at 60 Hz (2026-12-30, one run each). The writable page is gone:
+  `nvidia-drm` warned about flip events with it.
 - The nova gate runs pure emulation (`--boot-model`) with the guest ABI pinned to 570.
 
 ## Diagnostics and inputs
 
-- Diagnostics (24): the profile and its output prefix, the access trace filter, launch timing,
-  the soak interval, mirror, shadow-channel and semaphore diagnostics, the deferred API capture,
-  the shadow reference modes (full resync, re-read), kernel payload dumps, recorded host answers,
-  the Windows bisect aids (`ACK_UNANSWERED`, `WIN_EXCEPT`, `WIN_ACK_EXTRA`, `WIN_DISP_CAPS`),
-  an unplugged display, the isolation scan, fault and self-test injection, the host layout override.
+- Diagnostics (11): the profile and its output prefix, the access trace (off by default) and its size
+  limit, the flight recorder, the soak interval, recorded host answers, the Windows bisect aids
+  (`ACK_UNANSWERED`, `WIN_EXCEPT`), a dumpable process, the host layout override.
 - `ACK_UNANSWERED` with `WIN_EXCEPT` is still part of Windows production.
-- Inputs (3): `LEA_ROOT`, `CARAXES_GUEST_RAM_BYTES` (the guest RAM size for the linear IOVA),
-  `LEA_GPU_NAME_FORMAT` (`transport` or `legacy`, shared with v1; [identity-and-costume](identity-and-costume.md)).
+- Inputs (2): `LEA_ROOT`, `LVFIO_GUEST_RAM_BYTES` (the guest RAM size for the linear IOVA).
 
 ## Depth
 
-- `caraxes/runs/flags-2026-09-30/NOTE.md`: the 110 names, the rule, the evidence per default.
+- `llm/runs/flags-2026-09-30/NOTE.md`: the 110 names, the rule, the evidence per default.
 - [verification-methods](verification-methods.md): the gates that set the defaults.

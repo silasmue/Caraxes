@@ -4,6 +4,25 @@
 Run commands from the repository root. For VM installation and launch, use the
 [quickstart](docs/virtio/quickstart.md).
 
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `crates/vfio-user-nvgpu` | VFIO: the device (PCI and BAR0 model, GSP boot and message queue, RPC dispatcher, memory model, shadow page tables, mirror channels, display); `chips/` and `boards/` data |
+| `crates/dp-sink` | VFIO: the DisplayPort sink (EDID, DPCD, AUX, link training) |
+| `crates/vhost-user-nvrm`, `guest-module/virtio_nvrm`, `guest-module/nvrm_nodes` | VirtIO: the host backend and the guest modules |
+| `crates/nvrm-abi`, `crates/nvrm-sys`, `crates/nvrm-client`, `crates/nvrm-trace`, `crates/nvrm-wire` | shared: translation tables and the naming model, generated driver bindings, the host RM client, the `LD_PRELOAD` tracer, the VirtIO wire schema |
+| `guest-module/leandro_dma_range` | VFIO: the former guest DMA-range module (decision D13), no longer loaded |
+| `host-module/leandro_uvm` | VFIO: an optional host module, [managed memory](llm/design/vfio/managed-memory.md) on demand; used with `LEA_UVM=1` |
+| `patches/` | Cloud Hypervisor patches for both, the record of the ACPI `_DMA` route, the vendored vfio-user crate change |
+| `vfio/abi/` | the GSP ABI snapshots of the supported guest drivers |
+| `vfio/reference/` | captures of the RTX 2070 and the RTX 5060 Ti |
+| `llm/runs/` | dated experiment reports |
+| `vfio/tools/` | benchmark, census, profile, coverage, ABI and lab-kit tools |
+| `tools/` | build, checks, the starter and gates, the Windows test pack |
+| `matrix/` | VirtIO's recorded ioctl coverage |
+| `docs/` | shared documents; `docs/virtio/` for VirtIO, `docs/vfio/` for VFIO ([index](docs/README.md)) |
+
 ## Requirements
 
 - Linux x86-64, pinned Rust toolchain, C compiler, make, pkg-config, Python 3,
@@ -12,7 +31,7 @@ Run commands from the repository root. For VM installation and launch, use the
   `nix develop` supplies most tools; check the formatter version separately.
 - Hardware: NVIDIA GPU/driver, matching userspace, KVM and guest networking.
   [Host preparation](docs/virtio/vm-preparation.md) lists packages and setup commands.
-- Core has no dependency on Leandro-Test. That optional private repository owns
+- Core has no dependency on acceptance-tests. That optional private repository owns
   automated provisioning, workloads, benchmarks and hardware gates.
 
 ## Build
@@ -47,7 +66,7 @@ cargo fmt --all -- --check
 - C formatting excludes generated and vendored files.
 - Run focused tests while editing; run the full software check before review.
 - After runtime changes, rebuild release binaries and validate the affected GPU
-  workload. [Testing](docs/virtio/testing.md) explains coverage and result requirements.
+  workload. [Testing](llm/design/virtio/testing.md) explains coverage and result requirements.
 
 ## Nix
 

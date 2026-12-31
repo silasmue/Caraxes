@@ -2,12 +2,11 @@
 <!-- SPDX-FileCopyrightText: 2026 Silas Müller <github@silasmueller.de> -->
 # Leandro wiki
 
-One page per concept that [leandro.md](../leandro.md) names, for both architectures,
-Leandro VirtIO (v1) and Leandro VFIO (v2): the NVIDIA driver as a
+One page per concept that [leandro.md](../../llm/design/leandro.md) names, for both architectures,
+Leandro VirtIO and Leandro VFIO: the NVIDIA driver as a
 virtual GPU sees it, the GSP and its emulation, the PCI BARs and the memory model,
 submission and interrupts, execution, display, identity, performance and verification.
-Each page is short, names the driver by path and function, and links to the
-[research notes](../research/README.md) as evidence.
+Each page is short and names the driver by path and function.
 
 ## The driver
 
@@ -51,10 +50,10 @@ Each page is short, names the driver by path and function, and links to the
 | [interrupts.md](interrupts.md) | The interrupt tree, MSI and its re-arm, the interrupt page in tagged and exact mode, the display page, host completions and re-arming after an FLR |
 | [execution-mirror.md](execution-mirror.md) | Mirror objects on the host RM, the build off the device lock, preemption modes, what runs where, faults and containment, Windows' shadow fence |
 | [software-executor.md](software-executor.md) | Which channels run in the device and which on a host mirror, what the executor runs, the device CE, the cost of each side |
-| [isolation-rules.md](isolation-rules.md) | D11 to D18, private pages, channel privilege, budgets and floors; what a guest can never do; what the rules do not give; v1's boundary |
-| [display-and-kms.md](display-and-kms.md) | The stock display stack and the Windows KMD's use of it, v1's displayless class, v2's DisplayPort model, measurements, capture and encoding |
+| [isolation-rules.md](isolation-rules.md) | D11 to D18, private pages, channel privilege, budgets and floors; what a guest can never do; what the rules do not give; VirtIO's boundary |
+| [display-and-kms.md](display-and-kms.md) | The stock display stack and the Windows KMD's use of it, VirtIO's displayless class, VFIO's DisplayPort model, measurements, capture and encoding |
 | [display-flips-and-reserve.md](display-flips-and-reserve.md) | The flip notifier model, the latch at the blank's start, the vblank path's costs, the modeset, FLR and host-event fixes, the NVKMS display reserve |
-| [video-engines.md](video-engines.md) | NVENC and NVDEC: the stock driver's path, v1's host objects, v2's video mirror, the codec matrix, Sunshine NVENC against x264 |
+| [video-engines.md](video-engines.md) | NVENC and NVDEC: the stock driver's path, VirtIO's host objects, VFIO's video mirror, the codec matrix, Sunshine NVENC against x264 |
 
 ## Identity, performance, verification
 
@@ -63,7 +62,7 @@ Each page is short, names the driver by path and function, and links to the
 | [identity-and-costume.md](identity-and-costume.md) | The naming model, the guest-ABI axis, where every guest-visible fact comes from, the costume rules and the ladder |
 | [feature-families-and-chips.md](feature-families-and-chips.md) | The 28 families, the Windows-only answers, what a second chip (GB206) needs |
 | [device-configuration.md](device-configuration.md) | The one device configuration since 2026-09-30: what `--host-exec` implies, the five knobs, removed variables and their warning, the `config:` block, the open switches per guest |
-| [performance-shape.md](performance-shape.md) | Unit costs of v1 and v2, CUDA per operation, compute workloads, graphics on Linux, nouveau and Windows, NVENC and NVDEC, trap rates, where the time goes |
+| [performance-shape.md](performance-shape.md) | Unit costs of VirtIO and VFIO, CUDA per operation, compute workloads, graphics on Linux, nouveau and Windows, NVENC and NVDEC, trap rates, where the time goes |
 | [verification-methods.md](verification-methods.md) | The four-guest gate, the rendering check, the Windows test pack, the per-area gates, census and profile, the checks without a GPU |
 | [captured-cards.md](captured-cards.md) | One entry per captured card (RTX 2070, RTX 5060 Ti), what each fed and lacks |
 | [contributing-a-capture.md](contributing-a-capture.md) | The lab kit: run, root items, runtime, redaction, sending the tarball, what happens at home |
@@ -71,19 +70,19 @@ Each page is short, names the driver by path and function, and links to the
 
 ## Where the depth is
 
-- [docs/research](../research/README.md): one short evidence note per topic, every fact with a
+- : one short evidence note per topic, every fact with a
   615 line or a run folder.
-- [docs/vfio](../vfio/README.md): the design documents and studies of Leandro VFIO;
-  [decisions](../vfio/decisions.md) D1 to D20; [known issues](../vfio/known-issues.md).
+- [docs/vfio](../../llm/design/vfio/overview.md): the design documents and studies of Leandro VFIO;
+  [decisions](../../llm/design/vfio/decisions.md) D1 to D20; [known issues](../../llm/design/vfio/known-issues-2026-12-30.md).
 - [architecture.md](../virtio/architecture.md), [security.md](../virtio/security.md), [display.md](../virtio/display.md),
-  [testing.md](../virtio/testing.md): Leandro VirtIO's design documents.
+  [testing.md](../../llm/design/virtio/testing.md): Leandro VirtIO's design documents.
 - The driver: the open kernel modules tree the citations name (615.71.09), referenced by path
   and function.
 
 ## Maintenance
 
-- Principles and references live here; exact evidence lives in [docs/research](../research/README.md)
-  and the run folders under `caraxes/runs`. A wiki page states a mechanism and names the
+- Principles and references live here; exact evidence lives in
+  and the reports under `llm/runs`. A wiki page states a mechanism and names the
   function; a research note cites the line.
 - A driver reference is a path and a function name, so it survives a version change. A line
   number is a 615.71.09 line and says so.

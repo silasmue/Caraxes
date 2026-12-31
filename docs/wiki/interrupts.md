@@ -35,16 +35,15 @@ page: a Linux guest stores to it as memory (tagged mode), a Windows guest's stor
   eventfd.
 - Level semantics: while an enabled vector is pending, every re-arm sends the MSI again, as on
   the card. A handler that re-arms without an ack therefore loops.
-- The tagged page answers the re-arm only with `CARAXES_INTR_TAGGED_REARM=1` (opt-in), with a
-  growing pause after the first MSI; else its 10 ms watchdog does ([intr-page.md](../vfio/intr-page.md) §4).
-- `CARAXES_MSI_REARM_IOEVENTFD=1` (opt-in) makes the re-arm write an ioeventfd without
-  datamatch, read by the token reactor; it needs the token pool or the guest tokens.
+- The tagged page answers the re-arm at once, with a
+  growing pause after the first MSI ([intr-page.md](../../llm/design/vfio/intr-page.md) §4).
+- The re-arm write is an ioeventfd without datamatch, read by the token reactor.
 
 ## The interrupt page
 
 1. With `--host-exec` the device offers BAR0 page 0 (`NV_PMC`) and the tree page 0xb81000 as
    sparse mmap areas of one memfd (`crates/vfio-user-nvgpu/src/intr_page.rs`); the rest of
-   BAR0 stays trapped. The reactor (`CARAXES_DOORBELL_POLL`, `hybrid` by default) owns the
+   BAR0 stays trapped. The reactor (`LVFIO_DOORBELL_POLL`, `hybrid` by default) owns the
    page's device side and writes the MSI eventfd only after the page.
 2. Tagged mode, a writable page (Linux): a memory page cannot report a store of the value it
    holds, so every register the guest writes shows a value the guest never stores: bit 31 in
@@ -63,20 +62,20 @@ page: a Linux guest stores to it as memory (tagged mode), a Windows guest's stor
 
 - The tagged page gave the Windows 617.14 KMD three GSP resets and 3898 watchdog MSIs under
   QEMU; the hypothesis is that the KMD takes bit 31 for a vector it can never clear
-  ([research: windows-findings](../research/windows-findings.md) P37). Linux keeps the
+  ([research: windows-findings](../../llm/research/windows-findings.md) P37). Linux keeps the
   tagged page until an A/B on Linux B.
 
 ## The display page
 
-- `CARAXES_DISPLAY_PAGE=1` (opt-in, needs `--display`): the front-end status page 0x611000 as a
+- With `--display`: the front-end status page 0x611000 as a
   third area of the same memfd (`display/fe_page.rs`). The display clock runs the engine at
   every tick and raises vector 156 after the page is written.
-- On Linux B Cloud Hypervisor maps it read-only: reads are memory, and `LAST_DATA_RESET` and
+- The guest maps it read-only: reads are memory, and `LAST_DATA_RESET` and
   the other acks trap to a route served off the device lock. They are no BAR1 pool sync point
-  ([research: vblank-path-2026-09-29](../research/vblank-path-2026-09-29.md)).
+  ([research: vblank-path-2026-09-29](../../llm/research/vblank-path-2026-09-29.md)).
 - The window AWAKEN, whose ack is an echo memory cannot see, is published with a CORE marker
   whose `CORE_RESET` acknowledges exactly the bits shown. That is a second trap per flip on the
-  read-only page; `CARAXES_DISPLAY_SINGLE_ACK=1` (opt-in) drops the marker there.
+  read-only page.
 - The display vector is raised only while the front end's interrupt line is asserted after a
   tick: a raise with nothing pending made the KMD's handler leave the leaf, and exact mode then
   re-sent the MSI at every re-arm (windows-findings, Cloud Hypervisor step 11).
@@ -95,7 +94,7 @@ page: a Linux guest stores to it as memory (tagged mode), a Windows guest's stor
   KMD's reset and shutdown paths (windows-findings, step 18).
 - A mirror's teardown sets each notifier back to DISABLE; a notifier still armed by an earlier
   mirror gets DISABLE, then REPEAT, so host events reach the guest again after an FLR
-  ([research: flr-host-events-2026-09-29](../research/flr-host-events-2026-09-29.md)).
+  ([research: flr-host-events-2026-09-29](../../llm/research/flr-host-events-2026-09-29.md)).
 - A device reset resets the boot model before the page, so the old mirror's late raises are
   dropped.
 
@@ -107,9 +106,9 @@ page: a Linux guest stores to it as memory (tagged mode), a Windows guest's stor
 
 ## Depth
 
-- [vfio/intr-page.md](../vfio/intr-page.md): the per-register census, both modes, the
+- [vfio/intr-page.md](../../llm/design/vfio/intr-page.md): the per-register census, both modes, the
   ambiguity list, the display page.
-- [vfio/kernel-rm-hw-surface.md](../vfio/kernel-rm-hw-surface.md) §C Intr.
-- [research: windows-and-traps](../research/windows-and-traps.md),
-  [research: trap-census-2026-09-30](../research/trap-census-2026-09-30.md): the traps per
+- [vfio/kernel-rm-hw-surface.md](../../llm/design/vfio/kernel-rm-hw-surface.md) §C Intr.
+- [research: windows-and-traps](../../llm/research/windows-and-traps.md),
+  [research: trap-census-2026-09-30](../../llm/research/trap-census-2026-09-30.md): the traps per
   frame, per operation and per workload.

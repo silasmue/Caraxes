@@ -42,15 +42,14 @@ Which channels run on a host channel and which in the device is on
   and writes the token into the channel's notifier entry
   (`kchannelNotifyWorkSubmitToken_IMPL`), from where libcuda reads what it rings.
 - The Windows KMD computes its tokens in its own RM, caches them, and gives most channels
-  no error notifier ([vfio/doorbell-token-pool.md](../vfio/doorbell-token-pool.md) (g)).
+  no error notifier ([vfio/doorbell-token-pool.md](../../llm/design/vfio/doorbell-token-pool.md) (g)).
 
 ## Zero-trap submission in Leandro VFIO
 
-- The BAR1 pool (32 MiB by default with `--host-exec`, `CARAXES_BAR1_POOL_MIB`) turns writes
+- The BAR1 pool (32 MiB by default with `--host-exec`, `LVFIO_BAR1_POOL_MIB`) turns writes
   1 and 2 into plain memory writes ([bar1-vram-window](bar1-vram-window.md); the knobs and
   open switches named here are on [device-configuration](device-configuration.md)).
-- The doorbell token pool (`CARAXES_DOORBELL_TOKENS=N`, an open switch, off by default; the
-  Linux B and nouveau launchers set 64; at most 253): the device writes its own tokens into
+- The doorbell token pool (64 tokens): the device writes its own tokens into
   the notifier entry, from a namespace outside every RM encoding, one per channel, assigned
   at the channel's first doorbell, which traps. Each token is one KVM datamatch ioeventfd on
   the doorbell register, declared to the VMM through `VFIO_USER_DEVICE_GET_REGION_IO_FDS`
@@ -61,17 +60,17 @@ Which channels run on a host channel and which in the device is on
   the Windows KMD, the NVENC library. Pool tokens (bits 31:23) and guest tokens never collide.
 - A ring is then one KVM exit ending in an eventfd: 1.24 to 1.43 us for slots 0 to 63; KVM
   scans datamatch entries at about 25 ns each, so a value outside the set pays the whole scan
-  and then the trap, 36.8 us ([research: windows-and-traps](../research/windows-and-traps.md)).
-- The doorbell reactor (`CARAXES_DOORBELL_POLL`: `hybrid` by default with `--host-exec`,
+  and then the trap, 36.8 us ([research: windows-and-traps](../../llm/research/windows-and-traps.md)).
+- The doorbell reactor (`LVFIO_DOORBELL_POLL`: `hybrid` by default with `--host-exec`,
   `spin`, `off`) polls the eventfds instead of sleeping in `epoll_wait`; hybrid spins 200 us
   after work, then blocks
-  ([research: linux-graphics-optimization](../research/linux-graphics-optimization-2026-09-27.md)).
+  ([research: linux-graphics-optimization](../../llm/research/linux-graphics-optimization-2026-09-27.md)).
   The eventfd names the channel, so the device reads no GPPut.
 - For a mirror channel the device waits for the root's pending shadow jobs, flushes the
   write-combined window and rings the host doorbell: p50 2.4 us from the ring to the host
-  doorbell on Linux B ([research: vkmark-frame](../research/vkmark-frame-2026-09-28.md)). A
+  doorbell on Linux B ([research: vkmark-frame](../../llm/research/vkmark-frame-2026-09-28.md)). A
   ring whose root still has jobs queued is held and rung by the completer thread without the
-  device lock ([vfio/execution.md](../vfio/execution.md) §9.1).
+  device lock ([vfio/execution.md](../../llm/design/vfio/execution.md) §9.1).
 - A doorbell that still traps is posted: the vfio-user loop queues it without the device lock
   and answers at once; every later guest access rings the queue first, as a PCIe read does
   not pass a posted write (execution.md §9.9). Always on since 2026-09-30.
@@ -82,11 +81,11 @@ Which channels run on a host channel and which in the device is on
 
 | Measure | Value | Record |
 |---|---|---|
-| traps per submission, copy, event and synchronise (the shared-memory windows on) | 0 net of background; PPO submits 28000 times per second | [research: performance-facts](../research/performance-facts.md) |
-| short kernel launch, native / Linux B / Windows with guest tokens | 6 / 13 to 20 / 28.6 us median (C48, a VM booting beside it) | [research: windows-findings](../research/windows-findings.md) P32, step 4 |
+| traps per submission, copy, event and synchronise (the shared-memory windows on) | 0 net of background; PPO submits 28000 times per second | [research: performance-facts](../../llm/research/performance-facts.md) |
+| short kernel launch, native / Linux B / Windows with guest tokens | 6 / 13 to 20 / 28.6 us median (C48, a VM booting beside it) | [research: windows-findings](../../llm/research/windows-findings.md) P32, step 4 |
 | Windows, trapped ring to its host doorbell, p50 | 7.0 us | windows-findings P38 |
-| a launch after 30 ms idle, guest / native | 680 us / 155 to 177 us, no trap in its window | [vfio/optimization-backlog.md](../vfio/optimization-backlog.md) |
-| reactor CPU, hybrid | 3.1 % of a core over a CUDA VM's life; spin takes a whole core | [vfio/doorbell-poll.md](../vfio/doorbell-poll.md) |
+| a launch after 30 ms idle, guest / native | 680 us / 155 to 177 us, no trap in its window | [vfio/optimization-backlog.md](../../llm/design/vfio/optimization-backlog.md) |
+| reactor CPU, hybrid | 3.1 % of a core over a CUDA VM's life; spin takes a whole core | [vfio/doorbell-poll.md](../../llm/design/vfio/doorbell-poll.md) |
 
 - Windows' guest-token run (C48): 9143 guest writes in 3169 eventfd wakeups; queued launch
   65.6 us, launch plus synchronize 104.8 us. The tail (p90 about 900 us) is the interrupt path.
@@ -100,8 +99,8 @@ Which channels run on a host channel and which in the device is on
 
 ## Depth
 
-- [vfio/doorbell-token-pool.md](../vfio/doorbell-token-pool.md): tokens, KVM limits,
+- [vfio/doorbell-token-pool.md](../../llm/design/vfio/doorbell-token-pool.md): tokens, KVM limits,
   guest tokens (g), the measurement.
-- [vfio/doorbell-poll.md](../vfio/doorbell-poll.md): the reactor modes and host tuning.
-- [vfio/execution.md](../vfio/execution.md) §9: the held ring, the posted doorbell.
-- [research/windows-and-traps.md](../research/windows-and-traps.md): what still traps.
+- [vfio/doorbell-poll.md](../../llm/design/vfio/doorbell-poll.md): the reactor modes and host tuning.
+- [vfio/execution.md](../../llm/design/vfio/execution.md) §9: the held ring, the posted doorbell.
+- [research/windows-and-traps.md](../../llm/research/windows-and-traps.md): what still traps.

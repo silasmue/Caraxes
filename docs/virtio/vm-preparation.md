@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Manual host and VM preparation
 
-- Supports the [direct-command quickstart](quickstart.md). Run host blocks in one Bash shell.
+- Supports the [two-desktop recipe](two-desktops.md). Run host blocks in one Bash shell.
 - Start in a fresh checkout/work directory. Requires a Linux x86-64 NVIDIA host, readable/writable `/dev/kvm` and NVIDIA device nodes, sudo for networking, and Internet access.
 - Keep at least 16 GiB RAM free for two desktops, plus host headroom. Each guest disk below has a sparse 40 GiB maximum.
-- Install the NVIDIA host driver and userspace matching `DRIVER_VERSION` (`610.57.04` at this revision). Reboot after replacing a loaded driver.
+- Install the NVIDIA host driver and userspace matching `DRIVER_VERSION` (620.85.02). Reboot after replacing a loaded driver.
 
 ## Build and patch Cloud Hypervisor
 
@@ -20,7 +20,7 @@ sudo apt-get install -y git curl build-essential pkg-config clang libclang-dev \
 Install [Rustup](https://rustup.rs/), [Nix with flakes](https://nixos.org/download/) for the guest packages, and [Moonlight Qt](https://moonlight-stream.org/) for the host windows. On NixOS, use the core `nix develop` environment for build tools and install `cloud-utils` and Moonlight separately.
 
 ```sh
-git clone --branch refactor-thesis https://github.com/UniStuttgart-IKR/Leandro.git
+git clone https://github.com/silasmue/Caraxes Leandro
 cd Leandro
 export LEANDRO_SRC="$PWD"
 export VM_WORK="$LEANDRO_SRC/target/manual-vms"
@@ -67,13 +67,13 @@ sudo dd if="$GPU_SYS/config" of="$VM_WORK/host-gpu/config" bs=64 count=1 status=
 
 ## Host network
 
-Use an unused `192.168.100.0/24` subnet. These commands create a new bridge; do not reuse an existing interface with these names.
+Use an unused `198.18.100.0/24` subnet. These commands create a new bridge; do not reuse an existing interface with these names.
 
 ```sh
 UPLINK=$(ip -4 route show default | awk 'NR==1 {print $5}')
 cat /proc/sys/net/ipv4/ip_forward > "$VM_WORK/ip-forward.before"
 sudo ip link add lea-br0 type bridge
-sudo ip address add 192.168.100.1/24 dev lea-br0
+sudo ip address add 198.18.100.1/24 dev lea-br0
 sudo ip link set lea-br0 up
 for i in 0 1 2 3; do
   sudo ip tuntap add dev "lea-tap$i" mode tap user "$(id -un)"
@@ -81,9 +81,9 @@ for i in 0 1 2 3; do
   sudo ip link set "lea-tap$i" up
 done
 sudo sysctl -w net.ipv4.ip_forward=1
-sudo iptables -I FORWARD -i lea-br0 -o "$UPLINK" -s 192.168.100.0/24 -j ACCEPT
-sudo iptables -I FORWARD -i "$UPLINK" -o lea-br0 -d 192.168.100.0/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-sudo iptables -t nat -A POSTROUTING -s 192.168.100.0/24 -o "$UPLINK" -j MASQUERADE
+sudo iptables -I FORWARD -i lea-br0 -o "$UPLINK" -s 198.18.100.0/24 -j ACCEPT
+sudo iptables -I FORWARD -i "$UPLINK" -o lea-br0 -d 198.18.100.0/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+sudo iptables -t nat -A POSTROUTING -s 198.18.100.0/24 -o "$UPLINK" -j MASQUERADE
 ```
 
 Host firewall managers may require equivalent rules in their own configuration. Do not disable the firewall or flush unrelated rules.
@@ -126,10 +126,10 @@ version: 2
 ethernets:
   eth0:
     dhcp4: false
-    addresses: [192.168.100.$((10+i))/24]
+    addresses: [198.18.100.$((10+i))/24]
     routes:
       - to: default
-        via: 192.168.100.1
+        via: 198.18.100.1
     nameservers:
       addresses: [1.1.1.1, 8.8.8.8]
 NET
@@ -138,7 +138,7 @@ NET
 done
 ```
 
-Return to [start the backends and VMs](quickstart.md#1-start-the-backends). Keep backing disks and the Nix image output link for as long as their overlays exist.
+Return to [start the backends and VMs](two-desktops.md#1-start-the-backends). Keep backing disks and the Nix image output link for as long as their overlays exist.
 
 ## NixOS userspace after boot
 
@@ -155,7 +155,7 @@ for lib in "$VM_WORK/nvidia/lib/"*.so*; do
     ln -sfn "$(basename "$lib")" "$VM_WORK/nvidia/lib/$soname"
   fi
 done
-for ip in 192.168.100.12 192.168.100.13; do
+for ip in 198.18.100.12 198.18.100.13; do
   scp -i "$VM_WORK/id_ed25519" "$VM_WORK/params" "$LEA_NIXOS_USER@$ip:params"
   tar -C "$VM_WORK/nvidia" -cf - lib bin | \
     ssh -i "$VM_WORK/id_ed25519" "$LEA_NIXOS_USER@$ip" 'sudo tar -C /opt/nvrm -xf -'
@@ -172,9 +172,9 @@ done
 After **all four VMs have stopped**, in the original host shell:
 
 ```sh
-sudo iptables -t nat -D POSTROUTING -s 192.168.100.0/24 -o "$UPLINK" -j MASQUERADE
-sudo iptables -D FORWARD -i lea-br0 -o "$UPLINK" -s 192.168.100.0/24 -j ACCEPT
-sudo iptables -D FORWARD -i "$UPLINK" -o lea-br0 -d 192.168.100.0/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+sudo iptables -t nat -D POSTROUTING -s 198.18.100.0/24 -o "$UPLINK" -j MASQUERADE
+sudo iptables -D FORWARD -i lea-br0 -o "$UPLINK" -s 198.18.100.0/24 -j ACCEPT
+sudo iptables -D FORWARD -i "$UPLINK" -o lea-br0 -d 198.18.100.0/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 for i in 0 1 2 3; do sudo ip link delete "lea-tap$i"; done
 sudo ip link delete lea-br0
 sudo sysctl -w "net.ipv4.ip_forward=$(cat "$VM_WORK/ip-forward.before")"

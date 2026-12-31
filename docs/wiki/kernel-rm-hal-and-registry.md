@@ -47,9 +47,9 @@ guest later believes about its GPU follows from it.
 
 ### What a 615 Linux guest carries today
 
-The guest image has one line in `/etc/modprobe.d/caraxes.conf`
-([research: driver-structure](../research/driver-structure.md),
-[research: methods](../research/methods.md)):
+The guest image has one line in `/etc/modprobe.d/leandro.conf`
+([research: driver-structure](../../llm/research/driver-structure.md),
+[research: methods](../../llm/research/methods.md)):
 
 ```
 options nvidia NVreg_GpuInitOnProbe=1 NVreg_ResmanDebugLevel=0 NVreg_RegistryDwords="RmDisableGlobalCeUtils=1;RMDisableScrubOnFree=1;RmRcWatchdog=0"
@@ -64,14 +64,14 @@ options nvidia NVreg_GpuInitOnProbe=1 NVreg_ResmanDebugLevel=0 NVreg_RegistryDwo
 
 - The device logs one warning per missing key (`missing_guest_keys` in
   `crates/vfio-user-nvgpu/src/gspboot.rs`).
-- With `CARAXES_COMPRESSION=slice` (the Linux gates) the guest must not set
-  `RMDisableScrubOnFree`: the compressed slice relies on the guest's scrubber, and the device
-  warns when the key is set (`crates/vfio-user-nvgpu/src/compression.rs`); the kick-smoke
+- With compression (the default) the guest should not set `RMDisableScrubOnFree`: the
+  compressed slice relies on the guest's scrubber. The device warns and tells a guest with the
+  key no compression (`crates/vfio-user-nvgpu/src/compression.rs`); the kick-smoke
   records of Linux B carry `RmDisableGlobalCeUtils=1;RmRcWatchdog=0` only
-  (`caraxes/runs/night-2026-09-28/kick-smoke-70614b41/smoke.txt`).
+  (`llm/runs/night-2026-09-28/README.md`).
 - The keys stay until the device serves the CeUtils channel, which needs its default VA space
   root and a software path, and the watchdog channel
-  ([research: memory-model](../research/memory-model.md), driver-structure).
+  ([research: memory-model](../../llm/research/memory-model.md), driver-structure).
 - The guest needs no option for its driver version: the device reads the ABI from the GSP
   boot ([guest-drivers-and-abis](guest-drivers-and-abis.md)).
 - nova-core and nouveau send their own three keys (`RMSecBusResetEnable`,
@@ -102,8 +102,8 @@ options nvidia NVreg_GpuInitOnProbe=1 NVreg_ResmanDebugLevel=0 NVreg_RegistryDwo
 
 ## Depth
 
-- [research/driver-structure.md](../research/driver-structure.md): the cited 615 lines.
-- [vfio/driver-modes.md](../vfio/driver-modes.md), [vfio/init-map.md](../vfio/init-map.md):
+- [research/driver-structure.md](../../llm/research/driver-structure.md): the cited 615 lines.
+- [vfio/driver-modes.md](../../llm/design/vfio/driver-modes.md), [vfio/init-map.md](../../llm/design/vfio/init-map.md):
   from PCI probe to the first RPC.
-- [vfio/kernel-rm-hw-surface.md](../vfio/kernel-rm-hw-surface.md): what the kernel RM
+- [vfio/kernel-rm-hw-surface.md](../../llm/design/vfio/kernel-rm-hw-surface.md): what the kernel RM
   touches directly besides GSP.

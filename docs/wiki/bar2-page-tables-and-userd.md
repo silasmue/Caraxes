@@ -25,11 +25,11 @@ driver itself orders its writes. Trap rates are on [traps-and-fast-paths](traps-
 
 - The flush read is a read of FB address 0 through BAR2, at BAR2 0xfea000 for the 615 RM;
   nouveau reads it through its own mapping at BAR2 0x8000 or writes `NV_UFLUSH_FB_FLUSH`
-  ([research: open-render-2026-09-29](../research/open-render-2026-09-29.md)).
+  ([research: open-render-2026-09-29](../../llm/research/open-render-2026-09-29.md)).
 - The kernel RM never writes `NV_PBUS_BAR2_BLOCK`; GSP-RM owns the bind. A teardown writes
   MODE=PHYSICAL only on the failure path.
 - The Windows KMD writes BAR2 in byte stores, about 4096 per 4 KiB page
-  ([research: windows-traps-exit-2026-09-29](../research/windows-traps-exit-2026-09-29.md)).
+  ([research: windows-traps-exit-2026-09-29](../../llm/research/windows-traps-exit-2026-09-29.md)).
 
 ## USERD
 
@@ -41,7 +41,7 @@ driver itself orders its writes. Trap rates are on [traps-and-fast-paths](traps-
 - A deferred-API channel-info update (GL, Vulkan) registers a USERD through `ALLOC_MEMORY`
   ([gsp-rpc-and-events](gsp-rpc-and-events.md)).
 
-## The BAR2 memfd (`CARAXES_BAR2_MEMFD=1`, opt-in)
+## The BAR2 memfd
 
 1. Region 3 is a sealed memfd with sparse mmap areas over all of it except the flush page at
    BAR2 0xfea000; guest BAR2 offset `o` is memfd offset `o` (`crates/vfio-user-nvgpu/src/bar2area.rs`).
@@ -74,16 +74,16 @@ driver itself orders its writes. Trap rates are on [traps-and-fast-paths](traps-
 - nouveau on a quiet card, one binary: `vkCreateDevice` 13385 ms with BAR2 trapped, 48 ms with
   the memfd; glmark2 and vkmark within the run-to-run spread. Per sync: 1.6 us at a doorbell,
   149 us at an invalidate, 183 us at a GSP queue head
-  ([research: open-render-2026-09-29](../research/open-render-2026-09-29.md)).
+  ([research: open-render-2026-09-29](../../llm/research/open-render-2026-09-29.md)).
 - Linux B 615 and nouveau run it. Windows does not: under QEMU it halved context setup and cut
   steady rates by 40 % (cause open), and under Cloud Hypervisor the shadow missed PTEs written
   through BAR2 (54 host Xid 31), which syncing the table pages before every re-plan
-  addresses. The Windows A/B is open ([research: windows-findings](../research/windows-findings.md)
+  addresses. The Windows A/B is open ([research: windows-findings](../../llm/research/windows-findings.md)
   P37, P38, Cloud Hypervisor step 19).
 
 ## Depth
 
-- [vfio/bar2-memfd.md](../vfio/bar2-memfd.md): the design, the sync rules, hazards, tests.
-- [vfio/fb-model.md](../vfio/fb-model.md): PRAMIN, the BAR2 walk and the FB layout.
-- [vfio/kernel-rm-hw-surface.md](../vfio/kernel-rm-hw-surface.md) §C KernelBus.
-- [vfio/mapping.md](../vfio/mapping.md) §3: the BAR2 accounting of a context creation.
+- [vfio/bar2-memfd.md](../../llm/design/vfio/bar2-memfd.md): the design, the sync rules, hazards, tests.
+- [vfio/fb-model.md](../../llm/design/vfio/fb-model.md): PRAMIN, the BAR2 walk and the FB layout.
+- [vfio/kernel-rm-hw-surface.md](../../llm/design/vfio/kernel-rm-hw-surface.md) §C KernelBus.
+- [vfio/mapping.md](../../llm/design/vfio/mapping.md) §3: the BAR2 accounting of a context creation.

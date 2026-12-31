@@ -23,15 +23,15 @@ differences on Blackwell and Hopper.
 | 9 | CPU to GSP | `INIT_GSP_TRACE_CRASH_BUFFER`, the internal client, device and subdevice, the first `GSP_RM_CONTROL`s, `UPDATE_BAR_PDE`, the event import's `ALLOC_MEMORY` | `RmInitAdapter` in `src/nvidia/arch/nvalloc/unix/src/osinit.c` |
 
 - A 615 boot carries 272 RPCs (189 controls, 50 allocations, 30 frees)
-  ([research: gsp-rpc-events-classes](../research/gsp-rpc-events-classes.md)). The device's
+  ([research: gsp-rpc-events-classes](../../llm/research/gsp-rpc-events-classes.md)). The device's
   TU106 response in step 8 is 560 bytes of keys
-  ([research: gsp-transport](../research/gsp-transport.md)). In 610 steps 7 and 8 were three RPCs (`GSP_SET_SYSTEM_INFO`, `SET_REGISTRY`,
+  ([research: gsp-transport](../../llm/research/gsp-transport.md)). In 610 steps 7 and 8 were three RPCs (`GSP_SET_SYSTEM_INFO`, `SET_REGISTRY`,
   `GET_GSP_STATIC_INFO`) and the wait for the `GSP_INIT_DONE` event.
 - The static-configuration decoder is strict: a known key of the wrong type, index or length
   fails the whole init with `NV_ERR_INVALID_ARGUMENT`; an unknown key is ignored.
 - Nothing in the VBIOS executes; the captured ROM holds two PCI images, and the device
   appends a constructed third one that passes every parser check (decision D8,
-  [vfio/vbios-synthesis.md](../vfio/vbios-synthesis.md)).
+  vfio/tools/synth-vbios.py).
 
 ## Teardown, suspend, reload
 
@@ -41,10 +41,10 @@ differences on Blackwell and Hopper.
 - On resume the kernel sets `IN_PM_TRANSITION`, skips the queue link and waits for
   `GSP_RESUME_DONE` instead of sending `GSP_INIT` (615: `kernel_gsp_tu102.c:463-478`). The
   device keeps its model on such a suspend and sends `GSP_RESUME_DONE` after the next Booter
-  Load; only unit tests cover it ([research: gsp-transport](../research/gsp-transport.md)).
+  Load; only unit tests cover it ([research: gsp-transport](../../llm/research/gsp-transport.md)).
 - Windows recovers from a TDR with a function-level reset and a new GSP boot. The RM sets
   PTIMER forward before every GSP boot (615: `kernel_gsp.c:5677-5682`), so the device keeps
-  one clock across the reset ([research: windows-findings](../research/windows-findings.md),
+  one clock across the reset ([research: windows-findings](../../llm/research/windows-findings.md),
   Cloud Hypervisor step 5).
 - A `QUEUE_HEAD` write of 0 while the device's read pointer is not 0 means the queue was
   created anew (reload without reset); the device drops the link.
@@ -56,10 +56,10 @@ differences on Blackwell and Hopper.
 - The CPU sends `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY`; GSP-RM answers with the
   `GSP_RUN_CPU_SEQUENCER` event, then `GSP_INIT_DONE`; the CPU asks `GET_GSP_STATIC_INFO`
   (at least 1656 bytes) and sends `UNLOADING_GUEST_DRIVER` at unload. The device sends
-  nothing else unsolicited ([vfio/nova-guest.md](../vfio/nova-guest.md) §2.1).
+  nothing else unsolicited ([vfio/nova-guest.md](../../llm/design/vfio/nova-guest.md) §2.1).
 - nouveau queues its first RPCs and rings before the mailboxes carry the libos arguments,
   then only polls. The device links the queues at Booter Load when commands are queued, as
-  GSP-RM does at its init ([research: open-render](../research/open-render-2026-09-29.md)).
+  GSP-RM does at its init ([research: open-render](../../llm/research/open-render-2026-09-29.md)).
 
 ## Blackwell and Hopper (FSP Chain of Trust)
 
@@ -78,8 +78,8 @@ differences on Blackwell and Hopper.
 
 ## Depth
 
-- [research/gsp-transport.md](../research/gsp-transport.md): the cited 615 lines.
-- [vfio/gsp-plan/boot-exchange.md](../vfio/gsp-plan/boot-exchange.md): every step, the
+- [research/gsp-transport.md](../../llm/research/gsp-transport.md): the cited 615 lines.
+- [vfio/gsp-plan/boot-exchange.md](../../llm/design/vfio/gsp-plan/boot-exchange.md): every step, the
   device's status per step, GC6 and RTD3.
-- [vfio/gsp-boot-turing.md](../vfio/gsp-boot-turing.md), [vfio/gsp-boot-blackwell.md](../vfio/gsp-boot-blackwell.md):
+- [vfio/gsp-boot-turing.md](../../llm/design/vfio/gsp-boot-turing.md), [vfio/gsp-boot-blackwell.md](../../llm/design/vfio/gsp-boot-blackwell.md):
   every register in order.

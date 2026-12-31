@@ -64,12 +64,12 @@ device binary does this for four guest drivers
   inline.
 - The vocabulary is not smaller: `GSP_RM_ALLOC` and `GSP_RM_CONTROL` wrap the RM class and
   control space, and the kernel RM adds the internal controls it sends on its own
-  ([the v2 working record](../history/caraxes-record-2026-09-28.md), idea P1).
+  ([the v2 working record](../../llm/history/record-2026-09-28.md), idea P1).
 
 ## Depth
 
-- [research/gsp-surface.md](../research/gsp-surface.md): the surface in numbers.
-- [vfio/gsp-surface.md](../vfio/gsp-surface.md), [vfio/gsp-plan/README.md](../vfio/gsp-plan/README.md):
+- [research/gsp-surface.md](../../llm/research/gsp-surface.md): the surface in numbers.
+- [vfio/gsp-surface.md](../../llm/design/vfio/gsp-surface.md), [vfio/gsp-plan/README.md](../../llm/design/vfio/gsp-plan/README.md):
   the inventory and the plans.
-- [vfio/other-architectures.md](../vfio/other-architectures.md): the boot path on
+- [vfio/other-architectures.md](../../llm/design/vfio/other-architectures.md): the boot path on
   Ampere, Ada, Hopper and Blackwell.

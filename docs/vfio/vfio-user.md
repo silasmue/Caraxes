@@ -72,6 +72,8 @@ VGA = 8. IRQ indices: INTX = 0, MSI = 1, MSIX = 2, ERR = 3, REQ = 4.
 
 ## Cloud Hypervisor as the client (preferred)
 
+QEMU 11.2 works unpatched as well: [qemu.md](../qemu.md).
+
 Cloud Hypervisor ships a vfio-user client (`vendor/cloud-hypervisor/pci/src/vfio_user.rs`,
 `vfio_user` crate from the same rust-vmm repository: 0.1.7 in the pinned v55.0, 0.1.3 in v53.0,
 whose line numbers this section cites) behind `--user-device socket=<path>`
@@ -110,8 +112,8 @@ because Cloud Hypervisor has no MMIO tracing for passthrough devices.
 | 1 (BAR1, FB) | 256 MiB, 64-bit, prefetch | trapped, log, read 0 |
 | 3 (BAR3, RAMIN/BAR2) | 32 MiB, 64-bit, prefetch | trapped, log, read 0 |
 | 5 (I/O) | 128 B | trapped, log |
-| 6 (ROM) | 512 KiB | `rom.bin` (PCI chain) |
-| 7 (config) | 4 KiB | copy of `config-space.txt` with the BARs/ROM/MSI made writable per PCI rules; PCIe and PM caps as on the card; the extended space (0x100-0xFFF) reads as in the BAR0 mirror `NV_PCFG`, except that the chain head at 0x100 reads 0 unless `CARAXES_EXT_CONFIG=1` (next section) |
+| 6 (ROM) | 512 KiB | the PCI chain without its UEFI image (`rom-legacy.bin`): a VM's firmware would start that driver, and it waits for display hardware forever |
+| 7 (config) | 4 KiB | copy of `config-space.txt` with the BARs/ROM/MSI made writable per PCI rules; PCIe and PM caps as on the card; the extended space (0x100-0xFFF) reads as in the BAR0 mirror `NV_PCFG`, except that the chain head at 0x100 reads 0 (next section) |
 
 IRQs: INTX count 1 (`Interrupts: pin B`, but present as pin A for simplicity), MSI
 count 1 (64-bit, no masking), MSI-X count 0.
@@ -136,10 +138,6 @@ count 1 (64-bit, no masking), MSI-X count 0.
   - RW1C: AER uncorrectable and correctable status. Everything else latches.
 - Config region: 4 KiB with the same bytes as the mirror, since Cloud Hypervisor v55.0
   answers the mirror from it ([patches/README.md](../../patches/README.md#the-configuration-space-mirror-in-bar0-needs-no-patch)).
-  Only 0x100, the head of the capability chain, reads 0 by default, so the guest OS and
-  Cloud Hypervisor find no extended capabilities. `CARAXES_EXT_CONFIG=1` shows the head
-  too (Cloud Hypervisor nulls ARI/Rebar/SR-IOV ids itself,
-  `pci/src/vfio.rs` `parse_extended_capabilities`; QEMU hides SR-IOV and ARI). Opt-in
-  because the guest kernel then drives AER, LTR and L1SS on a model that only latches.
-- Open, Windows run only: whether Code 43 goes away with the mirror alone or needs
-  `CARAXES_EXT_CONFIG=1`, and which read comes next.
+  Only 0x100, the head of the capability chain, reads 0, so the guest OS and
+  Cloud Hypervisor find no extended capabilities: with the head shown, the guest kernel would
+  drive AER, LTR and L1SS on a model that only latches.

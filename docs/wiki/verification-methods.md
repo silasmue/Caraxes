@@ -10,39 +10,28 @@ recorded and 0 host Xid on the device's pid.
 ## The four-guest gate
 
 One device binary, four guests, before every merge into dev
-([research: one-abi-binary-2026-09-28](../research/one-abi-binary-2026-09-28.md)).
+([research: one-abi-binary-2026-09-28](../../llm/research/one-abi-binary-2026-09-28.md)).
 
 | Leg | Guest | Passes when | Script |
 |---|---|---|---|
-| kick-smoke | Linux 615 open driver (Linux B desktop VM, host execution) | the smoke suite (vkcube X11 and Wayland, glmark2, the NVENC holder), then a Moonlight stream whose three screenshots are not black and differ (RMSE); guest Xid 0, no host Xid | `caraxes/runs/night-2026-09-28/kick-smoke.sh OUT BINARY` |
-| nova 5-probe | nova-core on Linux 7.2.7, 570 firmware, pure emulation (vm9) | 5 probes name the GPU, 4 unloads, every bind rc 0, 0 device ERROR | `caraxes/runs/nova-2026-09-25/nova-boot.sh` |
-| vm10 R1 to R8 | nouveau with GSP-RM 570.144 and Mesa NVK, host execution | R1 probe, R2 kernel channels, R3 NVK device, R4 clear and copy read back, R5 triangle read back, R6 headless scenes, R7 GL through EGL surfaceless, R8 weston headless with vkcube-wayland | `caraxes/runs/openrender-2026-09-29/openrender-boot.sh` (guest side `openrender-check.sh`) |
-| Windows session | Windows 11, driver 617.14, Cloud Hypervisor | D3D11 stages 12 of 12; Heaven and Superposition run to their result; 0 host Xid, 0 FLR | `caraxes/runs/win-2026-09-30/session.sh` with the Windows test pack below |
+| kick-smoke | Linux 615 open driver (Linux B desktop VM, host execution) | the smoke suite (vkcube X11 and Wayland, glmark2, the NVENC holder), then a Moonlight stream whose three screenshots are not black and differ (RMSE); guest Xid 0, no host Xid | `llm/runs/night-2026-09-28/README.md OUT BINARY` |
+| nova 5-probe | nova-core on Linux 7.2.7, 570 firmware, pure emulation (vm9) | 5 probes name the GPU, 4 unloads, every bind rc 0, 0 device ERROR | `the nova experiment` |
+| vm10 R1 to R8 | nouveau with GSP-RM 570.144 and Mesa NVK, host execution | R1 probe, R2 kernel channels, R3 NVK device, R4 clear and copy read back, R5 triangle read back, R6 headless scenes, R7 GL through EGL surfaceless, R8 weston headless with vkcube-wayland | `llm/runs/openrender-2026-09-29/README.md` (guest side `openrender-check.sh`) |
+| Windows session | Windows 11, driver 617.14, Cloud Hypervisor | D3D11 stages 12 of 12; Heaven and Superposition run to their result; 0 host Xid, 0 FLR | `llm/runs/win-2026-09-30/README.md` with the Windows test pack below |
 
-- The Linux legs run under `vmlock.sh`, one VM per slot: `caraxes/runs/gate-2026-09-30/legs-*.sh LEG`.
+- The Linux legs run under `vmlock.sh`, one VM per slot: `llm/runs/gate-2026-09-30/README.md LEG`.
 - Last recorded results:
 
 | Leg | Build | Result | Record |
 |---|---|---|---|
-| kick-smoke, nova | b6d01293 (2026-09-30) | PASS | `caraxes/runs/gate-2026-09-30/README.md` |
-| vm10 | 5fcf62ae (2026-09-29) | PASS, `vkCreateDevice` 80.8 ms, triangle 20808 pixels | `caraxes/runs/openrender-2026-09-29/vm10-gate/RESULT.md` |
-| Windows | b6d01293 (2026-09-30, C118) | stages 12/12, Heaven 155.9 and 153.3 fps, Superposition 12228 and 12160 | [research: windows-findings](../research/windows-findings.md) step 23 |
+| kick-smoke, nova | b6d01293 (2026-09-30) | PASS | `llm/runs/gate-2026-09-30/README.md` |
+| vm10 | 5fcf62ae (2026-09-29) | PASS, `vkCreateDevice` 80.8 ms, triangle 20808 pixels | `llm/runs/openrender-2026-09-29/vm10-gate/RESULT.md` |
+| Windows | b6d01293 (2026-09-30, C118) | stages 12/12, Heaven 155.9 and 153.3 fps, Superposition 12228 and 12160 | [research: windows-findings](../../llm/research/windows-findings.md) step 23 |
 
 - On b6d01293 the vm10 leg was refused its VRAM slot while another VM held it and then ran
   beside the census VM; the README records no verdict.
 - The b6d01293 kick-smoke streamed x264: the guest's Sunshine had been left on the software
-  encoder (`caraxes/runs/codec-2026-09-30/matrix.md`).
-
-## The rendering check
-
-- `caraxes/runs/gate-2026-09-30/frame-check.sh SHOT.png [REF.png]` compares a SotTR guest
-  screenshot with a known-good reference frame by colour statistics, not pixels, because the
-  camera moves. It needs ImageMagick (`magick`).
-- Statistics: the share of pixels above 0.7 HSL saturation and the mean grey. The reference has
-  4.7 % and 0.17; the broken ("neon") Linux frame of 2026-09-30 has 74.5 % and 0.72.
-- PASS: saturated share at most 4 times the reference's (or at most 0.08) and at most 0.25, grey
-  mean at most 0.25 above the reference and at least 0.02. All six shots of the 2026-09-29 SotTR
-  A/B runs pass; the broken frame fails.
+  encoder (`llm/runs/codec-2026-09-30/matrix.md`).
 
 ## The Windows test pack
 
@@ -50,7 +39,7 @@ One device binary, four guests, before every merge into dev
   PASS or FAIL line per check and exits non-zero on a failure ([tools/windows/README.md](../../tools/windows/README.md)).
 - They run as SYSTEM in a scheduled task (`run44.py pack <script>` under Cloud Hypervisor, over
   SSH set up by `ssh-setup.ps1`), or in the signed-in session (`run44.py upack`) when they need a
-  desktop (`caraxes/runs/win11-2026-09-25/run44.py`).
+  desktop (`llm/runs/win11-2026-09-25/README.md`).
 
 | Script | Checks |
 |---|---|
@@ -65,24 +54,24 @@ One device binary, four guests, before every merge into dev
 
 ## The per-area gates
 
-- `tools/caraxes-gate.sh` runs `nvml` (11 checks against two host readings), `cuda` (12 scored
-  tests, one ssh call each), `gpu` (v1's stages), `vdisplay` and `display` (60 +- 0.5 Hz).
-- v1's verdict rules: one JSON line, exit 0 pass, 1 fail, 2 skip (a missing precondition only),
-  binary verdicts, a dying gate reports a fail ([testing.md](../virtio/testing.md)).
-- A failed `cuda` test is re-run under the v1 tracer (`LD_PRELOAD=libnvrm_trace.so`); each run
-  writes `caraxes/runs/gate-<name>-<date>/`. v1 on the 615 image: `caraxes/tools/v1-gates.sh`.
+- `tools/vfio-gate.sh` runs `nvml` (11 checks against two host readings), `cuda` (12 scored
+  tests, one ssh call each), `gpu` (VirtIO's stages), `vdisplay` and `display` (60 +- 0.5 Hz).
+- VirtIO's verdict rules: one JSON line, exit 0 pass, 1 fail, 2 skip (a missing precondition only),
+  binary verdicts, a dying gate reports a fail ([testing.md](../../llm/design/virtio/testing.md)).
+- A failed `cuda` test is re-run under the VirtIO tracer (`LD_PRELOAD=libnvrm_trace.so`); each run
+  writes `llm/runs/gate-<name>-<date>/`. VirtIO on the 615 image: `vfio/tools/v1-gates.sh`.
 
 ## Benchmarks, census and profile
 
-- `caraxes/tools/bench-run.sh series` interleaves native and the virtual targets inside every
+- `vfio/tools/bench-run.sh series` interleaves native and the virtual targets inside every
   rep, restarts the device per rep and marks a run concurrent above 20 % of a CPU in another VM's
   device; `bench-hostwatch.sh` stops the device when the host's `nvidia-smi` takes over 5 s.
 - Census: `census-cu.c` brackets each operation with writes to `NV_PBUS_SW_SCRATCH(30)`;
   `census-table.py` splits the device trace at the markers.
-- Profile: `CARAXES_PROFILE=1`, per row a count, device time and a status histogram; `SIGUSR2`
+- Profile: `LVFIO_PROFILE=1`, per row a count, device time and a status histogram; `SIGUSR2`
   dumps a TSV; 84 ns per trapped access. Rows also cover trapped doorbells by token and the
-  accesses routes serve without the device mutex ([research: trap-census-2026-09-30](../research/trap-census-2026-09-30.md)).
-- `caraxes/tools/trap-census.py DUMP --base DUMP [--scope client:0x..]` groups trapped accesses
+  accesses routes serve without the device mutex ([research: trap-census-2026-09-30](../../llm/research/trap-census-2026-09-30.md)).
+- `vfio/tools/trap-census.py DUMP --base DUMP [--scope client:0x..]` groups trapped accesses
   into sources with rate, device time and guest-seen time; a client scope is one guest RM
   client's lifetime.
 - A live state dump: `echo state > <state dir>/device-ctl` logs every channel, host object and
@@ -92,7 +81,7 @@ One device binary, four guests, before every merge into dev
 
 - `tools/check.sh`: formatting, clippy, unit tests, licence headers, the `nvrm-sys` ABI
   generation, the `gsp-abi` drift step ([gsp-abi-615](gsp-abi-615.md)); with
-  `CARAXES_CHECK_EMU_BOOT=1` the emu-boot step.
+  `LVFIO_CHECK_EMU_BOOT=1` the emu-boot step.
 - `tools/emu-boot-check.sh [--driver 610|615] [--chip tu106|gb206]` boots the one release binary
   in pure emulation and exits 0 on `RmInitAdapter succeeded` and a working `nvidia-smi`.
 - `settings::tests` keep the variable table equal to the sources ([device-configuration](device-configuration.md)).
@@ -101,13 +90,13 @@ One device binary, four guests, before every merge into dev
 ## How a new workload is measured
 
 1. A `bench-run.sh` metric printing one `# NAME key=value` line.
-2. The VM in the configuration under test with `CARAXES_PROFILE=1` and the host watch.
+2. The VM in the configuration under test with `LVFIO_PROFILE=1` and the host watch.
 3. `kill -USR2` before and after; native and virtual interleaved, 3 reps, `V2_RESTART=1`.
 4. Rank the profile delta; read the ratio, device CPU against wall time, step p90 against median.
 5. Keep the dumps and the host Xid lines of the device's pid; count only with 0 host Xid there.
 
 ## Depth
 
-- [research/methods.md](../research/methods.md): every tool with its lines.
-- [vfio/testing.md](../vfio/testing.md), [vfio/benchmark.md](../vfio/benchmark.md) §2,
-  [vfio/coverage-map.md](../vfio/coverage-map.md).
+- [research/methods.md](../../llm/research/methods.md): every tool with its lines.
+- [vfio/testing.md](../../llm/design/vfio/testing.md), [vfio/benchmark.md](../../llm/design/vfio/benchmark.md) §2,
+  [vfio/coverage-map.md](../../llm/design/vfio/coverage-map.md).

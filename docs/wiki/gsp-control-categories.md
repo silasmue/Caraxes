@@ -21,7 +21,7 @@ argument and the truth source of every answer, and every answer carries a proven
 - Counts in the 615 snapshot: A 122, B 86, C 39, D 390, E 207 routed controls; answered 777
   (host-forwarded 69, synthesized 80, guest-derived 75, echo 65, refused 488), unhandled 67
   (A 50, C 1, D 16).
-- The categories are name-and-flag heuristics of `caraxes/tools/gsp-surface.py`, recorded
+- The categories are name-and-flag heuristics of `vfio/tools/gsp-surface.py`, recorded
   as they are; the device columns come from the crate at the snapshot's commit.
 
 ## What "refused" means
@@ -41,7 +41,7 @@ argument and the truth source of every answer, and every answer carries a proven
   `NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO` was refused, so a refused control seen in a
   user-space trace is re-examined, not assumed harmless.
 - A kernel can stop too: the Windows 617 KMD sends `GSP_SUSPEND` and reports Code 43 when
-  `GR_GFX_POOL_QUERY_SIZE` is refused ([research: windows-findings](../research/windows-findings.md),
+  `GR_GFX_POOL_QUERY_SIZE` is refused ([research: windows-findings](../../llm/research/windows-findings.md),
   P39). The Windows build also sends controls outside the export tables; the device answers
   those ahead of the categories ([guest-drivers-and-abis](guest-drivers-and-abis.md)).
 
@@ -52,14 +52,14 @@ argument and the truth source of every answer, and every answer carries a proven
 - In Leandro VFIO runs no CUDA or Wayland workload has reached a D control; the one D control
   seen is `NV0073_CTRL_CMD_SPECIFIC_HDCP_CTRL` on a DisplayPort unplug. The real card's 610
   user-space traces show one more, `NV83DE_CTRL_CMD_DEBUG_SET_MODE_MMU_DEBUG` from cuda-gdb
-  ([vfio/gsp-plan/d-device-model.md](../vfio/gsp-plan/d-device-model.md)).
+  ([vfio/gsp-plan/d-device-model.md](../../llm/design/vfio/gsp-plan/d-device-model.md)).
 - The 12 display MODEL rows and the 4 open A rows are the remaining D gaps.
 
 ## Depth
 
-- [research/gsp-surface.md](../research/gsp-surface.md): the counts and their evidence.
-- [vfio/gsp-surface.md](../vfio/gsp-surface.md): the inventory and its rounds.
-- [vfio/gsp-plan/b-host-forwardable.md](../vfio/gsp-plan/b-host-forwardable.md),
-  [c-guest-state.md](../vfio/gsp-plan/c-guest-state.md),
-  [d-device-model.md](../vfio/gsp-plan/d-device-model.md),
-  [e-families.md](../vfio/gsp-plan/e-families.md): the per-category plans.
+- [research/gsp-surface.md](../../llm/research/gsp-surface.md): the counts and their evidence.
+- [vfio/gsp-surface.md](../../llm/design/vfio/gsp-surface.md): the inventory and its rounds.
+- [vfio/gsp-plan/b-host-forwardable.md](../../llm/design/vfio/gsp-plan/b-host-forwardable.md),
+  [c-guest-state.md](../../llm/design/vfio/gsp-plan/c-guest-state.md),
+  [d-device-model.md](../../llm/design/vfio/gsp-plan/d-device-model.md),
+  [e-families.md](../../llm/design/vfio/gsp-plan/e-families.md): the per-category plans.

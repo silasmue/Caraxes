@@ -8,13 +8,13 @@ driver's vocabulary, then the device's.
 ## Project
 
 - **Leandro**: the project; one consumer NVIDIA GPU shared among VMs on a host that keeps using it.
-- **Leandro VirtIO (v1)**: the API-forwarding architecture: `virtio_nvrm.ko` in the guest, `vhost-user-nvrm` on the host over vhost-user, RM ioctls replayed on the host driver.
-- **Leandro VFIO (v2)**: the synthetic-device architecture: a stock guest driver on a synthetic PCI GPU, `vfio-user-nvgpu` on the host over vfio-user in the GSP-RM role.
-- **`caraxes/`, `CARAXES_*`**: the directory, launcher (`tools/caraxes-vm.sh`) and environment prefix of Leandro VFIO, named after its code name ([naming](../naming.md)).
-- **Leandro-Test**: the optional private repository with the probes, VM provisioning and hardware gates both architectures use.
-- **Decision Dn**: a numbered design decision in [vfio/decisions.md](../vfio/decisions.md) (D1 GSP-client mode, D11 VRAM slice, D12 privilege, D13 DMA module, D14 three axes, D15 DisplayPort, D16 comptags, D17 shadow tables, D18 sparse registration, D19 615 baseline, D20 ABI snapshot).
+- **Leandro VirtIO** (v1 in old notes): the API-forwarding architecture: `virtio_nvrm.ko` in the guest, `vhost-user-nvrm` on the host over vhost-user, RM ioctls replayed on the host driver.
+- **Leandro VFIO** (v2 in old notes): the synthetic-device architecture: a stock guest driver on a synthetic PCI GPU, `vfio-user-nvgpu` on the host over vfio-user in the GSP-RM role.
+- **`vfio/`, `LVFIO_*`**: the directory and environment prefix of Leandro VFIO; its launcher is `tools/vfio-vm.sh` ([naming](../../llm/design/naming.md)).
+- **acceptance-tests**: the optional private repository with the probes, VM provisioning and hardware gates both architectures use.
+- **Decision Dn**: a numbered design decision in [vfio/decisions.md](../../llm/design/vfio/decisions.md) (D1 GSP-client mode, D11 VRAM slice, D12 privilege, D13 DMA module, D14 three axes, D15 DisplayPort, D16 comptags, D17 shadow tables, D18 sparse registration, D19 615 baseline, D20 ABI snapshot).
 - **Idea Pn**: a recorded, unplanned idea in the same document (P13 the two-path decision, P18 SR-IOV middleman, P21 BAR1 window, P23 GSP surface, P24 poll-mode GSP).
-- **Gate**: a binary pass-or-fail test run of one area (`nvml`, `cuda`, `gpu`, `vdisplay`, `display`) with v1's verdict rules.
+- **Gate**: a binary pass-or-fail test run of one area (`nvml`, `cuda`, `gpu`, `vdisplay`, `display`) with VirtIO's verdict rules.
 - **Four-guest gate**: the check every change passes before a merge: one device binary on the Linux 615 kick-smoke, the nova-core 5 probes, nouveau with NVK rungs R1 to R8 and a Windows session ([verification-methods](verification-methods.md)).
 - **Kick-smoke**: the Linux 615 leg: the graphics smoke suite, then a Moonlight stream whose three screenshots must differ and not be black.
 - **Rung (R1 to R8)**: one step of the nouveau with NVK check, from the probe (R1) to vkcube on weston (R8).
@@ -27,9 +27,9 @@ driver's vocabulary, then the device's.
 - **Lab kit**: the self-contained pack that captures a card the project has no host for.
 - **Capture**: read-only evidence taken from a real card; feeds the chip and board tables.
 - **Census**: one driver-API operation at a time with markers, giving traps per operation.
-- **Profile (device)**: `CARAXES_PROFILE=1`, per-row counts and device time for every trapped access, RPC, control and host call.
+- **Profile (device)**: `LVFIO_PROFILE=1`, per-row counts and device time for every trapped access, RPC, control and host call.
 - **Coverage map**: workload windows joined with the device profile and LLVM function coverage.
-- **Research note**: a short evidence note under [docs/research](../research/README.md), 615 lines cited.
+- **Research note**: a short evidence note under , 615 lines cited.
 
 ## NVIDIA driver
 
@@ -93,7 +93,7 @@ driver's vocabulary, then the device's.
 - **DP SST, AUX, DPCD, link training, EDID**: DisplayPort single-stream transport, its side channel, its capability registers, the link bring-up, the monitor's descriptor.
 - **Head, window, SOR**: a display pipeline, a plane, a serial output resource.
 - **Vblank, flip, `AWAKEN`, `LAST_DATA`**: the frame boundary, a scanout buffer change, and the display-channel interrupts that report them.
-- **Displayless class (`NVA083_GRID_DISPLAYLESS`)**: the class v1 uses for a display with no hardware head.
+- **Displayless class (`NVA083_GRID_DISPLAYLESS`)**: the class VirtIO uses for a display with no hardware head.
 - **NVML, `nvidia-smi`**: the management library and its tool.
 - **NVENC, NVDEC**: the video encoder and decoder engines.
 - **SM, compute capability**: the streaming multiprocessor and its architecture version (7.5 Turing, 8.6 GA10x, 8.9 Ada, 9.0 Hopper, 12.0 GB20x).
@@ -107,11 +107,11 @@ driver's vocabulary, then the device's.
 - **KMD, WDDM**: the Windows kernel-mode display driver (`nvlddmkm.sys`) and the driver model it implements.
 - **TDR, FLR**: Windows' timeout detection and recovery, and the function-level reset of the device it ends in.
 - **Deferred API object (`NV50_DEFERRED_API_CLASS`, 0x5080)**: an object on which a driver registers an RM control that runs when a channel reaches a software method in its stream ([channel-migration-and-deferred-api](channel-migration-and-deferred-api.md)).
-- **Deferred context**: the Windows KMD's GR context requests on that object (INITIALIZE, PROMOTE, EVICT), served under `CARAXES_DEFERRED_CONTEXT`.
+- **Deferred context**: the Windows KMD's GR context requests on that object (INITIALIZE, PROMOTE, EVICT).
 - **Channel migration (`FIFO_UPDATE_CHANNEL_INFO`, 0x20801116)**: a channel moved to a new GPFIFO ring and USERD; the Windows KMD grows a busy ring this way under contention, as a deferred API request.
 - **Flip notifier states**: NOT_BEGUN until the flip latches, BEGUN at the latch with its time, FINISHED when the next presentation displaces it (at once on a head without scanout).
 - **Latch**: the display engine taking an armed update into use; on the card at the blank's first line, where `LAST_DATA` is raised ([display-flips-and-reserve](display-flips-and-reserve.md)).
-- **Display reserve**: a 615 guest RM patch after v1's display balloon that keeps VRAM for NVKMS's scanout allocations and frees it when one is refused; loaded for game tests only.
+- **Display reserve**: a 615 guest RM patch after VirtIO's display balloon that keeps VRAM for NVKMS's scanout allocations and frees it when one is refused; loaded for game tests only.
 
 ## The device and the host
 
@@ -135,7 +135,7 @@ driver's vocabulary, then the device's.
 - **Carve-out**: the top 2 MiB of the slice, device-owned, holding the BAR roots.
 - **Registered guest RAM, OS descriptor**: guest memory pinned and mapped for the GPU through `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`.
 - **GPA, IOVA, HVA**: guest physical address, the address the GPU uses through the IOMMU, host virtual address.
-- **`caraxes_dma_range`**: the earlier guest module that made guest DMA addresses equal to host IOVAs (D13); replaced by GPA DMA.
+- **`leandro_dma_range`**: the earlier guest module that made guest DMA addresses equal to host IOVAs (D13); replaced by GPA DMA.
 - **GPA DMA**: with host execution a guest DMA address is its guest physical address, and registered RAM sits at one linear IOVA offset.
 - **swiotlb alias**: the alias IOVA below 2^40 for the guest's bounce-buffer pool.
 - **Shadow, walk cache, `resolve_leaf`**: the device's validated copy of the guest's tables, its per-root cache, and the admission function.
@@ -153,7 +153,7 @@ driver's vocabulary, then the device's.
 - **Host watch**: the sampler that judges the host desktop by `nvidia-smi` response time during a run.
 - **Emu-boot, pure emulation**: the synthetic GPU without a host RM, reservation or GPU.
 - **`--host-exec`, host execution**: the mode in which guest channels run on the physical GPU; it implies the boot model, the host RM, the VRAM reservation and registered guest RAM.
-- **Knob, open switch**: one of the five tuning options (VRAM size, display, `CARAXES_COMPRESSION`, `CARAXES_DOORBELL_POLL`, `CARAXES_BAR1_POOL_MIB`); a variable kept as it is until an A/B decides it ([device-configuration](device-configuration.md)).
+- **Knob, open switch**: one of the five tuning options (VRAM size, display, `LVFIO_COMPRESSION`, `LVFIO_DOORBELL_POLL`, `LVFIO_BAR1_POOL_MIB`); a variable kept as it is until an A/B decides it ([device-configuration](device-configuration.md)).
 - **Config block**: the `config:` lines the device logs at start (mode, knobs, paths, open switches, diagnostics, inputs, unread variables), after one warning line per removed variable still set.
 - **vfio-user reconnect**: the device keeps listening after its client disconnects; a client within 2 s (a VMM reboot) gets the device reset, and the old client's memory and IRQ eventfds are released.
 - **Live state dump**: `echo state > <state dir>/device-ctl`: every channel, host object and the interrupt state in the device log.
@@ -164,7 +164,7 @@ driver's vocabulary, then the device's.
 - **Category A to E**: where a routed control's answer comes from (chip data, host, guest state, device model, absent feature).
 - **Provenance label (D9)**: the source recorded with every answer the device gives.
 - **`hostabi.rs`**: the device's hand-kept layouts of the controls it sends to the host RM.
-- **`nvrm-sys`, `nvrm-abi`, `nvrm-client`, `nvrm-wire`, `nvrm-trace`**: the shared crates: generated bindings, translation tables, the RM client, v1's wire schema, the `LD_PRELOAD` tracer.
+- **`nvrm-sys`, `nvrm-abi`, `nvrm-client`, `nvrm-wire`, `nvrm-trace`**: the shared crates: generated bindings, translation tables, the RM client, VirtIO's wire schema, the `LD_PRELOAD` tracer.
 - **`dp-sink`**: the DisplayPort sink library behind the emulated connector.
 - **Message queue v0, pre-610 element**: the transport nova-core and nouveau use with GSP-RM 570: pointers in the queue headers, a checksummed element with a sequence number, four init RPCs and `GSP_INIT_DONE`.
 - **`GSP_RUN_CPU_SEQUENCER`**: the 570 boot's request that the CPU run a register script on GSP-RM's behalf; part of the nova and nouveau exchange.

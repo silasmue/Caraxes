@@ -18,7 +18,7 @@
 - Historical Wayland/KMS tests observed changing frames with `glmark2-wayland`.
   A separate 19m25s run on 2026-08-21 avoided earlier Xwayland/EGLImage failures
   but did not confirm moving game frames. See issues 17 and 35 in
-  [Known issues](open-questions.md).
+  [Known issues](../../llm/design/virtio/open-questions.md).
 
 ## Module parameters
 
@@ -36,17 +36,6 @@
 - Automatic display reserve uses scanout/cursor sizing from `nvrm_vram.c`.
   It is separate from the host VRAM limit/profile.
 - Arithmetic/EDID tests at larger sizes do not prove presentation or capture works.
-
-## Validation
-
-- `tools/check.sh` checks software and EDID conformance.
-- `tests/tools/` contains the EDID/frame tools and deterministic reference frame.
-- A virtual-display test must verify modeset and pixel readback without a desktop.
-- A desktop test must verify presentation, event latency, capture and received frames.
-- Check event/vblank counters and kernel logs. A client's FPS counter proves no
-  visible or received content.
-- [Testing](testing.md) records automated gate coverage and the 2026-09-19 result.
-- Older two-game measurements: [sottr-4q](measurements/sottr-4q/README.md).
 
 ## Limits
 

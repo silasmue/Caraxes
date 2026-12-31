@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Ubuntu Wayland desktop
 
-This page documents the Leandro VirtIO (v1) desktop. Keep its guest modules and launch
-commands separate from Leandro VFIO (v2), which runs the stock NVIDIA 615 packages under
-Cloud Hypervisor with `CARAXES_GUEST_DMA_GPA=1`; see the
-[v2 quickstart](../vfio/quickstart.md#3-run-a-linux-guest) and the
-[2026-09-27 measurements](../research/wayland-multiguest-2026-09-27.md).
+This page documents the Leandro VirtIO desktop. Keep its guest modules and launch
+commands separate from Leandro VFIO, which runs the stock NVIDIA 615 packages under
+Cloud Hypervisor with `LVFIO_GUEST_DMA_GPA=1`; see the
+[VFIO quickstart](../quickstart.md) and the
+[2026-09-27 measurements](../../llm/research/wayland-multiguest-2026-09-27.md).
 
-- Use the same host backends, Cloud Hypervisor commands and guest modules as [Quickstart](quickstart.md).
+- Use the same host backends, Cloud Hypervisor commands and guest modules as [Two Ubuntu desktops](two-desktops.md).
 - Complete [Ubuntu installation](ubuntu-desktop.md) through **GNOME and Sunshine**, then apply this section before starting GDM.
 - GNOME uses Wayland; Sunshine captures DRM/KMS and encodes with NVENC. Moonlight carries mouse and keyboard input.
 - Existing X11 session: close its stream and stop GDM before switching. If GDM runs in the guide's foreground namespace shell, stop it there.

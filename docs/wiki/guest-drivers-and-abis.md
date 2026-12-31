@@ -7,7 +7,7 @@ r570 path with Mesa NVK, and nvdriver with the GSP-RM 580.178.04 firmware. All f
 clients, but they speak two transport generations
 with their own control and allocation layouts. The device reads the generation from the
 guest's GSP boot, before any queue links, and answers with that generation's layouts
-([research: one-abi-binary](../research/one-abi-binary-2026-09-28.md)).
+([research: one-abi-binary](../../llm/research/one-abi-binary-2026-09-28.md)).
 
 ## The five guests
 
@@ -16,7 +16,7 @@ guest's GSP boot, before any queue links, and answers with that generation's lay
 | Linux 615 | open kernel modules 615.71.09 with their `gsp_tu10x.bin` | message queue v2, GMCAPI `GSP_INIT` | the 14 RPC functions of a 615 client, 272 RPCs per boot |
 | Windows 617 | the closed 617.14 KMD in GSP-RM mode | message queue v2, GMCAPI `GSP_INIT`, served as 615 | the same RPC functions, plus controls outside the 615 export tables |
 | nova-core | Linux 7.2.7, GSP-RM 570.144 | message queue v0, pre-610 element | the boot RPCs only: no allocation, no control |
-| nvdriver | nvdriver 0.4.0, GSP-RM 580.178.04 | message queue v0, pre-610 element | the boot RPCs, then RM allocations and controls in 580 layouts ([vfio/nvdriver.md](../vfio/nvdriver.md)) |
+| nvdriver | nvdriver 0.4.0, GSP-RM 580.178.04 | message queue v0, pre-610 element | the boot RPCs, then RM allocations and controls in 580 layouts ([vfio/nvdriver.md](../../llm/design/vfio/nvdriver.md)) |
 | nouveau with NVK | Linux 7.2.7 nouveau (r570 path), GSP-RM 570.144, Mesa NVK | message queue v0, pre-610 element | the boot RPCs, then RM allocations and controls in 570 layouts |
 
 ## How the device picks the ABI
@@ -27,13 +27,13 @@ guest's GSP boot, before any queue links, and answers with that generation's lay
 - RMARGS (`GSP_ARGUMENTS_CACHED`) opening with the magic "GSP " means 615: message queue v2
   and the GMCAPI init (Linux 615, Windows 617). A 610 RMARGS starts with the low half of a
   page-aligned address, which never equals the magic
-  ([vfio/gsp-transport-615.md](../vfio/gsp-transport-615.md) §8).
+  ([vfio/gsp-transport-615.md](../../llm/design/vfio/gsp-transport-615.md) §8).
 - Without the magic the queue is v0. At the link the first command element decides
   (`ver::element_frame`): the "VRPC" v3.0 header at offset 0x10 is 610, at 0x30 pre-610,
   served as 580 when it is a `GSP_SET_SYSTEM_INFO` of 580's size, else as 570
   (`ver::pre_610_guest`). RMARGS not yet mapped: the next doorbell or Booter Load decides.
 - `--guest-abi 570|580|595|610|615|620` pins the ABI, and 595 exists only as a pin. A guest that
-  shows another gets a `guest ABI: ERROR` note and no link. `CARAXES_GUEST_ABI` is gone since
+  shows another gets a `guest ABI: ERROR` note and no link. `LVFIO_GUEST_ABI` is gone since
   2026-09-30; the device log names the choice (`grep 'guest ABI' gpu.log`).
 - The generation is read, not the version: 570 and 595 look alike, and 617 is not named.
 
@@ -50,13 +50,13 @@ guest's GSP boot, before any queue links, and answers with that generation's lay
 - 570 (`src/ver/v570.rs`) is 610 plus the pre-610 element, the sequencer event, the 570 static
   information, the control frame with parameters at offset 24 instead of 40
   (`ver::RmControlFrame`), and the channel and VA-space allocations translated at the RPC
-  ([research: open-render](../research/open-render-2026-09-29.md)); new versions:
+  ([research: open-render](../../llm/research/open-render-2026-09-29.md)); new versions:
   [gsp-abi-615](gsp-abi-615.md).
 
 ## Linux 615 kernel RM
 
 - Sends one `GMCAPI_CMD_GSP_INIT` with 142 NVKV keys, 44 of them registry entries, and sets
-  both unstable-interface bits ([research: gsp-transport](../research/gsp-transport.md)).
+  both unstable-interface bits ([research: gsp-transport](../../llm/research/gsp-transport.md)).
 - A boot is 272 RPCs, 189 of them controls ([gsp-rpc-and-events](gsp-rpc-and-events.md)).
 - Carries `NVreg_GpuInitOnProbe=1` and three registry keys in its module options
   ([kernel-rm-hal-and-registry](kernel-rm-hal-and-registry.md)).
@@ -64,31 +64,26 @@ guest's GSP boot, before any queue links, and answers with that generation's lay
 ## Windows 617 KMD
 
 - Runs GSP-RM: its driver key carries `EnableGpuFirmware` and `RMEnableGpuFirmware` = 1
-  ([research: windows-findings](../research/windows-findings.md), Cloud Hypervisor step 1).
+  ([research: windows-findings](../../llm/research/windows-findings.md), Cloud Hypervisor step 1).
 - Uses the RPC functions of the Linux client (run X0: 107 controls, 33 allocations, 36 frees,
-  3 `ALLOC_MEMORY`; [research: astra-review](../research/astra-review-2026-09-26.md)).
+  3 `ALLOC_MEMORY`; research: astra-review).
 - Allocates class 0xB297 (no public header) under its subdevice; refused, the start ended in
-  Code 43, so the device records it (`WINDOWS_ONLY` in `classes.rs`). FIFO control 0x20801111,
-  absent from the 615 export tables, carries one 0xB297 handle, a number and the handle of an
-  8-page sysmem allocation that holds a table of TSGs and an index list; the device
-  acknowledges it (`recorded.rs`). It is the KMD's runlist update for one engine
-  ([research: silent-acknowledgements](../research/silent-acknowledgements-2026-10-13.md));
-  it comes at context setup and teardown and twice per frame in an NVENC stream
-  (`caraxes/runs/win11-2026-09-25/night-2026-09-25/WINDOWS-LOOP.md` Y8 to Y10,
-  `caraxes/runs/codec-2026-09-30/NOTE.md`).
+  Code 43, so the device records it (`WINDOWS_ONLY` in `classes.rs`). The device
+  acknowledges the 40-byte Windows request 0x20801111 without applying it (`recorded.rs`,
+  `llm/runs/win11-2026-09-25/night-2026-09-25/WINDOWS-LOOP.md` Y8 to Y10).
 - Needs the GR preemption pool controls (`GR_GFX_POOL_QUERY_SIZE` 0x2080121F and three more)
   answered; refused, the KMD sends `GSP_SUSPEND` and reports Code 43 (windows-findings P39).
   They are kernel-only controls in the RM; `recorded.rs` answers them.
 - Uses the deferred API object (0x5080, [channel-migration-and-deferred-api](channel-migration-and-deferred-api.md)) for GR
   `INITIALIZE_CTX`, `PROMOTE_CTX`, `EVICT_CTX` and `FIFO_UPDATE_CHANNEL_INFO` 0x20801116, which
   moves a channel to a new GPFIFO and USERD (`crates/vfio-user-nvgpu/src/deferred.rs`;
-  [research: windows-deferred-context](../research/windows-deferred-context-2026-09-28.md);
+  [research: windows-deferred-context](../../llm/research/windows-deferred-context-2026-09-28.md);
   windows-findings, Cloud Hypervisor step 23).
 - Allocates its channels PRIVILEGED and application GR channels with `SKIP_CTXBUFFER_ALLOC`,
   which Linux never sets (windows-findings P29, P29b).
 - Gets `GSP_GET_FEATURES` bit 0 (`UVM_ENABLED`) = 1, Unix guests 0; the device decides from
   the guest OS type in `GSP_INIT` (windows-findings P31).
-- The device's Windows-only answers sit behind open switches (`CARAXES_WIN_ACKS`, `_RUSD`,
+- The device's Windows-only answers sit behind open switches (`LVFIO_WIN_ACKS`, `_RUSD`,
   `_LPWR_2806_OK`, `_DEFERRED_CONTEXT`) and the diagnostic `_ACK_UNANSWERED`
   ([device-configuration](device-configuration.md)).
 
@@ -97,12 +92,12 @@ guest's GSP boot, before any queue links, and answers with that generation's lay
 - Sends `GSP_SET_SYSTEM_INFO`, `SET_REGISTRY` (`RMSecBusResetEnable`,
   `RMForcePcieConfigSave`, `RMDevidCheckIgnore` = 1), `GET_GSP_STATIC_INFO` and
   `UNLOADING_GUEST_DRIVER`; it waits for `GSP_RUN_CPU_SEQUENCER` and `GSP_INIT_DONE`
-  ([vfio/nova-guest.md](../vfio/nova-guest.md) §2.1).
+  ([vfio/nova-guest.md](../../llm/design/vfio/nova-guest.md) §2.1).
 - Checksums every element, matches a reply by function only, and has no channel code.
 - The device rejects a bad RPC header inside a valid frame and keeps GMCAPI sequences at 64
-  bits ([research: nova-transport-compatibility](../research/nova-transport-compatibility-2026-09-27.md)).
+  bits (research: nova-transport-compatibility).
 - Gate of 2026-09-29, pure emulation: 5 probes, 4 unloads, 0 ERROR lines
-  ([research: open-render](../research/open-render-2026-09-29.md)).
+  ([research: open-render](../../llm/research/open-render-2026-09-29.md)).
 
 ## nouveau with NVK
 
@@ -116,10 +111,10 @@ guest's GSP boot, before any queue links, and answers with that generation's lay
   as 570's KGR workaround id, and interrupt vectors for NVDEC1 and NVDEC2.
 - NVK's bare GR channel runs on a host GR channel in a host TSG of its own; the kernel's fence
   channel stays on the software executor ([execution-mirror](execution-mirror.md)).
-- Keeps only FB regions marked compressible and ISO, so it runs with `CARAXES_COMPRESSION=slice`.
+- Keeps only FB regions marked compressible and ISO, so it runs with `LVFIO_COMPRESSION=slice`.
 - NVK draws and reads back a triangle; the gate of 2026-09-29 passed R1 to R8
-  ([research: open-render](../research/open-render-2026-09-29.md)).
+  ([research: open-render](../../llm/research/open-render-2026-09-29.md)).
 
 ## Depth
 
-- [research/one-abi-binary-2026-09-28.md](../research/one-abi-binary-2026-09-28.md): the detection, the 45 items and the tests.
+- [research/one-abi-binary-2026-09-28.md](../../llm/research/one-abi-binary-2026-09-28.md): the detection, the 45 items and the tests.

@@ -23,7 +23,7 @@ name the open kernel modules (615.71.09 for cited lines).
 | events | `NV01_EVENT_*` | notifications bound to an object |
 
 - A handle is a 32-bit number the client chooses, or 0 to let the RM assign one (nouveau
-  allocates this way, [research: open-render](../research/open-render-2026-09-29.md)); the
+  allocates this way, [research: open-render](../../llm/research/open-render-2026-09-29.md)); the
   same number can exist under two clients. The server side keeps the
   tree in the resource server
   (`src/nvidia/src/libraries/resserv/src/rs_client.c`, `rs_server.c`); a free of a parent
@@ -66,9 +66,9 @@ name the open kernel modules (615.71.09 for cited lines).
 
 ## Depth
 
-- [research/gsp-rpc-events-classes.md](../research/gsp-rpc-events-classes.md): the classes on
+- [research/gsp-rpc-events-classes.md](../../llm/research/gsp-rpc-events-classes.md): the classes on
   the wire and the refusal rule.
-- [vfio/gsp-plan/classes.md](../vfio/gsp-plan/classes.md): every class that reaches GSP,
+- [vfio/gsp-plan/classes.md](../../llm/design/vfio/gsp-plan/classes.md): every class that reaches GSP,
   its alloc parameters in 610 and 615, and the device's answer.
-- [vfio/leandro-reuse.md](../vfio/leandro-reuse.md): why the ioctl-shaped v1 translation
+- [vfio/leandro-reuse.md](../../llm/design/vfio/leandro-reuse.md): why the ioctl-shaped VirtIO translation
   and the inline GSP payloads differ.

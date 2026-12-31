@@ -64,7 +64,7 @@ Add to Cloud Hypervisor's arguments:
 
 - On 2026-09-19, the pinned revision delivered F24 press, sync, release and sync
   through patched Cloud Hypervisor v53.0 to an Ubuntu guest.
-- MeisterStack `f83cd70` also passed driver-managed guest delivery and backend/socket cleanup using Leandro-Test. Existing Test pins remain unchanged.
+- MeisterStack `f83cd70` also passed driver-managed guest delivery and backend/socket cleanup using acceptance-tests. Existing Test pins remain unchanged.
 - All 10 upstream unit tests pass in Nix; the test mock needs pollable stdin,
   supplied by the package recipe. No source patch or test exclusion is applied.
 - The static host package builds with upstream input and its license notices.

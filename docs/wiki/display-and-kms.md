@@ -26,21 +26,10 @@ hardware. The flip, vblank, reset and reserve mechanics are on
 - The Windows KMD drives the same channels with its own flip model: notifier mode WRITE,
   only `LAST_DATA` enabled, and the core's `SET_GET_BLANKING_CTRL`, which NVKMS never uses.
 
-## Leandro VirtIO
-
-- `virtio_nvrm.ko` exposes the displayless class (`NVA083_GRID_DISPLAYLESS`) and generates
-  an EDID; guest hrtimers supply vblank timing; fence wake-ups return as RM events on queue 1.
-- Module parameters: `vdisplay`, `vdisplay_width/height`, `vdisplay_vblank_hz` (60 by
-  default), NVKMS ceilings, a display reserve (the balloon).
-- GNOME on Wayland with Sunshine `capture=kms` and NVENC passed a client-frame check on
-  2026-09-19; two Shadow of the Tomb Raider guests at 720p completed concurrently on one card.
-  The vblank configuration changes throttling (open question 27).
-- [display.md](../virtio/display.md), [wayland.md](../virtio/wayland.md).
-
 ## Leandro VFIO
 
 Step numbers and run names (C87, P41) refer to
-[research: windows-findings](../research/windows-findings.md).
+[research: windows-findings](../../llm/research/windows-findings.md).
 
 1. The device declares head, window and SOR counts and the connector table itself (decision
    D15): one DisplayPort SST connector per head, no MST, no HDCP, DSC offered; heads are
@@ -62,23 +51,14 @@ Step numbers and run names (C87, P41) refer to
 
 | Measure | Value | Record |
 |---|---|---|
-| display gate, 615 guest | 11 of 11 | [vfio/display-615.md](../vfio/display-615.md) |
+| display gate, 615 guest | 11 of 11 | [vfio/display-615.md](../../llm/design/vfio/display-615.md) |
 | Weston GL, presented / callbacks | 60.00 Hz / 59.79 Hz | same |
 | Mutter, presented / callbacks | 59.40 Hz / 58.62 Hz | same |
 | trapped accesses per frame, Weston / Mutter | 29.25 / 138.92 | same |
 | Windows present probe, windowed 960x540, during a stream | 59.9 fps, 0 failed presents; the MPO overlay latched 59.2 to 60.0 flips/s (C87) | step 20 |
 | Windows desktop to Moonlight, Sunshine x264 | 54.8 FPS, host latency 11.9 ms (C87) | step 20 |
-| Linux B desktop to Moonlight, Sunshine KMS capture and NVENC HEVC | 59.96 fps, host latency 5.9 ms mean (l3) | [codec matrix](../../caraxes/runs/codec-2026-09-30/matrix.md) |
+| Linux B desktop to Moonlight, Sunshine KMS capture and NVENC HEVC | 59.96 fps, host latency 5.9 ms mean (l3) | [codec matrix](../../llm/runs/codec-2026-09-30/matrix.md) |
 | Heaven 4.0 DX11 1080p High, windowed | 155.9 and 153.3 fps (C118) | step 23 |
-| SotTR 1080p, Linux B, display reserve on | 15.4 FPS average, native 91.7 | [sottr-invgate](../research/sottr-invgate-2026-09-29.md) |
-
-- Open:
-  - 3DMark's DX12 exclusive fullscreen fails (`dx12_swapchain.cpp:238`, step 23).
-  - Channel kicks still take the device lock.
-- The gate compares a SotTR screenshot with a known-good frame by colour statistics
-  (`frame-check.sh`, [gate-2026-09-30](../../caraxes/runs/gate-2026-09-30/README.md)).
-- Why Wayland: the compositor runs on KMS with a vblank and page-flip cadence the device
-  controls, which v1's guest timers could not settle; X11 was a stepping stone.
 
 ## Capture and encoding
 
@@ -88,7 +68,7 @@ Step numbers and run names (C87, P41) refer to
   `encoder = nvenc` streams on Linux B and on Windows ([video-engines](video-engines.md)).
   Linux B at 60 fps: Sunshine took 23.7 % of a core of guest CPU with NVENC against 142.3 %
   with x264, and host latency 5.9 ms against 18.3 ms (l3,
-  [codec matrix](../../caraxes/runs/codec-2026-09-30/matrix.md)).
+  [codec matrix](../../llm/runs/codec-2026-09-30/matrix.md)).
 - A device-side dump (`dump` in display-ctl) writes the scanout as PNG; a 1080p surface
   reads in 135 steps, 17 ms under the device lock (step 7).
 
@@ -96,10 +76,10 @@ Step numbers and run names (C87, P41) refer to
 
 - [display-flips-and-reserve.md](display-flips-and-reserve.md): the notifier model, the
   latch, the vblank costs, modeset and FLR, the NVKMS reserve.
-- [vfio/display-ab.md](../vfio/display-ab.md): connector, EDID, link training (D2, D3).
-- [vfio/display-cd.md](../vfio/display-cd.md), [vfio/display-e.md](../vfio/display-e.md),
-  [vfio/display-615.md](../vfio/display-615.md): modeset, flips, the GPU-rendered desktop,
+- [vfio/display-ab.md](../../llm/design/vfio/display-ab.md): connector, EDID, link training (D2, D3).
+- [vfio/display-cd.md](../../llm/design/vfio/display-cd.md), [vfio/display-e.md](../../llm/design/vfio/display-e.md),
+  [vfio/display-615.md](../../llm/design/vfio/display-615.md): modeset, flips, the GPU-rendered desktop,
   the per-frame trap tables.
-- [vfio/display-connector.md](../vfio/display-connector.md), [vfio/display-scaling.md](../vfio/display-scaling.md),
-  [vfio/display-adapter.md](../vfio/display-adapter.md): the studies behind D15.
-- [vfio/display-own-clock.md](../vfio/display-own-clock.md): the engine's own lock.
+- [vfio/display-connector.md](../../llm/design/vfio/display-connector.md), [vfio/display-scaling.md](../../llm/design/vfio/display-scaling.md),
+  [vfio/display-adapter.md](../../llm/design/vfio/display-adapter.md): the studies behind D15.
+- [vfio/display-own-clock.md](../../llm/design/vfio/display-own-clock.md): the engine's own lock.

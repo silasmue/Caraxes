@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Manual Ubuntu guest installation
 
-- Continue after booting the two VMs in [quickstart.md](quickstart.md#2-boot-two-ubuntu-vms).
+- Continue after booting the two VMs in [quickstart.md](two-desktops.md#2-boot-two-ubuntu-vms).
 - Repeat the guest steps for `.10` and `.11`. No private repository is used.
 - Initial installation needs network access and takes longer than subsequent starts. Keep the running guest kernel: Cloud Hypervisor boots the matching kernel/initrd supplied by the host.
 
@@ -10,12 +10,12 @@
 In the original **host** shell, after SSH is ready:
 
 ```sh
-for ip in 192.168.100.10 192.168.100.11; do
+for ip in 198.18.100.10 198.18.100.11; do
   scp -i "$VM_WORK/id_ed25519" "$VM_WORK/guest-deb/"*.deb \
     "$VM_WORK/NVIDIA.run" "$VM_WORK/DRIVER_VERSION" "$VM_WORK/params" "leandro@$ip:"
   scp -r -i "$VM_WORK/id_ed25519" "$VM_WORK/host-gpu" "leandro@$ip:"
 done
-ssh -i "$VM_WORK/id_ed25519" leandro@192.168.100.10
+ssh -i "$VM_WORK/id_ed25519" leandro@198.18.100.10
 ```
 
 ## Install inside each guest
@@ -155,6 +155,6 @@ exec /usr/sbin/gdm3
 ```
 
 - GNOME autologin starts Sunshine. Its web username is `reviewer`; use the password chosen above.
-- Return to [pairing and opening two windows](quickstart.md#3-open-two-desktop-windows).
+- Return to [pairing and opening two windows](two-desktops.md#3-open-two-desktop-windows).
 - Inside the desktop, `glxinfo -B` should name NVIDIA. Use `glxgears` to check moving content. A working SSH connection or `nvidia-smi` alone does not verify graphics.
 - If the stream is black, inspect `journalctl -b`, Xorg's log, and Sunshine's log under `~/.config/sunshine/`. Check NVIDIA userspace version, `nvidia_drm`, the namespace mounts, and Sunshine's `x11`/`nvenc` selection.
