@@ -32,6 +32,8 @@ tools/leandro-vm run vms/windows/vm.toml
 
 ## Use a guest you have
 
+- Leandro uses UTC for the hardware clock, so in an existing Windows guest, set
+  `HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\RealTimeIsUniversal` (DWORD) to `1` instead of the default local time.
 - Install the VirtIO storage and network drivers before you change the machine.
 - Set `guest = "windows"` in [vm.toml](configuration.md) and start it with `tools/leandro-vm`.
 - Install NVIDIA's driver 621.47. If the Device Manager then shows code 43 or 10, the driver does not use the GSP

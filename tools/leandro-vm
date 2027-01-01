@@ -127,7 +127,7 @@ def commands(args, cfg, run, state, disk):
                 ["-device", json.dumps(dict(driver="vfio-user-pci", id="gpu0", addr="06.0",
                                             rombar=0, socket=dict(type="unix", path=gpu)))])]
         if win:
-            vm += ["-rtc", "base=localtime", "-chardev", f"socket,id=tpm,path={tpm}",
+            vm += ["-rtc", "base=utc", "-chardev", f"socket,id=tpm,path={tpm}",
                    "-tpmdev", "emulator,id=tpm0,chardev=tpm", "-device", "tpm-crb,tpmdev=tpm0"]
     else:
         fw = os.environ.get("CLOUDHV_FD", "/usr/share/cloud-hypervisor/CLOUDHV.fd")

@@ -61,6 +61,7 @@ Inside each guest:
 
 ```sh
 curl -fL https://github.com/LizardByte/Sunshine/releases/download/v2026.516.143833/sunshine-ubuntu-24.04-amd64.deb -o sunshine.deb
+echo '6df8900f23c9c056252eea51639507b8239a1d1241308ab8923cb402b0ca653b  sunshine.deb' | sha256sum -c - &&
 sudo apt-get install -y ./sunshine.deb
 sudo usermod -aG input,render,video leandro
 sudo modprobe uinput

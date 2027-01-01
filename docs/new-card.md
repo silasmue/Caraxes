@@ -8,6 +8,7 @@ and the result helps whether it passes or fails.
 through as it is and should work with every card of the driver. If a guest of either version runs already, go to step 2.
 
 **2. Run the test** in a second terminal on the host. Close what else uses the card.
+From a checkout, run `tools/release/cucheck.sh` first to build `cucheck`. The release includes it.
 
 ```sh
 tools/card-test --guest leandro@127.0.0.1:2222 my-card
@@ -22,7 +23,10 @@ something failed, add the archive of [leandro-report.sh](reporting.md) and every
 
 ## Leandro VFIO on another card
 
-An experiment. The guest always sees an RTX 2070, and its driver writes commands for Turing. Other Turing cards are likely
+This experiment needs a ROM from an RTX 2070 (`10de:1f02`). `tools/rom-import.sh` rejects every other device ID,
+even in a saved dump. Without that ROM, use [Leandro VirtIO](virtio/quickstart.md).
+
+The guest always sees an RTX 2070, and its driver writes commands for Turing. Other Turing cards are likely
 to take them. From Ampere on, the card's classes are newer and the translation is not built yet.
 
 ```sh

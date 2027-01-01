@@ -52,7 +52,11 @@ nix build .#guest-deb -o "$VM_WORK/guest-deb"
 ```sh
 cp "$LEANDRO_SRC/DRIVER_VERSION" "$VM_WORK/DRIVER_VERSION"
 cp /proc/driver/nvidia/params "$VM_WORK/params"
-curl -fL "https://us.download.nvidia.com/XFree86/Linux-x86_64/$DRIVER/NVIDIA-Linux-x86_64-$DRIVER.run" -o "$VM_WORK/NVIDIA.run"
+run=NVIDIA-Linux-x86_64-$DRIVER.run
+url=https://us.download.nvidia.com/XFree86/Linux-x86_64/$DRIVER/$run
+(cd "$VM_WORK" && curl -fL "$url" -o "$run" &&
+  curl -fsSL "$url.sha256sum" -o "$run.sha256sum" &&
+  sha256sum -c "$run.sha256sum" && mv "$run" NVIDIA.run)
 mkdir "$VM_WORK/host-gpu"
 GPU_BDF=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader | head -1 | sed -E 's/^[[:xdigit:]]{8}:/0000:/')
 GPU_SYS="/sys/bus/pci/devices/${GPU_BDF,,}"

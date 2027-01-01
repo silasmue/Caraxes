@@ -1,13 +1,17 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Quickstart: Leandro VirtIO
 
-From a checkout to `nvidia-smi` in an Ubuntu VM, with stock QEMU. Check the [requirements](../requirements.md) first:
+From a release or checkout to `nvidia-smi` in an Ubuntu VM, with stock QEMU. Check the [requirements](../requirements.md) first:
 driver 620.85.02 on the host, a guest you trust.
 
 ## 1. Install
 
-- QEMU 11.2 with OVMF, Python 3.11, Rust.
-- The guest's kernel modules as a package: from a release, or built with Nix as below.
+You need QEMU 11.2 with OVMF and Python 3.11 or newer.
+
+**Release:** unpack the [release archive](https://github.com/silasmue/Caraxes/releases), put the separate
+`leandro-guest-dkms_*.deb` from the same release in the unpacked directory and change to that directory.
+
+**From source** with Rust and Nix:
 
 ```sh
 git clone https://github.com/silasmue/Caraxes leandro && cd leandro
@@ -16,6 +20,14 @@ nix build .#guest-deb -o target/guest-deb
 ```
 
 ## 2. Make a guest
+
+With the release:
+
+```sh
+tools/make-linux-guest vms/virtio --virtio ./leandro-guest-dkms_*.deb
+```
+
+From source:
 
 ```sh
 tools/make-linux-guest vms/virtio --virtio target/guest-deb/leandro-guest-dkms_*.deb
@@ -37,7 +49,7 @@ does.
 
 It allocates video memory in less than half the time ([numbers](../qemu.md#results)) and is the better tested way.
 
-- `tools/build.sh ch` builds it with our patches. The stock one cannot run CUDA with this device.
+- The release includes it. From source, `tools/build.sh ch` builds it with our patches. The stock one cannot run CUDA with this device.
 - Install `passt` for the guest's network. Take `CLOUDHV.fd` from
   [Cloud Hypervisor's EDK2 releases](https://github.com/cloud-hypervisor/edk2/releases).
 - Set `vmm = "cloud-hypervisor"` in `vm.toml` and start with `CLOUDHV_FD=$PWD/CLOUDHV.fd`.

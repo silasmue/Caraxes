@@ -31,12 +31,15 @@ from your own card:
 
 ```sh
 lspci -d 10de::0300                                                      # the address, for example 01:00.0
-sudo tools/rom-import.sh --sysfs 0000:01:00.0 --rom-dir /tmp/leandro-rom
-sudo chown -R "$USER" /tmp/leandro-rom && mkdir -p ~/.local/share && mv /tmp/leandro-rom ~/.local/share/leandro
+rom=$(mktemp -d) &&
+sudo tools/rom-import.sh --sysfs 0000:01:00.0 --rom-dir "$rom" &&
+sudo chown -R "$(id -u)" "$rom" && mkdir -p ~/.local/share &&
+mv -T "$rom" ~/.local/share/leandro
 ```
 
-A file you dumped before works too: `tools/rom-import.sh my-rom.bin`. The programs look in `~/.local/share/leandro`; for
-another place pass `--rom-dir DIR` to `doctor` and `run` as well.
+The move fails if the destination is a nonempty directory. A file you dumped before works too:
+`tools/rom-import.sh my-rom.bin`. The programs look in `~/.local/share/leandro`; for another place pass
+`--rom-dir DIR` to `doctor` and `run` as well.
 
 ## 3. A Linux guest
 
@@ -66,9 +69,11 @@ sudo poweroff`, or Ctrl-C in the first terminal.
 may fail ([why](known-issues.md)); the many `odd-printf` lines are the output of a test.
 
 ```sh
-tools/release/cucheck.sh                                    # downloads zig and cuda.h and builds; a release has bin/cucheck
-scp -P 2222 tools/cuda-check/out/cucheck leandro@127.0.0.1:
-ssh -p 2222 leandro@127.0.0.1 ./cucheck
+if [ -x bin/cucheck ]; then
+  scp -P 2222 bin/cucheck leandro@127.0.0.1:                    # release
+else
+  tools/release/cucheck.sh && scp -P 2222 tools/cuda-check/out/cucheck leandro@127.0.0.1:
+fi && ssh -p 2222 leandro@127.0.0.1 ./cucheck
 ```
 
 ## 4. A Windows guest (experimental)

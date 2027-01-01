@@ -28,7 +28,7 @@ TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS/"lib"))
 from guest import download, firmware, need_space  # noqa: E402
 
-VIRTIO = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+VIRTIO = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso"
 
 
 def answers(root, args, password):
@@ -89,7 +89,7 @@ def main():
     if disk.exists() or vm.exists():
         raise ValueError(f"{args.dir} has a guest already")
     need_space(args.dir, 30)
-    args.virtio = args.virtio or download(VIRTIO, args.cache/"virtio-win.iso")
+    args.virtio = args.virtio or download(VIRTIO, args.cache/Path(VIRTIO).name)
     password = secrets.token_urlsafe(12) + "1a"
     part, log = args.dir/"disk.part", args.dir/"install.log"
     state = args.dir/"vm.toml.state/tpm"

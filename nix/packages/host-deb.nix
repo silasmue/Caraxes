@@ -29,6 +29,7 @@ stdenv.mkDerivation {
       install -D -m755 ${leandroStatic}/bin/$b $root/usr/bin/$b
     done
     mkdir -p $root/usr/share/doc/leandro-host
+    cp ${src}/LICENSES/MIT.txt ${cloudHypervisorStatic.src}/LICENSES/{Apache-2.0,BSD-3-Clause}.txt $root/usr/share/doc/leandro-host/
     cp -r ${inputStatic}/share/licenses/vhost-device-input $root/usr/share/doc/leandro-host/
     install -D -m755 ${inputStatic}/bin/vhost-device-input $root/usr/bin/vhost-device-input
     install -D -m755 ${cloudHypervisorStatic}/bin/cloud-hypervisor $root/usr/lib/leandro/cloud-hypervisor

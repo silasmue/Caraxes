@@ -9,9 +9,10 @@
 | NVIDIA driver | open kernel modules, GSP firmware on; 620.85.02 | open kernel modules; 620.85.02 |
 | Card | RTX 2070 (TU106, PCI `10de:1f02`) | any card of the driver should do; tested on the RTX 2070 |
 | Hypervisor | [QEMU](qemu.md) 11.2 unpatched, or Cloud Hypervisor v55.0 with our [patches](../patches/README.md) | same; here the patches are a must for Cloud Hypervisor |
-| RAM | 6 GiB per VM and 4 GiB for the host | 4 GiB per VM and 4 GiB for the host |
+| RAM | 6 GiB per VM and 4 GiB for the host | 6 GiB per VM and 4 GiB for the host |
 | Rights | `/dev/kvm`, `/dev/nvidia*`; `cap_sys_admin` on the device program | `/dev/kvm`, `/dev/nvidia*` |
 
+- `tools/make-linux-guest` sets `memory_mib = 6144` in `vm.toml`. Lower it there to give the VM less RAM.
 - The host keeps using the card. The driver stays loaded, nothing is unbound.
 - `cap_sys_admin` is needed to register the guest's RAM with the driver. The device raises it on one thread around
   three calls and starts no other program.

@@ -54,13 +54,18 @@ lea_driver_supported() {
 
 # Fetch the full NVIDIA tree; the guest NVKMS build needs sources as well as headers.
 do_vendor() {
-    local ver dst have
+    local ver dst have changes extra
     ver=$(lea_want_driver) || return 1
     dst=$LEA_ROOT/vendor/open-gpu-kernel-modules
     if [[ -d $dst/.git ]]; then
         have=$(git -C "$dst" describe --tags --exact-match 2>/dev/null || echo none)
         if [[ $have == "$ver" ]]; then echo "vendor: $ver already present"; return 0; fi
-        echo "vendor: $have != $ver, re-fetching"; rm -rf "$dst"
+        if ! changes=$(git -C "$dst" status --porcelain) || [[ -n $changes || $have == none ]] ||
+           ! extra=$(git -C "$dst" rev-list -1 HEAD --branches --not "refs/tags/$have") || [[ -n $extra ]]; then
+            error "$dst has changes, extra commits or no verifiable tag. Move it aside and retry."
+            return 1
+        fi
+        echo "vendor: $have != $ver, re-fetching"; rm -rf "$dst" || return 1
     fi
     mkdir -p "$LEA_ROOT/vendor"
     git clone --filter=blob:none --depth 1 --branch "$ver" \

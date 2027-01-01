@@ -9,7 +9,8 @@ if [ "$1" = configure ]; then
     dpkg-divert --package leandro-guest-dkms --quiet --add --rename \
         --divert /usr/bin/nvidia-modprobe.leandro-off /usr/bin/nvidia-modprobe
     dkms add -m leandro-guest -v @VERSION@ 2>/dev/null || true
-    dkms install -m leandro-guest -v @VERSION@ -k "$(uname -r)" || true
+    dkms install -m leandro-guest -v @VERSION@ -k "$(uname -r)" ||
+        echo 'leandro-guest: DKMS failed. See /var/lib/dkms/leandro-guest/@VERSION@/build/make.log and retry: dkms install -m leandro-guest -v @VERSION@ -k "$(uname -r)"' >&2
     systemd-tmpfiles --create leandro.conf || true
     systemctl daemon-reload || true
     systemctl enable leandro-nvrm.service leandro-display.service || true
