@@ -798,11 +798,13 @@ const fn sz<T>() -> u32 {
     core::mem::size_of::<T>() as u32
 }
 
-/// Classes whose capability FDs have no guest translation.
+/// Classes whose capability FDs have no guest translation, and 0x208f
+/// (NV20_SUBDEVICE_DIAG): its controls write the GPU's configuration registers
+/// and inject errors, and the driver gives it to every process.
 pub fn alloc_class_blocked(hclass: u32) -> bool {
     matches!(
         hclass,
-        0xc637 | 0xc638 | 0xc639 | 0xc640 | 0xb0cd | 0xb0ce | 0xcdcd
+        0xc637 | 0xc638 | 0xc639 | 0xc640 | 0xb0cd | 0xb0ce | 0xcdcd | 0x208f
     )
 }
 
@@ -1184,6 +1186,8 @@ pub fn nested_cmds() -> &'static [u32] {
 /// handled by nested_ptrs. Their user pointers would address the backend.
 /// Add translation and tests before enabling one; native RM privilege checks
 /// do not make an untranslated process address safe to forward.
+/// The third changes the whole GPU, the machine or another client's channels.
+/// The driver allows it to every process, and no workload of `matrix/` uses it.
 pub fn blocked_ctrls() -> &'static [u32] {
     &[
         0x901,      // SET_SUB_PROCESS_ID
@@ -1216,6 +1220,30 @@ pub fn blocked_ctrls() -> &'static [u32] {
         0xa0bc0101, // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO
         0xb06f010c, // NVB06F_CTRL_CMD_GET_ENGINE_CTX_DATA
         0xb06f010d, // NVB06F_CTRL_CMD_MIGRATE_ENGINE_CTX_DATA
+        0x122,      // NV0000_CTRL_CMD_SYSTEM_GPS_CONTROL
+        0x123,      // NV0000_CTRL_CMD_SYSTEM_GPS_BATCH_CONTROL
+        0x132,      // NV0000_CTRL_CMD_SYSTEM_GPS_SET_FRM_DATA
+        0x140,      // NV0000_CTRL_CMD_SYSTEM_PFM_REQ_HNDLR_CONTROL
+        0x141,      // NV0000_CTRL_CMD_SYSTEM_PFM_REQ_HNDLR_BATCH_CONTROL
+        0x145,      // NV0000_CTRL_CMD_SYSTEM_PFM_REQ_HNDLR_SET_FRM_DATA
+        0x20800112, // NV2080_CTRL_CMD_GPU_SET_POWER
+        0x20800155, // NV2080_CTRL_CMD_GPU_SET_ILLUM
+        0x20800602, // NV2080_CTRL_CMD_I2C_WRITE_BUFFER
+        0x20800604, // NV2080_CTRL_CMD_I2C_WRITE_REG
+        0x2080110b, // NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS
+        0x2080111a, // NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS_FOR_KEY_ROTATION
+        0x20801121, // NV2080_CTRL_CMD_FIFO_OBJSCHED_SET_STATE
+        0x20801814, // NV2080_CTRL_CMD_BUS_CLEAR_PEX_COUNTERS
+        0x20801818, // NV2080_CTRL_CMD_BUS_SET_PCIE_LTR_LATENCY
+        0x20801820, // NV2080_CTRL_CMD_BUS_CLEAR_PEX_UTIL_COUNTERS
+        0x20801824, // NV2080_CTRL_CMD_BUS_CONTROL_PUBLIC_ASPM_BITS
+        0x20801826, // NV2080_CTRL_CMD_BUS_SET_EOM_PARAMETERS
+        0x20801832, // NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_STATE_VOTE
+        0x20801836, // NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_IDLE_THRESHOLD
+        0x2080205b, // NV2080_CTRL_CMD_PERF_SET_POWERSTATE
+        0x2080206f, // NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL
+        0x20802092, // NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE
+        0x20804102, // NV2080_CTRL_CMD_HSHUB_SET_EC_THROTTLE_MODE
     ]
 }
 

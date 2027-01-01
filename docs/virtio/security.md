@@ -32,9 +32,9 @@
 
 ## Refused operations
 
-- The host blocks 34 RM controls: two existing attribution controls, four additional untranslated Unix FD-input controls, and 28 additional controls with unhandled embedded pointers.
+- The host blocks 54 RM controls: two attribution controls, 28 with embedded pointers it does not translate, and 24 that change the whole GPU, the machine or another client's channels (power source, power limits, PCIe link, I2C writes, lighting). The driver allows those 24 to every process, and no recorded workload uses them.
 - The authoritative list is `blocked_ctrls()` in [xlate.rs](../../crates/nvrm-abi/src/xlate.rs). Generated guest tables advertise the same control policy; the host enforces it independently.
-- Capability-FD classes `c637`, `c638`, `c639`, `c640`, `b0cd`, `b0ce` and `cdcd` are refused, including NULL-parameter allocations. Guest FD virtualization for their capability descriptors is absent.
+- Capability-FD classes `c637`, `c638`, `c639`, `c640`, `b0cd`, `b0ce` and `cdcd` are refused, including NULL-parameter allocations. Guest FD virtualization for their capability descriptors is absent. The diagnostic class `208f` is refused too.
 - Serialized RM_CONTROL/RM_ALLOC payloads, non-NULL rights pointers, unsupported VID_HEAP pointer/callback forms, unknown frontend envelopes and UVM tools requests are refused.
 - Debugging, P2P, MIG, profiling and uncommon display/encode paths may encounter these refusals. Restore an operation only after translation, bounds tests and relevant workload validation.
 - This inventory comes from the vendored driver source. Header checks across four ABIs do not prove that all four driver implementations have identical pointer behavior.

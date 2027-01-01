@@ -393,8 +393,10 @@ mod tests {
     }
 
     #[test]
-    fn capability_fd_classes_are_refused_even_with_null_parameters() {
-        for class in [0xc637u32, 0xc638, 0xc639, 0xc640, 0xb0cd, 0xb0ce, 0xcdcd] {
+    fn blocked_classes_are_refused_even_with_null_parameters() {
+        for class in [
+            0xc637u32, 0xc638, 0xc639, 0xc640, 0xb0cd, 0xb0ce, 0xcdcd, 0x208f,
+        ] {
             for (nr, len) in [
                 (sys::NV_ESC_RM_ALLOC, 32),
                 (sys::NV_ESC_RM_ALLOC, 48),

@@ -47,7 +47,7 @@ guests are untested in both; every isolation run used the stock driver.
 
 - The VM is the policy boundary; the guest kernel separates guest processes. The backend
   validates request sizes, pointer spans, descriptor metadata and memory ranges, resolves
-  tokens to backend-owned FDs, charges a pin budget and blocks 34 controls and the
+  tokens to backend-owned FDs, charges a pin budget and blocks 54 controls and the
   capability-FD classes.
 - Remaining risks named in [security.md](../virtio/security.md): foreign RM handles through DUP and
   UVM imports, unannotated pointer fields, backing-page release without a reference ledger,
