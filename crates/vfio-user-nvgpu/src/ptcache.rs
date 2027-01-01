@@ -148,8 +148,13 @@ fn merged_exclusions(exclude: &[(u64, u64)]) -> Vec<(u64, u64)> {
 }
 
 /// The memory of leaf `(va, t, size)` outside every range of `ex` ([`merged_exclusions`]):
-/// `f(start, bytes)` per piece.
-fn leaf_pieces(ex: &[(u64, u64)], &(va, t, size, _): &Leaf, mut f: impl FnMut(Target, u64)) {
+/// `f(start, bytes)` per piece. None for a message window ([`crate::compslice::message`]): its
+/// address is a channel's number, and as the guest's FB starts at 0 that looked like one of the
+/// first pages.
+fn leaf_pieces(ex: &[(u64, u64)], &(va, t, size, kind): &Leaf, mut f: impl FnMut(Target, u64)) {
+    if crate::compslice::message(kind) {
+        return;
+    }
     let (lo, hi) = (va, va + size);
     let mut at = lo;
     let first = ex.partition_point(|(_, xhi)| *xhi <= lo);
@@ -1801,6 +1806,13 @@ mod tests {
             v
         });
         assert_eq!(c.observed_keys(&[], &[0x50]).unwrap(), Vec::<u64>::new());
+        // A shader's message window on channel 0x30: no memory of page 0x30.
+        m.w(0x16000, pte(0x30000) & !(0xFF << 56) | 0x0F << 56);
+        c.mark_dirty(0x16);
+        c.update(&m, false);
+        assert_eq!(c.observed_keys(&[], &[0x30]).unwrap(), Vec::<u64>::new());
+        assert_eq!(c.observed_keys(&[], &[0x9 | SYS_KEY]).unwrap(), vec![0x9 | SYS_KEY]);
+        assert!(!c.observable(&[]).unwrap().0.contains(&(Target::Fb(0x30000), 0x1000)));
     }
 
     /// A unit that lost a leaf says so for the VAs from the first lost one to the last; one that
