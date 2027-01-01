@@ -145,13 +145,25 @@ pub struct BuildStats {
     pub commit_max_ns: u64,
     /// From the first doorbell to the commit.
     pub first_ring_max_ns: u64,
-    /// First doorbell to commit per committed build, in us: GR channels, other engines.
+    /// Committed builds: GR channels, other engines.
+    pub gr: u64,
+    pub other: u64,
+    /// First doorbell to commit of the first `SAMPLES` of them, in us.
     pub gr_us: Vec<u64>,
     pub other_us: Vec<u64>,
     /// The parts of a graphics channel's build, in us: the first doorbell to the worker's
     /// start (the root's plans before it), the host's part.
     pub gr_queue_us: Vec<u64>,
     pub gr_host_us: Vec<u64>,
+}
+
+/// Times kept per kind: a guest can build channels without end.
+const SAMPLES: usize = 1 << 14;
+
+fn sample(v: &mut Vec<u64>, d: Duration) {
+    if v.len() < SAMPLES {
+        v.push(d.as_micros() as u64);
+    }
 }
 
 /// The median and the longest of `v` (us), in ms.
@@ -186,16 +198,16 @@ impl BuildStats {
     /// on the host.
     pub fn steps(&mut self, gr: bool, queue: Duration, host: Duration) {
         if gr {
-            self.gr_queue_us.push(queue.as_micros() as u64);
-            self.gr_host_us.push(host.as_micros() as u64);
+            sample(&mut self.gr_queue_us, queue);
+            sample(&mut self.gr_host_us, host);
         }
     }
 
     /// One committed build's time from its first doorbell to the commit.
     pub fn first_ring(&mut self, gr: bool, since_first: Duration) {
-        let us = since_first.as_micros() as u64;
-        let v = if gr { &mut self.gr_us } else { &mut self.other_us };
-        v.push(us);
+        let (n, v) = if gr { (&mut self.gr, &mut self.gr_us) } else { (&mut self.other, &mut self.other_us) };
+        *n += 1;
+        sample(v, since_first);
     }
 
     /// "GR channel build: N from spare, M built at doorbell, time p50/max". Every build runs at
@@ -208,8 +220,8 @@ impl BuildStats {
         let (h50, hmax) = p50_max(&self.gr_host_us);
         format!(
             "GR channel build: 0 from spare, {} built at doorbell, time p50 {g50:.1} ms / max {gmax:.1} ms (first doorbell to commit); other engines {}, p50 {o50:.1} ms / max {omax:.1} ms; of a GR build: behind the root's plans p50 {q50:.1} ms / max {qmax:.1} ms, host p50 {h50:.1} ms / max {hmax:.1} ms",
-            self.gr_us.len(),
-            self.other_us.len(),
+            self.gr,
+            self.other,
         )
     }
 

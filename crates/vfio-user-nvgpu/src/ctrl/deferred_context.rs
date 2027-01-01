@@ -412,7 +412,6 @@ impl Dispatcher {
                 object,
                 target.0,
                 api,
-                flags,
                 &info,
                 new_guest,
                 initial_get,

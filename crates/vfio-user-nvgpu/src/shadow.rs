@@ -1213,7 +1213,12 @@ impl Plan {
 
     /// Whether applying it to page tables of our own takes some microseconds only.
     pub fn is_small(&self) -> bool {
-        self.sparse.is_none() && self.units.len() <= 64 && self.units.iter().map(|(_, w)| w.len()).sum::<usize>() <= 1024
+        self.sparse.is_none() && self.units.len() <= 64 && self.leaves() <= 1024
+    }
+
+    /// The leaves it carries.
+    pub fn leaves(&self) -> usize {
+        self.units.iter().map(|(_, w)| w.len()).sum()
     }
 
     /// Whether it changes mappings, not only notes.

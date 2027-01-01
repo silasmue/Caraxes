@@ -2511,6 +2511,9 @@ struct SetBStamp {
     sizes: usize,
 }
 
+/// Entries of [`GlobalExtents`]' clips (a guest has about 80 promoted buffers).
+const CLIPS_MAX: usize = 1 << 16;
+
 /// The host side of the set-B computation: the global context sizes and the clip of each
 /// size-0 global buffer (run P19) with its one-time WARN. Interior mutability keeps the
 /// exclusion walkers read-only; `Mirror` itself is serialized by the Device mutex.
@@ -2566,6 +2569,13 @@ impl GlobalExtents {
             self.looked.borrow_mut().push((lo, hi, first));
             first
         });
+        // The guest chooses the VAs: full maps start over.
+        if self.clips.borrow().len() >= CLIPS_MAX {
+            self.clips.borrow_mut().clear();
+        }
+        if self.clip_seen.borrow().len() >= CLIPS_MAX {
+            self.clip_seen.borrow_mut().clear();
+        }
         self.clips.borrow_mut().insert((root, va), end);
         if clip != GlobalClip::Full && self.clip_seen.borrow_mut().insert((root, va, end)) {
             let line = match clip {
@@ -5368,7 +5378,6 @@ impl Mirror {
         object: u32,
         chid: u32,
         api: u32,
-        flags: u32,
         info: &crate::deferred::ChannelInfo,
         new_guest: u64,
         get: u32,
@@ -5411,7 +5420,9 @@ impl Mirror {
             gp_fifo_offset: info.gp_fifo_offset,
             userd_offset: 0,
         };
-        let mut p = crate::deferred::encode_channel_info_request(api, flags, &host_info);
+        // No flags, whatever the guest asked for: the host forgets the API when it has run, so
+        // that a REMOVE_API it grants means the channel never moved (`cancel_migration`).
+        let mut p = crate::deferred::encode_channel_info_request(api, 0, &host_info);
         let st = h.control(host_object, crate::deferred::CMD_DEFERRED_API_V2, &mut p);
         if st != sys::NV_OK {
             let _ = h.free_host_userd(storage);
@@ -5444,8 +5455,9 @@ impl Mirror {
 
     /// REMOVE_API for this guest 0x5080 registration. Failed or missing host
     /// removal retains the pending private USERD and its poller-visible slot.
-    /// A successful response retains the prior assumption that the host has not
-    /// switched to this page; the NV_OK already-switched contract needs review.
+    /// After a successful one the host never switched to this page: it deletes an API
+    /// that has run (deferred_api.c `_class5080DeferredApiV2`, DELETE_IMPLICIT) and
+    /// answers its removal with an error.
     pub fn cancel_migration(&mut self, owner: u32, object: u32, api: u32) -> Option<Result<String, String>> {
         let slots = self.channels.iter().filter_map(|(chid, hc)| {
             hc.userd.as_ref().map(|slot| (*chid, slot))
@@ -8970,6 +8982,16 @@ struct ShadowWorker {
     spaces: Spaces,
     hm: Arc<Mutex<HostMemory>>,
     intr: Arc<IntrShared>,
+    /// What the plans waiting for the worker weigh ([`plan_weight`]).
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Plans may wait for the worker up to this weight, about 250 MiB and twice the 4 KiB pages
+/// of 8 GiB. A guest that changes its page tables faster than the host driver maps them waits.
+const QUEUED_MAX: usize = 1 << 22;
+
+fn plan_weight(plan: &crate::shadow::Plan) -> usize {
+    plan.leaves() + 64
 }
 
 /// The shadow VA spaces by guest root. Locked for one job at a time.
@@ -9032,6 +9054,8 @@ impl ShadowWorker {
         let (progress2, notes2) = (progress.clone(), notes.clone());
         let stats = Arc::new(WorkerStats::default());
         let worker_stats2 = stats.clone();
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued2 = queued.clone();
         let gate2 = gate;
         let idle = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
         let idle2 = idle.clone();
@@ -9123,8 +9147,9 @@ impl ShadowWorker {
                             Vec::new()
                         }
                         Job::Apply(plan, queued) => {
-                            let root = plan.root;
+                            let (root, weight) = (plan.root, plan_weight(&plan));
                             let n = apply_plan(spaces.get_mut(&root), plan, queued, &hm, &intr, &worker_stats2);
+                            queued2.fetch_sub(weight, Ordering::Relaxed);
                             if let Some(sv) = spaces.get_mut(&root) {
                                 sv.settle_again(&hm, OWED_WAIT);
                             }
@@ -9190,6 +9215,7 @@ impl ShadowWorker {
             spaces: spaces2,
             hm: hm2,
             intr: intr2,
+            queued,
         }
     }
 
@@ -9227,6 +9253,11 @@ impl ShadowWorker {
     /// known, any page). What the job may still map beyond the cached walks is kept until
     /// it is applied ([`Self::in_flight`]).
     fn submit_with(&mut self, mut job: Job, leaves: Option<Vec<(u64, u64)>>) {
+        if let Job::Apply(plan, _) = &job {
+            if self.queued.load(Ordering::Relaxed) + plan_weight(plan) > QUEUED_MAX {
+                self.wait_all();
+            }
+        }
         let root = job.root();
         if self.thread.is_some() {
             let done = self.progress.done();
@@ -9255,6 +9286,9 @@ impl ShadowWorker {
                     Some(rest) => job = rest,
                     None => return self.progress.applied(seq),
                 }
+            }
+            if let Job::Apply(plan, _) = &job {
+                self.queued.fetch_add(plan_weight(plan), Ordering::Relaxed);
             }
             self.progress.begin(seq, root);
             if let Some(g) = ghost {
