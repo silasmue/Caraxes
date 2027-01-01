@@ -163,7 +163,8 @@ static int cmd_gpa(size_t mib, unsigned hold_s)
 	fd = open_dev();
 	rc = ioctl(fd, NVRM_NODES_IOC_VA2GPA, &req);
 	if (rc >= 0 || errno != ENOSPC || !req.runs_len) {
-		fprintf(stderr, "nvrm-nodes-tool: runs_max=0 -> rc=%d needed=%u WRONG\n",
+		fprintf(stderr,
+			"nvrm-nodes-tool: runs_max=0 -> rc=%d needed=%u WRONG\n",
 			rc, req.runs_len);
 		goto out;
 	}

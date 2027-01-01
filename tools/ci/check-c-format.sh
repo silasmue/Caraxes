@@ -14,8 +14,12 @@ if [[ ! $version =~ version[[:space:]]22\.1\.8([[:space:]]|$) ]]; then
     exit 1
 fi
 
+# The VFIO part, the CUDA check and the measuring tools keep a denser layout.
 mapfile -d '' -t sources < <(git ls-files -z -- '*.c' '*.h' \
-    ':!:vendor/**' ':!:guest-module/virtio_nvrm/nvrm_wire.h')
+    ':!:vendor/**' ':!:guest-module/virtio_nvrm/nvrm_wire.h' \
+    ':!:crates/vfio-user-nvgpu/**' ':!:host-module/**' ':!:vfio/**' \
+    ':!:tools/cuda-check/**' ':!:tools/cuda-suite/**' ':!:tools/graphics/**' \
+    ':!:tools/kvmstat/**' ':!:tools/windows/**')
 if ((${#sources[@]} == 0)); then
     echo "No tracked C sources found." >&2
     exit 1

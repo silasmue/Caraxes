@@ -93,7 +93,7 @@ fn comm_of(pid: u32) -> String {
 /// fix (it undercounts free VRAM while a Leandro VM is running).
 fn leandro_held_vram(rm: &RmClient, subdevice: u32) -> Vec<Held> {
     let mut p = sys::NV2080_CTRL_GPU_GET_PIDS_PARAMS {
-        idType: 0, // NV2080_CTRL_GPU_GET_PIDS_ID_TYPE_CLASS (ctrl2080gpu.h)
+        idType: 0,                 // NV2080_CTRL_GPU_GET_PIDS_ID_TYPE_CLASS (ctrl2080gpu.h)
         id: sys::NV20_SUBDEVICE_0, // every PID with a GPU context
         ..Default::default()
     };
@@ -127,7 +127,11 @@ fn leandro_held_vram(rm: &RmClient, subdevice: u32) -> Vec<Held> {
             }
             // SAFETY: index PID_INFO_INDEX_VIDEO_MEMORY_USAGE selects this union member.
             let bytes = unsafe { e.data.vidMemUsage.memPrivate };
-            Some(Held { comm, pid: e.pid, bytes })
+            Some(Held {
+                comm,
+                pid: e.pid,
+                bytes,
+            })
         })
         .collect()
 }

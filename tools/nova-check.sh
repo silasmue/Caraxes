@@ -36,7 +36,7 @@ kvm() { local m; for m in irqbypass ccp kvm kvm-amd kvm-intel; do [[ -e /m/$m.ko
 as_user() { export SUDO_UID=1000 SUDO_GID=1000; mkdir -m 777 /tmp/w; }
 
 nova_guest() {
-    local dev='' d i n=0 want=4 say
+    local dev='' d i n=0 want=4
     say() { echo "NOVA $*"; }
     for d in /sys/bus/pci/devices/*; do [[ $(< "$d/vendor") = 0x10de ]] && dev=${d##*/}; done
     say "kernel $(uname -r), device ${dev:-missing}"
@@ -149,6 +149,8 @@ if [[ $mode = slice ]]; then
     done
     mv "$P" "$O/outer/p"; mkdir "$P"; cp "$O"/outer/p/{bzImage,device,vmm,config-space.txt,rom.bin} "$P/"
     pack "$O/outer" "$P/guest.cpio"
+    # INNER takes the caller's LIMIT.
+    # shellcheck disable=SC2097,SC2098
     FB=4096 MEM=3584 NEST=1 INNER=${LIMIT:-120} LIMIT=600 nova_vm "$P" "$O"; exit
 fi
 

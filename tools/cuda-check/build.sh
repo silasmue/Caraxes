@@ -5,7 +5,7 @@ set -euo pipefail; cd "$(dirname "$0")"; C=${CUDA:-/opt/cuda}; mkdir -p out ptx
 if [ "${1:-}" = ptx ]; then for k in kernels/*.cu; do echo "$k"; done | xargs -P "${JOBS:-4}" -I{} sh -c 'p=ptx/$(basename {} .cu).ptx; "$0" -ptx -arch=sm_75 -o $p {} && sed -i "1i// SPDX-License-Identifier: MIT" "$p" && sed -i "s/^\.version .*/.version 8.1/" $p' "$C/bin/nvcc"; fi # 8.1: older drivers load it too
 text() { sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/\\n"/' "$1"; }
 { echo '#include "cu.h"'; for n in api cond bench; do echo "const char ${n}_ptx[] ="; text ptx/$n.ptx; echo ';'; done
-  for e in expect/*.c; do [ -e "$e" ] || continue; n=$(basename "$e" .c); echo "void expect_$n(unsigned *, const unsigned *, unsigned); static const char ptx_$n[] ="; text "ptx/$n.ptx"; echo ';'; done
+  for e in expect/*.c; do [ -e "$e" ] || continue; n=$(basename "$e" .c); echo "void expect_$n(unsigned *, const unsigned *, unsigned); static const char ptx_${n}[] ="; text "ptx/$n.ptx"; echo ';'; done
   echo 'const struct pure pures[] = {'
   for e in expect/*.c; do [ -e "$e" ] || continue; n=$(basename "$e" .c); l=$(grep -m1 '^// launch:' "kernels/$n.cu"); v() { sed -n "s/.*\b$1=\([0-9]*\).*/\1/p" <<< "$l"; }
     s=$(v stack) h=$(v heap); echo "{\"${n//_/-}\", ptx_$n, $(v block), $(v n), ${s:-0}, ${h:-0}, expect_$n},"; done

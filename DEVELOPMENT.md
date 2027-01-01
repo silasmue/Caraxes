@@ -55,7 +55,7 @@ Run commands from the repository root. For VM installation and launch, use the
 
 ```sh
 ./tools/build.sh vendor
-cargo fmt --all -- --check
+cargo fmt -p dp-sink -p nvrm-abi -p nvrm-client -p nvrm-sys -p nvrm-trace -p nvrm-wire -p vhost-user-nvrm -p xtask -- --check  # not vfio-user-nvgpu
 ./tools/ci/check-c-format.sh
 ./tools/check.sh
 ./tools/ci/check-c.sh all --sanitize

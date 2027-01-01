@@ -404,7 +404,10 @@ unsafe impl Sync for ReadOnlyTimer {}
 impl ReadOnlyTimer {
     /// One aligned register inside the live usermode mapping.
     pub fn read_u32(&self, offset: usize) -> u32 {
-        assert!(matches!(offset, 0x80 | 0x84), "only GPU timer words may be read");
+        assert!(
+            matches!(offset, 0x80 | 0x84),
+            "only GPU timer words may be read"
+        );
         // SAFETY: checked register range/alignment, live PROT_READ mapping.
         unsafe { std::ptr::read_volatile(self.ptr.add(offset).cast::<u32>()) }
     }
@@ -427,7 +430,12 @@ impl Drop for ReadOnlyTimer {
     fn drop(&mut self) {
         // SAFETY: this mapping is owned here, unmapped once before RM object free.
         if !self.ptr.is_null() {
-            unsafe { libc::munmap(self.ptr.cast_mut().cast(), nvrm_abi::doorbell::USERMODE_SIZE) };
+            unsafe {
+                libc::munmap(
+                    self.ptr.cast_mut().cast(),
+                    nvrm_abi::doorbell::USERMODE_SIZE,
+                )
+            };
         }
         self.unmap_rm();
     }
@@ -439,14 +447,25 @@ impl Drop for ReadOnlyTimer {
 /// # Safety
 /// The allocating RM client and usermode/subdevice objects must remain live
 /// until the returned map drops; callers must not explicitly FREE those objects.
-pub unsafe fn map_timer_read_only(rm: &RmClient, gpu: &NvDevice, subdevice: u32, usermode: u32) -> Result<ReadOnlyTimer> {
+pub unsafe fn map_timer_read_only(
+    rm: &RmClient,
+    gpu: &NvDevice,
+    subdevice: u32,
+    usermode: u32,
+) -> Result<ReadOnlyTimer> {
     use std::os::fd::AsRawFd;
-    let ctl = rm.ctl().try_clone().map_err(|source| nvrm_abi::Error::Open {
-        path: "clone private GPU timer control FD".into(), source,
-    })?;
+    let ctl = rm
+        .ctl()
+        .try_clone()
+        .map_err(|source| nvrm_abi::Error::Open {
+            path: "clone private GPU timer control FD".into(),
+            source,
+        })?;
     let fd = gpu.open_for_mapping(rm.ctl())?;
     let mut params = sys::NVOS33_PARAMETERS::default();
-    params.hClient = rm.root(); params.hDevice = subdevice; params.hMemory = usermode;
+    params.hClient = rm.root();
+    params.hDevice = subdevice;
+    params.hMemory = usermode;
     params.length = nvrm_abi::doorbell::USERMODE_SIZE as u64;
     params.flags = nvos33_flags::ACCESS.set(sys::NVOS33_FLAGS_ACCESS_READ_ONLY as u32)
         | nvos33_flags::MEM_SPACE.set(nvos33_flags::MEM_SPACE_CLIENT);
@@ -454,16 +473,33 @@ pub unsafe fn map_timer_read_only(rm: &RmClient, gpu: &NvDevice, subdevice: u32,
     // SAFETY: fixed NVOS33WithFd ABI, no guest pointer or state.
     unsafe { rm.ctl().ioctl_raw(sys::NV_ESC_RM_MAP_MEMORY, &mut p)? };
     check_status(sys::NV_ESC_RM_MAP_MEMORY, p.params.status as u32)?;
-    let mut map = ReadOnlyTimer { _fd: fd, ctl, root: rm.root(), subdevice, usermode,
-        linear: p.params.pLinearAddress, ptr: std::ptr::null() };
+    let mut map = ReadOnlyTimer {
+        _fd: fd,
+        ctl,
+        root: rm.root(),
+        subdevice,
+        usermode,
+        linear: p.params.pLinearAddress,
+        ptr: std::ptr::null(),
+    };
     // SAFETY: registered mapping FD, requested region bounded to usermode size,
     // native mmap context uses offset zero; no writable permission.
-    let ptr = unsafe { libc::mmap(std::ptr::null_mut(), nvrm_abi::doorbell::USERMODE_SIZE,
-        libc::PROT_READ, libc::MAP_SHARED, map._fd.as_raw_fd(), 0) };
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            nvrm_abi::doorbell::USERMODE_SIZE,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            map._fd.as_raw_fd(),
+            0,
+        )
+    };
     if ptr == libc::MAP_FAILED {
         // map Drop releases successful RM_MAP_MEMORY even when mmap failed.
-        return Err(nvrm_abi::Error::Open { path: "mmap private GPU timer read-only".into(),
-            source: std::io::Error::last_os_error() });
+        return Err(nvrm_abi::Error::Open {
+            path: "mmap private GPU timer read-only".into(),
+            source: std::io::Error::last_os_error(),
+        });
     }
     map.ptr = ptr.cast();
     Ok(map)

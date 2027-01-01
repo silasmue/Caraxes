@@ -189,7 +189,7 @@ up() {
     if [[ -n $LVFIO_DRIVER_EXPLICIT || $LVFIO_DRIVER != 610 ]]; then check_base; fi
     [[ -f $REF/rom.bin ]] || error "$REF/rom.bin missing (git-ignored capture of the card's ROM)"
     # Cloud Hypervisor leaves the virtio-net offloads off by default since v54.
-    local net=(--net tap="$TAP",mac="$MAC",offload_csum=on,offload_tso=on,offload_ufo=on)
+    local net=(--net "tap=$TAP,mac=$MAC,offload_csum=on,offload_tso=on,offload_ufo=on")
     if [[ $TAP == none ]]; then
         net=()
     else

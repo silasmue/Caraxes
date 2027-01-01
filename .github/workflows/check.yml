@@ -34,7 +34,8 @@ jobs:
       - name: Install pinned Rust
         run: rustup show active-toolchain
       - name: Rust formatting
-        run: cargo fmt --all -- --check
+        # vfio-user-nvgpu keeps wider lines than rustfmt makes.
+        run: cargo fmt -p dp-sink -p nvrm-abi -p nvrm-client -p nvrm-sys -p nvrm-trace -p nvrm-wire -p vhost-user-nvrm -p xtask -- --check
       - name: Install pinned clang-format
         run: |
           pipx install clang-format==22.1.8

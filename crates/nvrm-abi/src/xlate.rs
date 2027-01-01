@@ -2093,7 +2093,14 @@ mod ctrl_fd_tests {
     /// Pin ctrl0000unix.h's NvS32 inputs, all in the control params buffer.
     #[test]
     fn the_known_controls_keep_their_offsets() {
-        for (cmd, off) in [(0x3d05, 16), (0x3d06, 0), (0x3d08, 0), (0x3d0a, 72), (0x3d0b, 0), (0x3d0c, 0)] {
+        for (cmd, off) in [
+            (0x3d05, 16),
+            (0x3d06, 0),
+            (0x3d08, 0),
+            (0x3d0a, 72),
+            (0x3d0b, 0),
+            (0x3d0c, 0),
+        ] {
             assert_eq!(ctrl_fd_offset(cmd), Some(off), "{cmd:#x}");
             assert!(ctrl_fd_cmds().contains(&cmd), "{cmd:#x}");
             assert!(!ctrl_blocked(cmd), "{cmd:#x}");

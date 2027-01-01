@@ -1024,8 +1024,9 @@ static void win_release(struct nvrm_dev *dev, u64 off, size_t len, u32 proc_id)
 			      NULL, false, proc_id);
 
 	if (ret) {
-		pr_warn_once("virtio_nvrm: MAP_RELEASE failed (%d), keeping %zu bytes reserved at window+%#llx\n",
-			     ret, len, off);
+		pr_warn_once(
+			"virtio_nvrm: MAP_RELEASE failed (%d), keeping %zu bytes reserved at window+%#llx\n",
+			ret, len, off);
 		return;
 	}
 	win_free(dev, off, len);

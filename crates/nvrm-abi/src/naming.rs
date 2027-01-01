@@ -149,7 +149,6 @@ impl Profile {
             format!("{}M", self.fb_mib)
         }
     }
-
 }
 
 impl fmt::Display for Profile {
@@ -250,7 +249,10 @@ impl VirtualGpuSpec {
     /// not fit, since a truncated size would be a wrong size; `Leandro GPU` when not
     /// even that fits.
     pub fn guest_name_within(&self, max: usize) -> String {
-        self.within(format!("{PLATFORM} {} {}", self.transport, self.personality), max)
+        self.within(
+            format!("{PLATFORM} {} {}", self.transport, self.personality),
+            max,
+        )
     }
 
     /// The name both devices had until 2026-09-24, without the transport: the guest's UUID
@@ -414,9 +416,6 @@ mod tests {
             format!("Leandro VFIO {}", "X".repeat(48))
         );
         let s = spec(Transport::Vfio, "RTX 2070", 4096);
-        assert_eq!(
-            s.guest_name_within(max),
-            "Leandro VFIO RTX 2070-4G"
-        );
+        assert_eq!(s.guest_name_within(max), "Leandro VFIO RTX 2070-4G");
     }
 }
