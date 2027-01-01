@@ -336,7 +336,7 @@ fn promoted_ranges(
                 } else {
                     e.size
                 };
-                out.push((v, v + size.max(0x1000)));
+                out.push((v, v.saturating_add(size.max(0x1000))));
             }
         }
     }
@@ -4357,7 +4357,7 @@ impl Mirror {
             return vec![format!("shadow: chid {chid} has no VA space")];
         };
         let root = match reg.vas_root(vas_key) {
-            Some(Target::Fb(pa)) if pa >= self.base && pa + PAGE <= self.end => pa,
+            Some(Target::Fb(pa)) if pa >= self.base && pa <= self.end - PAGE => pa,
             other => {
                 return vec![format!(
                     "shadow: chid {chid} root {other:?} not in the reservation"
@@ -4727,7 +4727,7 @@ impl Mirror {
             Target::Fb(pa) => Target::Fb(gm.fb.remap(pa)),
             t => t,
         }) {
-            Some(Target::Fb(pa)) if pa >= self.base && pa + PAGE <= self.end => {
+            Some(Target::Fb(pa)) if pa >= self.base && pa <= self.end - PAGE => {
                 Ok(UserdPlan::Fb(self.reservation, pa - self.base))
             }
             // USERD in guest sysmem (the guest's RMInstLoc USERD=COH,
@@ -6312,7 +6312,7 @@ impl Mirror {
             Some(other) => return Err(format!("VA space root {other:?} is not in vidmem")),
             None => return Err("the channel's VA space has no root yet".into()),
         };
-        if root < self.base || root + PAGE > self.end {
+        if root < self.base || root > self.end - PAGE {
             return Err(format!(
                 "VA space root {root:#x} outside the reservation [{:#x}, {:#x}): refused",
                 self.base, self.end
@@ -6647,7 +6647,7 @@ impl Mirror {
                 t => t,
             }) {
                 Some(Target::Fb(pa)) => {
-                    if pa < self.base || pa + PAGE > self.end {
+                    if pa < self.base || pa > self.end - PAGE {
                         return Err(format!("USERD {pa:#x} outside the reservation: refused"));
                     }
                     (self.reservation, pa - self.base)

@@ -67,14 +67,16 @@ pub struct Post {
     pub info16: u16,
 }
 
-/// As many as the guest has handles (limits.rs).
+/// At most [`crate::limits::MAX_OBJECT_EVENTS`].
 #[derive(Default)]
 pub struct Listeners(Vec<Listener>);
 
 impl Listeners {
     /// Whether the event may have one on the host.
     pub fn add(&mut self, l: Listener) -> bool {
-        if self.0.iter().filter(|o| o.object == l.object).count() >= PER_OBJECT {
+        if self.0.len() >= crate::limits::MAX_OBJECT_EVENTS
+            || self.0.iter().filter(|o| o.object == l.object).count() >= PER_OBJECT
+        {
             return false;
         }
         self.0.push(l);
@@ -159,5 +161,9 @@ mod tests {
         }
         assert!(!l.add(listener(99, 5, 2, 8, 99)));
         assert!(l.add(listener(99, 6, 2, 8, 99)));
+        for i in 0..2 * crate::limits::MAX_OBJECT_EVENTS as u32 {
+            l.add(listener(i, 100 + i, 2, 8, i));
+        }
+        assert_eq!(l.0.len(), crate::limits::MAX_OBJECT_EVENTS, "and the VM");
     }
 }

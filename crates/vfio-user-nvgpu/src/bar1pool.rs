@@ -667,6 +667,26 @@ pub const HOME_SWEEP: u32 = 64;
 /// merge ([`sync_untracked_paced`]): the merges take at most a 17th of the time.
 pub const MERGE_REST: u32 = 16;
 
+/// What was logged before, each once. The guest chooses the pairs, so a full set starts over.
+#[derive(Default)]
+struct Reported(HashSet<(u64, u64)>);
+
+impl Reported {
+    const MAX: usize = 1 << 16;
+
+    /// Whether `pair` is new.
+    fn insert(&mut self, pair: (u64, u64)) -> bool {
+        if self.0.len() >= Self::MAX {
+            self.0.clear();
+        }
+        self.0.insert(pair)
+    }
+
+    fn contains(&self, pair: &(u64, u64)) -> bool {
+        self.0.contains(pair)
+    }
+}
+
 /// The pool state inside [`FakeFb`].
 pub struct Bar1Pool {
     /// When the last full merge ended and how long it took ([`Self::full_merge_due`]).
@@ -706,8 +726,8 @@ pub struct Bar1Pool {
     /// set of the replicas its channel sees, boot.rs `pool_observed`).
     replica_gen: u64,
     /// `(g, key(target))` of every refusal logged.
-    reported: HashSet<(u64, u64)>,
-    reported_release: HashSet<(u64, u64)>,
+    reported: Reported,
+    reported_release: Reported,
     /// Shadow roots that must re-diff every unit at their next sync (a page they map
     /// moved).
     pub rediff: BTreeSet<u64>,
@@ -823,8 +843,8 @@ impl Bar1Pool {
             pt_raw: crate::fb::TablePageCache::default(),
             replica_homes: HashSet::new(),
             replica_gen: 0,
-            reported: HashSet::new(),
-            reported_release: HashSet::new(),
+            reported: Reported::default(),
+            reported_release: Reported::default(),
             rediff: BTreeSet::new(),
             hazards: HashSet::new(),
             hazard_dirty: true,
@@ -3332,6 +3352,16 @@ mod tests {
 
     /// The knob: 32 MiB with host execution unless set, 0 for none, nothing without host
     /// execution; a malformed or out-of-range size is refused.
+    #[test]
+    fn the_logged_pairs_stay_bounded() {
+        let mut r = Reported::default();
+        assert!(r.insert((1, 2)) && !r.insert((1, 2)) && r.contains(&(1, 2)));
+        for i in 0..3 * Reported::MAX as u64 {
+            r.insert((i, 7));
+        }
+        assert!(r.0.len() <= Reported::MAX);
+    }
+
     #[test]
     fn the_pool_knob() {
         assert_eq!(parse_pool(None, true, 4096 * MIB), Ok(Some(32 * MIB)));

@@ -39,6 +39,9 @@ pub const MAX_SPARSE: usize = 4096;
 /// Host objects of any kind (seen: 5073). The map budget (shadow.rs, 32768 mappings, about
 /// one virtual object each) ends first.
 pub const MAX_OBJECTS: usize = 40960;
+/// Host events on the guest's compute objects: 16 per channel, if all have one. They pass
+/// [`MAX_OBJECTS`], since they hold no VRAM.
+pub const MAX_OBJECT_EVENTS: usize = 16 * MAX_CHANNELS;
 
 // ---- the registry's objects (no host object behind them) ---------------------------------
 
