@@ -35,6 +35,7 @@
 - The host blocks 54 RM controls: two attribution controls, 28 with embedded pointers it does not translate, and 24 that change the whole GPU, the machine or another client's channels (power source, power limits, PCIe link, I2C writes, lighting). The driver allows those 24 to every process, and no recorded workload uses them.
 - The authoritative list is `blocked_ctrls()` in [xlate.rs](../../crates/nvrm-abi/src/xlate.rs). Generated guest tables advertise the same control policy; the host enforces it independently.
 - Capability-FD classes `c637`, `c638`, `c639`, `c640`, `b0cd`, `b0ce` and `cdcd` are refused, including NULL-parameter allocations. Guest FD virtualization for their capability descriptors is absent. The diagnostic class `208f` is refused too.
+- `RM_ALLOC_MEMORY` carries the classes `3e`, `3f`, `40`, `70` and `71` only. Its memory lists (`81` to `83`) read a structure at an address of the caller, which would be the backend's.
 - Serialized RM_CONTROL/RM_ALLOC payloads, non-NULL rights pointers, unsupported VID_HEAP pointer/callback forms, unknown frontend envelopes and UVM tools requests are refused.
 - Debugging, P2P, MIG, profiling and uncommon display/encode paths may encounter these refusals. Restore an operation only after translation, bounds tests and relevant workload validation.
 - This inventory comes from the vendored driver source. Header checks across four ABIs do not prove that all four driver implementations have identical pointer behavior.
@@ -48,6 +49,7 @@
 - **Identity reset:** reloading the guest module restarts process IDs. Start a fresh backend with it; reconnecting to retained backend state is unsupported.
 - **Quarantine availability:** retained arenas consume the VM budget until teardown. Failed private-owner cleanup can retain resources until backend exit. This favors retention over unsafe reuse, but can exhaust the budget.
 - **Guest quarantine:** uncertain submitted allocations retain guest backing and its quota/module references until guest restart. Ordinary successful frees are not covered by a complete native-reference ledger.
+- **System memory of the driver:** class `3e` allocations are pinned host memory outside the pin budget and the VRAM limit. A hostile guest can fill the host's RAM with them.
 - **Shared GPU availability:** per-VM VRAM accounting does not bound every internal allocation, guarantee residency, schedule engines, or prevent device-wide faults.
 - **Mapping acknowledgements:** SHMEM lifetime tracking requires `REPLY_ACK`; the supported hypervisor negotiates it, but the backend does not enforce that feature selection.
 - **Backend privileges:** the current capability drop is not a complete sandbox. Other capabilities, host UID permissions, devices, and process limits depend on deployment.

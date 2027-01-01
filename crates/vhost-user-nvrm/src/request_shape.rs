@@ -155,6 +155,14 @@ pub(crate) fn validate<A: sys::RmAbi>(
     {
         return Err(unsupported("allocation capability FD is not translated"));
     }
+    if !dev.is_uvm()
+        && nr == sys::NV_ESC_RM_ALLOC_MEMORY
+        && !xlate::alloc_memory_class(u32_at(inline, 12)?)
+    {
+        return Err(unsupported(
+            "class is not forwarded through RM_ALLOC_MEMORY",
+        ));
+    }
     if control && xlate::ctrl_blocked(u32_at(inline, 8)?) {
         return Err(Error {
             errno: libc::EPERM,
@@ -583,6 +591,32 @@ mod tests {
         req.gpa_run_count = 1;
         inline[12..16].copy_from_slice(&sys::NV01_MEMORY_SYSTEM.to_le_bytes());
         assert!(check(&req, &inline, &[0; 16]).is_err());
+    }
+
+    /// The memory lists 0x81 to 0x83 read a structure behind `pMemory`.
+    #[test]
+    fn rm_alloc_memory_takes_classes_without_an_input_pointer_only() {
+        let req = Req {
+            ioctl_nr: sys::NV_ESC_RM_ALLOC_MEMORY,
+            inline_len: 56,
+            fd_field_off: 48,
+            ..Req::default()
+        };
+        let mut inline = vec![0; 56];
+        inline[24..32].copy_from_slice(&0x1234_0000u64.to_le_bytes());
+        inline[48..52].copy_from_slice(&(-1i32).to_le_bytes());
+        for (class, ok) in [
+            (0x3eu32, true),
+            (0x3f, true),
+            (0x40, true),
+            (0x76, false),
+            (0x81, false),
+            (0x82, false),
+            (0x83, false),
+        ] {
+            inline[12..16].copy_from_slice(&class.to_le_bytes());
+            assert_eq!(check(&req, &inline, &[]).is_ok(), ok, "{class:#x}");
+        }
     }
 
     #[test]

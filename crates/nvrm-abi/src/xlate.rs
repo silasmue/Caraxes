@@ -808,6 +808,13 @@ pub fn alloc_class_blocked(hclass: u32) -> bool {
     )
 }
 
+/// Classes RM_ALLOC_MEMORY may carry. Its other ones read more input behind
+/// `NVOS02.pMemory` (rmapi_deprecated_allocmemory.c `_rmAllocMemoryList`), an
+/// address of the guest that would be read in the backend.
+pub fn alloc_memory_class(hclass: u32) -> bool {
+    matches!(hclass, 0x3e | 0x3f | 0x40 | 0x70 | 0x71)
+}
+
 /// Classes exercised by hardware gates, including historical refusals.
 /// `KF_UNVERIFIED` marks other classes; this is coverage, not a safety policy.
 /// The host's OSdesc pool path covers 0x71. Promotion requires a gate on the

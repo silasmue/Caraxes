@@ -129,6 +129,9 @@ pub struct Session<A: RmAbi> {
     fd_field_host: Option<RawFd>,
     scratch: Vec<u8>,
     aux: Vec<u8>,
+    /// Host addresses written into `scratch` or (`true`) `aux` for this request:
+    /// the offset and what the guest had there, which the reply restores.
+    host_ptrs: Vec<(bool, usize, [u8; 8])>,
     /// Collects what `reply()` produced, until the carrier picks it up.
     out: Reply,
     /// Mapping ID to token, length, and device until the VMM fetches it.
@@ -549,6 +552,7 @@ impl<A: RmAbi> Session<A> {
             aux_fd_host: None,
             fd_field_host: None,
             scratch: Vec::with_capacity(proto::MAX_PAYLOAD),
+            host_ptrs: Vec::new(),
             aux: Vec::with_capacity(proto::MAX_PAYLOAD),
             out: Reply::default(),
             pending_maps: Default::default(),
@@ -1291,6 +1295,19 @@ impl<A: RmAbi> Session<A> {
     /// Step markers are shared with `execute` and other source references.
     /// `Plan` borrows addresses in scratch/aux; keep those buffers unchanged
     /// until execution. Guest-buffer validation finishes before event allocation.
+    /// Write host address `addr` over the guest's pointer at `off`.
+    fn put_host_ptr(&mut self, in_aux: bool, off: usize, addr: u64) {
+        let buf = if in_aux {
+            &mut self.aux
+        } else {
+            &mut self.scratch
+        };
+        let field = &mut buf[off..off + 8];
+        let guest = (&*field).try_into().unwrap();
+        field.copy_from_slice(&addr.to_le_bytes());
+        self.host_ptrs.push((in_aux, off, guest));
+    }
+
     fn prepare(&mut self, req: &Req, payload: &[u8]) -> std::result::Result<Plan, Refusal> {
         let mut inline_len = req.inline_len as usize;
         let mut aux_len = req.aux_len as usize;
@@ -1372,6 +1389,7 @@ impl<A: RmAbi> Session<A> {
             ));
         }
 
+        self.host_ptrs.clear();
         self.scratch.clear();
         self.scratch.extend_from_slice(&payload[..inline_len]);
         self.aux.clear();
@@ -1494,7 +1512,7 @@ impl<A: RmAbi> Session<A> {
                         self.aux[OSDESC_STYPE..OSDESC_STYPE + 4]
                             .copy_from_slice(&sys::NVOS32_TYPE_IMAGE.to_le_bytes());
                     } else {
-                        self.scratch[24..32].copy_from_slice(&va.to_le_bytes());
+                        self.put_host_ptr(false, 24, va);
                     }
                     osdesc_arena = Some(arena);
                 }
@@ -1577,7 +1595,7 @@ impl<A: RmAbi> Session<A> {
         if req.embedded_ptr_off != NONE_U32 && rewrite_ioctl_nr.is_none() {
             let off = req.embedded_ptr_off as usize;
             let addr = self.aux.as_mut_ptr() as u64;
-            self.scratch[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+            self.put_host_ptr(false, off, addr);
         }
 
         // (1b) FD field INSIDE the aux buffer (NvP64, 8 bytes): guest token
@@ -1641,7 +1659,7 @@ impl<A: RmAbi> Session<A> {
             let ao = d.aux_off as usize;
             // SAFETY: request_shape checked every target range within aux.
             let addr = unsafe { self.aux.as_mut_ptr().add(ao) } as u64;
-            self.aux[po..po + 8].copy_from_slice(&addr.to_le_bytes());
+            self.put_host_ptr(true, po, addr);
             if frontend
                 && self.vram.enabled()
                 && req.ioctl_nr == sys::NV_ESC_RM_CONTROL
@@ -2549,6 +2567,16 @@ impl<A: RmAbi> Session<A> {
             aux_len: aux_len as u32,
             ..Rsp::default()
         };
+        for (in_aux, off, guest) in self.host_ptrs.drain(..) {
+            let buf = if in_aux {
+                &mut self.aux
+            } else {
+                &mut self.scratch
+            };
+            if let Some(field) = buf.get_mut(off..off + 8) {
+                field.copy_from_slice(&guest);
+            }
+        }
         // Take the buffers out briefly so reply(&self) may borrow them, then
         // hang them back in - that way the allocation is preserved.
         let scratch = std::mem::take(&mut self.scratch);
@@ -3087,6 +3115,10 @@ mod tests {
         );
         s.execute(plan).unwrap();
         assert_eq!(fake.ioctl_count(), 1);
+        // The reply carries the guest's pointers, not the backend's addresses.
+        let reply = &s.out.bytes[proto::Rsp::WIRE_LEN..];
+        assert_eq!(reply[16..24], 1u64.to_le_bytes());
+        assert_eq!(reply[32 + 16..32 + 24], 0x1234_0000u64.to_le_bytes());
     }
 
     #[test]
