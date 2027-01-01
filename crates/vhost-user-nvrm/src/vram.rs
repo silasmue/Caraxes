@@ -384,9 +384,16 @@ pub fn request_bytes(hclass: u32, aux: &[u8]) -> Option<u64> {
     if !asks_for_vidmem(attr) {
         return None;
     }
-    let size = u64::from_le_bytes(aux[P_SIZE..P_SIZE + 8].try_into().unwrap());
+    let size = alloc_size(aux);
     // A zero-size allocation is RM's problem, not the cap's.
     (size > 0).then_some(size)
+}
+
+pub(crate) fn alloc_size(aux: &[u8]) -> u64 {
+    if aux.len() < P_LEN {
+        return 0;
+    }
+    u64::from_le_bytes(aux[P_SIZE..P_SIZE + 8].try_into().unwrap())
 }
 
 // NV_ESC_RM_VID_HEAP_CONTROL (0x4a) is the graphics allocation path.
@@ -408,8 +415,11 @@ const VA_FLAGS: usize = V_DATA + 12;
 /// Allocation attributes, updated by RM.
 const VA_ATTR: usize = V_DATA + 16;
 /// Requested size on input, allocated size on output.
-/// Both allocation paths charge requested bytes, excluding RM page rounding.
 const VA_SIZE: usize = V_DATA + 48;
+const VR_SIZE: usize = V_DATA + 40;
+const VT_HEIGHT: usize = V_DATA + 16;
+const VT_PITCH: usize = V_DATA + 20;
+const VT_ATTR: usize = V_DATA + 24;
 /// The whole struct. Anything shorter is not it.
 const V_LEN: usize = 184;
 /// Total/free output fields for NVOS32_FUNCTION_INFO.
@@ -431,6 +441,23 @@ const _: () = {
     assert!(VA_FLAGS == V_DATA + core::mem::offset_of!(AllocSize, flags));
     assert!(VA_ATTR == V_DATA + core::mem::offset_of!(AllocSize, attr));
     assert!(VA_SIZE == V_DATA + core::mem::offset_of!(AllocSize, size));
+
+    type Range = sys::NVOS32_PARAMETERS__bindgen_ty_1__bindgen_ty_7;
+    assert!(VA_HMEMORY == V_DATA + core::mem::offset_of!(Range, hMemory));
+    assert!(VA_FLAGS == V_DATA + core::mem::offset_of!(Range, flags));
+    assert!(VA_ATTR == V_DATA + core::mem::offset_of!(Range, attr));
+    assert!(VR_SIZE == V_DATA + core::mem::offset_of!(Range, size));
+
+    type Tiled = sys::NVOS32_PARAMETERS__bindgen_ty_1__bindgen_ty_2;
+    assert!(VA_HMEMORY == V_DATA + core::mem::offset_of!(Tiled, hMemory));
+    assert!(VA_FLAGS == V_DATA + core::mem::offset_of!(Tiled, flags));
+    assert!(VT_HEIGHT == V_DATA + core::mem::offset_of!(Tiled, height));
+    assert!(VT_PITCH == V_DATA + core::mem::offset_of!(Tiled, pitch));
+    assert!(VT_ATTR == V_DATA + core::mem::offset_of!(Tiled, attr));
+    assert!(VA_SIZE == V_DATA + core::mem::offset_of!(Tiled, size));
+
+    type Free = sys::NVOS32_PARAMETERS__bindgen_ty_1__bindgen_ty_3;
+    assert!(VA_HMEMORY == V_DATA + core::mem::offset_of!(Free, hMemory));
 };
 
 /// What this NVOS32 call is: `NVOS32_FUNCTION_*`, or `None` if the buffer
@@ -444,19 +471,20 @@ pub fn vidheap_function(buf: &[u8]) -> Option<u32> {
 /// RM selects class 0x50a0 for VIRTUAL, 0x40 for VIDMEM and 0x3e for ANY/PCI
 /// (rmapi_deprecated_vidheapctrl.c:137-142). ANY therefore uses system RAM.
 pub fn vidheap_request_bytes(buf: &[u8]) -> Option<u64> {
-    if vidheap_function(buf)? != sys::NVOS32_FUNCTION_ALLOC_SIZE {
-        return None;
-    }
-    let flags = u32::from_le_bytes(buf[VA_FLAGS..VA_FLAGS + 4].try_into().unwrap());
-    if flags & ALLOC_FLAGS_VIRTUAL != 0 {
-        return None;
-    }
-    let attr = u32::from_le_bytes(buf[VA_ATTR..VA_ATTR + 4].try_into().unwrap());
-    if !asks_for_vidmem(attr) {
-        return None;
-    }
-    let size = u64::from_le_bytes(buf[VA_SIZE..VA_SIZE + 8].try_into().unwrap());
-    (size > 0).then_some(size)
+    let ask = Ask::of_vidheap(buf)?;
+    (ask.flags & ALLOC_FLAGS_VIRTUAL == 0 && asks_for_vidmem(ask.attr) && ask.size > 0)
+        .then_some(ask.size)
+}
+
+pub(crate) fn vidheap_size_out(buf: &[u8]) -> u64 {
+    let off = match vidheap_function(buf) {
+        Some(sys::NVOS32_FUNCTION_ALLOC_SIZE_RANGE) => VR_SIZE,
+        Some(sys::NVOS32_FUNCTION_ALLOC_SIZE | sys::NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT) => {
+            VA_SIZE
+        }
+        _ => return 0,
+    };
+    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
 }
 
 /// What RM wrote back into `attr`, for [`Books::settle`]. An allocation RM
@@ -465,7 +493,12 @@ pub fn vidheap_attr_out(buf: &[u8]) -> u32 {
     if buf.len() < V_LEN {
         return 0;
     }
-    u32::from_le_bytes(buf[VA_ATTR..VA_ATTR + 4].try_into().unwrap())
+    let off = if vidheap_function(buf) == Some(sys::NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT) {
+        VT_ATTR
+    } else {
+        VA_ATTR
+    };
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
 }
 
 /// The memory handle RM settled on, for the charge and for the later free.
@@ -500,6 +533,8 @@ pub enum Door {
     Nvos64,
     Nvos21,
     Nvos32,
+    Nvos32Range,
+    Nvos32Tiled,
 }
 
 impl Door {
@@ -509,7 +544,7 @@ impl Door {
         match self {
             Door::Nvos64 => "NVOS64 RM_ALLOC",
             Door::Nvos21 => "NVOS21 RM_ALLOC",
-            Door::Nvos32 => "NVOS32 VID_HEAP",
+            Door::Nvos32 | Door::Nvos32Range | Door::Nvos32Tiled => "NVOS32 VID_HEAP",
         }
     }
 }
@@ -548,21 +583,32 @@ impl Ask {
             hclass,
             flags: u32::from_le_bytes(aux[P_FLAGS..P_FLAGS + 4].try_into().unwrap()),
             attr: u32::from_le_bytes(aux[P_ATTR..P_ATTR + 4].try_into().unwrap()),
-            size: u64::from_le_bytes(aux[P_SIZE..P_SIZE + 8].try_into().unwrap()),
+            size: alloc_size(aux),
         })
     }
 
-    /// An `NVOS32_FUNCTION_ALLOC_SIZE`. `None` for every other function.
+    /// The deprecated VID_HEAP allocation forms share flags and hMemory.
     pub fn of_vidheap(buf: &[u8]) -> Option<Ask> {
-        if vidheap_function(buf)? != sys::NVOS32_FUNCTION_ALLOC_SIZE {
-            return None;
-        }
+        let (door, size) = match vidheap_function(buf)? {
+            sys::NVOS32_FUNCTION_ALLOC_SIZE => (Door::Nvos32, vidheap_size_out(buf)),
+            sys::NVOS32_FUNCTION_ALLOC_SIZE_RANGE => (Door::Nvos32Range, vidheap_size_out(buf)),
+            sys::NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT => {
+                // RM overwrites size with (NvU64)height * pitch, where pitch is signed.
+                let height = u32::from_le_bytes(buf[VT_HEIGHT..VT_HEIGHT + 4].try_into().unwrap());
+                let pitch = i32::from_le_bytes(buf[VT_PITCH..VT_PITCH + 4].try_into().unwrap());
+                (
+                    Door::Nvos32Tiled,
+                    u64::from(height).wrapping_mul(pitch as u64),
+                )
+            }
+            _ => return None,
+        };
         Some(Ask {
-            door: Door::Nvos32,
+            door,
             hclass: 0,
             flags: u32::from_le_bytes(buf[VA_FLAGS..VA_FLAGS + 4].try_into().unwrap()),
-            attr: u32::from_le_bytes(buf[VA_ATTR..VA_ATTR + 4].try_into().unwrap()),
-            size: u64::from_le_bytes(buf[VA_SIZE..VA_SIZE + 8].try_into().unwrap()),
+            attr: vidheap_attr_out(buf),
+            size,
         })
     }
 
@@ -576,10 +622,11 @@ impl Ask {
 impl fmt::Display for Ask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ", self.door.name())?;
-        if self.door == Door::Nvos32 {
-            write!(f, "ALLOC_SIZE")?;
-        } else {
-            write!(f, "class {:#x}", self.hclass)?;
+        match self.door {
+            Door::Nvos32 => write!(f, "ALLOC_SIZE")?,
+            Door::Nvos32Range => write!(f, "ALLOC_SIZE_RANGE")?,
+            Door::Nvos32Tiled => write!(f, "ALLOC_TILED_PITCH_HEIGHT")?,
+            _ => write!(f, "class {:#x}", self.hclass)?,
         }
         write!(
             f,
@@ -958,12 +1005,29 @@ impl Books {
         self.ledger.charge(bytes)
     }
 
+    pub(crate) fn reserve_allocation(&mut self, requested: u64) -> Option<u64> {
+        let bytes = requested.checked_next_multiple_of(4096)?;
+        self.reserve(bytes).then_some(bytes)
+    }
+
     /// Keep the reservation only after successful VIDMEM allocation.
     /// Release it on RM failure or a non-VIDMEM result.
-    pub fn settle(&mut self, ok: bool, attr_out: u32, c: Charge) {
+    pub fn settle(&mut self, ok: bool, attr_out: u32, allocated: u64, mut c: Charge) {
         if !ok || !is_vidmem(attr_out) {
             self.ledger.release(c.bytes);
             return;
+        }
+        if allocated > c.bytes {
+            // RM already owns the pages. A larger page size can put us over the cap.
+            let extra = allocated - c.bytes;
+            let old = self
+                .ledger
+                .used
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    Some(used.saturating_add(extra))
+                })
+                .unwrap();
+            c.bytes += extra.min(u64::MAX - old);
         }
         // RM returned this handle as newly allocated; replace any stale charge.
         if let Some(old) = self.open.insert(key_of(c.root, c.handle), c) {
@@ -1359,6 +1423,7 @@ mod tests {
         b.settle(
             true,
             pci,
+            65536,
             Charge {
                 token: 1,
                 root: 0xc1d8,
@@ -1377,7 +1442,8 @@ mod tests {
         assert!(b.reserve(4096));
         b.settle(
             false,
-            0,
+            vidmem_attr(),
+            65536,
             Charge {
                 token: 1,
                 root: 0xc1d8,
@@ -1400,6 +1466,7 @@ mod tests {
         b.settle(
             true,
             vid,
+            4096,
             Charge {
                 token: 1,
                 root: 0xc1d8,
@@ -1412,6 +1479,7 @@ mod tests {
         b.settle(
             true,
             vid,
+            4096,
             Charge {
                 token: 1,
                 root: 0xc1d8,
@@ -1442,6 +1510,7 @@ mod tests {
                 b.settle(
                     true,
                     vid,
+                    4096,
                     Charge {
                         token: 1,
                         root: 0xc1d8,
@@ -1472,6 +1541,7 @@ mod tests {
         b.settle(
             true,
             vid,
+            4096,
             Charge {
                 token: 1,
                 root: 0xc1d8,
@@ -1484,6 +1554,7 @@ mod tests {
         b.settle(
             true,
             vid,
+            4096,
             Charge {
                 token: 1,
                 root: 0xdddd,
@@ -1509,6 +1580,7 @@ mod tests {
             books.settle(
                 true,
                 vidmem_attr(),
+                4096,
                 Charge {
                     token: 1,
                     root,
@@ -1536,6 +1608,7 @@ mod tests {
         b.settle(
             true,
             vid,
+            4096,
             Charge {
                 token: 1,
                 root: 0xc1d8,
@@ -1548,6 +1621,7 @@ mod tests {
         b.settle(
             true,
             vid,
+            4096,
             Charge {
                 token: 2,
                 root: 0xdddd,
@@ -1574,6 +1648,7 @@ mod tests {
                 b.settle(
                     true,
                     vid,
+                    1 << 20,
                     Charge {
                         token: 1,
                         root: 0xc1d8,
@@ -1625,6 +1700,7 @@ mod tests {
         b.settle(
             true,
             vid,
+            8 << 30,
             Charge {
                 token: 1,
                 root: 0xc1d8,
@@ -1660,6 +1736,7 @@ mod tests {
             b.settle(
                 true,
                 vid,
+                4 << 20,
                 Charge {
                     token: 1,
                     root: 0xc1d8,
@@ -2017,13 +2094,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tiled_requests_use_signed_pitch_and_ignore_the_input_size() {
+        let mut v = nvos32(sys::NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT, 0, 0, 123);
+        v[VT_HEIGHT..VT_HEIGHT + 4].copy_from_slice(&1u32.to_le_bytes());
+        v[VT_ATTR..VT_ATTR + 4].copy_from_slice(&vidmem_attr().to_le_bytes());
+        v[VT_PITCH..VT_PITCH + 4].copy_from_slice(&(-1i32).to_le_bytes());
+        assert_eq!(vidheap_request_bytes(&v), Some(u64::MAX));
+        v[VA_FLAGS..VA_FLAGS + 4].copy_from_slice(&ALLOC_FLAGS_VIRTUAL.to_le_bytes());
+        assert_eq!(vidheap_request_bytes(&v), None);
+    }
+
     /// Other NVOS32 union variants must not be interpreted as AllocSize.
     #[test]
-    fn only_alloc_size_is_an_allocation() {
+    fn non_allocation_functions_ignore_allocation_fields() {
         for f in [
             sys::NVOS32_FUNCTION_FREE,
             sys::NVOS32_FUNCTION_INFO,
-            sys::NVOS32_FUNCTION_ALLOC_SIZE_RANGE,
             sys::NVOS32_FUNCTION_HW_FREE,
         ] {
             let mut v = nvos32(f, 0, vidmem_attr(), 4 << 20);
@@ -2047,6 +2134,7 @@ mod tests {
             assert_eq!(vidheap_function(&v), None, "len {n}");
             assert_eq!(vidheap_request_bytes(&v), None, "len {n}");
             assert_eq!(vidheap_attr_out(&v), 0, "len {n}");
+            assert_eq!(vidheap_size_out(&v), 0, "len {n}");
             assert_eq!(vidheap_handle(&v), 0, "len {n}");
             let mut w = v.clone();
             assert!(!rewrite_vidheap_info(&mut w, 1 << 30, 0), "len {n}");
@@ -2696,6 +2784,7 @@ mod tests {
             b.settle(
                 true,
                 vidmem_attr(),
+                bytes,
                 Charge {
                     token: 1,
                     root: 0xc1d8,

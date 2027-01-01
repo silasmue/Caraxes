@@ -1018,6 +1018,19 @@ static void win_free(struct nvrm_dev *dev, u64 off, size_t len)
 	mutex_unlock(&dev->win_lock);
 }
 
+static void win_release(struct nvrm_dev *dev, u64 off, size_t len, u32 proc_id)
+{
+	int ret = nvrm_simple(dev, NVRM_KIND_MAP_RELEASE, 0, 0, 0, off, len,
+			      NULL, false, proc_id);
+
+	if (ret) {
+		pr_warn_once("virtio_nvrm: MAP_RELEASE failed (%d), keeping %zu bytes reserved at window+%#llx\n",
+			     ret, len, off);
+		return;
+	}
+	win_free(dev, off, len);
+}
+
 /* One context per struct file. The host token names its mirrored file
  * within the dense guest_proc session, not a Linux PID. */
 
@@ -1160,7 +1173,7 @@ static struct nvrm_pin *nvrm_pin_dmabuf(struct dma_buf *dmabuf,
 	}
 
 	for_each_sgtable_sg(sgt, sg, i) {
-		if (!sg_page(sg) || (sg->length & ~PAGE_MASK)) {
+		if (!sg_page(sg) || sg->offset || (sg->length & ~PAGE_MASK)) {
 			/* No page behind an entry means the exporter handed out
 			 * device memory; a partial page means an alignment this
 			 * wire cannot express. Both are refusals, not guesses. */
@@ -3111,9 +3124,7 @@ static void winmap_release(struct kref *ref)
 {
 	struct nvrm_winmap *m = container_of(ref, struct nvrm_winmap, ref);
 
-	nvrm_simple(m->dev, NVRM_KIND_MAP_RELEASE, 0, 0, 0, m->off, m->len,
-		    NULL, false, m->guest_proc);
-	win_free(m->dev, m->off, m->len);
+	win_release(m->dev, m->off, m->len, m->guest_proc);
 	nvrm_dev_put(m->dev);
 	kfree(m);
 }
@@ -3179,11 +3190,10 @@ static int nvrm_mmap_window(struct nvrm_ctx *ctx, struct vm_area_struct *vma,
 		 * (measured 2026-08-17). Releasing a never-created mapping
 		 * is harmless. */
 		if (ret == -ERESTARTSYS || ret == -ETIMEDOUT)
-			nvrm_simple(dev, NVRM_KIND_MAP_RELEASE, 0, 0, 0, off,
-				    len, NULL, false,
-				    ctx->proc ? ctx->proc->id : 0);
+			win_release(dev, off, len, m->guest_proc);
+		else
+			win_free(dev, off, len);
 		kfree(m);
-		win_free(dev, off, len);
 		return ret;
 	}
 
@@ -3199,10 +3209,8 @@ static int nvrm_mmap_window(struct nvrm_ctx *ctx, struct vm_area_struct *vma,
 	if (io_remap_pfn_range(vma, vma->vm_start,
 			       (dev->win_base + off) >> PAGE_SHIFT, len,
 			       vma->vm_page_prot)) {
-		nvrm_simple(dev, NVRM_KIND_MAP_RELEASE, 0, 0, 0, off, len, NULL,
-			    false, ctx->proc ? ctx->proc->id : 0);
+		win_release(dev, off, len, m->guest_proc);
 		kfree(m);
-		win_free(dev, off, len);
 		return -EAGAIN;
 	}
 
@@ -5535,24 +5543,6 @@ struct kapi_map {
 static LIST_HEAD(kapi_map_list);
 static DEFINE_MUTEX(kapi_map_lock);
 
-/* The kapi session's identifiers, read under the lock kapi_forward also uses.
- * Taken separately so the lock is never held across a virtqueue round trip. */
-static int kapi_session_ids(u32 *dev_tag, u64 *token, u32 *proc_id)
-{
-	int ret = 0;
-
-	mutex_lock(&kapi_lock);
-	if (kapi_ctx) {
-		*dev_tag = kapi_ctx->dev_tag;
-		*token = kapi_ctx->token;
-		*proc_id = kapi_ctx->proc ? kapi_ctx->proc->id : 0;
-	} else {
-		ret = -ENODEV;
-	}
-	mutex_unlock(&kapi_lock);
-	return ret;
-}
-
 /* Open a dedicated GPU node and register it against the session's control
  * FD. Subdevice mappings require a GPU node; the sysmem fallback in
  * kapi_map_memory handles control-node mappings. */
@@ -5746,7 +5736,10 @@ static long kapi_map_memory_on(struct nvrm_dev *dev, u8 *params)
 	if (ret < 0) {
 		pr_warn("virtio_nvrm: kernel MAP_MEMORY: MAP_PREPARE failed: %ld\n",
 			ret);
-		win_free(dev, (u64)off, (size_t)win_len);
+		if (ret == -ERESTARTSYS || ret == -ETIMEDOUT)
+			win_release(dev, off, win_len, proc_id);
+		else
+			win_free(dev, off, win_len);
 		kapi_map_ctx_close(mctx);
 		wr32(params, NVRM_NVOS33_STATUS_OFF, NVRM_NV_ERR_NOT_SUPPORTED);
 		return 0;
@@ -5754,9 +5747,7 @@ static long kapi_map_memory_on(struct nvrm_dev *dev, u8 *params)
 
 	km = kzalloc(sizeof(*km), GFP_KERNEL);
 	if (!km) {
-		nvrm_simple(dev, NVRM_KIND_MAP_RELEASE, 0, 0, 0, (u64)off,
-			    win_len, NULL, false, proc_id);
-		win_free(dev, (u64)off, (size_t)win_len);
+		win_release(dev, off, win_len, proc_id);
 		kapi_map_ctx_close(mctx);
 		wr32(params, NVRM_NVOS33_STATUS_OFF, NVRM_NV_ERR_NOT_SUPPORTED);
 		return 0;
@@ -5779,9 +5770,7 @@ static long kapi_map_memory_on(struct nvrm_dev *dev, u8 *params)
 			pr_warn("virtio_nvrm: kernel MAP_MEMORY: ioremap of %zu bytes at %#llx (cache %llu) failed\n",
 				km->len, dev->win_base + (u64)off, cache);
 			kfree(km);
-			nvrm_simple(dev, NVRM_KIND_MAP_RELEASE, 0, 0, 0,
-				    (u64)off, win_len, NULL, false, proc_id);
-			win_free(dev, (u64)off, (size_t)win_len);
+			win_release(dev, off, win_len, proc_id);
 			kapi_map_ctx_close(mctx);
 			wr32(params, NVRM_NVOS33_STATUS_OFF,
 			     NVRM_NV_ERR_NOT_SUPPORTED);
@@ -5815,8 +5804,7 @@ static long kapi_map_memory(u8 *params)
 static long kapi_unmap_memory_on(struct nvrm_dev *dev, u8 *params)
 {
 	struct kapi_map *km, *tmp, *found = NULL;
-	u32 dev_tag, proc_id;
-	u64 token, linear;
+	u64 linear;
 	long ret;
 
 	if (!dev)
@@ -5846,11 +5834,8 @@ static long kapi_unmap_memory_on(struct nvrm_dev *dev, u8 *params)
 		 * host mapping behind those window pages any more. */
 		if (found->kva)
 			iounmap(found->kva);
-		if (!kapi_session_ids(&dev_tag, &token, &proc_id))
-			nvrm_simple(dev, NVRM_KIND_MAP_RELEASE, 0, 0, 0,
-				    found->off, found->len, NULL, false,
-				    proc_id);
-		win_free(dev, found->off, found->len);
+		win_release(found->ctx->dev, found->off, found->len,
+			    found->ctx->proc->id);
 		/* Last: closing the node is what frees RM's mmap context, and
 		 * nothing else does (nv.c:1079). A node kept beyond its
 		 * mapping is a node no later mapping can use. */
@@ -5880,12 +5865,7 @@ static long kapi_unmap_memory(u8 *params)
 static void kapi_maps_drop(void)
 {
 	struct kapi_map *km, *tmp;
-	u32 dev_tag, proc_id;
-	u64 token;
-	bool have_ids;
 	LIST_HEAD(doomed);
-
-	have_ids = kapi_session_ids(&dev_tag, &token, &proc_id) == 0;
 
 	/* Remove under kapi_map_lock, then close outside it. Closing needs
 	 * kapi_lock; avoid nesting those locks. */
@@ -5899,10 +5879,7 @@ static void kapi_maps_drop(void)
 		 * it there is no host mapping behind those window pages. */
 		if (km->kva)
 			iounmap(km->kva);
-		if (have_ids)
-			nvrm_simple(km->ctx->dev, NVRM_KIND_MAP_RELEASE, 0, 0,
-				    0, km->off, km->len, NULL, false, proc_id);
-		win_free(km->ctx->dev, km->off, km->len);
+		win_release(km->ctx->dev, km->off, km->len, km->ctx->proc->id);
 		kapi_map_ctx_close(km->ctx);
 		kfree(km);
 	}
@@ -6613,6 +6590,12 @@ unimplemented:
 		 * an uninitialized address. */
 		kapi_op_refuse(ops, op);
 		return;
+	}
+	if (ret) {
+		u32 off = kapi_status_off(op);
+
+		if (off != NVRM_KSTAT_NONE && rd32(params, off) == NVRM_NV_OK)
+			wr32(params, off, NVRM_NV_ERR_GENERIC);
 	}
 	/* Trace RM status separately from the transport result: ret=0 only
 	 * confirms ioctl transport, not RM success. */

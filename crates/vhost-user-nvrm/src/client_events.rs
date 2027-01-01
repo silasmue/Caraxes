@@ -31,6 +31,16 @@ struct State {
     failure: Option<String>,
 }
 
+impl State {
+    fn push(&mut self, wake: Ready) {
+        if let Some(pending) = self.ready.iter_mut().find(|r| r.id == wake.id) {
+            pending.gone |= wake.gone;
+        } else {
+            self.ready.push(wake);
+        }
+    }
+}
+
 pub struct ClientEvents {
     files: Arc<Epoll>,
     state: Arc<Mutex<State>>,
@@ -121,14 +131,15 @@ fn run(files: &Epoll, state: &Mutex<State>, notify: &EventFd) -> std::io::Result
         if events[..n].iter().any(|e| e.data() == STOP) {
             return Ok(());
         }
-        state
-            .lock()
-            .unwrap()
-            .ready
-            .extend(events[..n].iter().map(|e| Ready {
-                id: e.data(),
-                gone: e.events() & (EventSet::HANG_UP | EventSet::ERROR).bits() != 0,
-            }));
+        {
+            let mut state = state.lock().unwrap();
+            for e in &events[..n] {
+                state.push(Ready {
+                    id: e.data(),
+                    gone: e.events() & (EventSet::HANG_UP | EventSet::ERROR).bits() != 0,
+                });
+            }
+        }
         notify.write(1)?;
     }
 }
@@ -149,6 +160,20 @@ mod tests {
 
     const fn ready(id: u64) -> Ready {
         Ready { id, gone: false }
+    }
+
+    #[test]
+    fn pending_wakes_keep_first_arrival_order_and_any_hangup() {
+        let mut state = State::default();
+        state.push(ready(7));
+        state.push(ready(2));
+        let gone = Ready { id: 7, gone: true };
+        state.push(gone);
+        for _ in 0..1000 {
+            state.push(ready(2));
+            state.push(ready(7));
+        }
+        assert_eq!(state.ready, [gone, ready(2)]);
     }
 
     #[test]

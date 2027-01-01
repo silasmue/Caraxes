@@ -12,6 +12,7 @@
  * the whole point of the module.
  */
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -157,9 +158,19 @@ static int cmd_gpa(size_t mib, unsigned hold_s)
 	req.va = (uint64_t)(uintptr_t)buf;
 	req.len = len;
 	req.runs_ptr = (uint64_t)(uintptr_t)runs;
-	req.runs_max = (uint32_t)pages;
 
+	/* Check ENOSPC before the successful call can fill the file's quota. */
 	fd = open_dev();
+	rc = ioctl(fd, NVRM_NODES_IOC_VA2GPA, &req);
+	if (rc >= 0 || errno != ENOSPC || !req.runs_len) {
+		fprintf(stderr, "nvrm-nodes-tool: runs_max=0 -> rc=%d needed=%u WRONG\n",
+			rc, req.runs_len);
+		goto out;
+	}
+	printf("nvrm-nodes-tool: runs_max=0 -> rc=%d needed=%u ok\n", rc,
+	       req.runs_len);
+
+	req.runs_max = (uint32_t)pages;
 	rc = ioctl(fd, NVRM_NODES_IOC_VA2GPA, &req);
 	if (rc) {
 		perror("VA2GPA");
@@ -192,12 +203,6 @@ static int cmd_gpa(size_t mib, unsigned hold_s)
 		if (!runs[0].gpa)
 			goto out;
 	}
-
-	/* A capacity failure must report cleanly instead of pinning. */
-	req.runs_max = 0;
-	rc = ioctl(fd, NVRM_NODES_IOC_VA2GPA, &req);
-	printf("nvrm-nodes-tool: runs_max=0 -> rc=%d needed=%u %s\n", rc,
-	       req.runs_len, (rc < 0 && req.runs_len > 0) ? "ok" : "WRONG");
 
 	/* Hold, so it can be checked from outside what happens to the pinned
 	 * pages on a kill (the module releases them in release()). */

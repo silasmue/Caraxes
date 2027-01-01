@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Known issues
 
-State of the alpha, 2026-12-31. Details and evidence of the VFIO items:
+State of the alpha, 2027-01-01. Details and evidence of the VFIO items:
 [records](../llm/design/vfio/known-issues-2026-12-30.md).
 
 ## Both versions
@@ -23,6 +23,8 @@ State of the alpha, 2026-12-31. Details and evidence of the VFIO items:
   than natively: about 84 ms for 128 MiB to the card, natively 36.
 - **A failed `assert` in a kernel** is often reported as error 719 (launch failed) in a Linux guest, natively 710. The
   program is stopped either way.
+- **When the host's driver refuses to free or unmap something**, the device logs it and goes on. Restart the VM then. Not
+  seen in any test so far.
 - **nouveau:** vkmark's cube scene loses the device under nouveau with NVK. Offscreen work passes.
 - **No AV1**, as on the real card.
 - **No picture before the guest's driver runs:** firmware and boot menu do not appear on the emulated monitor. The guests

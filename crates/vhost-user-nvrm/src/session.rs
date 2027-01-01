@@ -1809,8 +1809,8 @@ impl<A: RmAbi> Session<A> {
                         crate::vram::Door::Nvos21
                     };
                     vram_ask = crate::vram::Ask::of_alloc(door, hclass, &self.aux);
-                    if self.vram.reserve(bytes) {
-                        vram_reserved = bytes;
+                    if let Some(reserved) = self.vram.reserve_allocation(bytes) {
+                        vram_reserved = reserved;
                     } else {
                         vram_full = true;
                     }
@@ -1828,8 +1828,8 @@ impl<A: RmAbi> Session<A> {
                 vram_vidheap = true;
                 vram_status_off = crate::vram::V_STATUS_OFF;
                 vram_ask = crate::vram::Ask::of_vidheap(&self.scratch[..inline_len]);
-                if self.vram.reserve(bytes) {
-                    vram_reserved = bytes;
+                if let Some(reserved) = self.vram.reserve_allocation(bytes) {
+                    vram_reserved = reserved;
                 } else {
                     vram_full = true;
                 }
@@ -1902,6 +1902,7 @@ impl<A: RmAbi> Session<A> {
         let aux_len = plan.aux_len;
         let frontend = dev_of(plan.dev_tag).is_some_and(|dev| !dev.is_uvm());
 
+        let mut invalid_semaphore = None;
         let ret = if matches!(plan.action, Action::FakeVramFull) {
             // Match native OOM: ioctl succeeds and RM status is NV_ERR_NO_MEMORY.
             // An errno produces the wrong CUDA/PyTorch error. `vram_status_off`
@@ -1986,10 +1987,9 @@ impl<A: RmAbi> Session<A> {
                             pay,
                         )
                     {
-                        eprintln!(
-                            "vhost-user-nvrm: MIGRATE semaphore {sema:#x} invalid or unaligned in \
-                             pool -- guest will hang"
-                        );
+                        self.scratch[72..76]
+                            .copy_from_slice(&sys::NV_ERR_INVALID_ADDRESS.to_le_bytes());
+                        invalid_semaphore = Some(sema);
                     }
                     if debug_level() >= 2 {
                         let flags = u32::from_le_bytes(
@@ -2238,11 +2238,12 @@ impl<A: RmAbi> Session<A> {
             // hRoot @0 and hObjectParent @4 sit at the same offsets in
             // NVOS64 and NVOS32; the handle and the written-back attr do
             // not, and NVOS32 keeps both inline.
-            let (attr_out, handle) = if plan.vram_vidheap {
+            let (attr_out, handle, allocated) = if plan.vram_vidheap {
                 let p = &self.scratch[..inline_len];
                 (
                     crate::vram::vidheap_attr_out(p),
                     crate::vram::vidheap_handle(p),
+                    crate::vram::vidheap_size_out(p),
                 )
             } else {
                 let attr = if self.aux.len() >= 28 {
@@ -2253,6 +2254,7 @@ impl<A: RmAbi> Session<A> {
                 (
                     attr,
                     u32::from_le_bytes(self.scratch[8..12].try_into().unwrap()),
+                    crate::vram::alloc_size(&self.aux),
                 )
             };
             if let Some(ask) = plan.vram_ask {
@@ -2270,6 +2272,7 @@ impl<A: RmAbi> Session<A> {
             self.vram.settle(
                 ok,
                 attr_out,
+                allocated,
                 crate::vram::Charge {
                     token: plan.target_token,
                     root: u32::from_le_bytes(self.scratch[0..4].try_into().unwrap()),
@@ -2490,6 +2493,11 @@ impl<A: RmAbi> Session<A> {
                 // only one that says WHEN it started.
                 self.fail_logs += 1;
                 if verbose || self.fail_logs <= 50 || self.fail_logs % 1000 == 0 {
+                    if let Some(sema) = invalid_semaphore {
+                        eprintln!(
+                            "vhost-user-nvrm: MIGRATE semaphore {sema:#x} invalid or unaligned in pool"
+                        );
+                    }
                     eprintln!(
                         "vhost-user-nvrm: dev {} nr {:#x} cmd {sub:#x} ret {ret} \
                          status {st:#x} (proc {} {}, failure {})",
@@ -3331,6 +3339,26 @@ mod tests {
     }
 
     #[test]
+    fn managed_migrate_reports_an_unwritable_semaphore() {
+        let (mut s, fake, token) = session_with_kind(Dev::Uvm);
+        let mut inline = [0u8; std::mem::size_of::<sys::UVM_MIGRATE_PARAMS>()];
+        let mut req = ioctl_req(token, nvrm_abi::xlate::uvm::MIGRATE, inline.len(), 0);
+        req.dev_tag = DevTag::Uvm as u32;
+        for (addr, expected) in [(0x1000u64, sys::NV_ERR_INVALID_ADDRESS), (0, sys::NV_OK)] {
+            inline[40..48].copy_from_slice(&addr.to_le_bytes());
+            inline[56..76].fill(0xff);
+            let mut plan = s.prepare(&req, &inline).unwrap();
+            plan.action = Action::FakeManaged;
+            s.execute(plan).unwrap();
+            assert_eq!(errno_of(&s.out), None);
+            let reply = &s.out.bytes[Rsp::WIRE_LEN..];
+            assert_eq!(&reply[56..72], &[0; 16]);
+            assert_eq!(&reply[72..76], &expected.to_le_bytes());
+        }
+        assert_eq!(fake.ioctl_count(), 0);
+    }
+
+    #[test]
     fn uvm_length_words_cannot_trigger_rm_control_policy_or_mediation() {
         use nvrm_abi::xlate;
         let nr = xlate::uvm::SET_PREFERRED_LOCATION;
@@ -3610,6 +3638,75 @@ mod tests {
     fn rm_status(reply: &Reply) -> u32 {
         let off = Rsp::WIRE_LEN + 40;
         u32::from_le_bytes(reply.bytes[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn small_allocations_reserve_pages_and_refund_the_larger_rm_size() {
+        let (mut s, fake, tok, led) = capped_session(8192);
+        s.handle_msg(&vram_alloc_msg(tok, 0xaa, 1)).unwrap();
+        assert_eq!(led.used(), 4096);
+        for size in [4097, u64::MAX] {
+            let r = s.handle_msg(&vram_alloc_msg(tok, 0xbb, size)).unwrap();
+            assert_eq!(rm_status(&r), sys::NV_ERR_NO_MEMORY);
+        }
+
+        let request = vram_alloc_msg(tok, 0xbb, 1);
+        let req = Req::from_bytes(&request).unwrap();
+        let plan = s.prepare(&req, &request[Req::WIRE_LEN..]).unwrap();
+        assert_eq!(led.used(), 8192);
+        // Simulate RM writing its page-rounded size through pAllocParms.
+        s.aux[64..72].copy_from_slice(&65536u64.to_le_bytes());
+        s.execute(plan).unwrap();
+        assert_eq!(rm_status(&s.out), sys::NV_OK);
+        assert_eq!(led.used(), 4096 + 65536);
+        assert_eq!(s.vram.owed(), led.used());
+        let r = s.handle_msg(&vram_alloc_msg(tok, 0xcc, 1)).unwrap();
+        assert_eq!(rm_status(&r), sys::NV_ERR_NO_MEMORY);
+        assert_eq!(fake.ioctl_count(), 2);
+        s.handle_msg(&free_msg(tok, 0xbb)).unwrap();
+        assert_eq!(led.used(), 4096);
+        s.handle_msg(&free_msg(tok, 0xaa)).unwrap();
+        assert_eq!(led.used(), 0);
+    }
+
+    #[test]
+    fn vidheap_charges_each_layout_and_frees_the_returned_handle() {
+        for (function, attr, size) in [
+            (sys::NVOS32_FUNCTION_ALLOC_SIZE, 56, 88),
+            (sys::NVOS32_FUNCTION_ALLOC_SIZE_RANGE, 56, 80),
+            (sys::NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT, 64, 88),
+        ] {
+            let (mut s, _, tok, led) = capped_session(8192);
+            let mut inline = [0u8; std::mem::size_of::<sys::NVOS32_PARAMETERS>()];
+            let req = ioctl_req(tok, sys::NV_ESC_RM_VID_HEAP_CONTROL, inline.len(), 0);
+            inline[0..4].copy_from_slice(&1u32.to_le_bytes());
+            inline[8..12].copy_from_slice(&function.to_le_bytes());
+            inline[attr..attr + 4].copy_from_slice(&0x1800_0000u32.to_le_bytes());
+            if function == sys::NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT {
+                inline[56..60].copy_from_slice(&3u32.to_le_bytes());
+                inline[60..64].copy_from_slice(&2048i32.to_le_bytes());
+            } else {
+                inline[size..size + 8].copy_from_slice(&6144u64.to_le_bytes());
+            }
+            let plan = s.prepare(&req, &inline).unwrap();
+            assert_eq!(plan.vram_ask.unwrap().size, 6144);
+            assert_eq!(led.used(), 8192);
+            s.sys = Box::new(FakeSyscalls {
+                writes_back: vec![
+                    (44, 0xaau32.to_le_bytes().to_vec()),
+                    (size, 65536u64.to_le_bytes().to_vec()),
+                ],
+                ..Default::default()
+            });
+            s.execute(plan).unwrap();
+            assert_eq!(led.used(), 65536);
+
+            s.sys = Box::<FakeSyscalls>::default();
+            inline[8..12].copy_from_slice(&sys::NVOS32_FUNCTION_FREE.to_le_bytes());
+            inline[44..48].copy_from_slice(&0xaau32.to_le_bytes());
+            s.handle_msg(&msg(&req, &inline, &[])).unwrap();
+            assert_eq!(led.used(), 0);
+        }
     }
 
     /// The whole point: over the cap, the guest sees the answer a full

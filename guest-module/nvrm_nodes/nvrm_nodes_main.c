@@ -44,7 +44,7 @@ MODULE_PARM_DESC(create_nodes,
 static unsigned int max_pin_mib = 1024;
 module_param(max_pin_mib, uint, 0644);
 MODULE_PARM_DESC(max_pin_mib,
-		 "Upper bound per VA2GPA call in MiB (default 1024)");
+		 "VA2GPA pin limit per open file in MiB (default 1024)");
 
 /* ------------------------------------------------------------------ *
  * Placeholder nodes
@@ -207,6 +207,7 @@ struct pin_record {
 struct nvrm_nodes_ctx {
 	struct mutex lock;
 	struct list_head pins;
+	u64 pinned_bytes;
 };
 
 static int nvrm_nodes_open(struct inode *inode, struct file *filp)
@@ -244,6 +245,7 @@ static long do_va2gpa(struct nvrm_nodes_ctx *ctx, void __user *uarg)
 	struct page **pages = NULL;
 	struct pin_record *rec = NULL;
 	unsigned long npages, done = 0;
+	u64 limit;
 	u32 nruns = 0;
 	unsigned long i;
 	long ret;
@@ -254,13 +256,23 @@ static long do_va2gpa(struct nvrm_nodes_ctx *ctx, void __user *uarg)
 		return -EINVAL;
 	if (req.va + req.len < req.va) /* wraps: not a range */
 		return -EINVAL;
-	if (req.len > (u64)max_pin_mib << 20)
+
+	/* Include in-flight calls without holding the mutex across page faults. */
+	mutex_lock(&ctx->lock);
+	limit = (u64)READ_ONCE(max_pin_mib) << 20;
+	if (req.len > limit || ctx->pinned_bytes > limit - req.len) {
+		mutex_unlock(&ctx->lock);
 		return -E2BIG;
+	}
+	ctx->pinned_bytes += req.len;
+	mutex_unlock(&ctx->lock);
 
 	npages = req.len >> PAGE_SHIFT;
 	pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
-	if (!pages)
-		return -ENOMEM;
+	if (!pages) {
+		ret = -ENOMEM;
+		goto out_unpin;
+	}
 
 	/* FOLL_WRITE breaks COW (otherwise a fresh anonymous page still points
 	 * at the shared zero page, whose PFN is not the PFN of the eventual
@@ -355,6 +367,9 @@ out_unpin:
 	if (done)
 		unpin_user_pages(pages, done);
 	kvfree(pages);
+	mutex_lock(&ctx->lock);
+	ctx->pinned_bytes -= req.len;
+	mutex_unlock(&ctx->lock);
 	return ret;
 }
 

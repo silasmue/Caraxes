@@ -40,5 +40,6 @@ nvrm-nodes-tool gpa <MiB> [hold seconds]
 - Pins remain until the file's last reference closes, including duplicated FDs.
 - Insufficient output capacity returns `ENOSPC` and the required run count;
   no pages remain pinned from that call.
-- `max_pin_mib` defaults to 1024 MiB **per call**. This legacy API has no
-  cumulative quota across calls or FDs; it is not the production pinning API.
+- `max_pin_mib` defaults to 1024 MiB per open file. It counts retained pins
+  and requests in progress across all descriptors sharing that file.
+  Requests exceeding the limit return `E2BIG`. Separate opens have separate limits.
