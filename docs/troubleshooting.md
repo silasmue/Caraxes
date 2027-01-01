@@ -17,7 +17,7 @@ vfio-user-nvgpu doctor --vm vm.toml
 | not enough video memory | close programs on the host or lower `vram_mib`. `nvidia-smi` shows who uses it |
 | the first start after switching on the computer fails while guest RAM is registered | start it again |
 | Linux guest: `nvidia-smi` finds no device | look for `RmInitAdapter` in `dmesg`. Then send a [report](reporting.md) |
-| Linux guest: `cudaMallocManaged` fails | [managed memory](requirements.md#managed-memory) |
+| Linux guest: `cudaMallocManaged`, `cudaMallocAsync` or `cuMemCreate` fails with 801 | [managed memory](requirements.md#managed-memory) |
 | Windows: code 18 or 43 in the Device Manager | the card must sit in PCI slot 6; `leandro-vm` does that. After a driver update restart Windows |
 | Windows: no picture | the monitor is emulated. Connect with Remote Desktop or Sunshine |
 | slow under QEMU | expected for work that traps often. The patched Cloud Hypervisor avoids most of it |

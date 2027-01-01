@@ -19,8 +19,9 @@ State of the alpha, 2027-01-01. Details and evidence of the VFIO items:
   Host RAM is only checked before the start: VMs that start together can use up more than there is.
 - **A VM with less than 1 GiB of video memory** has little room for CUDA itself: programs with very large stacks or many
   contexts end with "out of memory".
-- **Managed memory** in a Linux guest needs a host module ([requirements](requirements.md#managed-memory)) and is slower
-  than natively: about 84 ms for 128 MiB to the card, natively 36.
+- **Managed memory**, `cuMemAllocAsync` and virtual memory management in a Linux guest need a host module
+  ([requirements](requirements.md#managed-memory)). Managed memory is slower than natively: about 84 ms for
+  128 MiB to the card, natively 36.
 - **A failed `assert` in a kernel** is often reported as error 719 (launch failed) in a Linux guest, natively 710. The
   program is stopped either way.
 - **When the host's driver refuses to free or unmap something**, the device logs it and goes on. Restart the VM then. Not

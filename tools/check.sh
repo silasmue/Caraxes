@@ -314,6 +314,8 @@ licence_headers() {
         [guest-module/virtio_nvrm/.virtio_nvrm.o.d]=1
         # Binary Debian control files have no comment syntax.
         [packaging/guest-deb/control]=1 [packaging/host-deb/control]=1
+        # Debian's machine-readable format names the licences itself.
+        [packaging/guest-deb/copyright]=1
     )
     while IFS= read -r f; do
         [[ -f $f ]] || continue

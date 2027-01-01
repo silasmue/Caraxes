@@ -70,7 +70,7 @@ stops the device with an error.
 | `LVFIO_COMPRESSION` | `slice` | `off`: the VM's video memory is not compressed, 3D gets slower |
 | `LVFIO_DOORBELL_POLL` | `hybrid` | `spin`: launches start a little sooner and a whole host core is busy |
 | `LVFIO_BAR1_POOL_MIB` | 8 to 32, by `vram_mib` | less room in BAR1 for more VMs, `0` for none |
-| `LEA_UVM` | `1` if the module `leandro_uvm` is loaded | `0`: no managed memory on demand in a Linux guest |
+| `LEA_UVM` | `1` if the module `leandro_uvm` is loaded | `0`: a Linux guest has no unified memory ([what fails](requirements.md#managed-memory)) |
 | `LVFIO_SECCOMP` | `log` | `1`: system calls the device does not need are refused |
 | `LVFIO_PROFILE`, `LVFIO_TRACE_ACCESSES`, `LVFIO_FLIGHT` | off | what a report about speed may need |
 

@@ -34,5 +34,11 @@ What ran where is in the [list of tested cards](tested.md), so far one: the RTX 
 ## Managed memory
 
 `cudaMallocManaged` on demand needs more in a Linux guest under Leandro VFIO: the host module
-[leandro_uvm](../host-module/leandro_uvm/README.md), built for the running kernel and driver. Without it such a program
-fails; everything else works. Windows guests do not need it. Leandro VirtIO offers managed memory only as pinned guest RAM.
+[leandro_uvm](../host-module/leandro_uvm/README.md), built for the running kernel and driver. Load it again after
+each start of the host. Without it the guest's card has no unified memory, and CUDA refuses with error 801:
+
+- managed memory,
+- virtual memory management (`cuMemAddressReserve`, `cuMemCreate`); PyTorch needs it for `expandable_segments`,
+- allocation in stream order (`cuMemAllocAsync`, `cudaMallocAsync`) and sharing memory through file descriptors.
+
+Everything else works. Windows guests do not need it. Leandro VirtIO offers managed memory only as pinned guest RAM.

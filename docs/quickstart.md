@@ -51,7 +51,8 @@ tools/leandro-vm run vms/linux/vm.toml
 
 - It installs your first `~/.ssh/id_*.pub` for the login, needs 15 GB of free space and keeps the download in
   `~/.cache/leandro`.
-- `doctor` also looks for the host module `leandro_uvm`. Only managed memory needs it.
+- Some parts of CUDA need the host module `leandro_uvm` ([list](requirements.md#managed-memory)). `doctor` does not say
+  when it is missing.
 - A disk of your own should work too: UEFI and NVIDIA's driver, no module options needed. The open one is what we
   test with; the proprietary 620.85.02 passed cucheck too. Ubuntu's cloud images
   need `linux-generic` for a picture, their own kernel lacks a module that `nvidia-drm` uses.
@@ -65,8 +66,9 @@ ssh -p 2222 leandro@127.0.0.1 nvidia-smi
 It shows `Leandro VFIO` with your board's name and 4096 MiB. To switch the guest off: `ssh -p 2222 leandro@127.0.0.1
 sudo poweroff`, or Ctrl-C in the first terminal.
 
-**Does it compute?** `nvidia-smi` does not show that. [cuda-check](../tools/cuda-check/README.md) does, in a minute. Only `assert`
-may fail ([why](known-issues.md)); the many `odd-printf` lines are the output of a test.
+**Does it compute?** `nvidia-smi` does not show that. [cuda-check](../tools/cuda-check/README.md) does, in a minute. Without
+`leandro_uvm`, `virtual-memory`, `remap`, `stream-pool` and `share-fd` fail with error 801
+([why](requirements.md#managed-memory)), everything else passes; the many `odd-printf` lines are the output of a test.
 
 ```sh
 if [ -x bin/cucheck ]; then
@@ -87,5 +89,5 @@ fi && ssh -p 2222 leandro@127.0.0.1 ./cucheck
   ([patches](../patches/README.md)), install `passt`, set `vmm = "cloud-hypervisor"` in vm.toml and `CLOUDHV_FD` ([details](configuration.md#commands)).
 - A desktop: install one in the guest and connect with Sunshine and Moonlight. The emulated monitor has no window on the
   host.
-- Managed memory (`cudaMallocManaged`): [requirements.md](requirements.md#managed-memory).
+- Managed memory (`cudaMallocManaged`), `cudaMallocAsync`, virtual memory management: [requirements.md](requirements.md#managed-memory).
 - Something does not work: [troubleshooting.md](troubleshooting.md).

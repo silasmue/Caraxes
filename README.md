@@ -56,7 +56,7 @@ issue with the result.
 ## What does not work
 
 - Windows guests are experimental. Some CUDA calls are slow there, mostly as on Windows without a VM.
-- Managed memory in a Linux guest needs an extra host module.
+- Managed memory, `cudaMallocAsync` and virtual memory management in a Linux guest need an extra host module.
 - One card per VM, no live migration, no guaranteed share of the card.
 
 The full list: [known issues](docs/known-issues.md).
